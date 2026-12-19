@@ -659,6 +659,110 @@ process.once("SIGTERM", () => server.close(() => process.exit(0)));
     }
   });
 
+  it("overrides HTTPS_PROXY and https_proxy with TALARIA_PROXY in spawned daemon child env", async () => {
+    const dataDir = makeTempDir();
+    const envOutputPath = path.join(dataDir, "captured-talaria-proxy-env.json");
+    const mockDaemonScript = path.join(dataDir, "mock-daemon-talaria-proxy.mjs");
+    writeFileSync(
+      mockDaemonScript,
+      `
+import http from "node:http";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+const dataDirArgIdx = process.argv.indexOf("--data-dir");
+const dataDir = dataDirArgIdx >= 0 ? process.argv[dataDirArgIdx + 1] : process.env.TALARIA_DATA_DIR;
+writeFileSync(${JSON.stringify(envOutputPath)}, JSON.stringify({
+  TALARIA_PROXY: process.env.TALARIA_PROXY ?? null,
+  HTTP_PROXY: process.env.HTTP_PROXY ?? null,
+  HTTPS_PROXY: process.env.HTTPS_PROXY ?? null,
+  http_proxy: process.env.http_proxy ?? null,
+  https_proxy: process.env.https_proxy ?? null,
+}), "utf8");
+
+const runtimeDir = path.join(dataDir, "runtime");
+mkdirSync(runtimeDir, { recursive: true });
+const server = http.createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, mode: "demo" }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(0, "127.0.0.1", () => {
+  const port = server.address().port;
+  writeFileSync(
+    path.join(runtimeDir, "service-descriptor.json"),
+    JSON.stringify({
+      pid: process.pid,
+      host: "127.0.0.1",
+      port,
+      baseUrl: "http://127.0.0.1:" + port,
+      wsUrl: "ws://127.0.0.1:" + port + "/ws/events",
+      mcpUrl: "http://127.0.0.1:" + port + "/mcp",
+      mode: "demo",
+      startedTs: Date.now(),
+      tokens: { HUMAN: "tok-h-" + process.pid, EXTERNAL_AGENT: "tok-a", RESEARCH_SCRIPT: "tok-r" }
+    }),
+    "utf8",
+  );
+});
+process.once("SIGTERM", () => server.close(() => process.exit(0)));
+`,
+      "utf8",
+    );
+
+    const saved = {
+      TALARIA_PROXY: process.env.TALARIA_PROXY,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+      https_proxy: process.env.https_proxy,
+      HTTP_PROXY: process.env.HTTP_PROXY,
+      http_proxy: process.env.http_proxy,
+    };
+    process.env.TALARIA_PROXY = "http://127.0.0.1:9002";
+    process.env.HTTPS_PROXY = "http://127.0.0.1:9003";
+    process.env.https_proxy = "http://127.0.0.1:9004";
+    process.env.HTTP_PROXY = "http://127.0.0.1:9005";
+    process.env.http_proxy = "http://127.0.0.1:9006";
+
+    try {
+      const manager = new DaemonManager({
+        dataDir,
+        mode: "demo",
+        daemonCliPath: mockDaemonScript,
+        startupTimeoutMs: 5_000,
+        resolveSystemProxy: async () => "http://127.0.0.1:7897",
+      });
+      cleanups.push(() => manager.forceStop({ includeDiscovered: true }));
+
+      await manager.ensureDaemon();
+      const captured = JSON.parse(readFileSync(envOutputPath, "utf8")) as {
+        TALARIA_PROXY: string | null;
+        HTTP_PROXY: string | null;
+        HTTPS_PROXY: string | null;
+        http_proxy: string | null;
+        https_proxy: string | null;
+      };
+      expect(captured).toEqual({
+        TALARIA_PROXY: "http://127.0.0.1:9002",
+        HTTP_PROXY: "http://127.0.0.1:9002",
+        HTTPS_PROXY: "http://127.0.0.1:9002",
+        http_proxy: "http://127.0.0.1:9002",
+        https_proxy: "http://127.0.0.1:9002",
+      });
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = v;
+        }
+      }
+    }
+  });
+
   it("resolveElectronSystemProxy probes exchange URLs and supports HTTP, SOCKS5, DIRECT, and errors", async () => {
     expect(
       await resolveElectronSystemProxy(async () => "PROXY 127.0.0.1:7897; DIRECT"),

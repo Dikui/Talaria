@@ -74,6 +74,7 @@ export {
 } from "./manifest-store.js";
 export {
   CcxtBinanceUsdmFeed,
+  DEFAULT_VISION_ARCHIVE_TIMEOUT_MS,
   FixtureMarketFeed,
   type BinanceFetchLike,
   type CcxtBinanceUsdmFeedOptions,

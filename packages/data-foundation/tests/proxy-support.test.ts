@@ -364,6 +364,34 @@ describe("proxy-support", () => {
       NO_PROXY: "127.0.0.1,localhost,::1",
     });
 
+    expect(
+      buildDaemonProxyEnv(
+        {
+          TALARIA_PROXY: "http://127.0.0.1:9002",
+          HTTPS_PROXY: "http://127.0.0.1:9003",
+          https_proxy: "http://127.0.0.1:9004",
+          HTTP_PROXY: "http://127.0.0.1:9005",
+          http_proxy: "http://127.0.0.1:9006",
+          ALL_PROXY: "socks5://127.0.0.1:9007",
+          all_proxy: "socks5://127.0.0.1:9008",
+          NO_PROXY: "corp.internal",
+          no_proxy: "lan.internal",
+        },
+        "http://127.0.0.1:7897",
+        { allowSystemDetect: false },
+      ),
+    ).toEqual({
+      NODE_USE_ENV_PROXY: "1",
+      HTTP_PROXY: "http://127.0.0.1:9002",
+      HTTPS_PROXY: "http://127.0.0.1:9002",
+      http_proxy: "http://127.0.0.1:9002",
+      https_proxy: "http://127.0.0.1:9002",
+      ALL_PROXY: "http://127.0.0.1:9002",
+      all_proxy: "http://127.0.0.1:9002",
+      NO_PROXY: "corp.internal,lan.internal,127.0.0.1,localhost,::1",
+      no_proxy: "corp.internal,lan.internal,127.0.0.1,localhost,::1",
+    });
+
     expect(buildDaemonProxyEnv({}, null, { allowSystemDetect: false })).toEqual({});
   });
 

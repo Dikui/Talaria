@@ -397,9 +397,7 @@ export class ExecutionEngine implements ExecutionSeam {
       const shouldLatch =
         anomaly.code === "RATE_LIMIT_IP_BANNED" ||
         anomaly.code === "RECONCILIATION_MISMATCH" ||
-        anomaly.code === "RECONCILIATION_FAILED_CLOSED" ||
-        anomaly.category === "rate_limit" ||
-        anomaly.category === "network";
+        anomaly.code === "RECONCILIATION_FAILED_CLOSED";
       if (shouldLatch) {
         this.transitionMode(
           "LATCHED_STOP",

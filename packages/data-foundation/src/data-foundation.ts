@@ -89,6 +89,7 @@ import {
 import {
   extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
+  isExchangeAccessBlockedError,
 } from "./health-probes.js";
 import { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
@@ -3770,8 +3771,20 @@ export class TalariaDataFoundation implements DataFoundation {
           return;
         }
         if (!stalledByWatchdog) {
-          const retryUntilTs = extractRetryUntilTsFromError(error, this.now());
           const message = error instanceof Error ? error.message : String(error);
+          if (isExchangeAccessBlockedError(error)) {
+            reconnectAttempt = Math.max(reconnectAttempt, 1);
+            this.updateFeedStatus(streamKey, {
+              instrumentId: instrument.instrumentId,
+              kind,
+              mode: "OFFLINE",
+              reconnectAttempt,
+              gapCount: 0,
+              message,
+            });
+            return;
+          }
+          const retryUntilTs = extractRetryUntilTsFromError(error, this.now());
           lastDisconnectMessage = message;
           if (retryUntilTs !== null) {
             reconnectAttempt = Math.max(reconnectAttempt, 1);
@@ -4323,6 +4336,19 @@ export class TalariaDataFoundation implements DataFoundation {
                 reconnectAttempt += 1;
                 const message =
                   attemptError instanceof Error ? attemptError.message : String(attemptError);
+                if (isExchangeAccessBlockedError(attemptError)) {
+                  self.updateFeedStatus(key, {
+                    instrumentId,
+                    timeframe,
+                    kind: "bars",
+                    mode: "OFFLINE",
+                    lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
+                    reconnectAttempt,
+                    gapCount,
+                    message,
+                  });
+                  break;
+                }
                 self.updateFeedStatus(key, {
                   instrumentId,
                   timeframe,

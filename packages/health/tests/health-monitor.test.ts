@@ -759,4 +759,29 @@ describe("@talaria/health SystemHealthMonitor", () => {
       monitor.listAnomalies({ code: "DATA_GAP_OR_DEGRADED", status: "resolved" })[0]?.resolutionReason,
     ).toBe("gaps_healed");
   });
+
+  it("activates EXCHANGE_GEO_BLOCKED and EXCHANGE_ACCESS_FORBIDDEN immediately without transient suppression", () => {
+    const clock = 1_700_000_000_000;
+    const monitor = createMonitor({ now: () => clock, jitterSuppressionMs: 10_000 });
+
+    monitor.reportAnomaly({
+      code: "EXCHANGE_GEO_BLOCKED",
+      category: "network",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "Binance FAPI geo-blocked (HTTP 451)",
+      venue: "binance",
+    });
+    monitor.reportAnomaly({
+      code: "EXCHANGE_ACCESS_FORBIDDEN",
+      category: "network",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      message: "OKX access forbidden (HTTP 403)",
+      venue: "okx",
+    });
+
+    const activeCodes = monitor.listAnomalies({ status: "active" }).map((a) => a.code).sort();
+    expect(activeCodes).toEqual(["EXCHANGE_ACCESS_FORBIDDEN", "EXCHANGE_GEO_BLOCKED"]);
+  });
 });

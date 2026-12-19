@@ -468,18 +468,22 @@ export function buildDaemonProxyEnv(
     return {};
   }
 
-  const httpProxy =
-    normalizeProxyUrl(baseEnv.HTTP_PROXY || baseEnv.http_proxy) ?? proxyUrl;
-  const httpsProxy =
-    normalizeProxyUrl(baseEnv.HTTPS_PROXY || baseEnv.https_proxy) ?? proxyUrl;
-  const allProxy = normalizeProxyUrl(baseEnv.ALL_PROXY || baseEnv.all_proxy);
+  const mergedNoProxy = mergeNoProxyList(
+    [baseEnv.NO_PROXY, baseEnv.no_proxy].filter(Boolean).join(",") || undefined,
+  );
+  const hasAllProxy =
+    baseEnv.ALL_PROXY !== undefined && baseEnv.ALL_PROXY.trim().length > 0;
 
   return {
     NODE_USE_ENV_PROXY: "1",
-    HTTP_PROXY: httpProxy,
-    HTTPS_PROXY: httpsProxy,
-    ...(allProxy ? { ALL_PROXY: allProxy } : {}),
-    NO_PROXY: mergeNoProxyList(baseEnv.NO_PROXY || baseEnv.no_proxy),
+    HTTP_PROXY: proxyUrl,
+    HTTPS_PROXY: proxyUrl,
+    ...(baseEnv.http_proxy !== undefined ? { http_proxy: proxyUrl } : {}),
+    ...(baseEnv.https_proxy !== undefined ? { https_proxy: proxyUrl } : {}),
+    ...(hasAllProxy ? { ALL_PROXY: proxyUrl } : {}),
+    ...(baseEnv.all_proxy !== undefined ? { all_proxy: proxyUrl } : {}),
+    NO_PROXY: mergedNoProxy,
+    ...(baseEnv.no_proxy !== undefined ? { no_proxy: mergedNoProxy } : {}),
   };
 }
 

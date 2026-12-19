@@ -189,6 +189,49 @@ describe("ExecutionEngine + PaperExecutionAdapter lifecycle & restart safety", (
       lastSeenTs: clock,
     });
     expect(engine2.mode).toBe("LATCHED_STOP");
+
+    // Explicit reconciliation whitelist codes also latch ACTIVE -> LATCHED_STOP
+    for (const code of ["RECONCILIATION_MISMATCH", "RECONCILIATION_FAILED_CLOSED"] as const) {
+      await engine2.releaseLatchingStop("trader-1", "HUMAN");
+      await engine2.setMode("ACTIVE", "trader-1", "reset", "HUMAN");
+      await engine2.onCriticalHealthAnomaly({
+        anomalyId: `anom-${code}`,
+        fingerprint: `${code}|binance|||`,
+        code,
+        category: "network",
+        severity: "critical",
+        status: "active",
+        sourceLayer: "core",
+        message: code,
+        occurrenceCount: 1,
+        firstSeenTs: clock,
+        lastSeenTs: clock,
+      });
+      expect(engine2.mode).toBe("LATCHED_STOP");
+    }
+
+    // Unlisted critical anomalies in network / rate_limit transition ACTIVE -> REDUCING, not LATCHED_STOP
+    for (const sample of [
+      { code: "EXCHANGE_GEO_BLOCKED", category: "network" as const },
+      { code: "RATE_LIMIT_OTHER", category: "rate_limit" as const },
+    ]) {
+      await engine2.releaseLatchingStop("trader-1", "HUMAN");
+      await engine2.setMode("ACTIVE", "trader-1", "reset", "HUMAN");
+      await engine2.onCriticalHealthAnomaly({
+        anomalyId: `anom-${sample.code}`,
+        fingerprint: `${sample.code}|binance|||`,
+        code: sample.code,
+        category: sample.category,
+        severity: "critical",
+        status: "active",
+        sourceLayer: "data-foundation",
+        message: sample.code,
+        occurrenceCount: 1,
+        firstSeenTs: clock,
+        lastSeenTs: clock,
+      });
+      expect(engine2.mode).toBe("REDUCING");
+    }
   });
 
   it("enforces EXTERNAL_AGENT autonomous paper interventions and preserves SystemTradingMode across DeterministicCore restarts", async () => {

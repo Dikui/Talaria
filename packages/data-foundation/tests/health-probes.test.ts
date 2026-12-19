@@ -36,7 +36,7 @@ import {
   type WebSocketLike,
 } from "../src/index.js";
 import { runPeriodicDerivPoller } from "../src/feed-microstructure-helpers.js";
-import { RateLimitCooldownError } from "../src/health-probes.js";
+import { ExchangeAccessBlockedError, RateLimitCooldownError } from "../src/health-probes.js";
 
 class SpyHealthReporter implements HealthReporter {
   readonly reports: AnomalyReportInput[] = [];
@@ -461,7 +461,7 @@ describe("Ticket 02 — Data Foundation health probes", () => {
         return makeResponse({
           ok: true,
           status: 200,
-          headers: { "X-MBX-USED-WEIGHT-1M": "500" },
+          headers: { "X-MBX-USED-WEIGHT-1M": "50" },
           jsonBody: [klineRow],
         });
       }
@@ -503,6 +503,9 @@ describe("Ticket 02 — Data Foundation health probes", () => {
       fetchFn: mockFetch,
       now: () => clock,
       health: spy,
+      sleepFn: async (ms) => {
+        clock += ms;
+      },
     });
 
     // 1) Weight approaching on FAPI & Spot
@@ -1576,5 +1579,303 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     expect(reconnect?.message.trim().length).toBeGreaterThan(0);
 
     await foundation.close();
+  });
+
+  it("fires RATE_LIMIT_APPROACHING exclusivity canary on unexpected weight and recovers when weight drops", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const spy = new SpyHealthReporter();
+    const clock = Date.UTC(2026, 11, 19, 12, 0, 10);
+    let reportedWeight = "300"; // 12.5% of 2400 (> 10% floor, > 1*20+100 self ceiling)
+
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      health: spy,
+      fetchFn: async () =>
+        makeResponse({
+          ok: true,
+          status: 200,
+          headers: { "X-MBX-USED-WEIGHT-1M": reportedWeight },
+          jsonBody: [],
+        }),
+    });
+
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    const canaryReport = spy.reports.find((r) => r.code === "RATE_LIMIT_APPROACHING");
+    expect(canaryReport).toBeDefined();
+    expect(canaryReport?.message).toContain("may not be exclusive");
+    expect(canaryReport?.metadata?.suspectedNonExclusive).toBe(true);
+    expect(canaryReport?.metadata?.recentOwnRequests).toBe(1);
+
+    // Weight drops below floor -> resolves cleanly
+    reportedWeight = "50";
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(
+      spy.resolves.some(
+        (r) => r.code === "RATE_LIMIT_APPROACHING" && r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+
+    // When own request count accounts for 300 weight (ceiling grows past 300 as requests ramp up), no canary fires
+    const ownSpy = new SpyHealthReporter();
+    let ownReqCount = 0;
+    const ownFeed = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      health: ownSpy,
+      fetchFn: async () => {
+        ownReqCount += 1;
+        const w = ownReqCount <= 10 ? String(ownReqCount * 15) : "300";
+        return makeResponse({
+          ok: true,
+          status: 200,
+          headers: { "X-MBX-USED-WEIGHT-1M": w },
+          jsonBody: [],
+        });
+      },
+    });
+    for (let i = 0; i < 20; i += 1) {
+      await ownFeed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    }
+    expect(ownSpy.reports.some((r) => r.code === "RATE_LIMIT_APPROACHING")).toBe(false);
+
+    await feed.close();
+    await ownFeed.close();
+  });
+
+  it("throttles batch Binance REST requests at 50% weight budget while keeping realtime open_interest polls immediate", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const minuteStart = Date.UTC(2026, 11, 19, 12, 0, 0);
+    let clock = minuteStart + 20_000;
+    const sleeps: number[] = [];
+    let currentWeight = "1195"; // just under 50% of 2400
+
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      unexpectedWeightThresholdPct: 100,
+      derivPollIntervalMs: 60_000,
+      sleepFn: async (ms) => {
+        sleeps.push(ms);
+        clock += ms;
+      },
+      fetchFn: async (url) => {
+        if (url.includes("/fapi/v1/openInterest")) {
+          return makeResponse({
+            ok: true,
+            status: 200,
+            headers: { "X-MBX-USED-WEIGHT-1M": "1200" },
+            jsonBody: { openInterest: "1234", time: clock },
+          });
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          headers: { "X-MBX-USED-WEIGHT-1M": currentWeight },
+          jsonBody: [],
+        });
+      },
+    });
+
+    // Below 50% -> does not sleep
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(sleeps).toEqual([]);
+
+    // Hit 50% (1200/2400) -> next batch call sleeps until next minute boundary + 250ms
+    currentWeight = "1200";
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(sleeps).toEqual([]);
+
+    const ac = new AbortController();
+    const oiOut: DerivativeRecord[] = [];
+    for await (const rec of feed.streamDerivatives(btcPerp, ["open_interest"], ac.signal)) {
+      oiOut.push(rec);
+      ac.abort();
+    }
+    expect(oiOut).toHaveLength(1);
+    expect(sleeps).toEqual([]);
+
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(sleeps).toEqual([40_250]);
+
+    await feed.close();
+  });
+
+  it("classifies HTTP 451/403 as ExchangeAccessBlockedError, blocks subsequent REST calls, and stops WS reconnect loops", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const btcSpot =
+      catalog.get("BINANCE:BTC-USDT-SPOT") ??
+      BINANCE_EXCHANGE_MARKETS.find((m) => m.instrumentId === "BINANCE:BTC-USDT-SPOT")!;
+    const spy = new SpyHealthReporter();
+    const clock = Date.UTC(2026, 11, 19, 12, 0, 0);
+
+    let fapiCalls = 0;
+    let spotCalls = 0;
+    const restFeed = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      health: spy,
+      derivPollIntervalMs: 10,
+      fetchFn: async (url) => {
+        if (url.startsWith("https://fapi.binance.com")) {
+          fapiCalls += 1;
+          return makeResponse({
+            ok: false,
+            status: 451,
+            textBody: "Service unavailable from a restricted location",
+          });
+        }
+        spotCalls += 1;
+        return makeResponse({
+          ok: false,
+          status: 403,
+          textBody: "WAF Limit exceeded",
+        });
+      },
+    });
+
+    await expect(restFeed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toBeInstanceOf(
+      ExchangeAccessBlockedError,
+    );
+    expect(fapiCalls).toBe(1);
+    expect(
+      spy.reports.some(
+        (r) =>
+          r.code === "EXCHANGE_GEO_BLOCKED" &&
+          r.category === "network" &&
+          r.severity === "error" &&
+          r.transient === false &&
+          r.streamKey === "binance:fapi",
+      ),
+    ).toBe(true);
+
+    // Subsequent FAPI REST call & open_interest poll fail immediately without hitting fetchFn
+    await expect(restFeed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toBeInstanceOf(
+      ExchangeAccessBlockedError,
+    );
+    await expect(async () => {
+      for await (const _rec of restFeed.streamDerivatives(btcPerp, ["open_interest"])) {
+        // should abort immediately
+      }
+    }).rejects.toBeInstanceOf(ExchangeAccessBlockedError);
+    expect(fapiCalls).toBe(1);
+
+    // Spot 403 -> EXCHANGE_ACCESS_FORBIDDEN and stops further Spot calls
+    await expect(restFeed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 })).rejects.toBeInstanceOf(
+      ExchangeAccessBlockedError,
+    );
+    const spotCallsAfterFirst = spotCalls;
+    await expect(restFeed.fetchHistoricalBars(btcSpot, "1m", { limit: 1 })).rejects.toBeInstanceOf(
+      ExchangeAccessBlockedError,
+    );
+    expect(spotCalls).toBe(spotCallsAfterFirst);
+    expect(
+      spy.reports.some(
+        (r) =>
+          r.code === "EXCHANGE_ACCESS_FORBIDDEN" &&
+          r.category === "network" &&
+          r.severity === "error" &&
+          r.transient === false,
+      ),
+    ).toBe(true);
+    await restFeed.close();
+
+    // Native WS 451/403 handshake errors transition DataFoundation streams to OFFLINE without reconnecting
+    const makeFailingWsFactory = (
+      message: string,
+      counter: { count: number },
+    ): ((url: string) => WebSocketLike) => {
+      return () => {
+        counter.count += 1;
+        const listeners = new Map<string, Set<(ev: unknown) => void>>();
+        const sock: WebSocketLike = {
+          addEventListener(type, listener) {
+            let set = listeners.get(type);
+            if (!set) {
+              set = new Set();
+              listeners.set(type, set);
+            }
+            set.add(listener);
+          },
+          removeEventListener(type, listener) {
+            listeners.get(type)?.delete(listener);
+          },
+          close() {},
+        };
+        setTimeout(() => {
+          for (const fn of listeners.get("error") ?? []) {
+            fn({ message });
+          }
+        }, 5);
+        return sock;
+      };
+    };
+
+    const klineSpy = new SpyHealthReporter();
+    const klineAttempts = { count: 0 };
+    const klineFeed = new CcxtBinanceUsdmFeed({
+      health: klineSpy,
+      now: () => clock,
+      fetchFn: async () => makeResponse({ ok: true, status: 200, jsonBody: [] }),
+      klineWsFactory: makeFailingWsFactory("Unexpected server response: 451", klineAttempts),
+    });
+    const klineFoundation = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed: klineFeed,
+      feedMode: "LIVE",
+      health: klineSpy,
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+    });
+    const barIter = klineFoundation.subscribeRealtime("BINANCE:BTC-USDT-PERP", "1m")[
+      Symbol.asyncIterator
+    ]();
+    const barNext = barIter.next();
+    for (
+      let i = 0;
+      i < 40 && !klineSpy.reports.some((r) => r.code === "NET_STREAM_OFFLINE");
+      i += 1
+    ) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    await barNext.catch(() => {});
+
+    expect(klineAttempts.count).toBe(1);
+    expect(klineSpy.reports.some((r) => r.code === "EXCHANGE_GEO_BLOCKED")).toBe(true);
+    expect(klineSpy.reports.some((r) => r.code === "NET_STREAM_OFFLINE")).toBe(true);
+    await klineFoundation.close();
+
+    const markSpy = new SpyHealthReporter();
+    const markAttempts = { count: 0 };
+    const markFeed = new CcxtBinanceUsdmFeed({
+      health: markSpy,
+      now: () => clock,
+      fetchFn: async () => makeResponse({ ok: true, status: 200, jsonBody: [] }),
+      markPriceWsFactory: makeFailingWsFactory("Unexpected server response: 403", markAttempts),
+    });
+    const markFoundation = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed: markFeed,
+      feedMode: "LIVE",
+      health: markSpy,
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+    });
+    const derivOut: DerivativeRecord[] = [];
+    for await (const rec of markFoundation.subscribeDerivatives("BINANCE:BTC-USDT-PERP", [
+      "mark_price",
+    ])) {
+      derivOut.push(rec);
+    }
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(markAttempts.count).toBe(1);
+    expect(markSpy.reports.some((r) => r.code === "EXCHANGE_ACCESS_FORBIDDEN")).toBe(true);
+    expect(markSpy.reports.some((r) => r.code === "NET_STREAM_OFFLINE")).toBe(true);
+    await markFoundation.close();
   });
 });

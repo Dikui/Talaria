@@ -236,42 +236,84 @@ describe("InstrumentCatalog (Seam 1)", () => {
   it("prefixes live Binance discovered instruments with BINANCE: and deduplicates against local catalog defaults", async () => {
     const dataDir = makeTempDataDir();
     const feed = new CcxtBinanceUsdmFeed({
-      restClient: {
-        fetchOHLCV: async () => [],
-        loadMarkets: async () => ({
-          "BTC/USDT:USDT": {
-            swap: true,
-            linear: true,
-            quote: "USDT",
-            base: "BTC",
-            symbol: "BTC/USDT:USDT",
-            active: true,
-            precision: { price: 0.1, amount: 0.001 },
+      fetchFn: async (url) => {
+        if (url.startsWith("https://fapi.binance.com/fapi/v1/exchangeInfo")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                symbols: [
+                  {
+                    contractType: "PERPETUAL",
+                    quoteAsset: "USDT",
+                    baseAsset: "BTC",
+                    status: "TRADING",
+                    filters: [
+                      { filterType: "PRICE_FILTER", tickSize: "0.10" },
+                      { filterType: "LOT_SIZE", stepSize: "0.0010" },
+                    ],
+                  },
+                  {
+                    contractType: "PERPETUAL",
+                    quoteAsset: "USDT",
+                    baseAsset: "SOL",
+                    status: "TRADING",
+                    filters: [
+                      { filterType: "PRICE_FILTER", tickSize: "0.0100" },
+                      { filterType: "LOT_SIZE", stepSize: "0.01" },
+                    ],
+                  },
+                  {
+                    contractType: "CURRENT_QUARTER",
+                    quoteAsset: "USDT",
+                    baseAsset: "ETH",
+                    status: "TRADING",
+                    filters: [],
+                  },
+                ],
+              };
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        if (url.startsWith("https://api.binance.com/api/v3/exchangeInfo")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                symbols: [
+                  {
+                    quoteAsset: "USDT",
+                    baseAsset: "SOL",
+                    status: "TRADING",
+                    isSpotTradingAllowed: true,
+                    filters: [
+                      { filterType: "PRICE_FILTER", tickSize: "0.01" },
+                      { filterType: "LOT_SIZE", stepSize: "0.001" },
+                    ],
+                  },
+                ],
+              };
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        return {
+          ok: false,
+          status: 404,
+          async json() {
+            return {};
           },
-          "SOL/USDT:USDT": {
-            swap: true,
-            linear: true,
-            quote: "USDT",
-            base: "SOL",
-            symbol: "SOL/USDT:USDT",
-            active: true,
-            precision: { price: 0.01, amount: 0.01 },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
           },
-        }),
-      },
-      spotRestClient: {
-        fetchOHLCV: async () => [],
-        loadMarkets: async () => ({
-          "SOL/USDT": {
-            spot: true,
-            swap: false,
-            quote: "USDT",
-            base: "SOL",
-            symbol: "SOL/USDT",
-            active: true,
-            precision: { price: 0.01, amount: 0.001 },
-          },
-        }),
+        };
       },
     });
 
@@ -281,6 +323,10 @@ describe("InstrumentCatalog (Seam 1)", () => {
       "BINANCE:SOL-USDT-PERP",
       "BINANCE:SOL-USDT-SPOT",
     ]);
+    expect(directMarkets[0]?.priceTick).toBe("0.1");
+    expect(directMarkets[0]?.qtyStep).toBe("0.001");
+    expect(directMarkets[0]?.priceScale).toBe(1);
+    expect(directMarkets[0]?.qtyScale).toBe(3);
 
     const df = new TalariaDataFoundation({ dataDir, feed });
     try {
@@ -298,5 +344,46 @@ describe("InstrumentCatalog (Seam 1)", () => {
     } finally {
       await df.close();
     }
+
+    // Verify discoverInstruments respects FAPI 418 ban gate without issuing redundant HTTP calls
+    let clock = 1_700_000_000_000;
+    const fapiCalls: string[] = [];
+    const bannedFeed = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      fetchFn: async (url) => {
+        if (url.startsWith("https://fapi.binance.com")) {
+          fapiCalls.push(url);
+          return {
+            ok: false,
+            status: 418,
+            async text() {
+              return JSON.stringify({ msg: `IP banned until ${clock + 60_000}.` });
+            },
+            async json() {
+              return { msg: `IP banned until ${clock + 60_000}.` };
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { symbols: [] };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+    const first = await bannedFeed.discoverInstruments("binance");
+    expect(first.some((m) => m.instrumentId === "BINANCE:BTC-USDT-PERP")).toBe(true);
+    expect(fapiCalls).toHaveLength(1);
+    const second = await bannedFeed.discoverInstruments("binance");
+    expect(second.some((m) => m.instrumentId === "BINANCE:BTC-USDT-PERP")).toBe(true);
+    expect(fapiCalls).toHaveLength(1);
   });
 });

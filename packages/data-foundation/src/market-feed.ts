@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import ccxt from "ccxt";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
@@ -19,10 +18,8 @@ import {
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
 import {
   DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
-  buildCcxtProxyOptions,
   createProxiedFetch,
   createProxiedWebSocket,
-  resolveUpstreamProxyUrl,
   runWithRequestTimeout,
 } from "./proxy-support.js";
 import {
@@ -43,17 +40,17 @@ import {
 import {
   PERIODIC_DERIV_BUCKET_MS,
   PERIODIC_DERIV_SETTLE_DELAY_MS,
-  isStaleStreamAbort,
-  raceWithAbort,
   runPeriodicDerivPoller,
   sleepWithAbort,
 } from "./feed-microstructure-helpers.js";
 import {
+  ExchangeAccessBlockedError,
   MIN_RATE_LIMIT_BACKOFF_MS,
   RateLimitCooldownError,
   parseBinanceUsedWeightHeaders,
-  parseRateLimitErrorInfo,
+  parseExchangeAccessBlockedStatus,
   parseRetryAfterUntilTs,
+  type ExchangeAccessErrorCode,
   type HeadersLike,
 } from "./health-probes.js";
 import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
@@ -185,10 +182,6 @@ export interface WebSocketLike {
 }
 
 export interface CcxtBinanceUsdmFeedOptions {
-  readonly restClient?: CcxtRestLike;
-  readonly wsClient?: CcxtWsLike;
-  readonly spotRestClient?: CcxtRestLike;
-  readonly spotWsClient?: CcxtWsLike;
   readonly fetchFn?: BinanceFetchLike;
   readonly klineWsFactory?: (url: string) => WebSocketLike;
   readonly markPriceWsFactory?: (url: string) => WebSocketLike;
@@ -198,10 +191,14 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly periodicDerivSettleDelayMs?: number;
   readonly proxyUrl?: string | null;
   readonly restTimeoutMs?: number;
+  readonly visionTimeoutMs?: number;
   readonly health?: HealthReporter;
   readonly fapiWeightLimit1m?: number;
   readonly spotWeightLimit1m?: number;
   readonly weightWarnThresholdPct?: number;
+  readonly batchWeightBudgetPct?: number;
+  readonly unexpectedWeightThresholdPct?: number;
+  readonly sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 const BINANCE_FAPI_BASE = "https://fapi.binance.com";
@@ -224,7 +221,13 @@ const VISION_METRICS_CONCURRENCY = 8;
 const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_FAPI_WEIGHT_LIMIT_1M = 2_400;
 const DEFAULT_SPOT_WEIGHT_LIMIT_1M = 6_000;
-const DEFAULT_WEIGHT_WARN_THRESHOLD_PCT = 80;
+const DEFAULT_WEIGHT_WARN_THRESHOLD_PCT = 60;
+const DEFAULT_BATCH_WEIGHT_BUDGET_PCT = 50;
+const DEFAULT_UNEXPECTED_WEIGHT_THRESHOLD_PCT = 10;
+const BATCH_WEIGHT_WINDOW_MARGIN_MS = 250;
+const MAX_OWN_REQUEST_WEIGHT_ESTIMATE = 20;
+const UNEXPECTED_WEIGHT_SLACK = 100;
+export const DEFAULT_VISION_ARCHIVE_TIMEOUT_MS = 30_000;
 const BINANCE_VISION_DIRECT_TIMEFRAMES = new Set<Timeframe>([
   "1m",
   "3m",
@@ -464,29 +467,30 @@ function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
   );
 }
 
-function decimalStepFromPrecision(
+function decimalStepFromFilterOrPrecision(
+  rawFilterStep: unknown,
   rawPrecision: unknown,
   fallback: DecimalStr,
-  precisionMode?: number,
 ): DecimalStr {
-  if (rawPrecision === undefined || rawPrecision === null) {
-    return fallback;
-  }
-  try {
-    const normalized = normalizeExchangeDecimal(rawPrecision);
-    if (cmpDec(normalized, assertDecimalStr("0")) <= 0) {
-      return fallback;
-    }
-    if (precisionMode === 2 && /^\d+$/.test(normalized)) {
-      const places = Number.parseInt(normalized, 10);
-      if (places >= 0 && places <= 12) {
-        return assertDecimalStr(places === 0 ? "1" : `0.${"0".repeat(places - 1)}1`);
+  if (rawFilterStep !== undefined && rawFilterStep !== null && rawFilterStep !== "") {
+    try {
+      const normalized = normalizeExchangeDecimal(rawFilterStep as string | number);
+      if (cmpDec(normalized, assertDecimalStr("0")) > 0) {
+        return normalized;
       }
+    } catch {
+      // Fall through to precision fallback
     }
-    return normalized;
-  } catch {
-    return fallback;
   }
+  if (
+    typeof rawPrecision === "number" &&
+    Number.isInteger(rawPrecision) &&
+    rawPrecision >= 0 &&
+    rawPrecision <= 12
+  ) {
+    return assertDecimalStr(rawPrecision === 0 ? "1" : `0.${"0".repeat(rawPrecision - 1)}1`);
+  }
+  return fallback;
 }
 
 function scaleFromDecimalStr(step: DecimalStr): number {
@@ -494,26 +498,37 @@ function scaleFromDecimalStr(step: DecimalStr): number {
   return dotIdx === -1 ? 0 : step.length - dotIdx - 1;
 }
 
+interface OwnRequestCounter {
+  minuteBucket: number;
+  currentCount: number;
+  prevCount: number;
+}
+
+interface ScopeWeightSnapshot {
+  readonly usedWeight: number;
+  readonly limit: number;
+  readonly observedTs: number;
+  readonly minuteBucket: number;
+}
+
+interface ScopeAccessBlockState {
+  readonly status: 451 | 403;
+  readonly code: ExchangeAccessErrorCode;
+  readonly message: string;
+}
+
 /**
- * Binance USDT-M Perpetual feed adapter backed by native TypeScript ccxt / ccxt.pro.
- * Immediately normalizes all exchange numbers into DecimalStr at the boundary.
+ * Binance Spot & USDT-M Perpetual feed adapter backed by native REST, WebSocket, and
+ * `data.binance.vision` archives. Immediately normalizes all exchange numbers into DecimalStr
+ * at the boundary.
  */
 export class CcxtBinanceUsdmFeed implements MarketFeed {
-  private restClient: CcxtRestLike | null;
-  private wsClient: CcxtWsLike | null;
-  private spotRestClient: CcxtRestLike | null;
-  private spotWsClient: CcxtWsLike | null;
-  private readonly injectedRestOnly: boolean;
-  private readonly injectedWsClient: boolean;
-  private readonly injectedSpotWsClient: boolean;
-  private readonly injectedWsOnly: boolean;
-  private readonly hasInjectedClients: boolean;
-  private readonly hasCustomFetchFn: boolean;
   private readonly fetchFn: BinanceFetchLike;
   private readonly klineWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly markPriceWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
+  private readonly closeController = new AbortController();
   private closed = false;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
@@ -537,33 +552,42 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     spot: new Set(),
     spot_vision: new Set(),
   };
+  private readonly accessBlockedByScope: Record<
+    "fapi" | "spot" | "spot_vision",
+    ScopeAccessBlockState | null
+  > = {
+    fapi: null,
+    spot: null,
+    spot_vision: null,
+  };
   private readonly activeWeightWarnByScope: Record<"fapi" | "spot", boolean> = {
     fapi: false,
     spot: false,
   };
+  private readonly ownRequestCountersByScope: Record<"fapi" | "spot", OwnRequestCounter> = {
+    fapi: { minuteBucket: -1, currentCount: 0, prevCount: 0 },
+    spot: { minuteBucket: -1, currentCount: 0, prevCount: 0 },
+  };
+  private readonly lastWeightSnapshotByScope: Record<"fapi" | "spot", ScopeWeightSnapshot | null> = {
+    fapi: null,
+    spot: null,
+  };
   private readonly derivPollWarnedInstruments = new Set<string>();
   private readonly explicitProxyUrl: string | null | undefined;
   private readonly restTimeoutMs: number;
+  private readonly visionTimeoutMs: number;
   private readonly health: HealthReporter;
   private readonly fapiWeightLimit1m: number;
   private readonly spotWeightLimit1m: number;
   private readonly weightWarnThresholdPct: number;
+  private readonly batchWeightBudgetPct: number;
+  private readonly unexpectedWeightThresholdPct: number;
+  private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
-    this.restClient = options.restClient ?? null;
-    this.wsClient = options.wsClient ?? null;
-    this.spotRestClient = options.spotRestClient ?? null;
-    this.spotWsClient = options.spotWsClient ?? null;
-    this.injectedRestOnly = Boolean(options.restClient && !options.spotRestClient);
-    this.injectedWsClient = Boolean(options.wsClient);
-    this.injectedSpotWsClient = Boolean(options.spotWsClient);
-    this.injectedWsOnly = Boolean(options.wsClient && !options.spotWsClient);
-    this.hasInjectedClients = Boolean(
-      options.restClient || options.wsClient || options.spotRestClient || options.spotWsClient,
-    );
-    this.hasCustomFetchFn = Boolean(options.fetchFn);
     this.explicitProxyUrl = options.proxyUrl;
     this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
+    this.visionTimeoutMs = options.visionTimeoutMs ?? DEFAULT_VISION_ARCHIVE_TIMEOUT_MS;
     this.health = options.health ?? NOOP_HEALTH_REPORTER;
     this.fapiWeightLimit1m = Math.max(
       1,
@@ -577,6 +601,18 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       1,
       Math.min(100, options.weightWarnThresholdPct ?? DEFAULT_WEIGHT_WARN_THRESHOLD_PCT),
     );
+    this.batchWeightBudgetPct = Math.max(
+      1,
+      Math.min(100, options.batchWeightBudgetPct ?? DEFAULT_BATCH_WEIGHT_BUDGET_PCT),
+    );
+    this.unexpectedWeightThresholdPct = Math.max(
+      1,
+      Math.min(
+        100,
+        options.unexpectedWeightThresholdPct ?? DEFAULT_UNEXPECTED_WEIGHT_THRESHOLD_PCT,
+      ),
+    );
+    this.sleepFn = options.sleepFn ?? sleepWithAbort;
     this.fetchFn =
       options.fetchFn ??
       (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as BinanceFetchLike);
@@ -607,6 +643,151 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     return null;
   }
 
+  private recordOwnRequest(scope: "fapi" | "spot", nowTs: number): void {
+    const bucket = Math.floor(nowTs / 60_000);
+    const counter = this.ownRequestCountersByScope[scope];
+    if (bucket === counter.minuteBucket) {
+      counter.currentCount += 1;
+    } else if (bucket === counter.minuteBucket + 1) {
+      counter.prevCount = counter.currentCount;
+      counter.currentCount = 1;
+      counter.minuteBucket = bucket;
+    } else {
+      counter.prevCount = 0;
+      counter.currentCount = 1;
+      counter.minuteBucket = bucket;
+    }
+  }
+
+  private getRecentOwnRequestCount(scope: "fapi" | "spot", nowTs: number): number {
+    const bucket = Math.floor(nowTs / 60_000);
+    const counter = this.ownRequestCountersByScope[scope];
+    if (bucket === counter.minuteBucket) {
+      return counter.currentCount + counter.prevCount;
+    }
+    if (bucket === counter.minuteBucket + 1) {
+      return counter.currentCount;
+    }
+    return 0;
+  }
+
+  private async waitForBatchWeightBudget(
+    scope: "fapi" | "spot",
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (this.batchWeightBudgetPct >= 100) {
+      return;
+    }
+    const snapshot = this.lastWeightSnapshotByScope[scope];
+    if (!snapshot) {
+      return;
+    }
+    const nowTs = this.now();
+    const currentBucket = Math.floor(nowTs / 60_000);
+    if (snapshot.minuteBucket !== currentBucket) {
+      return;
+    }
+    if (snapshot.usedWeight * 100 < snapshot.limit * this.batchWeightBudgetPct) {
+      return;
+    }
+    const waitMs = Math.max(
+      1,
+      (currentBucket + 1) * 60_000 - nowTs + BATCH_WEIGHT_WINDOW_MARGIN_MS,
+    );
+    const effectiveSignal = signal
+      ? AbortSignal.any([signal, this.closeController.signal])
+      : this.closeController.signal;
+    await this.sleepFn(waitMs, effectiveSignal);
+    if (signal?.aborted || this.closed) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    if (this.lastWeightSnapshotByScope[scope] === snapshot) {
+      this.lastWeightSnapshotByScope[scope] = null;
+    }
+  }
+
+  private toAccessBlockedError(
+    scope: "fapi" | "spot" | "spot_vision",
+    state: ScopeAccessBlockState,
+  ): ExchangeAccessBlockedError {
+    return new ExchangeAccessBlockedError({
+      venue: BINANCE_VENUE,
+      scope,
+      status: state.status,
+      code: state.code,
+      message: state.message,
+    });
+  }
+
+  private throwIfScopeAccessBlocked(
+    scope: "fapi" | "spot" | "spot_vision",
+    contextLabel: string,
+  ): void {
+    const blocked = this.accessBlockedByScope[scope];
+    if (blocked !== null) {
+      throw new ExchangeAccessBlockedError({
+        venue: BINANCE_VENUE,
+        scope,
+        status: blocked.status,
+        code: blocked.code,
+        message: `${blocked.message} (blocked ${contextLabel})`,
+      });
+    }
+  }
+
+  private recordScopeAccessBlocked(params: {
+    readonly scope: "fapi" | "spot" | "spot_vision";
+    readonly status: 451 | 403;
+    readonly detail: string;
+    readonly nowTs: number;
+  }): ExchangeAccessBlockedError {
+    const { scope, status, detail, nowTs } = params;
+    const code: ExchangeAccessErrorCode =
+      status === 451 ? "EXCHANGE_GEO_BLOCKED" : "EXCHANGE_ACCESS_FORBIDDEN";
+    const scopeLabel =
+      scope === "fapi" ? "FAPI" : scope === "spot" ? "Spot" : "Spot Vision";
+    const baseMsg =
+      status === 451
+        ? `Binance ${scopeLabel} geo-blocked (HTTP 451)`
+        : `Binance ${scopeLabel} access forbidden (HTTP 403)`;
+    const message = detail ? `${baseMsg}: ${detail}` : baseMsg;
+    const blockState: ScopeAccessBlockState = { status, code, message };
+    this.accessBlockedByScope[scope] = blockState;
+    const streamKey = `binance:${scope}`;
+    const componentId = `feed:binance:${scope}`;
+    this.health.reportAnomaly({
+      code,
+      category: "network",
+      severity: "error",
+      transient: false,
+      sourceLayer: "data-foundation",
+      venue: BINANCE_VENUE,
+      streamKey,
+      ts: nowTs,
+      message,
+      metadata: {
+        componentId,
+        market: scope,
+        status,
+      },
+    });
+    this.health.recordComponentCheck({
+      componentId,
+      sourceLayer: "data-foundation",
+      status: "fail",
+      venue: BINANCE_VENUE,
+      streamKey,
+      checkedTs: nowTs,
+      message: `HTTP ${status} access blocked`,
+      details: {
+        market: scope,
+        status,
+        code,
+      },
+    });
+    return this.toAccessBlockedError(scope, blockState);
+  }
+
   private evaluateWeightHeaders(
     scope: "fapi" | "spot",
     headers: HeadersLike | undefined,
@@ -619,12 +800,34 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const limit = scope === "fapi" ? this.fapiWeightLimit1m : this.spotWeightLimit1m;
     const streamKey = `binance:${scope}`;
     const componentId = `feed:binance:${scope}:weight`;
-    const isApproaching = primary.usedWeight * 100 >= limit * this.weightWarnThresholdPct;
+    const nowTs = this.now();
+    if (primary.windowSuffix === "1m") {
+      this.lastWeightSnapshotByScope[scope] = {
+        usedWeight: primary.usedWeight,
+        limit,
+        observedTs: nowTs,
+        minuteBucket: Math.floor(nowTs / 60_000),
+      };
+    }
+    const isHighWatermark = primary.usedWeight * 100 >= limit * this.weightWarnThresholdPct;
+    const recentOwnRequests = this.getRecentOwnRequestCount(scope, nowTs);
+    const canaryFloor = Math.ceil((limit * this.unexpectedWeightThresholdPct) / 100);
+    const ownCeiling =
+      recentOwnRequests * MAX_OWN_REQUEST_WEIGHT_ESTIMATE + UNEXPECTED_WEIGHT_SLACK;
+    const isUnexpectedExternalWeight =
+      primary.windowSuffix === "1m" &&
+      this.unexpectedWeightThresholdPct < 100 &&
+      primary.usedWeight >= canaryFloor &&
+      primary.usedWeight > ownCeiling;
+    const isApproaching = isHighWatermark || isUnexpectedExternalWeight;
 
     if (isApproaching) {
-      const nowTs = this.now();
       const usedPct = Math.floor((primary.usedWeight * 100) / limit);
       this.activeWeightWarnByScope[scope] = true;
+      const message =
+        isUnexpectedExternalWeight && !isHighWatermark
+          ? `Binance ${scope.toUpperCase()} request weight ${primary.usedWeight}/${limit} (${usedPct}%) exceeds expected self usage — egress IP may not be exclusive`
+          : `Binance ${scope.toUpperCase()} request weight ${primary.usedWeight}/${limit} (${usedPct}%) approaching limit`;
       this.health.reportAnomaly({
         code: "RATE_LIMIT_APPROACHING",
         category: "rate_limit",
@@ -633,7 +836,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         venue: BINANCE_VENUE,
         streamKey,
         ts: nowTs,
-        message: `Binance ${scope.toUpperCase()} request weight ${primary.usedWeight}/${limit} (${usedPct}%) approaching limit`,
+        message,
         metadata: {
           componentId,
           market: scope,
@@ -641,6 +844,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           usedWeight: primary.usedWeight,
           limit,
           usedPct,
+          suspectedNonExclusive: isUnexpectedExternalWeight,
+          recentOwnRequests,
         },
       });
       this.health.recordComponentCheck({
@@ -651,10 +856,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         streamKey,
         checkedTs: nowTs,
         message: `Weight ${primary.usedWeight}/${limit} (${usedPct}%)`,
-        details: { usedWeight: primary.usedWeight, limit, usedPct },
+        details: {
+          usedWeight: primary.usedWeight,
+          limit,
+          usedPct,
+          suspectedNonExclusive: isUnexpectedExternalWeight,
+          recentOwnRequests,
+        },
       });
     } else if (this.activeWeightWarnByScope[scope]) {
-      const nowTs = this.now();
       this.activeWeightWarnByScope[scope] = false;
       this.health.resolveAnomaly({
         code: "RATE_LIMIT_APPROACHING",
@@ -779,35 +989,26 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     });
   }
 
-  private handleCcxtRateLimitError(scope: "fapi" | "spot", err: unknown): never {
-    if (err instanceof RateLimitCooldownError) {
-      throw err;
-    }
-    const nowTs = this.now();
-    const info = parseRateLimitErrorInfo(err, nowTs);
-    if (info !== null) {
-      this.recordScopeRateLimit({
-        scope,
-        status: info.status,
-        retryUntilTs: info.retryUntilTs,
-        nowTs,
-      });
-      throw new RateLimitCooldownError({
-        venue: BINANCE_VENUE,
-        scope,
-        code: info.code,
-        status: info.status,
-        retryUntilTs: this.rateLimitedUntilByScope[scope],
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-    throw err;
-  }
-
-  private async fetchBinanceJson(url: string, signal?: AbortSignal): Promise<unknown> {
+  private async fetchBinanceJson(
+    url: string,
+    signal?: AbortSignal,
+    options?: { readonly isBatch?: boolean },
+  ): Promise<unknown> {
     const scope = this.resolveBinanceScope(url);
+    const isBatch = options?.isBatch ?? true;
     if (scope !== null) {
+      this.throwIfScopeAccessBlocked(scope, url);
       this.throwIfScopeRateLimited(scope, url);
+    }
+    if (isBatch && (scope === "fapi" || scope === "spot")) {
+      await this.waitForBatchWeightBudget(scope, signal);
+    }
+    if (scope !== null) {
+      this.throwIfScopeAccessBlocked(scope, url);
+      this.throwIfScopeRateLimited(scope, url);
+    }
+    if (scope === "fapi" || scope === "spot") {
+      this.recordOwnRequest(scope, this.now());
     }
     return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
       const res = await this.fetchFn(url, { signal: effectiveSignal });
@@ -816,8 +1017,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
       if (!res.ok) {
         let bodyText = "";
-        if (scope !== null && (res.status === 418 || res.status === 429)) {
-          const nowTs = this.now();
+        if (
+          scope !== null &&
+          (res.status === 418 || res.status === 429 || res.status === 451 || res.status === 403)
+        ) {
           if (typeof res.text === "function") {
             bodyText = await res.text().catch(() => "");
           }
@@ -830,6 +1033,18 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               }
             }
           }
+        }
+        const snippet = bodyText.trim().slice(0, 200);
+        if (scope !== null && (res.status === 451 || res.status === 403)) {
+          throw this.recordScopeAccessBlocked({
+            scope,
+            status: res.status,
+            detail: snippet,
+            nowTs: this.now(),
+          });
+        }
+        if (scope !== null && (res.status === 418 || res.status === 429)) {
+          const nowTs = this.now();
           let untilTs = 0;
           const banMatch = /banned until (\d+)/.exec(bodyText);
           const parsedBanTs = banMatch ? parseSafeInt(banMatch[1]) : null;
@@ -845,7 +1060,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             nowTs,
           });
         }
-        const snippet = bodyText.trim().slice(0, 200);
         throw new Error(
           snippet
             ? `Binance HTTP ${res.status} for ${url}: ${snippet}`
@@ -877,7 +1091,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       readonly failed: boolean;
     }> => {
       try {
-        return await runWithRequestTimeout(this.restTimeoutMs, undefined, async (effectiveSignal) => {
+        return await runWithRequestTimeout(this.visionTimeoutMs, undefined, async (effectiveSignal) => {
           const res = await this.fetchFn(zipUrl, { signal: effectiveSignal });
           if (!res.ok) {
             if (res.status === 404) {
@@ -981,79 +1195,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.zipRowCache.set(zipUrl, rows);
   }
 
-  private resolveCcxtProxyOptions(targetUrl: string): Record<string, unknown> {
-    return buildCcxtProxyOptions(
-      resolveUpstreamProxyUrl({ explicitProxy: this.explicitProxyUrl }),
-      { targetUrl },
-    );
-  }
-
-  private getRest(): CcxtRestLike {
-    if (!this.restClient) {
-      this.restClient = new ccxt.binanceusdm({
-        enableRateLimit: true,
-        timeout: this.restTimeoutMs,
-        ...this.resolveCcxtProxyOptions(BINANCE_FAPI_BASE),
-      }) as unknown as CcxtRestLike;
-    }
-    return this.restClient;
-  }
-
-  private getSpotRest(): CcxtRestLike {
-    if (!this.spotRestClient) {
-      if (this.injectedRestOnly && this.restClient) {
-        return this.restClient;
-      }
-      this.spotRestClient = new ccxt.binance({
-        enableRateLimit: true,
-        timeout: this.restTimeoutMs,
-        ...this.resolveCcxtProxyOptions(BINANCE_SPOT_BASE),
-      }) as unknown as CcxtRestLike;
-    }
-    return this.spotRestClient;
-  }
-
-  private getRestFor(instrument: Instrument): CcxtRestLike {
-    return instrument.contractType === "spot" ? this.getSpotRest() : this.getRest();
-  }
-
-  private getWs(): CcxtWsLike {
-    if (!this.wsClient) {
-      this.wsClient = new ccxt.pro.binanceusdm({
-        enableRateLimit: true,
-        ...this.resolveCcxtProxyOptions(BINANCE_FSTREAM_WS_BASE),
-      }) as unknown as CcxtWsLike;
-    }
-    return this.wsClient;
-  }
-
-  private getWsFor(instrument: Instrument): CcxtWsLike {
-    if (instrument.contractType === "spot") {
-      if (!this.spotWsClient) {
-        if (this.injectedWsOnly && this.wsClient) {
-          return this.wsClient;
-        }
-        this.spotWsClient = new ccxt.pro.binance({
-          enableRateLimit: true,
-          ...this.resolveCcxtProxyOptions(BINANCE_SPOT_WS_BASE),
-        }) as unknown as CcxtWsLike;
-      }
-      return this.spotWsClient;
-    }
-    return this.getWs();
-  }
-
-  private async resetCcxtWsClient(instrument: Instrument, stalledWs: CcxtWsLike): Promise<void> {
-    await stalledWs.close?.().catch(() => {});
-    if (instrument.contractType === "spot") {
-      if (!this.injectedSpotWsClient && this.spotWsClient === stalledWs) {
-        this.spotWsClient = null;
-      }
-    } else if (!this.injectedWsClient && this.wsClient === stalledWs) {
-      this.wsClient = null;
-    }
-  }
-
   async fetchHistoricalBars(
     instrument: Instrument,
     timeframe: Timeframe,
@@ -1068,53 +1209,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     timeframe: Timeframe,
     options: HistoricalQueryOptions = {},
   ): Promise<HistoricalBarsFetchResult> {
-    // Preserve pure mock CcxtRestLike path when restClient was injected without fetchFn
-    if (this.restClient && !this.shouldPreferRawHttp()) {
-      const rest = this.getRestFor(instrument);
-      const rawBars = await rest.fetchOHLCV(
-        instrument.symbol,
-        timeframe,
-        options.sinceTs,
-        options.limit,
-      );
-      const fetchTs = this.now();
-      const closedBars: BarRecord[] = [];
-
-      for (const tuple of rawBars) {
-        const tsOpen = tuple[0];
-        if (typeof tsOpen !== "number" || !Number.isSafeInteger(tsOpen) || tsOpen < 0) {
-          continue;
-        }
-        if (options.untilTs !== undefined && tsOpen > options.untilTs) {
-          continue;
-        }
-        if (barCloseTs(tsOpen, timeframe) > fetchTs) {
-          continue;
-        }
-        closedBars.push(normalizeOhlcvTuple(instrument, timeframe, tuple, fetchTs, true));
-      }
-
-      closedBars.sort((a, b) => a.tsEvent - b.tsEvent);
-      const untilTs = options.untilTs ?? fetchTs;
-      const coveredEndTs = computeEligibleClosedEndTs(untilTs, fetchTs, timeframe);
-      const hitLimit = options.limit !== undefined && rawBars.length >= options.limit;
-      let coveredRanges: readonly BarCoverageInterval[];
-      if (!hitLimit && options.sinceTs !== undefined && options.sinceTs < coveredEndTs) {
-        coveredRanges = [{ startTs: options.sinceTs, endTs: coveredEndTs }];
-      } else if (hitLimit && closedBars.length > 0 && options.sinceTs !== undefined) {
-        coveredRanges = [
-          {
-            startTs: options.sinceTs,
-            endTs: barCloseTs(closedBars[closedBars.length - 1]!.tsEvent, timeframe),
-          },
-        ];
-      } else {
-        coveredRanges = deriveCoverageFromBars(closedBars);
-      }
-      return { bars: closedBars, coveredRanges, degraded: false };
-    }
-
-    // Raw Binance REST klines + data.binance.vision 1m monthly ZIP archives
+    // Raw Binance REST klines + data.binance.vision monthly ZIP archives
     const queryNowTs = this.now();
     const rawSymbol = toBinanceRawSymbol(instrument);
     const isSpot = instrument.contractType === "spot";
@@ -1245,6 +1340,13 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               rows = undefined;
             }
           }
+          if (
+            rows === undefined &&
+            (fetchError instanceof ExchangeAccessBlockedError ||
+              err instanceof ExchangeAccessBlockedError)
+          ) {
+            throw fetchError instanceof ExchangeAccessBlockedError ? fetchError : err;
+          }
           if (rows === undefined) {
             usedVisionFallback = true;
             const fallbackBars = await this.fetchBinanceVisionFallbackBars(
@@ -1261,7 +1363,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 byTs.set(bar.tsEvent, bar);
               }
             }
-            if (page === 0 && !this.hasInjectedClients && byTs.size === 0) {
+            if (page === 0 && byTs.size === 0) {
               const detail =
                 fetchError instanceof Error
                   ? fetchError.message
@@ -1628,10 +1730,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     return rolledUp;
   }
 
-  private shouldPreferRawHttp(): boolean {
-    return this.hasCustomFetchFn || !this.hasInjectedClients;
-  }
-
   async fetchHistoricalDerivatives(
     instrument: Instrument,
     kinds: readonly DerivativeKind[],
@@ -1648,41 +1746,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       if (options.untilTs !== undefined && rec.tsEvent > options.untilTs) return;
       dedup.set(`${rec.kind}|${rec.granularity ?? ""}|${rec.tsEvent}`, rec);
     };
-    const preferRawHttp = this.shouldPreferRawHttp();
     const explicitGran = options.granularity;
     const explicitTf: Timeframe | undefined = isTimeframeValue(explicitGran)
       ? explicitGran
       : undefined;
 
-    if (want.has("funding_rate") && !preferRawHttp) {
-      const rest = this.getRest();
-      if (rest.fetchFundingRateHistory) {
-        const history = await rest.fetchFundingRateHistory(
-          instrument.symbol,
-          options.sinceTs,
-          options.limit,
-        );
-        const receiptTs = this.now();
-        for (const entry of history) {
-          if (entry.fundingRate === undefined || typeof entry.timestamp !== "number") {
-            continue;
-          }
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "funding_rate",
-              granularity: "settlement",
-              tsEvent: entry.timestamp,
-              tsAvailable: receiptTs,
-              value: normalizeExchangeDecimal(entry.fundingRate),
-              nextFundingTs: entry.nextFundingTimestamp,
-            }),
-          );
-        }
-      }
-    }
-
-    if (want.has("funding_rate") && preferRawHttp) {
+    if (want.has("funding_rate")) {
       const rawSymbol = toBinanceRawSymbol(instrument);
       let latestNextFundingTs: number | undefined;
       try {
@@ -1784,42 +1853,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
 
-    if ((want.has("mark_price") || want.has("index_price") || want.has("premium_index")) && !preferRawHttp) {
-      const rest = this.getRest();
-      if (rest.fetchFundingRate) {
-        const latest = await rest.fetchFundingRate(instrument.symbol);
-        const receiptTs = this.now();
-        const tsEvent = typeof latest.timestamp === "number" ? latest.timestamp : receiptTs;
-        if (want.has("mark_price") && latest.markPrice !== undefined) {
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "mark_price",
-              tsEvent,
-              tsAvailable: receiptTs,
-              value: normalizeExchangeDecimal(latest.markPrice),
-            }),
-          );
-        }
-        if (want.has("index_price") && latest.indexPrice !== undefined) {
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "index_price",
-              tsEvent,
-              tsAvailable: receiptTs,
-              value: normalizeExchangeDecimal(latest.indexPrice),
-            }),
-          );
-        }
-      }
-    }
-
     const rawHttpDerivTasks: Promise<void>[] = [];
 
     if (
       (want.has("mark_price") || want.has("index_price") || want.has("premium_index")) &&
-      preferRawHttp &&
       (explicitGran === undefined || explicitTf !== undefined)
     ) {
       rawHttpDerivTasks.push(
@@ -1982,52 +2019,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       want.has("taker_buy_volume") ||
       want.has("taker_sell_volume");
 
-    if (want.has("open_interest") && !preferRawHttp) {
-      const rest = this.getRest();
-      const restGran = explicitTf ? toBinanceStatsPeriod(explicitTf) : "5m";
-      if (rest.fetchOpenInterestHistory && options.sinceTs !== undefined && restGran !== null) {
-        const oiList = await rest.fetchOpenInterestHistory(
-          instrument.symbol,
-          restGran,
-          options.sinceTs,
-          options.limit,
-        );
-        const receiptTs = this.now();
-        for (const item of oiList) {
-          const rawVal = item.openInterestAmount ?? item.openInterestValue;
-          if (rawVal === undefined || typeof item.timestamp !== "number") {
-            continue;
-          }
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "open_interest",
-              granularity: restGran,
-              tsEvent: item.timestamp,
-              tsAvailable: receiptTs,
-              value: normalizeExchangeDecimal(rawVal),
-            }),
-          );
-        }
-      } else if (rest.fetchOpenInterest) {
-        const oi = await rest.fetchOpenInterest(instrument.symbol);
-        const receiptTs = this.now();
-        const rawVal = oi.openInterestAmount ?? oi.openInterestValue;
-        if (rawVal !== undefined) {
-          const tsEvent = typeof oi.timestamp === "number" ? oi.timestamp : receiptTs;
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "open_interest",
-              ...(restGran !== null ? { granularity: restGran } : {}),
-              tsEvent,
-              tsAvailable: receiptTs,
-              value: normalizeExchangeDecimal(rawVal),
-            }),
-          );
-        }
-      }
-    } else if (needStatsFromHttp && preferRawHttp) {
+    if (needStatsFromHttp) {
       const rawSymbol = toBinanceRawSymbol(instrument);
       const untilTs = options.untilTs ?? queryNowTs;
       const sinceTs = options.sinceTs ?? untilTs - DAY_MS;
@@ -2061,7 +2053,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const batchPayloads = await Promise.all(
             batch.map(async (zipUrl) => {
               try {
-                return await runWithRequestTimeout(this.restTimeoutMs, undefined, async (effectiveSignal) => {
+                return await runWithRequestTimeout(this.visionTimeoutMs, undefined, async (effectiveSignal) => {
                   const zipRes = await this.fetchFn(zipUrl, { signal: effectiveSignal });
                   if (!zipRes.ok) return null;
                   const buf = Buffer.from(await zipRes.arrayBuffer());
@@ -2435,107 +2427,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return;
     }
 
-    const useInjectedCcxtWs =
-      !this.klineWsFactory &&
-      (instrument.contractType === "spot"
-        ? this.injectedSpotWsClient || this.injectedWsOnly
-        : this.injectedWsClient);
-
-    if (useInjectedCcxtWs) {
-      yield* this.streamBarsViaCcxt(instrument, timeframe, signal);
-      return;
-    }
-
     yield* this.streamBarsViaNativeWs(instrument, timeframe, signal);
-  }
-
-  private async *streamBarsViaCcxt(
-    instrument: Instrument,
-    timeframe: Timeframe,
-    signal?: AbortSignal,
-  ): AsyncIterable<MarketTickEvent> {
-    const ws = this.getWsFor(instrument);
-    let currentOpenBar: BarRecord | null = null;
-    let lastClosedTsEvent = -1;
-
-    while (!signal?.aborted) {
-      const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), signal);
-      if (raced.aborted) {
-        if (isStaleStreamAbort(signal)) {
-          await this.resetCcxtWsClient(instrument, ws);
-        }
-        break;
-      }
-      const batch = raced.value;
-      if (signal?.aborted || batch.length === 0) {
-        break;
-      }
-      const tsAvailable = this.now();
-      const sorted = [...batch]
-        .filter((row) => typeof row[0] === "number" && Number.isSafeInteger(row[0]))
-        .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
-
-      for (let i = 0; i < sorted.length; i += 1) {
-        const tuple = sorted[i];
-        if (!tuple) continue;
-        const tsOpen = tuple[0]!;
-        const isLastInBatch = i === sorted.length - 1;
-
-        if (
-          currentOpenBar &&
-          tsOpen > currentOpenBar.tsEvent &&
-          currentOpenBar.tsEvent > lastClosedTsEvent
-        ) {
-          const finalizedPrev = sorted.find((row) => row[0] === currentOpenBar?.tsEvent);
-          const closedPrev = finalizedPrev
-            ? normalizeOhlcvTuple(instrument, timeframe, finalizedPrev, tsAvailable, true)
-            : { ...currentOpenBar, isClosed: true, tsAvailable };
-          lastClosedTsEvent = closedPrev.tsEvent;
-          currentOpenBar = null;
-          yield {
-            instrumentId: instrument.instrumentId,
-            timeframe,
-            tsEvent: closedPrev.tsEvent,
-            tsAvailable,
-            bar: closedPrev,
-            isBarClosed: true,
-          };
-        }
-
-        if (!isLastInBatch) {
-          if (tsOpen > lastClosedTsEvent) {
-            const closedBar = normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, true);
-            lastClosedTsEvent = closedBar.tsEvent;
-            currentOpenBar = null;
-            yield {
-              instrumentId: instrument.instrumentId,
-              timeframe,
-              tsEvent: closedBar.tsEvent,
-              tsAvailable,
-              bar: closedBar,
-              isBarClosed: true,
-            };
-          }
-          continue;
-        }
-
-        if (tsOpen <= lastClosedTsEvent) {
-          continue;
-        }
-        const candidate = normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, false);
-        if (!currentOpenBar || !sameOhlcvBar(currentOpenBar, candidate)) {
-          currentOpenBar = candidate;
-          yield {
-            instrumentId: instrument.instrumentId,
-            timeframe,
-            tsEvent: candidate.tsEvent,
-            tsAvailable,
-            bar: candidate,
-            isBarClosed: false,
-          };
-        }
-      }
-    }
   }
 
   private async *streamBarsViaNativeWs(
@@ -2543,6 +2435,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     timeframe: Timeframe,
     signal?: AbortSignal,
   ): AsyncIterable<MarketTickEvent> {
+    const scope = instrument.contractType === "spot" ? "spot" : "fapi";
+    this.throwIfScopeAccessBlocked(scope, `streamBars:${instrument.symbol}`);
     const rawSymbol = toBinanceRawSymbol(instrument);
     const baseWs =
       instrument.contractType === "spot" ? BINANCE_SPOT_WS_BASE : BINANCE_FSTREAM_WS_BASE;
@@ -2686,6 +2580,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         }
         const err = session.getError();
         if (err) {
+          const blockedStatus = parseExchangeAccessBlockedStatus(err);
+          if (blockedStatus !== null) {
+            throw this.recordScopeAccessBlocked({
+              scope,
+              status: blockedStatus,
+              detail: err instanceof Error ? err.message : String(err),
+              nowTs: this.now(),
+            });
+          }
           throw err;
         }
         if (session.isClosed()) {
@@ -2717,6 +2620,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     if (instrument.contractType === "spot" || signal?.aborted || this.closed) {
       return;
     }
+    this.throwIfScopeAccessBlocked("fapi", `streamDerivatives:${instrument.symbol}`);
     const want = new Set(kinds);
     const streamController = new AbortController();
     const streamSignal = streamController.signal;
@@ -2828,19 +2732,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       want.has("index_price") ||
       want.has("premium_index") ||
       want.has("funding_rate");
-    const useNativeMarkPriceWs =
-      needWsMarkLoop &&
-      (Boolean(this.markPriceWsFactory) ||
-        (!this.injectedWsClient && !this.hasCustomFetchFn && !this.injectedRestOnly));
-    const ccxtWs =
-      !useNativeMarkPriceWs &&
-      needWsMarkLoop &&
-      (!this.hasCustomFetchFn || this.injectedWsClient)
-        ? this.getWs()
-        : null;
-    const shouldRunCcxtMarkLoop = Boolean(ccxtWs?.watchMarkPrice);
-
-    if (useNativeMarkPriceWs) {
+    if (needWsMarkLoop) {
       tasks.push(
         (async () => {
           const rawSymbol = toBinanceRawSymbol(instrument);
@@ -2905,7 +2797,17 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             onMessage,
             onSignalOrStateChange: (fatalError) => {
               if (fatalError && !streamSignal.aborted && !this.closed) {
-                streamError = fatalError;
+                const blockedStatus = parseExchangeAccessBlockedStatus(fatalError);
+                streamError =
+                  blockedStatus !== null
+                    ? this.recordScopeAccessBlocked({
+                        scope: "fapi",
+                        status: blockedStatus,
+                        detail:
+                          fatalError instanceof Error ? fatalError.message : String(fatalError),
+                        nowTs: this.now(),
+                      })
+                    : fatalError;
                 streamController.abort();
                 notifyWake();
                 notifyDrain();
@@ -2925,137 +2827,116 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           }
         })(),
       );
-    } else if (shouldRunCcxtMarkLoop && ccxtWs) {
+    }
+
+    if (want.has("open_interest")) {
       tasks.push(
         (async () => {
-          try {
-            while (!streamSignal.aborted) {
-              this.throwIfScopeRateLimited("fapi", `watchMarkPrice:${instrument.symbol}`);
-              let update: RawFundingRateEntry;
-              try {
-                update = await ccxtWs.watchMarkPrice!(instrument.symbol);
-                this.resolveScopeRateLimitIfClear("fapi");
-              } catch (err) {
-                this.handleCcxtRateLimitError("fapi", err);
-              }
-              if (streamSignal.aborted) break;
-              const tsAvailable = this.now();
-              const tsEvent = typeof update.timestamp === "number" ? update.timestamp : tsAvailable;
-              emitMarkPriceUpdate({
-                markRaw: update.markPrice,
-                indexRaw: update.indexPrice,
-                fundingRaw: update.fundingRate,
-                nextFundingTs: update.nextFundingTimestamp,
-                tsEvent,
-                tsAvailable,
-              });
-              await waitForDrain();
-            }
-          } catch (err) {
-            if (!streamSignal.aborted) {
-              streamError = err;
+          const rawSymbol = toBinanceRawSymbol(instrument);
+          while (!streamSignal.aborted) {
+            if (this.accessBlockedByScope.fapi !== null) {
+              streamError = this.toAccessBlockedError("fapi", this.accessBlockedByScope.fapi);
               streamController.abort();
               notifyWake();
               notifyDrain();
+              break;
             }
+            const pollStartTs = this.now();
+            if (pollStartTs >= this.rateLimitedUntilByScope.fapi) {
+              try {
+                const oiRes = (await this.fetchBinanceJson(
+                  `${BINANCE_FAPI_BASE}/fapi/v1/openInterest?symbol=${encodeURIComponent(rawSymbol)}`,
+                  streamSignal,
+                  { isBatch: false },
+                )) as { openInterest?: string; time?: number };
+                const oiReceiptTs = this.now();
+                const tsEvent = typeof oiRes.time === "number" ? oiRes.time : oiReceiptTs;
+                if (oiRes.openInterest !== undefined) {
+                  pushItem(
+                    DerivativeRecordSchema.parse({
+                      instrumentId: instrument.instrumentId,
+                      kind: "open_interest",
+                      tsEvent,
+                      tsAvailable: oiReceiptTs,
+                      value: normalizeExchangeDecimal(oiRes.openInterest),
+                    }),
+                  );
+                  await waitForDrain();
+                }
+                if (this.derivPollWarnedInstruments.delete(instrument.instrumentId)) {
+                  this.health.recordComponentCheck({
+                    componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
+                    sourceLayer: "data-foundation",
+                    status: "pass",
+                    venue: BINANCE_VENUE,
+                    instrumentId: instrument.instrumentId,
+                    streamKey: `deriv:${instrument.instrumentId}`,
+                    checkedTs: this.now(),
+                  });
+                }
+              } catch (err) {
+                if (streamSignal.aborted || this.closed) {
+                  break;
+                }
+                if (err instanceof ExchangeAccessBlockedError) {
+                  streamError = err;
+                  streamController.abort();
+                  notifyWake();
+                  notifyDrain();
+                  break;
+                }
+                this.derivPollWarnedInstruments.add(instrument.instrumentId);
+                const detail = err instanceof Error ? err.message : String(err);
+                this.health.recordComponentCheck({
+                  componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
+                  sourceLayer: "data-foundation",
+                  status: "warn",
+                  venue: BINANCE_VENUE,
+                  instrumentId: instrument.instrumentId,
+                  streamKey: `deriv:${instrument.instrumentId}`,
+                  checkedTs: this.now(),
+                  message: `Binance derivative REST poll failed: ${detail}`,
+                });
+              }
+            }
+            if (streamSignal.aborted) break;
+            await sleepWithAbort(this.derivPollIntervalMs, streamSignal);
           }
         })(),
       );
     }
 
-    if (this.shouldPreferRawHttp()) {
-      if (want.has("open_interest")) {
-        tasks.push(
-          (async () => {
-            const rawSymbol = toBinanceRawSymbol(instrument);
-            while (!streamSignal.aborted) {
-              const pollStartTs = this.now();
-              if (pollStartTs >= this.rateLimitedUntilByScope.fapi) {
-                try {
-                  const oiRes = (await this.fetchBinanceJson(
-                    `${BINANCE_FAPI_BASE}/fapi/v1/openInterest?symbol=${encodeURIComponent(rawSymbol)}`,
-                    streamSignal,
-                  )) as { openInterest?: string; time?: number };
-                  const oiReceiptTs = this.now();
-                  const tsEvent = typeof oiRes.time === "number" ? oiRes.time : oiReceiptTs;
-                  if (oiRes.openInterest !== undefined) {
-                    pushItem(
-                      DerivativeRecordSchema.parse({
-                        instrumentId: instrument.instrumentId,
-                        kind: "open_interest",
-                        tsEvent,
-                        tsAvailable: oiReceiptTs,
-                        value: normalizeExchangeDecimal(oiRes.openInterest),
-                      }),
-                    );
-                    await waitForDrain();
-                  }
-                  if (this.derivPollWarnedInstruments.delete(instrument.instrumentId)) {
-                    this.health.recordComponentCheck({
-                      componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
-                      sourceLayer: "data-foundation",
-                      status: "pass",
-                      venue: BINANCE_VENUE,
-                      instrumentId: instrument.instrumentId,
-                      streamKey: `deriv:${instrument.instrumentId}`,
-                      checkedTs: this.now(),
-                    });
-                  }
-                } catch (err) {
-                  if (streamSignal.aborted || this.closed) {
-                    break;
-                  }
-                  this.derivPollWarnedInstruments.add(instrument.instrumentId);
-                  const detail = err instanceof Error ? err.message : String(err);
-                  this.health.recordComponentCheck({
-                    componentId: `feed:binance:deriv_poll:${instrument.instrumentId}`,
-                    sourceLayer: "data-foundation",
-                    status: "warn",
-                    venue: BINANCE_VENUE,
-                    instrumentId: instrument.instrumentId,
-                    streamKey: `deriv:${instrument.instrumentId}`,
-                    checkedTs: this.now(),
-                    message: `Binance derivative REST poll failed: ${detail}`,
-                  });
-                }
-              }
-              if (streamSignal.aborted) break;
-              await sleepWithAbort(this.derivPollIntervalMs, streamSignal);
-            }
-          })(),
-        );
-      }
+    const periodicKinds = (
+      [
+        "open_interest_value",
+        "top_long_short_position_ratio",
+        "top_long_short_account_ratio",
+        "global_long_short_ratio",
+      ] as const
+    ).filter((k) => want.has(k));
 
-      const periodicKinds = (
-        [
-          "open_interest_value",
-          "top_long_short_position_ratio",
-          "top_long_short_account_ratio",
-          "global_long_short_ratio",
-        ] as const
-      ).filter((k) => want.has(k));
-
-      if (periodicKinds.length > 0) {
-        tasks.push(
-          runPeriodicDerivPoller({
-            instrumentId: instrument.instrumentId,
-            venue: BINANCE_VENUE,
-            componentId: `feed:binance:deriv_periodic_poll:${instrument.instrumentId}`,
-            errorPrefix: "Binance",
-            periodicKinds,
-            signal: streamSignal,
-            now: this.now,
-            health: this.health,
-            bucketMs: this.periodicDerivBucketMs,
-            settleDelayMs: this.periodicDerivSettleDelayMs,
-            canPoll: (pollStartTs) => pollStartTs >= this.rateLimitedUntilByScope.fapi,
-            fetchRecent: (sinceTs, untilTs) =>
-              this.fetchHistoricalDerivatives(instrument, periodicKinds, { sinceTs, untilTs }),
-            onItem: pushItem,
-            onBatchComplete: () => waitForDrain(),
-          }),
-        );
-      }
+    if (periodicKinds.length > 0) {
+      tasks.push(
+        runPeriodicDerivPoller({
+          instrumentId: instrument.instrumentId,
+          venue: BINANCE_VENUE,
+          componentId: `feed:binance:deriv_periodic_poll:${instrument.instrumentId}`,
+          errorPrefix: "Binance",
+          periodicKinds,
+          signal: streamSignal,
+          now: this.now,
+          health: this.health,
+          bucketMs: this.periodicDerivBucketMs,
+          settleDelayMs: this.periodicDerivSettleDelayMs,
+          canPoll: (pollStartTs) =>
+            this.accessBlockedByScope.fapi === null &&
+            pollStartTs >= this.rateLimitedUntilByScope.fapi,
+          fetchRecent: (sinceTs, untilTs) =>
+            this.fetchHistoricalDerivatives(instrument, periodicKinds, { sinceTs, untilTs }),
+          onItem: pushItem,
+          onBatchComplete: () => waitForDrain(),
+        }),
+      );
     }
 
     if (tasks.length === 0) {
@@ -3104,56 +2985,76 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
     const byId = new Map<string, Instrument>();
 
-    const loadContractKind = async (
-      rest: CcxtRestLike,
-      kind: "perpetual" | "spot",
-    ): Promise<number> => {
-      if (typeof rest.loadMarkets !== "function") {
+    const loadContractKind = async (kind: "perpetual" | "spot"): Promise<number> => {
+      const url =
+        kind === "perpetual"
+          ? `${BINANCE_FAPI_BASE}/fapi/v1/exchangeInfo`
+          : `${BINANCE_SPOT_BASE}/api/v3/exchangeInfo`;
+      const payload = (await this.fetchBinanceJson(url)) as { symbols?: unknown };
+      if (!payload || typeof payload !== "object" || !Array.isArray(payload.symbols)) {
         return 0;
       }
-      const rawMarkets = await rest.loadMarkets(true);
-      const precisionMode = typeof rest.precisionMode === "number" ? rest.precisionMode : undefined;
       let added = 0;
 
-      for (const entry of Object.values(rawMarkets)) {
+      for (const entry of payload.symbols) {
         if (!entry || typeof entry !== "object") continue;
-        const m = entry as {
-          swap?: unknown;
-          spot?: unknown;
-          linear?: unknown;
-          quote?: unknown;
-          base?: unknown;
-          symbol?: unknown;
-          active?: unknown;
-          precision?: { price?: unknown; amount?: unknown };
+        const s = entry as {
+          contractType?: unknown;
+          status?: unknown;
+          baseAsset?: unknown;
+          quoteAsset?: unknown;
+          isSpotTradingAllowed?: unknown;
+          pricePrecision?: unknown;
+          quantityPrecision?: unknown;
+          filters?: unknown;
         };
         const matchesKind =
           kind === "perpetual"
-            ? m.swap === true && m.linear === true
-            : m.spot === true && m.swap !== true;
-        if (!matchesKind || m.quote !== "USDT" || m.active === false) {
+            ? s.contractType === "PERPETUAL" && s.quoteAsset === "USDT" && s.status === "TRADING"
+            : s.quoteAsset === "USDT" &&
+              s.status === "TRADING" &&
+              s.isSpotTradingAllowed !== false;
+        if (!matchesKind || typeof s.baseAsset !== "string" || s.baseAsset.length === 0) {
           continue;
         }
-        if (typeof m.base !== "string" || m.base.length === 0 || typeof m.symbol !== "string") {
-          continue;
-        }
+        const base = s.baseAsset.toUpperCase();
         const suffix = kind === "perpetual" ? "PERP" : "SPOT";
-        const instrumentId = `BINANCE:${m.base.toUpperCase()}-USDT-${suffix}`;
-        const priceTick = decimalStepFromPrecision(
-          m.precision?.price,
+        const instrumentId = `BINANCE:${base}-USDT-${suffix}`;
+        const symbol = kind === "perpetual" ? `${base}/USDT:USDT` : `${base}/USDT`;
+
+        let rawTickSize: unknown;
+        let rawStepSize: unknown;
+        if (Array.isArray(s.filters)) {
+          for (const rawFilter of s.filters) {
+            if (!rawFilter || typeof rawFilter !== "object") continue;
+            const f = rawFilter as {
+              filterType?: unknown;
+              tickSize?: unknown;
+              stepSize?: unknown;
+            };
+            if (f.filterType === "PRICE_FILTER" && rawTickSize === undefined) {
+              rawTickSize = f.tickSize;
+            } else if (f.filterType === "LOT_SIZE" && rawStepSize === undefined) {
+              rawStepSize = f.stepSize;
+            }
+          }
+        }
+
+        const priceTick = decimalStepFromFilterOrPrecision(
+          rawTickSize,
+          s.pricePrecision,
           assertDecimalStr("0.01"),
-          precisionMode,
         );
-        const qtyStep = decimalStepFromPrecision(
-          m.precision?.amount,
+        const qtyStep = decimalStepFromFilterOrPrecision(
+          rawStepSize,
+          s.quantityPrecision,
           assertDecimalStr("0.001"),
-          precisionMode,
         );
         byId.set(instrumentId, {
           instrumentId,
           venue: BINANCE_VENUE,
-          symbol: m.symbol,
-          baseAsset: m.base.toUpperCase(),
+          symbol,
+          baseAsset: base,
           quoteAsset: "USDT",
           contractType: kind,
           priceTick,
@@ -3167,8 +3068,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return added;
     };
 
-    const perpCount = await loadContractKind(this.getRest(), "perpetual").catch(() => 0);
-    const spotCount = await loadContractKind(this.getSpotRest(), "spot").catch(() => 0);
+    const perpCount = await loadContractKind("perpetual").catch(() => 0);
+    const spotCount = await loadContractKind("spot").catch(() => 0);
 
     if (perpCount === 0) {
       for (const inst of BINANCE_EXCHANGE_MARKETS) {
@@ -3186,6 +3087,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.closeController.abort();
     for (const socket of this.activeKlineSockets) {
       try {
         socket.close();
@@ -3202,10 +3104,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
     this.activeMarkPriceSockets.clear();
-    await this.wsClient?.close?.();
-    await this.restClient?.close?.();
-    await this.spotWsClient?.close?.();
-    await this.spotRestClient?.close?.();
   }
 }
 

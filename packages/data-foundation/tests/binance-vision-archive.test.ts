@@ -638,7 +638,7 @@ describe("Binance 1m Official Monthly ZIP Archives (data.binance.vision)", () =>
     expect(derivs.map((d) => d.value)).toEqual(["10000", "10001", "10002", "10003", "10004", "10005"]);
   });
 
-  it("throws FAPI HTTP 418 error when Vision fallback yields 0 bars even after lazy restClient initialization", async () => {
+  it("throws FAPI HTTP 418 error when Vision fallback yields 0 bars after discoverInstruments", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);
     const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
@@ -672,9 +672,7 @@ describe("Binance 1m Official Monthly ZIP Archives (data.binance.vision)", () =>
     };
 
     const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
-    // Simulate prior discoverInstruments("binance") lazily initializing this.restClient
-    (feed as unknown as { getRest(): unknown }).getRest();
-    expect((feed as unknown as { restClient: unknown }).restClient).not.toBeNull();
+    await feed.discoverInstruments("binance");
 
     await expect(
       feed.fetchHistoricalBars(binancePerp, "1m", {

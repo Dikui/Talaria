@@ -22,9 +22,37 @@ import {
   TalariaDataFoundation,
   timeframeToMs,
   type BinanceFetchLike,
-  type CcxtRestLike,
-  type CcxtWsLike,
+  type WebSocketLike,
 } from "../src/index.js";
+
+function createMockNativeSocket(): {
+  readonly socket: WebSocketLike;
+  emit(type: "open" | "message" | "error" | "close", event: unknown): void;
+} {
+  const listeners = new Map<string, Set<(event: unknown) => void>>();
+  const socket: WebSocketLike = {
+    addEventListener(type, listener) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(listener);
+    },
+    removeEventListener(type, listener) {
+      listeners.get(type)?.delete(listener);
+    },
+    close() {},
+  };
+  return {
+    socket,
+    emit(type, event) {
+      for (const listener of listeners.get(type) ?? []) {
+        listener(event);
+      }
+    },
+  };
+}
 
 const tempDirs: string[] = [];
 
@@ -44,50 +72,99 @@ afterEach(() => {
 });
 
 describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
-  it("normalizes ccxt historical OHLCV and derivative payloads to DecimalStr without network access", async () => {
+  it("normalizes Binance historical OHLCV and derivative payloads to DecimalStr without network access", async () => {
     const dataDir = makeTempDataDir();
     const catalog = new FileInstrumentCatalog(dataDir);
     const btc = catalog.get("BTC-USDT-PERP")!;
     const fixedNow = 1_700_002_000_000;
 
-    const mockRest: CcxtRestLike = {
-      async fetchOHLCV() {
-        return [
-          [1_700_000_000_000, 50000.14, 50100.16, 49950.04, 50050.09, 1e-3],
-          // Unclosed bar whose close time (1_700_002_700_000) is after fixedNow
-          [1_700_001_800_000, 50050.1, 50080.2, 50020.0, 50060.0, 2.5],
-        ];
-      },
-      async fetchFundingRateHistory() {
-        return [
-          {
-            symbol: "BTC/USDT:USDT",
-            fundingRate: 1e-4,
-            timestamp: 1_700_000_000_000,
+    const mockFetch: BinanceFetchLike = async (url) => {
+      if (url.includes("/fapi/v1/klines")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [
+              [
+                1_700_000_000_000,
+                "50000.14",
+                "50100.16",
+                "49950.04",
+                "50050.09",
+                "0.001",
+                1_700_000_899_999,
+              ],
+              // Unclosed bar whose close time (1_700_002_700_000) is after fixedNow
+              [1_700_001_800_000, "50050.1", "50080.2", "50020.0", "50060.0", "2.5", 1_700_002_699_999],
+            ];
           },
-        ];
-      },
-      async fetchFundingRate() {
-        return {
-          symbol: "BTC/USDT:USDT",
-          markPrice: 50051.25,
-          indexPrice: 50050.75,
-          fundingRate: 0.000125,
-          nextFundingTimestamp: 1_700_028_800_000,
-          timestamp: 1_700_001_000_000,
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
         };
-      },
-      async fetchOpenInterest() {
+      }
+      if (url.includes("/fapi/v1/fundingRate")) {
         return {
-          symbol: "BTC/USDT:USDT",
-          openInterestAmount: 84210.1259,
-          timestamp: 1_700_001_000_000,
+          ok: true,
+          status: 200,
+          async json() {
+            return [{ fundingTime: 1_700_000_000_000, fundingRate: "0.0001" }];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
         };
-      },
+      }
+      if (url.includes("/fapi/v1/markPriceKlines")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [[1_700_001_000_000, "50050", "50060", "50040", "50051.25", "0"]];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }
+      if (url.includes("/fapi/v1/indexPriceKlines")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [[1_700_001_000_000, "50050", "50060", "50040", "50050.75", "0"]];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }
+      if (url.includes("/futures/data/openInterestHist")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [{ timestamp: 1_700_001_000_000, sumOpenInterest: "84210.1259" }];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      };
     };
 
     const feed = new CcxtBinanceUsdmFeed({
-      restClient: mockRest,
+      fetchFn: mockFetch,
       now: () => fixedNow,
     });
 
@@ -114,8 +191,8 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     ]);
     expect(derivatives.map((d) => [d.kind, d.value])).toEqual([
       ["funding_rate", "0.0001"],
-      ["index_price", "50050.75"],
-      ["mark_price", "50051.25"],
+      ["index_price", "50050.8"],
+      ["mark_price", "50051.3"],
       ["open_interest", "84210.1259"],
     ]);
   });
@@ -167,51 +244,77 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
 
   it("streams unclosed intra-bar ticks strictly in memory while persisting only closed bars and derivatives", async () => {
     const dataDir = makeTempDataDir();
-    let watchStep = 0;
-    const mockWs: CcxtWsLike = {
-      async watchOHLCV() {
-        watchStep += 1;
-        if (watchStep === 1) {
-          return [[1_700_000_000_000, 50000.0, 50020.0, 49990.0, 50010.0, 1.5]];
-        }
-        if (watchStep === 2) {
-          // New bar timestamp arrived -> previous bar 1_700_000_000_000 closed
-          return [
-            [1_700_000_000_000, 50000.0, 50050.0, 49980.0, 50040.0, 4.2],
-            [1_700_000_900_000, 50040.0, 50045.0, 50030.0, 50042.0, 0.4],
-          ];
-        }
-        return [];
-      },
-    };
-    const mockRest: CcxtRestLike = {
-      async fetchOHLCV() {
-        return [];
-      },
-      async fetchFundingRateHistory() {
-        return [];
-      },
-      async fetchFundingRate() {
-        return {
-          symbol: "BTC/USDT:USDT",
-          markPrice: 50041.5,
-          fundingRate: 0.0001,
-          timestamp: 1_700_000_900_000,
-        };
-      },
-      async fetchOpenInterest() {
-        return {
-          symbol: "BTC/USDT:USDT",
-          openInterestAmount: 1000.5,
-          timestamp: 1_700_000_900_000,
-        };
-      },
-    };
-
     let tickClock = 1_700_000_100_000;
     const feed = new CcxtBinanceUsdmFeed({
-      restClient: mockRest,
-      wsClient: mockWs,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return [];
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
+      klineWsFactory: () => {
+        const mock = createMockNativeSocket();
+        setTimeout(() => {
+          mock.emit("message", {
+            data: JSON.stringify({
+              e: "kline",
+              k: {
+                t: 1_700_000_000_000,
+                T: 1_700_000_899_999,
+                s: "BTCUSDT",
+                i: "15m",
+                o: "50000.0",
+                h: "50020.0",
+                l: "49990.0",
+                c: "50010.0",
+                v: "1.5",
+                x: false,
+              },
+            }),
+          });
+        }, 5);
+        setTimeout(() => {
+          mock.emit("message", {
+            data: JSON.stringify({
+              e: "kline",
+              k: {
+                t: 1_700_000_000_000,
+                T: 1_700_000_899_999,
+                s: "BTCUSDT",
+                i: "15m",
+                o: "50000.0",
+                h: "50050.0",
+                l: "49980.0",
+                c: "50040.0",
+                v: "4.2",
+                x: true,
+              },
+            }),
+          });
+          mock.emit("message", {
+            data: JSON.stringify({
+              e: "kline",
+              k: {
+                t: 1_700_000_900_000,
+                T: 1_700_001_799_999,
+                s: "BTCUSDT",
+                i: "15m",
+                o: "50040.0",
+                h: "50045.0",
+                l: "50030.0",
+                c: "50042.0",
+                v: "0.4",
+                x: false,
+              },
+            }),
+          });
+        }, 15);
+        return mock.socket;
+      },
       now: () => {
         tickClock += 1000;
         return tickClock;
@@ -264,26 +367,37 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     await foundation.close();
   });
 
-  it("streams and persists real-time derivative updates via ccxt watchMarkPrice", async () => {
+  it("streams and persists real-time derivative updates via native @markPrice@1s WS", async () => {
     const dataDir = makeTempDataDir();
     let calls = 0;
-    const mockWs: CcxtWsLike = {
-      async watchOHLCV() {
-        return [];
-      },
-      async watchMarkPrice() {
-        calls += 1;
-        return {
-          symbol: "BTC/USDT:USDT",
-          markPrice: 50055.25,
-          fundingRate: 0.00015,
-          timestamp: 1_700_000_000_000,
-          nextFundingTimestamp: 1_700_028_800_000,
-        };
-      },
-    };
     const feed = new CcxtBinanceUsdmFeed({
-      wsClient: mockWs,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return [];
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
+      markPriceWsFactory: () => {
+        const mock = createMockNativeSocket();
+        setTimeout(() => {
+          calls += 1;
+          mock.emit("message", {
+            data: JSON.stringify({
+              e: "markPriceUpdate",
+              E: 1_700_000_000_000,
+              s: "BTCUSDT",
+              p: "50055.25",
+              r: "0.00015",
+              T: 1_700_028_800_000,
+            }),
+          });
+        }, 5);
+        return mock.socket;
+      },
       now: () => 1_700_000_002_000,
     });
     const foundation = new TalariaDataFoundation({ dataDir, feed });
@@ -314,32 +428,41 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     await foundation.close();
   });
 
-  it("emits all intermediate closed bars when watchOHLCV returns a multi-bar batch", async () => {
+  it("emits all intermediate closed bars when native kline WS delivers sequential updates", async () => {
     const dataDir = makeTempDataDir();
     const t0 = 1_700_000_000_000;
     const t1 = 1_700_000_900_000;
     const t2 = 1_700_001_800_000;
-    let step = 0;
-
-    const mockWs: CcxtWsLike = {
-      async watchOHLCV() {
-        step += 1;
-        if (step === 1) {
-          return [[t0, 50000, 50010, 49990, 50005, 1]];
-        }
-        if (step === 2) {
-          return [
-            [t0, 50000, 50020, 49990, 50015, 2],
-            [t1, 50015, 50030, 50010, 50025, 3],
-            [t2, 50025, 50040, 50020, 50035, 1],
-          ];
-        }
-        return [];
-      },
-    };
 
     const feed = new CcxtBinanceUsdmFeed({
-      wsClient: mockWs,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return [];
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
+      klineWsFactory: () => {
+        const mock = createMockNativeSocket();
+        const emitBar = (t: number, o: string, h: string, l: string, c: string, v: string, x: boolean) => {
+          mock.emit("message", {
+            data: JSON.stringify({
+              e: "kline",
+              k: { t, T: t + 899_999, s: "BTCUSDT", i: "15m", o, h, l, c, v, x },
+            }),
+          });
+        };
+        setTimeout(() => {
+          emitBar(t0, "50000", "50010", "49990", "50005", "1", false);
+          emitBar(t0, "50000", "50020", "49990", "50015", "2", true);
+          emitBar(t1, "50015", "50030", "50010", "50025", "3", true);
+          emitBar(t2, "50025", "50040", "50020", "50035", "1", false);
+        }, 5);
+        return mock.socket;
+      },
       now: () => 1_700_001_900_000,
     });
     const foundation = new TalariaDataFoundation({ dataDir, feed });
@@ -372,17 +495,20 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     const janOpen = Date.UTC(2024, 0, 1); // 2024-01-01 (31 days)
     const jan31Fetch = Date.UTC(2024, 0, 31, 12, 0, 0);
 
-    const mockRest: CcxtRestLike = {
-      async fetchOHLCV() {
-        return [
-          [decOpen, 40000, 44000, 39000, 42000, 100],
-          [janOpen, 42000, 45000, 41000, 43000, 50],
-        ];
-      },
-    };
-
     const feed = new CcxtBinanceUsdmFeed({
-      restClient: mockRest,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return [
+            [decOpen, "40000", "44000", "39000", "42000", "100", janOpen - 1],
+            [janOpen, "42000", "45000", "41000", "43000", "50", Date.UTC(2024, 1, 1) - 1],
+          ];
+        },
+        async arrayBuffer() {
+          return new ArrayBuffer(0);
+        },
+      }),
       now: () => jan31Fetch,
     });
 
@@ -508,17 +634,14 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     const nowTs = 1_760_000_000_000;
 
     // Case A: WS error aborts internal controller immediately even when derivPollIntervalMs is 60s
-    const failingWs: CcxtWsLike = {
-      async watchOHLCV() {
-        return [];
-      },
-      async watchMarkPrice() {
-        await new Promise((r) => setTimeout(r, 15));
-        throw new Error("binance ws disconnected");
-      },
-    };
     const errFeed = new CcxtBinanceUsdmFeed({
-      wsClient: failingWs,
+      markPriceWsFactory: () => {
+        const mock = createMockNativeSocket();
+        setTimeout(() => {
+          mock.emit("error", { message: "binance ws disconnected" });
+        }, 15);
+        return mock.socket;
+      },
       derivPollIntervalMs: 60_000,
       now: () => nowTs,
       fetchFn: async (url) => ({
@@ -600,50 +723,13 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
   });
 
   // Scale: small | Kind: regression | Provenance: P0-1-binance-fetchTs-after-await
-  it("records tsAvailable from this.now() after awaiting HTTP/CCXT responses on Binance historical fetches", async () => {
+  it("records tsAvailable from this.now() after awaiting HTTP responses on Binance historical fetches", async () => {
     const dataDir = makeTempDataDir();
     const catalog = new FileInstrumentCatalog(dataDir);
     const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
     const barOpen = 1_700_000_000_000;
 
-    // 1) CCXT restClient path
-    let ccxtClock = 1_700_002_000_000;
-    const ccxtFeed = new CcxtBinanceUsdmFeed({
-      now: () => ccxtClock,
-      restClient: {
-        async fetchOHLCV() {
-          ccxtClock += 250;
-          return [[barOpen, 50000, 50100, 49900, 50050, 2]];
-        },
-        async fetchFundingRateHistory() {
-          ccxtClock += 100;
-          return [{ timestamp: barOpen, fundingRate: 0.0001 }];
-        },
-        async fetchFundingRate() {
-          ccxtClock += 100;
-          return { timestamp: barOpen, markPrice: 50051, indexPrice: 50050 };
-        },
-        async fetchOpenInterest() {
-          ccxtClock += 100;
-          return { timestamp: barOpen, openInterestAmount: 1000 };
-        },
-      },
-    });
-
-    const ccxtBars = await ccxtFeed.fetchHistoricalBars(btc, "15m");
-    expect(ccxtBars).toHaveLength(1);
-    expect(ccxtBars[0]?.tsAvailable).toBe(1_700_002_000_250);
-
-    const ccxtDerivs = await ccxtFeed.fetchHistoricalDerivatives(btc, [
-      "funding_rate",
-      "mark_price",
-      "open_interest",
-    ]);
-    expect(ccxtDerivs.find((d) => d.kind === "funding_rate")?.tsAvailable).toBe(1_700_002_000_350);
-    expect(ccxtDerivs.find((d) => d.kind === "mark_price")?.tsAvailable).toBe(1_700_002_000_450);
-    expect(ccxtDerivs.find((d) => d.kind === "open_interest")?.tsAvailable).toBe(1_700_002_000_550);
-
-    // 2) Raw HTTP fetchFn path
+    // Raw HTTP fetchFn path
     let httpClock = 1_700_003_000_000;
     const httpFeed = new CcxtBinanceUsdmFeed({
       now: () => httpClock,
@@ -740,9 +826,10 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     expect(Date.now() - start).toBeLessThan(1_500);
     expect(capturedSignal?.aborted).toBe(true);
 
-    // Vision ZIP path (older completed month) degrades gracefully on timeout without hanging
+    // Vision ZIP path (older completed month) degrades gracefully on visionTimeoutMs without hanging
     const zipTimeoutFeed = new CcxtBinanceUsdmFeed({
       restTimeoutMs: 40,
+      visionTimeoutMs: 40,
       now: () => nowTs,
       fetchFn: (url) => {
         if (url.includes("data.binance.vision")) {
@@ -768,6 +855,54 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     expect(Date.now() - zipStart).toBeLessThan(1_500);
     expect(res.degraded).toBe(true);
     expect(res.bars).toEqual([]);
+
+    // Vision ZIP timeout is decoupled from short JSON restTimeoutMs
+    const slowVisionFeed = new CcxtBinanceUsdmFeed({
+      restTimeoutMs: 25,
+      visionTimeoutMs: 250,
+      now: () => nowTs,
+      fetchFn: async (url, init) => {
+        if (url.includes("data.binance.vision")) {
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 60);
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                reject(init.signal?.reason ?? new Error("aborted"));
+              },
+              { once: true },
+            );
+          });
+          return {
+            ok: false,
+            status: 404,
+            async json() {
+              return {};
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+    const slowZipRes = await slowVisionFeed.fetchHistoricalBarsWithMeta(btc, "1m", {
+      sinceTs: Date.UTC(2025, 3, 1, 0, 0, 0),
+      untilTs: Date.UTC(2025, 3, 1, 1, 0, 0),
+    });
+    expect(slowZipRes.degraded).toBe(false);
+    expect(slowZipRes.bars).toEqual([]);
   });
 
   it("routes default Binance REST fetch and native WebSocket through configured proxyUrl", async () => {

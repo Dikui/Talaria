@@ -96,6 +96,52 @@ export function parseRateLimitErrorInfo(
   return null;
 }
 
+export type ExchangeAccessErrorCode = "EXCHANGE_GEO_BLOCKED" | "EXCHANGE_ACCESS_FORBIDDEN";
+
+/**
+ * Thrown when an exchange rejects egress with HTTP 451 (geo restriction) or HTTP 403 (WAF block)
+ * so outer reconnect loops transition to OFFLINE instead of retrying blindly.
+ */
+export class ExchangeAccessBlockedError extends Error {
+  readonly venue: string;
+  readonly scope: string;
+  readonly status: 451 | 403;
+  readonly code: ExchangeAccessErrorCode;
+
+  constructor(params: {
+    readonly venue: string;
+    readonly scope: string;
+    readonly status: 451 | 403;
+    readonly code: ExchangeAccessErrorCode;
+    readonly message: string;
+  }) {
+    super(params.message);
+    this.name = "ExchangeAccessBlockedError";
+    this.venue = params.venue;
+    this.scope = params.scope;
+    this.status = params.status;
+    this.code = params.code;
+  }
+}
+
+export function parseExchangeAccessBlockedStatus(err: unknown): 451 | 403 | null {
+  if (err instanceof ExchangeAccessBlockedError) {
+    return err.status;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (/\b451\b|Unavailable For Legal Reasons|restricted location/i.test(message)) {
+    return 451;
+  }
+  if (/Unexpected server response:\s*403\b|Binance HTTP 403\b|WAF Limit/i.test(message)) {
+    return 403;
+  }
+  return null;
+}
+
+export function isExchangeAccessBlockedError(err: unknown): boolean {
+  return parseExchangeAccessBlockedStatus(err) !== null;
+}
+
 export function extractRetryUntilTsFromError(err: unknown, nowTs: number): number | null {
   if (err instanceof RateLimitCooldownError) {
     return err.retryUntilTs > nowTs ? err.retryUntilTs : null;
