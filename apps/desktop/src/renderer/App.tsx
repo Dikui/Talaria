@@ -96,6 +96,7 @@ import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { LedgerJournalWorkspace } from "./components/LedgerJournalWorkspace.js";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal.js";
 import { ExternalAiConnectModal } from "./components/ExternalAiConnectModal.js";
+import { FloatingMiniBar } from "./components/FloatingMiniBar.js";
 import { GlobalExceptionBannerStack } from "./components/GlobalExceptionBannerStack.js";
 import { StrategyLabWorkspace } from "./components/StrategyLabWorkspace.js";
 import {
@@ -461,6 +462,14 @@ export function App({
   const hasMacosTitleBarInset =
     typeof window !== "undefined" && Boolean(window.talariaBridge?.macosTitleBarInset);
   const [isWindowFullScreen, setIsWindowFullScreen] = useState<boolean>(false);
+  const [isChartFullscreen, setIsChartFullscreen] = useState<boolean>(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(max-width: 639px)").matches;
+  });
+  const [alertsUnreadCount, setAlertsUnreadCount] = useState<number>(0);
   const [locale, setLocaleState] = useState<WorkbenchLocale>(() =>
     resolveInitialLocale(initialLocale),
   );
@@ -723,6 +732,8 @@ export function App({
   >(null);
   const panelNavigatorRef = useRef<((panel: DesktopNotificationPanel) => void) | null>(null);
   const chartReloaderRef = useRef<(() => Promise<void>) | null>(null);
+  const fullscreenExitRef = useRef<(() => void) | null>(null);
+  const wakeupOpenerRef = useRef<(() => void) | null>(null);
   const refreshAllRef = useRef<(() => Promise<void>) | null>(null);
   const prevDaemonStateRef = useRef<DesktopDaemonStatus["state"]>("running");
 
@@ -3727,9 +3738,55 @@ export function App({
   );
 
   const handleAlertsUnreadCountChange = useCallback((count: number) => {
+    setAlertsUnreadCount(count);
     if (typeof window !== "undefined") {
       void window.talariaBridge?.setUnreadAlertCount?.(count)?.catch(() => {});
     }
+  }, []);
+
+  const handleRegisterFullscreenExit = useCallback((exitFn: () => void) => {
+    fullscreenExitRef.current = exitFn;
+    return () => {
+      if (fullscreenExitRef.current === exitFn) {
+        fullscreenExitRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleRegisterWakeupOpener = useCallback((openFn: () => void) => {
+    wakeupOpenerRef.current = openFn;
+    return () => {
+      if (wakeupOpenerRef.current === openFn) {
+        wakeupOpenerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleMiniBarAlertsClick = useCallback(() => {
+    setActiveWorkspaceMode("trade");
+    fullscreenExitRef.current?.();
+    panelNavigatorRef.current?.("triggers");
+    setAlertsUnreadCount(0);
+    if (typeof window !== "undefined") {
+      void window.talariaBridge?.setUnreadAlertCount?.(0)?.catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia("(max-width: 639px)");
+    const onChange = (event: MediaQueryListEvent) => {
+      setIsNarrowViewport(event.matches);
+    };
+    setIsNarrowViewport(mql.matches);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    mql.addListener(onChange);
+    return () => mql.removeListener(onChange);
   }, []);
 
   const handleNotificationNavigation = useCallback(
@@ -4552,6 +4609,34 @@ export function App({
                 )}
               </button>
             </nav>
+            <div className="workspace-mode-select-wrap">
+              <select
+                className="workspace-mode-select"
+                data-testid="workspace-mode-select"
+                aria-label={messages.workspaceModesAria}
+                value={activeWorkspaceMode}
+                onChange={(e) => setActiveWorkspaceMode(e.target.value as WorkbenchWorkspaceMode)}
+              >
+                <option value="trade">
+                  {messages.benchmarkUi.workspaces.trade}
+                  {activeOpenRoundCount > 0 ? ` (${activeOpenRoundCount})` : ""}
+                </option>
+                <option value="lab">{messages.benchmarkUi.workspaces.lab}</option>
+                <option value="audit">
+                  {messages.benchmarkUi.workspaces.audit}
+                  {pendingDraftBadgeCount > 0 ? ` (${pendingDraftBadgeCount})` : ""}
+                </option>
+              </select>
+              {(activeOpenRoundCount > 0 || pendingDraftBadgeCount > 0) && (
+                <span
+                  className="workspace-select-badge"
+                  data-testid="workspace-mode-select-badge"
+                  aria-hidden="true"
+                >
+                  {activeOpenRoundCount + pendingDraftBadgeCount}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="header-status">
@@ -4858,6 +4943,10 @@ export function App({
               onRegisterNavigator={handleRegisterNavigator}
               onRegisterPanelNavigator={handleRegisterPanelNavigator}
               onRegisterChartReloader={handleRegisterChartReloader}
+              onRegisterFullscreenExit={handleRegisterFullscreenExit}
+              onRegisterWakeupOpener={handleRegisterWakeupOpener}
+              onChartFullscreenChange={setIsChartFullscreen}
+              isNarrowViewport={isNarrowViewport}
               onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
               onActiveBarsLoaded={handleVelaActiveBarsLoaded}
               canMountWorkspace={canMountWorkspace}
@@ -5011,6 +5100,32 @@ export function App({
           onClose={() => setDownloadsOpen(false)}
           preselectedInstrument={downloadPreselectInstrument}
         />
+        {activeWorkspaceMode === "trade" && (isChartFullscreen || isNarrowViewport) && (
+          <FloatingMiniBar
+            locale={locale}
+            mode={isChartFullscreen ? "fullscreen" : "narrow"}
+            headerModeLabel={headerModeLabel}
+            headerModeToneClass={headerModeToneClass}
+            effectiveStopState={effectiveStopState}
+            stopBtnLabel={headerStopBtnLabel}
+            stopBtnTooltip={headerStopBtnTooltip}
+            onStopClick={() => {
+              void triggerLatchingStop(messages.manualStopReason);
+            }}
+            wakeupDisabled={Boolean(focusedReplay)}
+            wakeupActive={Boolean(
+              wakeupFocus.activeWakeup && wakeupFocus.activeWakeup.status !== "COMPLETED",
+            )}
+            onWakeupClick={() => {
+              wakeupOpenerRef.current?.();
+            }}
+            alertsUnreadCount={alertsUnreadCount}
+            onAlertsClick={handleMiniBarAlertsClick}
+            onExitFullscreen={
+              isChartFullscreen ? () => fullscreenExitRef.current?.() : undefined
+            }
+          />
+        )}
         {unlockDialogOpen && (
           <div
             className="picker-backdrop unlock-stop-backdrop"

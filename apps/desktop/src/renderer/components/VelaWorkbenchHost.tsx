@@ -72,6 +72,7 @@ import {
   notifyTalariaAlertTrigger,
   openTalariaSidePanel,
   setTalariaAlertsDockOpen,
+  setTalariaChartFullscreen,
   setTalariaIntradayRangeActive,
   updateTalariaWorkspaceChrome,
   TALARIA_ACTION_IDS,
@@ -199,6 +200,10 @@ export interface VelaWorkbenchHostProps {
     panelNavigator: (panel: DesktopNotificationPanel) => void,
   ) => () => void;
   readonly onRegisterChartReloader?: (reloader: () => Promise<void>) => () => void;
+  readonly onRegisterFullscreenExit?: (exitFn: () => void) => () => void;
+  readonly onRegisterWakeupOpener?: (openFn: () => void) => () => void;
+  readonly onChartFullscreenChange?: (isFullscreen: boolean) => void;
+  readonly isNarrowViewport?: boolean;
   readonly onAlertsUnreadCountChange?: (count: number) => void;
   readonly onActiveBarsLoaded?: (info: {
     readonly instrumentId: string;
@@ -344,6 +349,10 @@ export function VelaWorkbenchHost({
   onRegisterNavigator,
   onRegisterPanelNavigator,
   onRegisterChartReloader,
+  onRegisterFullscreenExit,
+  onRegisterWakeupOpener,
+  onChartFullscreenChange,
+  isNarrowViewport = false,
   onAlertsUnreadCountChange,
   onActiveBarsLoaded,
   onWorkspaceLifecycle,
@@ -374,6 +383,12 @@ export function VelaWorkbenchHost({
   onRegisterPanelNavigatorRef.current = onRegisterPanelNavigator;
   const onRegisterChartReloaderRef = useRef(onRegisterChartReloader);
   onRegisterChartReloaderRef.current = onRegisterChartReloader;
+  const onRegisterFullscreenExitRef = useRef(onRegisterFullscreenExit);
+  onRegisterFullscreenExitRef.current = onRegisterFullscreenExit;
+  const onRegisterWakeupOpenerRef = useRef(onRegisterWakeupOpener);
+  onRegisterWakeupOpenerRef.current = onRegisterWakeupOpener;
+  const onChartFullscreenChangeRef = useRef(onChartFullscreenChange);
+  onChartFullscreenChangeRef.current = onChartFullscreenChange;
   const onAlertsUnreadCountChangeRef = useRef(onAlertsUnreadCountChange);
   onAlertsUnreadCountChangeRef.current = onAlertsUnreadCountChange;
   const onActiveBarsLoadedRef = useRef(onActiveBarsLoaded);
@@ -440,6 +455,7 @@ export function VelaWorkbenchHost({
   });
   const [openTopbarMenu, setOpenTopbarMenu] = useState<TalariaTopbarMenuId | null>(null);
   const [manageAiOpen, setManageAiOpen] = useState<boolean>(false);
+  const [isChartFullscreen, setIsChartFullscreen] = useState<boolean>(false);
   const [activeTaskBannerKind, setActiveTaskBannerKind] = useState<TaskBannerKind | null>(null);
   const [canvasInsets, setCanvasInsets] = useState<{
     readonly top: number;
@@ -889,6 +905,10 @@ export function VelaWorkbenchHost({
       setOpenTopbarMenu(null);
       setWakeupComposerOpen(false);
       setManageAiOpen(true);
+    },
+    onFullscreenChange: (on: boolean) => {
+      setIsChartFullscreen(on);
+      onChartFullscreenChangeRef.current?.(on);
     },
   };
 
@@ -1353,6 +1373,7 @@ export function VelaWorkbenchHost({
       onToggleTopbarMenu: (menu) => chromeCallbacksRef.current.onToggleTopbarMenu?.(menu),
       onExportPng: () => chromeCallbacksRef.current.onExportPng?.(),
       onOpenManageAiDialog: () => chromeCallbacksRef.current.onOpenManageAiDialog?.(),
+      onFullscreenChange: (on) => chromeCallbacksRef.current.onFullscreenChange?.(on),
     };
     const unbindChrome = bindTalariaWorkspaceChrome(
       ws.root,
@@ -1474,6 +1495,16 @@ export function VelaWorkbenchHost({
       );
       await bridgeRef.current?.refreshAll().catch(() => {});
     });
+    const fullscreenExitCleanup = onRegisterFullscreenExitRef.current?.(() => {
+      setTalariaChartFullscreen(ws.root, false);
+    });
+    const wakeupOpenerCleanup = onRegisterWakeupOpenerRef.current?.(() => {
+      if (snapshotReplayStateRef.current.active || effectiveSnapshotIdRef.current) {
+        return;
+      }
+      setOpenTopbarMenu(null);
+      setWakeupComposerOpen((prev) => !prev);
+    });
     const cellMarketUnsubs = new Map<string, () => void>();
     const bindCellEvents = (cellId: string) => {
       const cell = ws?.cells().find((c) => c.id === cellId);
@@ -1506,6 +1537,8 @@ export function VelaWorkbenchHost({
     const unsubs: Array<() => void> = [
       ...(panelNavigatorCleanup ? [panelNavigatorCleanup] : []),
       ...(chartReloaderCleanup ? [chartReloaderCleanup] : []),
+      ...(fullscreenExitCleanup ? [fullscreenExitCleanup] : []),
+      ...(wakeupOpenerCleanup ? [wakeupOpenerCleanup] : []),
       ws.on("cell:created", ({ id }) => {
         bindCellEvents(id);
         setCellTopologyVersion((v) => v + 1);
@@ -1581,6 +1614,8 @@ export function VelaWorkbenchHost({
       setWakeupComposerOpen(false);
       snapshotReplayStateRef.current = EMPTY_SNAPSHOT_REPLAY_STATE;
       setSnapshotReplayState(EMPTY_SNAPSHOT_REPLAY_STATE);
+      setIsChartFullscreen(false);
+      onChartFullscreenChangeRef.current?.(false);
       unbindChrome();
       intradayRangeByCellRef.current.clear();
       applyingIntradayCellRef.current.clear();
@@ -2245,12 +2280,21 @@ export function VelaWorkbenchHost({
     bridgeRef.current?.setWakeupPickMode("off");
   }, [isSnapshotReplayActive]);
 
-  const handleCloseWakeupComposer = useCallback((restoreFocus: boolean) => {
-    setWakeupComposerOpen(false);
-    if (restoreFocus) {
-      wakeupTriggerBtnRef.current?.focus();
-    }
-  }, []);
+  const useFloatingWakeupComposer = isChartFullscreen || isNarrowViewport;
+
+  const handleCloseWakeupComposer = useCallback(
+    (restoreFocus: boolean) => {
+      setWakeupComposerOpen(false);
+      if (restoreFocus) {
+        if (useFloatingWakeupComposer) {
+          document.querySelector<HTMLButtonElement>('[data-testid="floating-mini-wakeup-btn"]')?.focus();
+        } else {
+          wakeupTriggerBtnRef.current?.focus();
+        }
+      }
+    },
+    [useFloatingWakeupComposer],
+  );
 
   const handleStartWakeupPick = useCallback(() => {
     if (isSnapshotReplayActive) return;
@@ -2813,6 +2857,67 @@ export function VelaWorkbenchHost({
     });
   }
 
+  const resolveTopbarMenuAnchor = (actionId: string): HTMLElement | null => {
+    const ws = workspaceRef.current;
+    if (!ws) return null;
+    const primary = getTalariaTopbarActionAnchor(ws.root, actionId);
+    if (primary && primary.getBoundingClientRect().width > 0) {
+      return primary;
+    }
+    return getTalariaTopbarActionAnchor(ws.root, TALARIA_ACTION_IDS.more) ?? primary;
+  };
+
+  const wakeupComposerPopoverEl = (
+    <WakeupComposerPopover
+      open={wakeupComposerOpen && !isSnapshotReplayActive}
+      floating={useFloatingWakeupComposer}
+      locale={locale}
+      theme={theme}
+      instrumentId={currentWakeupInstrumentId}
+      timeframe={currentWakeupTimeframe}
+      latestBarTs={latestBarTs}
+      accountMode={activeAccountMode}
+      selection={wakeupSelection}
+      analysisMode={wakeupAnalysisMode}
+      note={wakeupNote}
+      feedback={wakeupFeedback}
+      acknowledgedMismatchKey={wakeupAckMismatchKey}
+      disabled={isSnapshotReplayActive}
+      gatewayClient={gatewayClient}
+      externalAgentActivity={externalAgentActivity}
+      recentWakeups={effectiveRecentWakeups}
+      webhookState={effectiveWebhookState}
+      onAnalysisModeChange={setWakeupAnalysisMode}
+      onNoteChange={setWakeupNote}
+      onFeedbackChange={setWakeupFeedback}
+      onAcknowledgeMismatch={setWakeupAckMismatchKey}
+      onStartPick={handleStartWakeupPick}
+      onClearSelection={() => {
+        setWakeupAckMismatchKey(null);
+        bridgeRef.current?.clearWakeupSelection();
+      }}
+      onClose={handleCloseWakeupComposer}
+      onSentOnline={(_wakeup, message) => {
+        setWakeupComposerOpen(false);
+        workspaceRef.current?.toast?.(message, "success");
+      }}
+      onWakeupStateUpdated={(nextFocus, created) => {
+        setLocalWakeupFocus(nextFocus);
+        setLocalRecentWakeups((prev) => [
+          created,
+          ...prev.filter((w) => w.wakeupId !== created.wakeupId),
+        ]);
+      }}
+      onTriggerWakeup={workbenchCtx?.triggerWakeup}
+      onOpenConnectModal={openConnectModal}
+      onOpenCollabPanel={(tab) => {
+        setWakeupComposerOpen(false);
+        openCollabPanel(tab);
+      }}
+      plugins={effectivePlugins}
+    />
+  );
+
   return (
     <section
       className={`vela-workbench-host theme-${theme}`}
@@ -3161,72 +3266,20 @@ export function VelaWorkbenchHost({
                 <ChevronDown size={12} aria-hidden="true" />
               </button>
             </div>
-            <WakeupComposerPopover
-              open={wakeupComposerOpen && !isSnapshotReplayActive}
-              locale={locale}
-              theme={theme}
-              instrumentId={currentWakeupInstrumentId}
-              timeframe={currentWakeupTimeframe}
-              latestBarTs={latestBarTs}
-              accountMode={activeAccountMode}
-              selection={wakeupSelection}
-              analysisMode={wakeupAnalysisMode}
-              note={wakeupNote}
-              feedback={wakeupFeedback}
-              acknowledgedMismatchKey={wakeupAckMismatchKey}
-              disabled={isSnapshotReplayActive}
-              gatewayClient={gatewayClient}
-              externalAgentActivity={externalAgentActivity}
-              recentWakeups={effectiveRecentWakeups}
-              webhookState={effectiveWebhookState}
-              onAnalysisModeChange={setWakeupAnalysisMode}
-              onNoteChange={setWakeupNote}
-              onFeedbackChange={setWakeupFeedback}
-              onAcknowledgeMismatch={setWakeupAckMismatchKey}
-              onStartPick={handleStartWakeupPick}
-              onClearSelection={() => {
-                setWakeupAckMismatchKey(null);
-                bridgeRef.current?.clearWakeupSelection();
-              }}
-              onClose={handleCloseWakeupComposer}
-              onSentOnline={(_wakeup, message) => {
-                setWakeupComposerOpen(false);
-                workspaceRef.current?.toast?.(message, "success");
-              }}
-              onWakeupStateUpdated={(nextFocus, created) => {
-                setLocalWakeupFocus(nextFocus);
-                setLocalRecentWakeups((prev) => [
-                  created,
-                  ...prev.filter((w) => w.wakeupId !== created.wakeupId),
-                ]);
-              }}
-              onTriggerWakeup={workbenchCtx?.triggerWakeup}
-              onOpenConnectModal={openConnectModal}
-              onOpenCollabPanel={(tab) => {
-                setWakeupComposerOpen(false);
-                openCollabPanel(tab);
-              }}
-              plugins={effectivePlugins}
-            />
+            {!useFloatingWakeupComposer && wakeupComposerPopoverEl}
           </div>,
           portals.wakeupSlot,
         )}
       {portals.topbarMenuHost &&
         createPortal(
           <>
+            {useFloatingWakeupComposer && wakeupComposerPopoverEl}
             {workbenchCtx && (
               <LayersPopover
                 open={openTopbarMenu === "layers"}
                 locale={locale}
                 theme={theme}
-                anchorEl={
-                  workspaceRef.current
-                    ? getTalariaTopbarActionAnchor(
-                        workspaceRef.current.root,
-                        TALARIA_ACTION_IDS.layers,
-                      )
-                    : null
-                }
+                anchorEl={resolveTopbarMenuAnchor(TALARIA_ACTION_IDS.layers)}
                 hostEl={workspaceRef.current?.root ?? null}
                 activeSources={workbenchCtx.activeSources}
                 overlays={workbenchCtx.overlays}
@@ -3238,14 +3291,7 @@ export function VelaWorkbenchHost({
               open={openTopbarMenu === "replay"}
               locale={locale}
               theme={theme}
-              anchorEl={
-                workspaceRef.current
-                  ? getTalariaTopbarActionAnchor(
-                      workspaceRef.current.root,
-                      TALARIA_ACTION_IDS.replay,
-                    )
-                  : null
-              }
+              anchorEl={resolveTopbarMenuAnchor(TALARIA_ACTION_IDS.replay)}
               hostEl={workspaceRef.current?.root ?? null}
               inBarReplay={replayState.active}
               canStartReplay={canStartBarReplay}
@@ -3297,6 +3343,11 @@ export function VelaWorkbenchHost({
               )}
               canExportPng={Boolean(workspaceRef.current?.downloadScreenshot)}
               canManageAi={Boolean(workbenchCtx?.clearAiOutputs)}
+              isFullscreen={isChartFullscreen}
+              isCurrentInstrumentWatched={Boolean(chromeSnapshot.isCurrentInstrumentWatched)}
+              activeSourceCount={chromeSnapshot.activeSourceCount ?? 3}
+              totalSourceCount={chromeSnapshot.totalSourceCount ?? 3}
+              inBarReplay={replayState.active}
               onOpenObjectTree={() => {
                 if (workspaceRef.current) {
                   getTalariaWidgetContext(workspaceRef.current.root)?.togglePanel("objects");
@@ -3323,6 +3374,30 @@ export function VelaWorkbenchHost({
               onOpenManageAi={() => {
                 if (!isSnapshotReplayActive) {
                   setManageAiOpen(true);
+                }
+              }}
+              onOpenDownloads={() => {
+                chromeCallbacksRef.current.onOpenDownloads?.();
+              }}
+              onToggleFullscreen={() => {
+                if (workspaceRef.current) {
+                  setTalariaChartFullscreen(workspaceRef.current.root, !isChartFullscreen);
+                }
+              }}
+              onOpenLayers={() => {
+                setWakeupComposerOpen(false);
+                setOpenTopbarMenu("layers");
+              }}
+              onOpenReplay={() => {
+                setWakeupComposerOpen(false);
+                setOpenTopbarMenu("replay");
+              }}
+              onToggleWatch={() => {
+                void chromeCallbacksRef.current.onToggleWatchCurrent?.();
+              }}
+              onFreezeSnapshot={() => {
+                if (!isSnapshotReplayActive) {
+                  void chromeCallbacksRef.current.onFreezeSnapshot?.();
                 }
               }}
               onClose={(restore) => handleCloseTopbarMenu("more", restore)}

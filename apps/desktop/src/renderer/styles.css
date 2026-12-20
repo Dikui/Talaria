@@ -9572,7 +9572,7 @@ html[data-workbench-theme="light"] #root {
   top: var(--talaria-canvas-top, 46px);
   left: var(--talaria-canvas-left, 52px);
   right: 112px;
-  z-index: 26;
+  z-index: 20;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -12603,4 +12603,543 @@ html[data-workbench-theme="light"] #root {
 
 .vela-workbench-host.theme-light .vela-panel:has([data-talaria-panel="talaria.panel.collab"]) {
   box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16);
+}
+
+/* Ticket 08: Responsive tiers, workspace mode dropdown, More overflow & App-layer floating mini bar */
+.workspace-mode-select-wrap {
+  display: none;
+  position: relative;
+  align-items: center;
+  flex-shrink: 0;
+  margin-left: 2px;
+}
+
+.workspace-mode-select {
+  height: 24px;
+  max-width: 112px;
+  padding: 0 20px 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+  color: var(--talaria-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.workspace-select-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--talaria-accent);
+  color: var(--talaria-accent-fg);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.talaria-more-item-compact-1279,
+.talaria-more-item-compact-1023 {
+  display: none;
+}
+
+.floating-mini-bar {
+  position: fixed;
+  z-index: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 23, 42, 0.92);
+  color: var(--talaria-fg);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(8px);
+}
+
+.theme-light .floating-mini-bar {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 23, 42, 0.16);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.18);
+}
+
+.floating-mini-bar.is-fullscreen {
+  right: 16px;
+  bottom: 64px;
+  max-width: calc(100vw - 32px);
+}
+
+.floating-mini-bar.is-narrow {
+  left: 8px;
+  bottom: 112px;
+  padding: 4px 6px;
+  gap: 5px;
+  max-width: calc(100vw - 80px);
+}
+
+@media (min-width: 640px) {
+  .floating-mini-bar.is-narrow {
+    display: none;
+  }
+}
+
+.floating-mini-mode {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.floating-mini-mode.is-active .header-mode-dot {
+  background: #22c55e;
+}
+
+.floating-mini-mode.is-pending .header-mode-dot,
+.floating-mini-mode.is-unconfirmed .header-mode-dot,
+.floating-mini-mode.is-reducing .header-mode-dot {
+  background: #f59e0b;
+}
+
+.floating-mini-mode.is-locked .header-mode-dot {
+  background: #ef4444;
+}
+
+.floating-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.floating-mini-stop-btn {
+  height: 24px;
+  white-space: nowrap;
+}
+
+.floating-mini-alerts-btn.has-unread {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fbbf24;
+}
+
+.theme-light .floating-mini-alerts-btn.has-unread {
+  color: #b45309;
+}
+
+.floating-mini-alerts-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: #f59e0b;
+  color: #0b0e14;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.wakeup-composer-popover.is-floating-overlay {
+  position: fixed;
+  top: auto;
+  right: 16px;
+  bottom: 104px;
+  left: auto;
+  z-index: 720;
+  max-height: min(68vh, 560px);
+}
+
+/* 1024–1279px tier */
+@media (max-width: 1279px) {
+  .workbench-header {
+    gap: 6px;
+    padding: 0 8px;
+  }
+
+  .header-account-name {
+    max-width: 68px;
+  }
+
+  .header-account-chip {
+    max-width: 240px;
+    gap: 4px;
+    padding: 0 6px;
+  }
+
+  .header-stop-group {
+    margin: 0 4px;
+    padding: 0 8px;
+    gap: 6px;
+  }
+
+  .vela-widget-topbar [data-action-id="talaria.layers"] .talaria-layers-text,
+  .vela-widget-topbar [data-action-id="talaria.layers"].is-filtered .talaria-layers-text,
+  .vela-widget-topbar [data-action-id="talaria.replay"] .talaria-topbar-btn-label,
+  .vela-widget-topbar .agent-traj-split-label,
+  .vela-widget-topbar .wakeup-trigger-label {
+    display: none;
+  }
+
+  .vela-widget-topbar [data-action-id="talaria.layers"].is-filtered .talaria-topbar-btn-label,
+  .vela-widget-topbar [data-action-id="talaria.layers"].is-filtered .talaria-layers-count {
+    display: inline;
+  }
+
+  .vela-widget-topbar [data-action-id="talaria.downloads"],
+  .vela-widget-topbar .vela-widget-fullscreen {
+    display: none;
+  }
+
+  .talaria-more-item-compact-1279 {
+    display: flex;
+  }
+
+  .vela-widget-topbar {
+    overflow: hidden;
+  }
+
+  .vela-widget-topbar .vela-widget-symbol {
+    max-width: 124px;
+    padding: 0 5px;
+    font-size: 12.5px;
+  }
+
+  .vela-widget-topbar .vela-widget-style,
+  .vela-widget-topbar .vela-widget-action-left {
+    padding: 0 5px;
+    gap: 3px;
+    font-size: 11.5px;
+  }
+
+  .vela-widget-topbar .vela-widget-tool {
+    width: 26px;
+  }
+
+  .terminal-dock-meta .dock-account-pill,
+  .terminal-dock-meta .dock-zerosum-badge {
+    display: none;
+  }
+
+  .terminal-dock-bar {
+    padding: 3px 8px;
+    gap: 6px;
+  }
+
+  .terminal-dock-tabs {
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .terminal-dock-tabs button,
+  .terminal-dock-meta button {
+    padding: 0 7px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+}
+
+/* 640–1023px tier */
+@media (max-width: 1023px) {
+  .workbench-header {
+    gap: 5px;
+    padding: 0 8px;
+    overflow: hidden;
+  }
+
+  .workspace-mode-tabs {
+    display: none;
+  }
+
+  .workspace-mode-select-wrap {
+    display: inline-flex;
+  }
+
+  .header-external-ai-label {
+    display: none;
+  }
+
+  .header-external-ai-btn {
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .header-account-chip {
+    max-width: 205px;
+    flex-shrink: 1;
+  }
+
+  .header-account-name {
+    max-width: 60px;
+  }
+
+  .header-stop-group {
+    margin: 0 2px;
+    padding: 0 6px;
+    gap: 5px;
+  }
+
+  .header-stop-btn {
+    padding: 0 8px;
+  }
+
+  .header-mode-label > span:last-child {
+    max-width: 64px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Keep ONLY symbol, timeframe, indicators, wakeup, and ⋯ more */
+  .vela-widget-topbar .vela-widget-style,
+  .vela-widget-topbar .vela-sep,
+  .vela-widget-topbar .vela-widget-undo,
+  .vela-widget-topbar .vela-widget-redo,
+  .vela-widget-topbar [data-action-id="talaria.layers"],
+  .vela-widget-topbar .talaria-topbar-trajectory-slot,
+  .vela-widget-topbar [data-action-id="talaria.replay"],
+  .vela-widget-topbar [data-action-id="talaria.toggle-watch"],
+  .vela-widget-topbar [data-action-id="talaria.freeze-snapshot"],
+  .vela-widget-topbar [data-action-id="talaria.downloads"],
+  .vela-widget-topbar .vela-widget-alerts,
+  .vela-widget-topbar .vela-widget-panels,
+  .vela-widget-topbar .vela-widget-fullscreen {
+    display: none;
+  }
+
+  .talaria-more-item-compact-1023 {
+    display: flex;
+  }
+
+  /* All 6 Talaria side panels + built-ins overlay the canvas at <=1023px */
+  .vela-workspace[data-vela-regions] > .vela-ws-column {
+    position: absolute;
+    grid-area: 1 / 1 / 6 / 4;
+    top: 0;
+    inset-inline-end: 0;
+    bottom: 0;
+    max-width: min(360px, 100%);
+    z-index: 30;
+    pointer-events: none;
+  }
+
+  .vela-workspace[data-vela-regions] > .vela-ws-column > .vela-panel {
+    position: relative;
+    height: 100%;
+    max-width: 100%;
+    pointer-events: auto;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+  }
+
+  .vela-workbench-host.theme-light .vela-workspace[data-vela-regions] > .vela-ws-column > .vela-panel {
+    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.16);
+  }
+
+  .terminal-dock-bar {
+    padding: 3px 8px;
+    gap: 6px;
+  }
+
+  .terminal-dock-tabs {
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .terminal-dock-tabs button {
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .global-exception-banner {
+    flex-wrap: wrap;
+    padding: 4px 10px;
+    gap: 6px;
+  }
+
+  .global-exception-copy {
+    min-width: 0;
+  }
+}
+
+/* <640px mobile tier (min 390×640) */
+@media (max-width: 639px) {
+  .workbench-header {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 40px;
+    padding: 5px 8px;
+    gap: 4px 6px;
+    overflow: hidden;
+  }
+
+  .header-brand {
+    gap: 5px;
+    padding-right: 0;
+  }
+
+  .brand-mark {
+    display: none;
+  }
+
+  .workspace-mode-select {
+    max-width: 96px;
+    font-size: 11px;
+    padding: 0 16px 0 6px;
+  }
+
+  .header-status {
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    min-width: 0;
+    margin-left: 0;
+    gap: 4px;
+  }
+
+  .header-account-chip {
+    max-width: 100%;
+    order: 2;
+    height: 22px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+
+  .header-account-name {
+    max-width: 76px;
+  }
+
+  .header-stop-group {
+    order: 1;
+    margin: 0;
+    padding: 0;
+    border-left: none;
+    border-right: none;
+    gap: 4px;
+  }
+
+  .header-mode-label {
+    font-size: 10.5px;
+  }
+
+  .header-mode-label > span:last-child {
+    display: none;
+  }
+
+  .header-stop-btn {
+    height: 22px;
+    padding: 0 8px;
+    font-size: 11px;
+  }
+
+  .header-external-ai-btn {
+    order: 3;
+    height: 22px;
+    padding: 0 5px;
+  }
+
+  .header-settings-wrap {
+    order: 4;
+  }
+
+  .header-settings-btn {
+    width: 24px;
+    height: 24px;
+  }
+
+  .vela-workspace[data-layout="mobile"][data-vela-regions] > .vela-ws-column {
+    grid-area: 1 / 1 / 6 / -1;
+    max-width: 100%;
+  }
+
+  .terminal-dock-bar {
+    padding: 3px 4px;
+    gap: 3px;
+  }
+
+  .terminal-dock-tabs {
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .terminal-dock-tabs button {
+    padding: 0 4px;
+    font-size: 9.5px;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .terminal-dock-meta {
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .terminal-dock-meta [data-testid="dock-toggle-btn"] {
+    padding: 0 5px;
+    font-size: 9.5px;
+    white-space: nowrap;
+  }
+
+  .terminal-dock-meta [data-testid="dock-toggle-btn"] svg {
+    display: none;
+  }
+
+  .workbench-statusbar {
+    overflow: hidden;
+    gap: 6px;
+    padding: 0 6px;
+  }
+
+  .statusbar-left {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .statusbar-right {
+    flex-shrink: 0;
+  }
+
+  .health-trigger-pill {
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .health-trigger-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  [data-testid="statusbar-venues"] {
+    display: none;
+  }
+
+  .wakeup-composer-popover.is-floating-overlay {
+    left: 8px;
+    right: 8px;
+    bottom: 148px;
+    top: auto;
+    width: calc(100vw - 16px);
+    max-height: calc(100vh - 208px);
+  }
 }

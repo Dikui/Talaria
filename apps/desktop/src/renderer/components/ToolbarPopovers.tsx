@@ -2,13 +2,18 @@ import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from
 import {
   Camera,
   Clock,
+  Database,
   Download,
   History,
   Layers,
   ListTree,
+  Maximize2,
+  Minimize2,
   Play,
   Settings,
+  ShieldCheck,
   Square,
+  Star,
   Table2,
   Trash2,
   X,
@@ -433,12 +438,23 @@ export interface MoreMenuPopoverProps {
   readonly hasTimezoneTrigger: boolean;
   readonly canExportPng: boolean;
   readonly canManageAi: boolean;
+  readonly isFullscreen?: boolean;
+  readonly isCurrentInstrumentWatched?: boolean;
+  readonly activeSourceCount?: number;
+  readonly totalSourceCount?: number;
+  readonly inBarReplay?: boolean;
   readonly onOpenObjectTree: () => void;
   readonly onOpenDataWindow: () => void;
   readonly onOpenChartSettings: () => void;
   readonly onOpenTimezone: () => void;
   readonly onExportPng: () => void;
   readonly onOpenManageAi: () => void;
+  readonly onOpenDownloads?: () => void;
+  readonly onToggleFullscreen?: () => void;
+  readonly onOpenLayers?: () => void;
+  readonly onOpenReplay?: () => void;
+  readonly onToggleWatch?: () => void;
+  readonly onFreezeSnapshot?: () => void;
   readonly onClose: (restoreFocus: boolean) => void;
 }
 
@@ -452,12 +468,23 @@ export function MoreMenuPopover({
   hasTimezoneTrigger,
   canExportPng,
   canManageAi,
+  isFullscreen = false,
+  isCurrentInstrumentWatched = false,
+  activeSourceCount = 3,
+  totalSourceCount = 3,
+  inBarReplay = false,
   onOpenObjectTree,
   onOpenDataWindow,
   onOpenChartSettings,
   onOpenTimezone,
   onExportPng,
   onOpenManageAi,
+  onOpenDownloads,
+  onToggleFullscreen,
+  onOpenLayers,
+  onOpenReplay,
+  onToggleWatch,
+  onFreezeSnapshot,
   onClose,
 }: MoreMenuPopoverProps) {
   const ref = useRef<HTMLDivElement | null>(null);
@@ -546,6 +573,117 @@ export function MoreMenuPopover({
           <span className="talaria-topbar-menu-label">{mt.moreExportPng}</span>
           <span className="talaria-topbar-menu-meta mono-small">{mt.moreExportPngShortcut}</span>
         </button>
+        {(onOpenLayers || onOpenReplay || onToggleWatch || onFreezeSnapshot) && (
+          <>
+            {onOpenLayers && (
+              <button
+                type="button"
+                role="menuitem"
+                className="talaria-topbar-menu-item talaria-more-item-compact-1023"
+                data-testid="more-layers-btn"
+                onClick={() => {
+                  onClose(false);
+                  onOpenLayers();
+                }}
+              >
+                <Layers size={13} aria-hidden="true" />
+                <span className="talaria-topbar-menu-label">{mt.layersLabel}</span>
+                {activeSourceCount < totalSourceCount && (
+                  <span className="talaria-topbar-menu-meta mono-small">
+                    {activeSourceCount}/{totalSourceCount}
+                  </span>
+                )}
+              </button>
+            )}
+            {onOpenReplay && (
+              <button
+                type="button"
+                role="menuitem"
+                className="talaria-topbar-menu-item talaria-more-item-compact-1023"
+                data-testid="more-replay-btn"
+                onClick={() => {
+                  onClose(false);
+                  onOpenReplay();
+                }}
+              >
+                <History size={13} aria-hidden="true" />
+                <span className="talaria-topbar-menu-label">
+                  {inBarReplay ? mt.replayStopLabel : mt.replayLabel}
+                </span>
+              </button>
+            )}
+            {onToggleWatch && (
+              <button
+                type="button"
+                role="menuitem"
+                className="talaria-topbar-menu-item talaria-more-item-compact-1023"
+                data-testid="more-watch-btn"
+                onClick={() => {
+                  onClose(false);
+                  onToggleWatch();
+                }}
+              >
+                <Star size={13} aria-hidden="true" />
+                <span className="talaria-topbar-menu-label">
+                  {isCurrentInstrumentWatched ? mt.moreUnwatch : mt.moreWatch}
+                </span>
+              </button>
+            )}
+            {onFreezeSnapshot && (
+              <button
+                type="button"
+                role="menuitem"
+                className="talaria-topbar-menu-item talaria-more-item-compact-1023"
+                data-testid="more-freeze-snapshot-btn"
+                disabled={inSnapshotReplay}
+                title={inSnapshotReplay ? mt.freezeSnapshotDisabledTooltip : undefined}
+                onClick={() => {
+                  onClose(false);
+                  onFreezeSnapshot();
+                }}
+              >
+                <ShieldCheck size={13} aria-hidden="true" />
+                <span className="talaria-topbar-menu-label">{mt.moreFreezeSnapshot}</span>
+              </button>
+            )}
+          </>
+        )}
+        {onOpenDownloads && (
+          <button
+            type="button"
+            role="menuitem"
+            className="talaria-topbar-menu-item talaria-more-item-compact-1279"
+            data-testid="more-downloads-btn"
+            onClick={() => {
+              onClose(false);
+              onOpenDownloads();
+            }}
+          >
+            <Database size={13} aria-hidden="true" />
+            <span className="talaria-topbar-menu-label">{mt.moreDownloads}</span>
+          </button>
+        )}
+        {onToggleFullscreen && (
+          <button
+            type="button"
+            role="menuitem"
+            className="talaria-topbar-menu-item talaria-more-item-compact-1279"
+            data-testid="more-fullscreen-btn"
+            onClick={() => {
+              onClose(false);
+              onToggleFullscreen();
+            }}
+          >
+            {isFullscreen ? (
+              <Minimize2 size={13} aria-hidden="true" />
+            ) : (
+              <Maximize2 size={13} aria-hidden="true" />
+            )}
+            <span className="talaria-topbar-menu-label">
+              {isFullscreen ? mt.moreExitFullscreen : mt.moreFullscreen}
+            </span>
+          </button>
+        )}
         {canManageAi && (
           <>
             <div className="talaria-topbar-menu-sep" role="separator" />

@@ -509,6 +509,7 @@ export interface WakeupComposerPopoverProps {
   readonly onOpenConnectModal?: () => void;
   readonly onOpenCollabPanel?: (tab: "wakeups" | "external-ai" | "webhook") => void;
   readonly plugins?: readonly PluginDescriptor[];
+  readonly floating?: boolean;
 }
 
 export function WakeupComposerPopover({
@@ -542,6 +543,7 @@ export function WakeupComposerPopover({
   onOpenConnectModal,
   onOpenCollabPanel,
   plugins,
+  floating = false,
 }: WakeupComposerPopoverProps) {
   const t = getWorkbenchMessages(locale).wakeup;
   const pluginHelpers = makePluginHelpers(locale, plugins);
@@ -689,7 +691,7 @@ export function WakeupComposerPopover({
   return (
     <div
       ref={popoverRef}
-      className={`wakeup-composer-popover theme-${theme}`}
+      className={`wakeup-composer-popover theme-${theme}${floating ? " is-floating-overlay" : ""}`}
       data-testid="wakeup-composer-popover"
       data-theme={theme}
       data-locale={locale}

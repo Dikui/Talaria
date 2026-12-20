@@ -254,6 +254,7 @@ export interface TalariaChromeCallbacks {
   readonly onToggleTopbarMenu?: (menu: TalariaTopbarMenuId) => void;
   readonly onExportPng?: () => void;
   readonly onOpenManageAiDialog?: () => void;
+  readonly onFullscreenChange?: (isFullscreen: boolean) => void;
 }
 
 interface DockStripElements {
@@ -985,6 +986,42 @@ function setTopbarDropdownLabel(btn: HTMLButtonElement, label: string): void {
   ensureActionCaret(btn);
 }
 
+function setTopbarLayersLabel(
+  btn: HTMLButtonElement,
+  label: string,
+  countText: string | null,
+): void {
+  const doc = btn.ownerDocument;
+  let wrapper = btn.querySelector<HTMLElement>(".talaria-topbar-btn-label");
+  if (!wrapper) {
+    for (const node of Array.from(btn.childNodes)) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        node.remove();
+      }
+    }
+    wrapper = doc.createElement("span");
+    wrapper.className = "talaria-topbar-btn-label";
+    const caret = btn.querySelector(".talaria-topbar-caret");
+    if (caret) {
+      btn.insertBefore(wrapper, caret);
+    } else {
+      btn.appendChild(wrapper);
+    }
+  }
+  const textSpan = doc.createElement("span");
+  textSpan.className = "talaria-layers-text";
+  textSpan.textContent = label;
+  if (countText) {
+    const countSpan = doc.createElement("span");
+    countSpan.className = "talaria-layers-count";
+    countSpan.textContent = countText;
+    wrapper.replaceChildren(textSpan, doc.createTextNode(" "), countSpan);
+  } else {
+    wrapper.replaceChildren(textSpan);
+  }
+  ensureActionCaret(btn);
+}
+
 function syncIndicatorsButton(state: ChromeHostState): void {
   const btn = state.host.querySelector<HTMLButtonElement>(
     `[data-action-id="${TALARIA_ACTION_IDS.indicators}"]`,
@@ -1016,8 +1053,8 @@ function syncLayersButton(state: ChromeHostState): void {
   const activeCount = state.snapshot.activeSourceCount ?? 3;
   const totalCount = state.snapshot.totalSourceCount ?? 3;
   const hasHidden = activeCount < totalCount;
-  const text = hasHidden ? `${t.layersLabel} ${activeCount}/${totalCount}` : t.layersLabel;
-  setTopbarDropdownLabel(btn, text);
+  const countText = hasHidden ? `${activeCount}/${totalCount}` : null;
+  setTopbarLayersLabel(btn, t.layersLabel, countText);
   btn.classList.toggle("is-filtered", hasHidden);
   btn.classList.toggle("is-open", state.snapshot.openTopbarMenu === "layers");
   btn.setAttribute("aria-haspopup", "menu");
@@ -3084,6 +3121,10 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
 
       const dockStrip = createDockStripElements(state, ctx);
       const cleanupIntradayRanges = mountBottombarIntradayRanges(state, ctx);
+      const offFullscreen = ctx.fullscreen?.onDidChange?.((on) => {
+        state.callbacks.onFullscreenChange?.(on);
+      });
+      state.callbacks.onFullscreenChange?.(Boolean(ctx.fullscreen?.isOn?.()));
       // Hide built-in camera PNG button so topbar keeps only the shield+camera Evidence Snapshot icon;
       // PNG export lives in `⋯ More` and preserves Mod+Alt+S via the scoped listener below.
       ctx.topbar.setVisible("screenshot", false);
@@ -3107,6 +3148,8 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
       emitAlertsDockState(state);
 
       return () => {
+        offFullscreen?.();
+        state.callbacks.onFullscreenChange?.(false);
         win?.removeEventListener("keydown", handleExportShortcut);
         cleanupIntradayRanges();
         dockStrip.bottombarSepEl?.remove();
@@ -3236,6 +3279,7 @@ export function bindTalariaWorkspaceChrome(
   syncBottombarRangeTooltips(state);
   emitPortals(state);
   emitAlertsDockState(state);
+  state.callbacks.onFullscreenChange?.(Boolean(state.lastCtx?.fullscreen?.isOn?.()));
 
   return () => {
     activeHostStates.delete(state);
@@ -3303,6 +3347,13 @@ export function openTalariaSidePanel(
   const state = hostStateMap.get(host);
   if (!state?.lastCtx?.togglePanel) return false;
   state.lastCtx.togglePanel(panelId, open);
+  return true;
+}
+
+export function setTalariaChartFullscreen(host: HTMLElement, on: boolean): boolean {
+  const state = hostStateMap.get(host);
+  if (!state?.lastCtx?.fullscreen?.set) return false;
+  state.lastCtx.fullscreen.set(on);
   return true;
 }
 
