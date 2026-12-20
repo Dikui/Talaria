@@ -21,6 +21,7 @@ import type {
   VenueDescriptor,
   WakeupEvent,
   WakeupFocusState,
+  WebhookState,
 } from "@talaria/types";
 import {
   AGENT_TRAJECTORY_PARENT_GROUP_ID,
@@ -112,6 +113,7 @@ import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
 import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
 import { ExecutionTerminalDock } from "./ExecutionTerminalDock.js";
 import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
+import { CollabSidePanel, type CollabPanelTab } from "./CollabSidePanel.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "./ResearchPanel.js";
@@ -430,6 +432,7 @@ export function VelaWorkbenchHost({
     research: null,
     microstructure: null,
     execution: null,
+    collab: null,
     alertsDockBody: null,
     trajectorySlot: null,
     wakeupSlot: null,
@@ -487,6 +490,8 @@ export function VelaWorkbenchHost({
     waitingCount: 0,
   });
   const [localRecentWakeups, setLocalRecentWakeups] = useState<readonly WakeupEvent[]>([]);
+  const [localWebhookState, setLocalWebhookState] = useState<WebhookState | null>(null);
+  const [collabTab, setCollabTab] = useState<CollabPanelTab>("wakeups");
   const wakeupTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
   const wakeupSummaryBtnRef = useRef<HTMLButtonElement | null>(null);
   const wakeupSelectionRef = useRef<ChartWakeupSelection | null>(null);
@@ -647,6 +652,21 @@ export function VelaWorkbenchHost({
       (r) =>
         r.status !== "CLOSED" && r.status !== "CANCELLED" && r.status !== "LIQUIDATED",
     ).length;
+    const wakeupList = workbenchCtx?.recentWakeups ?? localRecentWakeups;
+    const wakeupFocusState = workbenchCtx?.wakeupFocus ?? localWakeupFocus;
+    const nonCompletedIds = new Set<string>();
+    for (const item of wakeupList) {
+      if (item.status !== "COMPLETED") {
+        nonCompletedIds.add(item.wakeupId);
+      }
+    }
+    if (
+      wakeupFocusState.activeWakeup &&
+      wakeupFocusState.activeWakeup.status !== "COMPLETED"
+    ) {
+      nonCompletedIds.add(wakeupFocusState.activeWakeup.wakeupId);
+    }
+    const pendingWakeupCount = Math.max(nonCompletedIds.size, wakeupFocusState.waitingCount);
     const currentInstrumentId = workbenchCtx?.instrumentId ?? initialSymbol ?? "";
 
     return {
@@ -666,6 +686,7 @@ export function VelaWorkbenchHost({
       inSnapshotReplay: snapshotReplayState.active || Boolean(effectiveSnapshotId),
       freezingSnapshot: Boolean(workbenchCtx?.freezingSnapshot),
       activeRoundCount,
+      pendingWakeupCount,
       watchedInstrumentIds: watchedHumanInstrumentIds,
       isCurrentInstrumentWatched:
         currentInstrumentId.length > 0 &&
@@ -681,6 +702,8 @@ export function VelaWorkbenchHost({
     effectivePlugins,
     effectiveSnapshotId,
     initialSymbol,
+    localRecentWakeups,
+    localWakeupFocus,
     locale,
     openTopbarMenu,
     replayState.active,
@@ -1567,6 +1590,7 @@ export function VelaWorkbenchHost({
         research: null,
         microstructure: null,
         execution: null,
+        collab: null,
         alertsDockBody: null,
         trajectorySlot: null,
         wakeupSlot: null,
@@ -2271,6 +2295,10 @@ export function VelaWorkbenchHost({
 
   const effectiveWakeupFocus = workbenchCtx?.wakeupFocus ?? localWakeupFocus;
   const effectiveRecentWakeups = workbenchCtx?.recentWakeups ?? localRecentWakeups;
+  const effectiveWebhookState =
+    workbenchCtx?.webhookState !== undefined
+      ? workbenchCtx.webhookState
+      : localWebhookState;
   const activeWakeup = effectiveWakeupFocus.activeWakeup;
   const hasInProgressWakeup = Boolean(activeWakeup && activeWakeup.status !== "COMPLETED");
 
@@ -2325,6 +2353,44 @@ export function VelaWorkbenchHost({
       setLocalWakeupFocus(next);
     }
   }, [gatewayClient, workbenchCtx]);
+
+  const handleMarkWakeupCompleted = useCallback(
+    async (wakeupId: string) => {
+      const payload = {
+        status: "COMPLETED" as const,
+        closeWithoutConclusion: true,
+      };
+      if (workbenchCtx?.updateWakeupStatus) {
+        await workbenchCtx.updateWakeupStatus(wakeupId, payload);
+        return;
+      }
+      if (!gatewayClient.updateWakeupStatus) return;
+      const updated = await gatewayClient.updateWakeupStatus(wakeupId, payload);
+      setLocalRecentWakeups((prev) => {
+        const next = prev.map((item) => (item.wakeupId === updated.wakeupId ? updated : item));
+        setLocalWakeupFocus((cur) => {
+          const nextActive =
+            cur.activeWakeup?.wakeupId === updated.wakeupId ? updated : cur.activeWakeup;
+          return {
+            status: nextActive ? nextActive.status : cur.status,
+            activeWakeup: nextActive,
+            waitingCount: next.filter((item) => item.status === "WAITING_AGENT").length,
+          };
+        });
+        return next;
+      });
+    },
+    [gatewayClient, workbenchCtx],
+  );
+
+  const openCollabPanel = useCallback((tab?: CollabPanelTab) => {
+    if (tab) {
+      setCollabTab(tab);
+    }
+    if (workspaceRef.current) {
+      openTalariaSidePanel(workspaceRef.current.root, TALARIA_SIDE_PANEL_IDS.collab, true);
+    }
+  }, []);
 
   const isDark = theme === "dark";
   const borderColor = isDark ? "rgba(148, 163, 184, 0.2)" : "rgba(15, 23, 42, 0.14)";
@@ -2998,6 +3064,29 @@ export function VelaWorkbenchHost({
       {workbenchCtx &&
         portals.execution &&
         createPortal(<ExecutionAccountPanel compactHeader />, portals.execution)}
+      {portals.collab &&
+        createPortal(
+          <CollabSidePanel
+            locale={locale}
+            activeTab={collabTab}
+            onTabChange={setCollabTab}
+            gatewayClient={gatewayClient}
+            wakeups={effectiveRecentWakeups}
+            activeWakeup={activeWakeup}
+            conclusions={effectiveConclusions}
+            plugins={effectivePlugins}
+            externalAgentActivity={externalAgentActivity}
+            webhookState={effectiveWebhookState}
+            onClearFocus={handleClearWakeupFocus}
+            onMarkCompleted={handleMarkWakeupCompleted}
+            onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+            onViewConclusion={handleOpenConclusionInAudit}
+            onWebhookStateChange={setLocalWebhookState}
+            onSaveWebhookConfig={workbenchCtx?.setWebhookConfig}
+            onOpenConnectModal={openConnectModal}
+          />,
+          portals.collab,
+        )}
       {workbenchCtx &&
         portals.alertsDockBody &&
         createPortal(<AlertsAuditPanel section={alertsDockState.section} />, portals.alertsDockBody)}
@@ -3088,9 +3177,8 @@ export function VelaWorkbenchHost({
               disabled={isSnapshotReplayActive}
               gatewayClient={gatewayClient}
               externalAgentActivity={externalAgentActivity}
-              wakeupFocus={effectiveWakeupFocus}
               recentWakeups={effectiveRecentWakeups}
-              webhookState={workbenchCtx?.webhookState}
+              webhookState={effectiveWebhookState}
               onAnalysisModeChange={setWakeupAnalysisMode}
               onNoteChange={setWakeupNote}
               onFeedbackChange={setWakeupFeedback}
@@ -3113,11 +3201,11 @@ export function VelaWorkbenchHost({
                 ]);
               }}
               onTriggerWakeup={workbenchCtx?.triggerWakeup}
-              onClearFocus={handleClearWakeupFocus}
-              onUpdateWakeupStatus={workbenchCtx?.updateWakeupStatus}
-              onSetWebhookConfig={workbenchCtx?.setWebhookConfig}
               onOpenConnectModal={openConnectModal}
-              onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+              onOpenCollabPanel={(tab) => {
+                setWakeupComposerOpen(false);
+                openCollabPanel(tab);
+              }}
               plugins={effectivePlugins}
             />
           </div>,
@@ -3178,7 +3266,7 @@ export function VelaWorkbenchHost({
               anchorEl={wakeupSummaryBtnRef.current}
               hostEl={workspaceRef.current?.root ?? null}
               recentWakeups={effectiveRecentWakeups}
-              webhookState={workbenchCtx?.webhookState}
+              webhookState={effectiveWebhookState}
               disabled={isSnapshotReplayActive}
               plugins={effectivePlugins}
               onOpenComposer={() => {
@@ -3186,6 +3274,7 @@ export function VelaWorkbenchHost({
                   setWakeupComposerOpen(true);
                 }
               }}
+              onOpenCollabPanel={(tab) => openCollabPanel(tab)}
               onInspectSnapshot={workbenchCtx?.inspectSnapshot}
               onClose={(restore) => handleCloseTopbarMenu("wakeup-summary", restore)}
             />

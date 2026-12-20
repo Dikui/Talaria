@@ -491,10 +491,11 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       TALARIA_SIDE_PANEL_IDS.research,
       TALARIA_SIDE_PANEL_IDS.microstructure,
       TALARIA_SIDE_PANEL_IDS.execution,
+      TALARIA_SIDE_PANEL_IDS.collab,
     ]);
     for (const panel of registeredPanels) {
       expect(panel.resizable).toBe(true);
-      expect(panel.overlay).toBe(true);
+      expect(panel.overlay).toBe(panel.id !== TALARIA_SIDE_PANEL_IDS.collab);
       expect(panel.maximizable).toBe(true);
     }
 

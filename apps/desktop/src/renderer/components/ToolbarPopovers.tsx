@@ -296,6 +296,7 @@ export interface WakeupSummaryPopoverProps {
   readonly disabled?: boolean;
   readonly plugins?: readonly PluginDescriptor[];
   readonly onOpenComposer: () => void;
+  readonly onOpenCollabPanel?: (tab: "wakeups" | "external-ai" | "webhook") => void;
   readonly onInspectSnapshot?: (snapshotId: string) => Promise<void> | void;
   readonly onClose: (restoreFocus: boolean) => void;
 }
@@ -311,6 +312,7 @@ export function WakeupSummaryPopover({
   disabled = false,
   plugins,
   onOpenComposer,
+  onOpenCollabPanel,
   onInspectSnapshot,
   onClose,
 }: WakeupSummaryPopoverProps) {
@@ -389,19 +391,34 @@ export function WakeupSummaryPopover({
         </div>
       )}
 
-      <button
-        type="button"
-        className="btn-secondary btn-xs talaria-wakeup-summary-cta"
-        data-testid="wakeup-summary-open-composer"
-        disabled={disabled}
-        title={disabled ? wt.triggerDisabledTooltip : undefined}
-        onClick={() => {
-          onClose(false);
-          onOpenComposer();
-        }}
-      >
-        {mt.wakeupSummaryOpenComposer}
-      </button>
+      <div className="talaria-wakeup-summary-actions">
+        {onOpenCollabPanel && (
+          <button
+            type="button"
+            className="btn-secondary btn-xs talaria-wakeup-summary-cta"
+            data-testid="wakeup-summary-open-collab"
+            onClick={() => {
+              onClose(false);
+              onOpenCollabPanel("wakeups");
+            }}
+          >
+            {mt.wakeupSummaryOpenCollab(recentWakeups.length)}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn-secondary btn-xs talaria-wakeup-summary-cta"
+          data-testid="wakeup-summary-open-composer"
+          disabled={disabled}
+          title={disabled ? wt.triggerDisabledTooltip : undefined}
+          onClick={() => {
+            onClose(false);
+            onOpenComposer();
+          }}
+        >
+          {mt.wakeupSummaryOpenComposer}
+        </button>
+      </div>
     </div>
   );
 }

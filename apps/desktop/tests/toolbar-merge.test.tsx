@@ -785,6 +785,7 @@ describe("Ticket 04: Toolbar merge & Manage AI outputs", () => {
     const summaryPop = await screen.findByTestId("wakeup-summary-popover");
     expect(summaryPop.textContent).toContain("Key Bar");
     expect(within(summaryPop).getByTestId("wakeup-summary-webhook-status")).toBeTruthy();
+    expect(within(summaryPop).getByTestId("wakeup-summary-open-collab")).toBeTruthy();
 
     // Enter snapshot replay -> Manage AI Outputs disabled
     rerender(

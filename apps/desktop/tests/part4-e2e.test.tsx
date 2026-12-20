@@ -1064,9 +1064,10 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     // -----------------------------------------------------------------------
     // 2. Chart selection -> WakeupEvent (BACKTEST vs LIVE cutoff) + SCRIPT alert -> WS + Webhook
     // -----------------------------------------------------------------------
-    // Configure Webhook via UI inside WakeupComposerPopover
+    // Configure Webhook via UI inside Collaboration side panel (opened from composer link)
     fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
     fireEvent.click(screen.getByTestId("wakeup-webhook-btn"));
+    expect(screen.getByTestId("collab-tab-webhook").getAttribute("aria-selected")).toBe("true");
     const webhookToggle = screen.getByTestId("webhook-enabled-toggle") as HTMLInputElement;
     if (!webhookToggle.checked) {
       fireEvent.click(webhookToggle);
@@ -1077,10 +1078,13 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     });
     await waitFor(
       () => {
-        expect(screen.getByTestId("wakeup-webhook-status").textContent).toBe("ON");
+        expect(screen.getByTestId("webhook-saved-notice")).toBeTruthy();
+        expect(screen.getByTestId("webhook-config-badge").textContent).toBe("ON");
       },
       { timeout: 10_000 },
     );
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
+    expect(screen.getByTestId("wakeup-webhook-status").textContent).toBe("ON");
 
     // Ingest a "future" bar AFTER anchor cutoff to prove BACKTEST blocks lookahead while LIVE sees it
     const anchorBar = initialView.bars[initialView.bars.length - 10]!;
