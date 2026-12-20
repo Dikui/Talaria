@@ -11770,3 +11770,506 @@ html[data-workbench-theme="light"] #root {
     display: inline;
   }
 }
+
+/* Ticket 05: Unified Global Exception Banner Stack & 32px Task Banner Slot */
+.global-exception-stack {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  flex-shrink: 0;
+  z-index: 45;
+}
+
+.global-exception-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 3px 12px;
+  font-size: 12px;
+  line-height: 1.3;
+  border-bottom: 1px solid transparent;
+  box-sizing: border-box;
+}
+
+.global-exception-banner.is-locked,
+.latching-stop-banner.global-exception-banner {
+  background: #2a0d10;
+  border-bottom-color: #7f1d1d;
+  color: #fecaca;
+}
+
+.workbench-shell.theme-light .global-exception-banner.is-locked,
+.workbench-shell.theme-light .latching-stop-banner.global-exception-banner {
+  background: #fef2f2;
+  border-bottom-color: #fca5a5;
+  color: #991b1b;
+}
+
+.global-exception-banner.is-daemon,
+.daemon-status-banner.global-exception-banner,
+.daemon-status-banner.is-stopped.global-exception-banner,
+.global-exception-banner.is-error,
+.error-banner.global-exception-banner {
+  background: #271a07;
+  border-bottom-color: #78350f;
+  color: #fde68a;
+}
+
+.workbench-shell.theme-light .global-exception-banner.is-daemon,
+.workbench-shell.theme-light .daemon-status-banner.global-exception-banner,
+.workbench-shell.theme-light .daemon-status-banner.is-stopped.global-exception-banner,
+.workbench-shell.theme-light .global-exception-banner.is-error,
+.workbench-shell.theme-light .error-banner.global-exception-banner {
+  background: #fffbeb;
+  border-bottom-color: #fcd34d;
+  color: #92400e;
+}
+
+.global-exception-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.global-exception-detail {
+  opacity: 0.86;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.global-exception-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.global-exception-banner .btn-unlock-stop {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 4px;
+  background: rgba(254, 202, 202, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  color: #fecaca;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.workbench-shell.theme-light .global-exception-banner .btn-unlock-stop {
+  background: #ffffff;
+  border-color: #ef4444;
+  color: #991b1b;
+}
+
+.global-exception-action-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 1;
+  color: inherit;
+  border-color: rgba(253, 230, 138, 0.38);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.workbench-shell.theme-light .global-exception-action-btn {
+  color: #92400e;
+  border-color: rgba(180, 83, 9, 0.35);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.global-exception-dismiss-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  opacity: 0.82;
+  cursor: pointer;
+}
+
+.global-exception-dismiss-btn:hover {
+  opacity: 1;
+  background: rgba(253, 230, 138, 0.16);
+}
+
+.workbench-shell.theme-light .global-exception-dismiss-btn:hover {
+  background: rgba(180, 83, 9, 0.12);
+}
+
+.task-banner-slot {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  flex-shrink: 0;
+  background: #13161c;
+  border-bottom: 1px solid var(--talaria-border);
+  box-sizing: border-box;
+  z-index: 30;
+}
+
+.vela-workbench-host.theme-light .task-banner-slot,
+.workbench-shell.theme-light .task-banner-slot {
+  background: #f8fafc;
+}
+
+.task-banner,
+.task-banner.vela-snapshot-replay-banner,
+.task-banner.vela-backtest-replay-banner,
+.task-banner.vela-bar-replay-banner,
+.task-banner.wakeup-task-banner,
+.task-banner.snapshot-replay-banner.is-fallback {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  border-top: none;
+  border-bottom: 1px solid var(--talaria-border);
+  background: #13161c;
+  color: var(--talaria-muted);
+  font-size: 11px;
+  line-height: 1.25;
+  white-space: nowrap;
+  overflow: hidden;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+.vela-workbench-host.theme-light .task-banner,
+.workbench-shell.theme-light .task-banner {
+  background: #f8fafc;
+}
+
+.task-banner-slot > .task-banner {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  border-bottom: none;
+  background: transparent;
+}
+
+.task-banner-slot.has-overflow > .task-banner {
+  padding-right: 6px;
+}
+
+.task-banner-info {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.task-banner-badge,
+.task-banner .snapshot-replay-badge,
+.task-banner .backtest-replay-badge,
+.task-banner .vela-bar-replay-badge,
+.task-banner .wakeup-task-kind {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.task-banner-badge.is-snapshot,
+.task-banner .snapshot-replay-badge {
+  background: #5a3b06;
+  color: #fde68a;
+}
+
+.vela-workbench-host.theme-light .task-banner-badge.is-snapshot,
+.workbench-shell.theme-light .task-banner-badge.is-snapshot {
+  background: rgba(245, 158, 11, 0.22);
+  color: #92400e;
+}
+
+.task-banner-badge.is-backtest,
+.task-banner .backtest-replay-badge {
+  background: #0f3d2e;
+  color: #a7f3d0;
+}
+
+.vela-workbench-host.theme-light .task-banner-badge.is-backtest,
+.workbench-shell.theme-light .task-banner-badge.is-backtest {
+  background: rgba(16, 185, 129, 0.18);
+  color: #065f46;
+}
+
+.task-banner-badge.is-bar-replay,
+.task-banner .vela-bar-replay-badge {
+  background: #0c4a6e;
+  color: #bae6fd;
+}
+
+.vela-workbench-host.theme-light .task-banner-badge.is-bar-replay,
+.workbench-shell.theme-light .task-banner-badge.is-bar-replay {
+  background: rgba(14, 165, 233, 0.18);
+  color: #075985;
+}
+
+.task-banner-badge.is-pick,
+.task-banner .wakeup-task-kind.is-pick {
+  background: #1e3a5f;
+  color: #bfdbfe;
+}
+
+.vela-workbench-host.theme-light .task-banner-badge.is-pick,
+.workbench-shell.theme-light .task-banner-badge.is-pick {
+  background: rgba(59, 130, 246, 0.16);
+  color: #1d4ed8;
+}
+
+.task-banner-badge.is-wakeup,
+.task-banner .wakeup-task-kind.is-wake {
+  background: #3b2a7a;
+  color: #ddd6fe;
+}
+
+.vela-workbench-host.theme-light .task-banner-badge.is-wakeup,
+.workbench-shell.theme-light .task-banner-badge.is-wakeup {
+  background: rgba(139, 92, 246, 0.18);
+  color: #5b21b6;
+}
+
+.task-banner-meta-primary,
+.task-banner .snapshot-replay-id,
+.task-banner .backtest-replay-market,
+.task-banner .wakeup-focus-anchor {
+  color: var(--talaria-muted);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.task-banner-meta,
+.task-banner .snapshot-replay-meta,
+.task-banner .backtest-replay-meta,
+.task-banner .backtest-replay-run-id,
+.task-banner .backtest-replay-return,
+.task-banner .backtest-replay-return.is-up,
+.task-banner .backtest-replay-return.is-down,
+.task-banner .wakeup-task-hint,
+.task-banner .wakeup-focus-note {
+  color: var(--talaria-muted);
+  font-weight: 400;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.task-banner .backtest-replay-return {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.task-banner-chip,
+.task-banner .snapshot-replay-param-badge,
+.task-banner .snapshot-replay-param-badge.is-recorded,
+.task-banner .snapshot-replay-param-badge.is-fallback,
+.task-banner .vela-snapshot-trigger-badge,
+.task-banner .snapshot-replay-warn-badge,
+.task-banner .wakeup-source-tag,
+.task-banner .wakeup-lifecycle-tag,
+.task-banner .wakeup-mode-tag,
+.task-banner .wakeup-cutoff-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--talaria-border);
+  background: rgba(148, 163, 184, 0.08);
+  color: var(--talaria-muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+.task-banner-chip.is-warn,
+.task-banner .snapshot-replay-warn-badge,
+.task-banner .snapshot-replay-param-badge.is-fallback {
+  font-weight: 600;
+  border-style: dashed;
+  flex-shrink: 0;
+}
+
+.task-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.task-banner-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.task-banner-overflow {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding-right: 10px;
+  padding-left: 4px;
+  flex-shrink: 0;
+}
+
+.task-banner-more-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--talaria-border);
+  background: transparent;
+  color: var(--talaria-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.task-banner-more-btn:hover,
+.task-banner-more-btn.is-override {
+  color: var(--talaria-fg);
+  background: var(--talaria-hover);
+  border-color: rgba(148, 163, 184, 0.35);
+}
+
+.task-banner-switcher {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 10px;
+  min-width: 280px;
+  max-width: 360px;
+  padding: 6px;
+  border-radius: 8px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.38);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  z-index: 60;
+}
+
+.vela-workbench-host.theme-light .task-banner-switcher {
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
+}
+
+.task-banner-return-top {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--talaria-border);
+  border-radius: 5px;
+  background: var(--talaria-hover);
+  color: var(--talaria-fg);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.task-banner-switcher-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--talaria-muted);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-banner-switcher-item:hover {
+  background: var(--talaria-hover);
+}
+
+.task-banner-switcher-item.is-current {
+  border-color: var(--talaria-border);
+  background: var(--talaria-hover);
+}
+
+.task-banner-switcher-summary {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-banner-switcher-current {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--talaria-fg);
+}
+
+@media (max-width: 640px) {
+  .task-banner-slot {
+    height: auto;
+    min-height: 32px;
+    flex-wrap: wrap;
+    padding: 4px 0;
+  }
+
+  .task-banner,
+  .task-banner.wakeup-task-banner {
+    height: auto;
+    min-height: 32px;
+    flex-wrap: wrap;
+    padding: 2px 8px;
+  }
+
+  .task-banner-info {
+    flex-wrap: wrap;
+  }
+
+  .task-banner-overflow {
+    margin-left: auto;
+    padding-top: 2px;
+  }
+}

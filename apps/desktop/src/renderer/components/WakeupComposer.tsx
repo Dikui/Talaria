@@ -274,12 +274,12 @@ export function WakeupPickBanner({
 
   return (
     <div
-      className="wakeup-task-banner is-pick"
+      className="task-banner is-pick wakeup-task-banner"
       data-testid="wakeup-pick-banner"
       role="status"
     >
-      <div className="wakeup-task-banner-info">
-        <span className="wakeup-task-kind is-pick">{t.pickBannerBadge}</span>
+      <div className="task-banner-info wakeup-task-banner-info">
+        <span className="task-banner-badge is-pick wakeup-task-kind">{t.pickBannerBadge}</span>
 
         <div
           className="wakeup-pick-selector"
@@ -339,10 +339,10 @@ export function WakeupPickBanner({
         </div>
       </div>
 
-      <div className="wakeup-task-banner-actions">
+      <div className="task-banner-actions wakeup-task-banner-actions">
         <button
           type="button"
-          className="btn-primary btn-xs"
+          className="btn-primary btn-xs task-banner-btn"
           data-testid="wakeup-pick-done-btn"
           onClick={onDone}
         >
@@ -350,7 +350,7 @@ export function WakeupPickBanner({
         </button>
         <button
           type="button"
-          className="btn-secondary btn-xs"
+          className="btn-secondary btn-xs task-banner-btn"
           data-testid="wakeup-pick-cancel-btn"
           onClick={onCancel}
         >
@@ -388,13 +388,15 @@ export function ActiveWakeupBanner({
 
   return (
     <div
-      className="wakeup-task-banner is-active-wakeup"
+      className="task-banner is-wakeup wakeup-task-banner is-active-wakeup"
       data-testid="wakeup-active-banner"
       data-status={activeWakeup.status}
       role="status"
     >
-      <div className="wakeup-task-banner-info">
-        <span className="wakeup-task-kind is-wake">{t.activeBannerBadge}</span>
+      <div className="task-banner-info wakeup-task-banner-info">
+        <span className="task-banner-badge is-wakeup wakeup-task-kind is-wake">
+          {t.activeBannerBadge}
+        </span>
         <span className={`wakeup-source-tag is-${activeWakeup.source.toLowerCase()}`}>
           {t.sourceLabels[activeWakeup.source]}
         </span>
@@ -417,11 +419,11 @@ export function ActiveWakeupBanner({
         )}
       </div>
 
-      <div className="wakeup-task-banner-actions">
+      <div className="task-banner-actions wakeup-task-banner-actions">
         {onInspectSnapshot && (
           <button
             type="button"
-            className="btn-secondary btn-xs"
+            className="btn-secondary btn-xs task-banner-btn"
             data-testid="wakeup-active-inspect-snapshot-btn"
             onClick={() => void onInspectSnapshot(activeWakeup.snapshotId)}
           >
@@ -430,7 +432,7 @@ export function ActiveWakeupBanner({
         )}
         <button
           type="button"
-          className="btn-secondary btn-xs"
+          className="btn-secondary btn-xs task-banner-btn"
           data-testid="wakeup-active-clear-focus-btn"
           onClick={() => void onClearFocus()}
         >

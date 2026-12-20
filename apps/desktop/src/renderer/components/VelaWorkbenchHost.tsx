@@ -115,6 +115,7 @@ import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "./ResearchPanel.js";
+import { TaskBannerStack, type TaskBannerItem, type TaskBannerKind } from "./TaskBannerStack.js";
 import {
   LayersPopover,
   ManageAiOutputsDialog,
@@ -436,6 +437,7 @@ export function VelaWorkbenchHost({
   });
   const [openTopbarMenu, setOpenTopbarMenu] = useState<TalariaTopbarMenuId | null>(null);
   const [manageAiOpen, setManageAiOpen] = useState<boolean>(false);
+  const [activeTaskBannerKind, setActiveTaskBannerKind] = useState<TaskBannerKind | null>(null);
   const [canvasInsets, setCanvasInsets] = useState<{
     readonly top: number;
     readonly left: number;
@@ -2371,12 +2373,42 @@ export function VelaWorkbenchHost({
         prev.left === nextLeft && prev.top === nextTop ? prev : { left: nextLeft, top: nextTop },
       );
     };
+    let rafId: number | null = null;
+    const scheduleMeasure = () => {
+      if (typeof requestAnimationFrame === "undefined") {
+        measure();
+        return;
+      }
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+    };
     measure();
-    if (typeof ResizeObserver === "undefined") return;
+    scheduleMeasure();
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        if (rafId !== null && typeof cancelAnimationFrame !== "undefined") {
+          cancelAnimationFrame(rafId);
+        }
+      };
+    }
     const observer = new ResizeObserver(measure);
     observer.observe(container);
-    return () => observer.disconnect();
-  }, [mountedMode, latestFundingRecord?.value, locale]);
+    const initialTopbar = container.querySelector<HTMLElement>(".vela-widget-topbar");
+    const initialLegend = container.querySelector<HTMLElement>(".vela-legend, [data-vela-legend]");
+    if (initialTopbar) observer.observe(initialTopbar);
+    if (initialLegend) observer.observe(initialLegend);
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame !== "undefined") {
+        cancelAnimationFrame(rafId);
+      }
+      observer.disconnect();
+    };
+  }, [mountedMode, latestFundingRecord?.value, locale, activeTaskBannerKind]);
 
   const handleCloseTopbarMenu = useCallback(
     (menu: TalariaTopbarMenuId, restoreFocus: boolean) => {
@@ -2420,6 +2452,288 @@ export function VelaWorkbenchHost({
     !effectiveSnapshotId &&
     !activeBacktestReplay;
 
+  const isSnapshotLoading =
+    isSnapshotReplayActive && !(snapshotReplayState.active && snapshotReplayState.snapshot);
+
+  const taskBannerItems: TaskBannerItem[] = [];
+  if (snapshotReplayState.active && snapshotReplayState.snapshot) {
+    const snapshot = snapshotReplayState.snapshot;
+    taskBannerItems.push({
+      kind: "snapshot",
+      badge: copy.snapshotReplayBadge,
+      summary: snapshot.snapshotId,
+      render: () => (
+        <div
+          className={`task-banner is-snapshot vela-snapshot-replay-banner snapshot-replay-banner${
+            snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK" ? " is-fallback" : ""
+          }`}
+          data-testid="vela-snapshot-replay-banner"
+          role="status"
+        >
+          <div className="task-banner-info snapshot-replay-info">
+            <span
+              className="task-banner-badge is-snapshot snapshot-replay-badge"
+              data-testid="vela-snapshot-replay-badge"
+            >
+              {copy.snapshotReplayBadge}
+            </span>
+            <span
+              className="mono-small task-banner-meta-primary snapshot-replay-id"
+              data-testid="vela-snapshot-replay-id"
+              title={snapshot.snapshotId}
+            >
+              {snapshot.snapshotId}
+            </span>
+            <span
+              className="task-banner-meta snapshot-replay-meta"
+              title={`${copy.snapshotReplayCutoff}: ${formatLocalTimestamp(snapshot.cutoffTs)}`}
+            >
+              {copy.snapshotReplayCutoff}: {formatLocalTimestamp(snapshot.cutoffTs)}
+            </span>
+            <span
+              className="task-banner-meta snapshot-replay-meta"
+              title={`${copy.snapshotReplayReason}: ${
+                workbenchCtx?.messages.localizeSnapshotReason(snapshot.reason) ?? snapshot.reason
+              }`}
+            >
+              {copy.snapshotReplayReason}:{" "}
+              {workbenchCtx?.messages.localizeSnapshotReason(snapshot.reason) ?? snapshot.reason}
+            </span>
+            <span
+              className={`task-banner-chip snapshot-replay-param-badge ${
+                snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
+                  ? "is-fallback"
+                  : "is-recorded"
+              }`}
+              data-testid="vela-snapshot-replay-param-source"
+              data-parameter-source={snapshotReplayState.parameterSource ?? "SNAPSHOT_CONTEXT"}
+            >
+              {snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
+                ? copy.snapshotReplayFallback
+                : (workbenchCtx?.messages.snapshotReplayContextCount(
+                    snapshotReplayState.pluginContext.length,
+                  ) ??
+                  (isZh
+                    ? `快照插件上下文 (${snapshotReplayState.pluginContext.length})`
+                    : `Snapshot Plugin Context (${snapshotReplayState.pluginContext.length})`))}
+            </span>
+            {snapshotReplayState.triggerBarTs !== null && (
+              <span
+                className="task-banner-chip vela-snapshot-trigger-badge"
+                data-testid="vela-snapshot-replay-trigger"
+                title={`${copy.snapshotReplayTriggerBar}: ${formatLocalTimestamp(
+                  snapshotReplayState.triggerBarTs,
+                )}${snapshotReplayState.triggerLabel ? ` · ${snapshotReplayState.triggerLabel}` : ""}`}
+              >
+                {copy.snapshotReplayTriggerBar}:{" "}
+                {formatLocalTimestamp(snapshotReplayState.triggerBarTs)}
+                {snapshotReplayState.triggerLabel ? ` · ${snapshotReplayState.triggerLabel}` : ""}
+              </span>
+            )}
+            {snapshotReplayState.pluginWarnings.length > 0 && (
+              <span
+                className="task-banner-chip is-warn snapshot-replay-warn-badge"
+                data-testid="vela-snapshot-replay-warnings"
+                data-tooltip={snapshotReplayState.pluginWarnings.join("\n")}
+                data-tooltip-placement="bottom"
+              >
+                {workbenchCtx?.messages.snapshotReplayPluginWarnings(
+                  snapshotReplayState.pluginWarnings.length,
+                ) ??
+                  (isZh
+                    ? `${snapshotReplayState.pluginWarnings.length} 条警告`
+                    : `${snapshotReplayState.pluginWarnings.length} warnings`)}
+              </span>
+            )}
+            <span
+              className="task-banner-meta snapshot-replay-meta"
+              data-testid="vela-snapshot-replay-lock-status"
+              title={copy.snapshotReplayLocked}
+            >
+              {copy.snapshotReplayLocked}
+            </span>
+          </div>
+          <div className="task-banner-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn snapshot-replay-exit-btn"
+              data-testid="vela-snapshot-replay-exit-btn"
+              onClick={() => void handleExitSnapshotReplay()}
+            >
+              {copy.snapshotReplayExit}
+            </button>
+          </div>
+        </div>
+      ),
+    });
+  }
+  if (activeBacktestReplay) {
+    taskBannerItems.push({
+      kind: "backtest",
+      badge: copy.backtestReplayBadge,
+      summary: `${activeBacktestReplay.instrumentId} · ${activeBacktestReplay.timeframe}`,
+      render: () => (
+        <div
+          className="task-banner is-backtest vela-backtest-replay-banner backtest-replay-banner"
+          data-testid="vela-backtest-replay-banner"
+          role="status"
+        >
+          <div className="task-banner-info backtest-replay-info">
+            <span
+              className="task-banner-badge is-backtest backtest-replay-badge"
+              data-testid="vela-backtest-replay-badge"
+            >
+              {copy.backtestReplayBadge}
+            </span>
+            <span
+              className="mono-small task-banner-meta-primary backtest-replay-market"
+              data-testid="vela-backtest-replay-market"
+            >
+              {activeBacktestReplay.instrumentId} · {activeBacktestReplay.timeframe}
+            </span>
+            <span
+              className="task-banner-meta backtest-replay-meta"
+              data-testid="vela-backtest-replay-trades"
+            >
+              {copy.backtestReplayTradesCount(activeBacktestReplay.trades.length)}
+            </span>
+            <span
+              className={`mono-small task-banner-meta backtest-replay-return ${
+                Number(activeBacktestReplay.metrics.netReturnPct) >= 0 ? "is-up" : "is-down"
+              }`}
+              data-testid="vela-backtest-replay-return"
+            >
+              {copy.backtestReplayNetReturn(
+                formatSignedReadableDecimal(activeBacktestReplay.metrics.netReturnPct, 2),
+              )}
+            </span>
+            <span
+              className="mono-small task-banner-meta backtest-replay-run-id"
+              data-testid="vela-backtest-replay-run-id"
+            >
+              {activeBacktestReplay.runId}
+            </span>
+          </div>
+          <div className="task-banner-actions backtest-replay-actions">
+            {workbenchCtx?.setActiveWorkspaceMode && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs task-banner-btn"
+                data-testid="vela-backtest-replay-open-lab-btn"
+                onClick={() => workbenchCtx.setActiveWorkspaceMode?.("lab")}
+              >
+                {copy.backtestReplayOpenLab}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn backtest-replay-exit-btn"
+              data-testid="vela-backtest-replay-exit-btn"
+              onClick={() => {
+                bridgeRef.current?.exitBacktestTradeReplay();
+                workbenchCtx?.exitBacktestTradeReplay?.();
+              }}
+            >
+              {copy.backtestReplayExit}
+            </button>
+          </div>
+        </div>
+      ),
+    });
+  }
+  if (!isSnapshotLoading && replayState.active) {
+    taskBannerItems.push({
+      kind: "bar-replay",
+      badge: hostMessages.toolbarMenus.replayBarBannerBadge,
+      summary:
+        replayState.cursorTime !== null
+          ? `${formatLocalTimestamp(replayState.cursorTime)} (${replayState.remaining})`
+          : hostMessages.toolbarMenus.replayBarBannerBadge,
+      render: () => (
+        <div
+          className="task-banner is-bar-replay vela-bar-replay-banner"
+          data-testid="vela-bar-replay-banner"
+          role="status"
+        >
+          <div className="task-banner-info vela-bar-replay-info">
+            <span className="task-banner-badge is-bar-replay vela-bar-replay-badge">
+              {hostMessages.toolbarMenus.replayBarBannerBadge}
+            </span>
+            {replayState.cursorTime !== null && (
+              <span data-testid="vela-replay-cursor" className="mono-small task-banner-meta">
+                {formatLocalTimestamp(replayState.cursorTime)} ({replayState.remaining})
+              </span>
+            )}
+          </div>
+          <div className="task-banner-actions vela-bar-replay-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn"
+              data-testid="vela-replay-play"
+              onClick={handleToggleReplayPlay}
+            >
+              {replayState.playing ? copy.replayPause : copy.replayPlay}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn"
+              data-testid="vela-replay-step"
+              onClick={handleStepReplay}
+            >
+              {copy.replayStep}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn"
+              data-testid="vela-bar-replay-exit"
+              onClick={() => void handleToggleReplay()}
+            >
+              {copy.replayStop}
+            </button>
+          </div>
+        </div>
+      ),
+    });
+  }
+  if (!isSnapshotLoading && wakeupPickBannerOpen) {
+    taskBannerItems.push({
+      kind: "pick",
+      badge: wakeupT.pickBannerBadge,
+      summary: wakeupSelection?.anchor.label ?? wakeupT.pickBannerEmpty,
+      render: () => (
+        <WakeupPickBanner
+          locale={locale}
+          pickKind={wakeupPickKind}
+          pickMode={wakeupPickMode}
+          selection={wakeupSelection}
+          onPickKindChange={handleWakeupPickKindChange}
+          onClearSelection={() => {
+            setWakeupAckMismatchKey(null);
+            bridgeRef.current?.clearWakeupSelection();
+          }}
+          onDone={handleWakeupPickDone}
+          onCancel={handleWakeupPickCancel}
+        />
+      ),
+    });
+  }
+  if (!isSnapshotLoading && hasInProgressWakeup && activeWakeup) {
+    taskBannerItems.push({
+      kind: "wakeup",
+      badge: wakeupT.activeBannerBadge,
+      summary: activeWakeup.anchor.label,
+      render: () => (
+        <ActiveWakeupBanner
+          locale={locale}
+          activeWakeup={activeWakeup}
+          onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+          onClearFocus={handleClearWakeupFocus}
+          plugins={effectivePlugins}
+        />
+      ),
+    });
+  }
+
   return (
     <section
       className={`vela-workbench-host theme-${theme}`}
@@ -2440,227 +2754,11 @@ export function VelaWorkbenchHost({
         color: textColor,
       }}
     >
-      {!snapshotReplayState.active && !activeBacktestReplay && replayState.active && (
-        <div
-          className="vela-bar-replay-banner"
-          data-testid="vela-bar-replay-banner"
-          role="status"
-        >
-          <div className="vela-bar-replay-info">
-            <span className="vela-bar-replay-badge">
-              {hostMessages.toolbarMenus.replayBarBannerBadge}
-            </span>
-            {replayState.cursorTime !== null && (
-              <span data-testid="vela-replay-cursor" className="mono-small">
-                {formatLocalTimestamp(replayState.cursorTime)} ({replayState.remaining})
-              </span>
-            )}
-          </div>
-          <div className="vela-bar-replay-actions">
-            <button
-              type="button"
-              className="btn-secondary btn-xs"
-              data-testid="vela-replay-play"
-              onClick={handleToggleReplayPlay}
-            >
-              {replayState.playing ? copy.replayPause : copy.replayPlay}
-            </button>
-            <button
-              type="button"
-              className="btn-secondary btn-xs"
-              data-testid="vela-replay-step"
-              onClick={handleStepReplay}
-            >
-              {copy.replayStep}
-            </button>
-            <button
-              type="button"
-              className="btn-secondary btn-xs"
-              data-testid="vela-bar-replay-exit"
-              onClick={() => void handleToggleReplay()}
-            >
-              {copy.replayStop}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {!isSnapshotReplayActive && !activeBacktestReplay && wakeupPickBannerOpen && (
-        <WakeupPickBanner
-          locale={locale}
-          pickKind={wakeupPickKind}
-          pickMode={wakeupPickMode}
-          selection={wakeupSelection}
-          onPickKindChange={handleWakeupPickKindChange}
-          onClearSelection={() => {
-            setWakeupAckMismatchKey(null);
-            bridgeRef.current?.clearWakeupSelection();
-          }}
-          onDone={handleWakeupPickDone}
-          onCancel={handleWakeupPickCancel}
-        />
-      )}
-
-      {!isSnapshotReplayActive &&
-        !activeBacktestReplay &&
-        !wakeupPickBannerOpen &&
-        hasInProgressWakeup && (
-          <ActiveWakeupBanner
-            locale={locale}
-            activeWakeup={activeWakeup}
-            onInspectSnapshot={workbenchCtx?.inspectSnapshot}
-            onClearFocus={handleClearWakeupFocus}
-            plugins={effectivePlugins}
-          />
-        )}
-
-      {snapshotReplayState.active && snapshotReplayState.snapshot && (
-        <div
-          className={`vela-snapshot-replay-banner snapshot-replay-banner${
-            snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK" ? " is-fallback" : ""
-          }`}
-          data-testid="vela-snapshot-replay-banner"
-          role="status"
-        >
-          <div className="snapshot-replay-info">
-            <span className="snapshot-replay-badge" data-testid="vela-snapshot-replay-badge">
-              {copy.snapshotReplayBadge}
-            </span>
-            <span className="mono-small snapshot-replay-id" data-testid="vela-snapshot-replay-id">
-              {snapshotReplayState.snapshot.snapshotId}
-            </span>
-            <span className="snapshot-replay-meta">
-              {copy.snapshotReplayCutoff}:{" "}
-              {formatLocalTimestamp(snapshotReplayState.snapshot.cutoffTs)}
-            </span>
-            <span className="snapshot-replay-meta">
-              {copy.snapshotReplayReason}:{" "}
-              {workbenchCtx?.messages.localizeSnapshotReason(
-                snapshotReplayState.snapshot.reason,
-              ) ?? snapshotReplayState.snapshot.reason}
-            </span>
-            <span
-              className={`snapshot-replay-param-badge ${
-                snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
-                  ? "is-fallback"
-                  : "is-recorded"
-              }`}
-              data-testid="vela-snapshot-replay-param-source"
-              data-parameter-source={snapshotReplayState.parameterSource ?? "SNAPSHOT_CONTEXT"}
-            >
-              {snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
-                ? copy.snapshotReplayFallback
-                : (workbenchCtx?.messages.snapshotReplayContextCount(
-                    snapshotReplayState.pluginContext.length,
-                  ) ??
-                  (isZh
-                    ? `快照插件上下文 (${snapshotReplayState.pluginContext.length})`
-                    : `Snapshot Plugin Context (${snapshotReplayState.pluginContext.length})`))}
-            </span>
-            {snapshotReplayState.triggerBarTs !== null && (
-              <span
-                className="vela-snapshot-trigger-badge"
-                data-testid="vela-snapshot-replay-trigger"
-              >
-                {copy.snapshotReplayTriggerBar}:{" "}
-                {formatLocalTimestamp(snapshotReplayState.triggerBarTs)}
-                {snapshotReplayState.triggerLabel ? ` · ${snapshotReplayState.triggerLabel}` : ""}
-              </span>
-            )}
-            <span
-              className="snapshot-replay-meta"
-              data-testid="vela-snapshot-replay-lock-status"
-            >
-              {copy.snapshotReplayLocked}
-            </span>
-            {snapshotReplayState.pluginWarnings.length > 0 && (
-              <span
-                className="snapshot-replay-warn-badge"
-                data-testid="vela-snapshot-replay-warnings"
-                data-tooltip={snapshotReplayState.pluginWarnings.join("\n")}
-                data-tooltip-placement="bottom"
-              >
-                {workbenchCtx?.messages.snapshotReplayPluginWarnings(
-                  snapshotReplayState.pluginWarnings.length,
-                ) ??
-                  (isZh
-                    ? `${snapshotReplayState.pluginWarnings.length} 条警告`
-                    : `${snapshotReplayState.pluginWarnings.length} warnings`)}
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            className="btn-secondary btn-xs snapshot-replay-exit-btn"
-            data-testid="vela-snapshot-replay-exit-btn"
-            onClick={() => void handleExitSnapshotReplay()}
-          >
-            {copy.snapshotReplayExit}
-          </button>
-        </div>
-      )}
-
-      {!snapshotReplayState.active && activeBacktestReplay && (
-        <div
-          className="vela-backtest-replay-banner backtest-replay-banner"
-          data-testid="vela-backtest-replay-banner"
-          role="status"
-        >
-          <div className="backtest-replay-info">
-            <span className="backtest-replay-badge" data-testid="vela-backtest-replay-badge">
-              {copy.backtestReplayBadge}
-            </span>
-            <span
-              className="mono-small backtest-replay-market"
-              data-testid="vela-backtest-replay-market"
-            >
-              {activeBacktestReplay.instrumentId} · {activeBacktestReplay.timeframe}
-            </span>
-            <span className="backtest-replay-meta" data-testid="vela-backtest-replay-trades">
-              {copy.backtestReplayTradesCount(activeBacktestReplay.trades.length)}
-            </span>
-            <span
-              className={`mono-small backtest-replay-return ${
-                Number(activeBacktestReplay.metrics.netReturnPct) >= 0 ? "is-up" : "is-down"
-              }`}
-              data-testid="vela-backtest-replay-return"
-            >
-              {copy.backtestReplayNetReturn(
-                formatSignedReadableDecimal(activeBacktestReplay.metrics.netReturnPct, 2),
-              )}
-            </span>
-            <span
-              className="mono-small backtest-replay-run-id"
-              data-testid="vela-backtest-replay-run-id"
-            >
-              {activeBacktestReplay.runId}
-            </span>
-          </div>
-          <div className="backtest-replay-actions">
-            {workbenchCtx?.setActiveWorkspaceMode && (
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                data-testid="vela-backtest-replay-open-lab-btn"
-                onClick={() => workbenchCtx.setActiveWorkspaceMode?.("lab")}
-              >
-                {copy.backtestReplayOpenLab}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn-danger-outline btn-xs backtest-replay-exit-btn"
-              data-testid="vela-backtest-replay-exit-btn"
-              onClick={() => {
-                bridgeRef.current?.exitBacktestTradeReplay();
-                workbenchCtx?.exitBacktestTradeReplay?.();
-              }}
-            >
-              {copy.backtestReplayExit}
-            </button>
-          </div>
-        </div>
-      )}
+      <TaskBannerStack
+        locale={locale}
+        items={taskBannerItems}
+        onActiveKindChange={setActiveTaskBannerKind}
+      />
 
       {instruments.length === 0 && (
         <div
