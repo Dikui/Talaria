@@ -758,9 +758,7 @@ describe("trade-layout-v2 task 03 trim rows", () => {
     );
 
     expect(screen.queryByTestId("vela-attribution")).toBeNull();
-    const stripText = screen.getByTestId("vela-host-strip").textContent ?? "";
-    expect(stripText).not.toContain("Vela 工作台");
-    expect(stripText).not.toContain("经由权限网关");
+    expect(screen.queryByTestId("vela-host-strip")).toBeNull();
     expect(typeof resolveBars === "undefined" || typeof resolveBars === "function").toBe(true);
   });
 });

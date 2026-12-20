@@ -64,14 +64,21 @@ export const TALARIA_SIDE_PANEL_IDS = {
 
 export const TALARIA_ACTION_IDS = {
   indicators: "indicators",
+  layers: "talaria.layers",
+  replay: "talaria.replay",
   toggleWatch: "talaria.toggle-watch",
   downloads: "talaria.downloads",
   freezeSnapshot: "talaria.freeze-snapshot",
+  more: "talaria.more",
+  exportPngMobile: "talaria.export-png",
+  manageAiMobile: "talaria.manage-ai-outputs",
   contextPriceAlertBody: "talaria.context.price-alert-body",
   contextPriceAlertAxis: "talaria.context.price-alert-axis",
   contextWakeAiBody: "talaria.context.wake-ai-body",
   legendCreateAlert: "talaria.legend.create-alert",
 } as const;
+
+export type TalariaTopbarMenuId = "layers" | "replay" | "wakeup-summary" | "more";
 
 export const TALARIA_ATTACHMENT_IDS = {
   chrome: "talaria.workspace-chrome",
@@ -89,6 +96,9 @@ export interface TalariaChromePortals {
   readonly microstructure: HTMLElement | null;
   readonly execution: HTMLElement | null;
   readonly alertsDockBody: HTMLElement | null;
+  readonly trajectorySlot?: HTMLElement | null;
+  readonly wakeupSlot?: HTMLElement | null;
+  readonly topbarMenuHost?: HTMLElement | null;
 }
 
 export interface TalariaAlertsDockState {
@@ -118,6 +128,10 @@ export interface TalariaChromeSnapshot {
   readonly activeRoundCount?: number;
   readonly watchedInstrumentIds?: readonly string[];
   readonly isCurrentInstrumentWatched?: boolean;
+  readonly activeSourceCount?: number;
+  readonly totalSourceCount?: number;
+  readonly inBarReplay?: boolean;
+  readonly openTopbarMenu?: TalariaTopbarMenuId | null;
 }
 
 export interface TalariaQuickPriceAlertInput {
@@ -234,6 +248,9 @@ export interface TalariaChromeCallbacks {
   readonly onPortalsChange?: (portals: TalariaChromePortals) => void;
   readonly onAlertsDockStateChange?: (state: TalariaAlertsDockState) => void;
   readonly onSelectWakeupBar?: (ts: number) => void;
+  readonly onToggleTopbarMenu?: (menu: TalariaTopbarMenuId) => void;
+  readonly onExportPng?: () => void;
+  readonly onOpenManageAiDialog?: () => void;
 }
 
 interface DockStripElements {
@@ -283,6 +300,9 @@ interface ChromeHostState {
   intradayRangeButtons: Map<string, HTMLButtonElement>;
   rangeTooltips: Map<string, { readonly btn: HTMLButtonElement; readonly tip: Tooltip }>;
   activeIntradayRangeId: string | null;
+  trajectorySlot: HTMLElement | null;
+  wakeupSlot: HTMLElement | null;
+  topbarMenuHost: HTMLElement | null;
 }
 
 const DEFAULT_SNAPSHOT: TalariaChromeSnapshot = {
@@ -310,6 +330,9 @@ const EMPTY_PORTALS: TalariaChromePortals = {
   microstructure: null,
   execution: null,
   alertsDockBody: null,
+  trajectorySlot: null,
+  wakeupSlot: null,
+  topbarMenuHost: null,
 };
 
 const hostStateMap = new WeakMap<HTMLElement, ChromeHostState>();
@@ -324,9 +347,14 @@ const MSG_PANEL_RESEARCH = msg("talaria.panel.research", "Research");
 const MSG_PANEL_MICROSTRUCTURE = msg("talaria.panel.microstructure", "Perp Derivatives");
 const MSG_PANEL_EXECUTION = msg("talaria.panel.execution", "Execution & Account");
 const MSG_ACTION_INDICATORS = msg("talaria.action.indicators", "Indicators & Plugins");
+const MSG_ACTION_LAYERS = msg("talaria.action.layers", "Layers");
+const MSG_ACTION_REPLAY = msg("talaria.action.replay", "Replay");
 const MSG_ACTION_TOGGLE_WATCH = msg("talaria.action.toggleWatch", "Watch");
 const MSG_ACTION_DOWNLOADS = msg("talaria.action.downloads", "Data Downloads");
 const MSG_ACTION_FREEZE_SNAPSHOT = msg("talaria.action.freezeSnapshot", "Freeze Evidence Snapshot");
+const MSG_ACTION_MORE = msg("talaria.action.more", "More tools");
+const MSG_ACTION_EXPORT_PNG = msg("talaria.action.exportPng", "Export PNG");
+const MSG_ACTION_MANAGE_AI = msg("talaria.action.manageAi", "Manage AI Outputs…");
 const MSG_ACTION_PRICE_ALERT = msg(
   "talaria.action.createPriceAlert",
   "Create Price Alert at Cursor",
@@ -392,9 +420,14 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.panel.microstructure": "Perp Derivatives",
     "talaria.panel.execution": "Execution & Account",
     "talaria.action.indicators": "Indicators & Plugins",
+    "talaria.action.layers": "Layers",
+    "talaria.action.replay": "Replay",
     "talaria.action.toggleWatch": "Watch",
     "talaria.action.downloads": "Data Downloads",
     "talaria.action.freezeSnapshot": "Freeze Evidence Snapshot",
+    "talaria.action.more": "More tools",
+    "talaria.action.exportPng": "Export PNG",
+    "talaria.action.manageAi": "Manage AI Outputs…",
     "talaria.action.createPriceAlert": "Create Price Alert",
     "talaria.action.wakeAiBar": "Wake AI from Here",
     "talaria.action.legendCreateAlert": "Create Indicator Alert",
@@ -412,9 +445,14 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.panel.microstructure": "永续衍生品明细",
     "talaria.panel.execution": "交易执行与账本",
     "talaria.action.indicators": "指标与插件",
+    "talaria.action.layers": "图层",
+    "talaria.action.replay": "回放",
     "talaria.action.toggleWatch": "关注",
     "talaria.action.downloads": "历史数据下载",
     "talaria.action.freezeSnapshot": "冻结证据快照",
+    "talaria.action.more": "更多工具",
+    "talaria.action.exportPng": "导出 PNG",
+    "talaria.action.manageAi": "管理 AI 输出…",
     "talaria.action.createPriceAlert": "快捷创建价格预警",
     "talaria.action.wakeAiBar": "从这里唤醒 AI",
     "talaria.action.legendCreateAlert": "设为指标预警",
@@ -464,8 +502,34 @@ function ensureIconsAndLocales(): void {
     wrapSvg('<path d="M6.2 9.8 4 12a2.2 2.2 0 0 1-3.1-3.1l2.2-2.2"/><path d="M9.8 6.2 12 4a2.2 2.2 0 0 1 3.1 3.1L12.9 9.3"/><path d="M5.5 10.5 10.5 5.5"/>'),
   );
   registerIcon(
+    "talaria-layers",
+    wrapSvg(
+      '<path d="M8 2.2 2.2 5.4 8 8.6l5.8-3.2L8 2.2z"/><path d="m2.2 8.6 5.8 3.2 5.8-3.2"/><path d="m2.2 11.4 5.8 3.2 5.8-3.2"/>',
+    ),
+  );
+  registerIcon(
+    "talaria-replay",
+    wrapSvg(
+      '<path d="M3 8a5 5 0 1 1 1.5 3.6"/><path d="M3 4.5V8h3.5"/><path d="M8 5.2V8l2 1.2"/>',
+    ),
+  );
+  registerIcon(
+    "talaria-more",
+    wrapSvg(
+      '<circle cx="3.2" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/><circle cx="12.8" cy="8" r="1.2" fill="currentColor" stroke="none"/>',
+    ),
+  );
+  registerIcon(
+    "talaria-export-png",
+    wrapSvg(
+      '<path d="M8 2.2v7.6"/><path d="m5 6.8 3 3 3-3"/><path d="M2.5 11.2v1.6a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.6"/>',
+    ),
+  );
+  registerIcon(
     "talaria-snapshot",
-    wrapSvg('<path d="M5 4 6 2.5h4L11 4h2a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><circle cx="8" cy="8.5" r="2.2"/>'),
+    wrapSvg(
+      '<path d="M8 1.5 2.5 3.6v4.1c0 3.3 2.3 5.9 5.5 6.8 3.2-.9 5.5-3.5 5.5-6.8V3.6L8 1.5z"/><rect x="5" y="6.3" width="6" height="4" rx="0.9"/><circle cx="8" cy="8.3" r="1.1"/>',
+    ),
   );
   registerIcon(
     "talaria-bell",
@@ -497,6 +561,9 @@ function getOrCreateHostState(host: HTMLElement): ChromeHostState {
     intradayRangeButtons: new Map(),
     rangeTooltips: new Map(),
     activeIntradayRangeId: null,
+    trajectorySlot: null,
+    wakeupSlot: null,
+    topbarMenuHost: null,
   };
   hostStateMap.set(host, existing);
   return existing;
@@ -857,6 +924,230 @@ function syncSidebarBadge(state: ChromeHostState): void {
   state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.execution, activeRounds > 0 ? activeRounds : null);
 }
 
+function ensureActionCaret(btn: HTMLButtonElement): void {
+  if (btn.querySelector(".talaria-topbar-caret")) return;
+  const caret = btn.ownerDocument.createElement("span");
+  caret.className = "talaria-topbar-caret";
+  caret.setAttribute("aria-hidden", "true");
+  caret.textContent = "▾";
+  btn.appendChild(caret);
+}
+
+function setTopbarDropdownLabel(btn: HTMLButtonElement, label: string): void {
+  const existing = btn.querySelector<HTMLElement>(".talaria-topbar-btn-label");
+  if (existing) {
+    existing.textContent = label;
+    ensureActionCaret(btn);
+    return;
+  }
+  for (const node of Array.from(btn.childNodes)) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      node.remove();
+    }
+  }
+  const span = btn.ownerDocument.createElement("span");
+  span.className = "talaria-topbar-btn-label";
+  span.textContent = label;
+  const caret = btn.querySelector(".talaria-topbar-caret");
+  if (caret) {
+    btn.insertBefore(span, caret);
+  } else {
+    btn.appendChild(span);
+  }
+  ensureActionCaret(btn);
+}
+
+function syncIndicatorsButton(state: ChromeHostState): void {
+  const btn = state.host.querySelector<HTMLButtonElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.indicators}"]`,
+  );
+  if (!btn) return;
+  const isZh = state.snapshot.locale === "zh-CN";
+  const t = getWorkbenchMessages(state.snapshot.locale).toolbarMenus;
+  const total = state.snapshot.plugins.length;
+  const enabled = state.snapshot.plugins.filter((p) => isPluginDescriptorEnabled(p)).length;
+  if (total > 0) {
+    setTopbarActionLabel(btn, `${t.indicatorsShortLabel} ${enabled}/${total}`);
+    const tip = t.indicatorsTooltipCount(enabled, total);
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+  } else {
+    const label = isZh ? "指标与插件" : "Indicators & Plugins";
+    setTopbarActionLabel(btn, label);
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+  }
+}
+
+function syncLayersButton(state: ChromeHostState): void {
+  const btn = state.host.querySelector<HTMLButtonElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.layers}"]`,
+  );
+  if (!btn) return;
+  const t = getWorkbenchMessages(state.snapshot.locale).toolbarMenus;
+  const activeCount = state.snapshot.activeSourceCount ?? 3;
+  const totalCount = state.snapshot.totalSourceCount ?? 3;
+  const hasHidden = activeCount < totalCount;
+  const text = hasHidden ? `${t.layersLabel} ${activeCount}/${totalCount}` : t.layersLabel;
+  setTopbarDropdownLabel(btn, text);
+  btn.classList.toggle("is-filtered", hasHidden);
+  btn.classList.toggle("is-open", state.snapshot.openTopbarMenu === "layers");
+  btn.setAttribute("aria-haspopup", "menu");
+  btn.setAttribute("aria-expanded", state.snapshot.openTopbarMenu === "layers" ? "true" : "false");
+  btn.setAttribute(
+    "aria-label",
+    hasHidden ? t.layersHiddenAria(activeCount, totalCount) : t.layersMenuAria,
+  );
+  btn.title = hasHidden ? t.layersHiddenAria(activeCount, totalCount) : t.layersTitle;
+}
+
+function syncReplayButton(state: ChromeHostState): void {
+  const btn = state.host.querySelector<HTMLButtonElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.replay}"]`,
+  );
+  if (!btn) return;
+  const t = getWorkbenchMessages(state.snapshot.locale).toolbarMenus;
+  setTopbarDropdownLabel(btn, t.replayLabel);
+  btn.classList.toggle("is-active", Boolean(state.snapshot.inBarReplay));
+  btn.classList.toggle("is-open", state.snapshot.openTopbarMenu === "replay");
+  btn.setAttribute("aria-haspopup", "menu");
+  btn.setAttribute("aria-expanded", state.snapshot.openTopbarMenu === "replay" ? "true" : "false");
+  btn.setAttribute("aria-label", t.replayMenuAria);
+  btn.title = t.replayMenuTitle;
+}
+
+function syncFreezeSnapshotButton(state: ChromeHostState): void {
+  const btn = state.host.querySelector<HTMLButtonElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.freezeSnapshot}"]`,
+  );
+  if (!btn) return;
+  const t = getWorkbenchMessages(state.snapshot.locale).toolbarMenus;
+  const disabled = Boolean(state.snapshot.inSnapshotReplay);
+  btn.disabled = disabled;
+  const tip = disabled ? t.freezeSnapshotDisabledTooltip : t.freezeSnapshotLabel;
+  btn.title = tip;
+  btn.dataset.tooltip = tip;
+  btn.setAttribute("aria-label", tip);
+}
+
+function syncMoreButton(state: ChromeHostState): void {
+  const btn = state.host.querySelector<HTMLButtonElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.more}"]`,
+  );
+  if (!btn) return;
+  const t = getWorkbenchMessages(state.snapshot.locale).toolbarMenus;
+  btn.classList.toggle("is-open", state.snapshot.openTopbarMenu === "more");
+  btn.setAttribute("aria-haspopup", "menu");
+  btn.setAttribute("aria-expanded", state.snapshot.openTopbarMenu === "more" ? "true" : "false");
+  btn.setAttribute("aria-label", t.moreMenuAria);
+  btn.title = t.moreMenuTitle;
+}
+
+function ensureTopbarSlots(state: ChromeHostState): void {
+  const topbar = state.host.querySelector<HTMLElement>(".vela-widget-topbar");
+  if (!topbar) return;
+  const doc = topbar.ownerDocument;
+  const leftHost = topbar.querySelector<HTMLElement>(".vela-widget-actions-left") ?? topbar;
+  const rightHost = topbar.querySelector<HTMLElement>(".vela-widget-actions") ?? topbar;
+
+  if (!state.trajectorySlot) {
+    const slot = doc.createElement("span");
+    slot.className = "talaria-topbar-slot talaria-topbar-trajectory-slot";
+    slot.dataset.talariaSlot = "trajectory";
+    state.trajectorySlot = slot;
+  }
+  const replayBtn = leftHost.querySelector<HTMLElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.replay}"]`,
+  );
+  const layersBtn = leftHost.querySelector<HTMLElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.layers}"]`,
+  );
+  if (state.trajectorySlot.parentElement !== leftHost) {
+    if (replayBtn) {
+      leftHost.insertBefore(state.trajectorySlot, replayBtn);
+    } else if (layersBtn && layersBtn.nextSibling) {
+      leftHost.insertBefore(state.trajectorySlot, layersBtn.nextSibling);
+    } else {
+      leftHost.appendChild(state.trajectorySlot);
+    }
+  }
+
+  if (!state.wakeupSlot) {
+    const slot = doc.createElement("span");
+    slot.className = "talaria-topbar-slot talaria-topbar-wakeup-slot";
+    slot.dataset.talariaSlot = "wakeup";
+    state.wakeupSlot = slot;
+  }
+  const watchBtn = rightHost.querySelector<HTMLElement>(
+    `[data-action-id="${TALARIA_ACTION_IDS.toggleWatch}"]`,
+  );
+  if (state.wakeupSlot.parentElement !== rightHost) {
+    if (watchBtn) {
+      rightHost.insertBefore(state.wakeupSlot, watchBtn);
+    } else if (rightHost.firstChild) {
+      rightHost.insertBefore(state.wakeupSlot, rightHost.firstChild);
+    } else {
+      rightHost.appendChild(state.wakeupSlot);
+    }
+  }
+
+  if (!state.topbarMenuHost || state.topbarMenuHost.parentElement !== state.host) {
+    if (!state.topbarMenuHost) {
+      const menuHost = doc.createElement("div");
+      menuHost.className = "talaria-topbar-portal-host";
+      menuHost.dataset.talariaSlot = "topbar-menus";
+      state.topbarMenuHost = menuHost;
+    }
+    state.host.appendChild(state.topbarMenuHost);
+  }
+
+  const nextPortals: TalariaChromePortals = {
+    ...state.portals,
+    trajectorySlot: state.trajectorySlot,
+    wakeupSlot: state.wakeupSlot,
+    topbarMenuHost: state.topbarMenuHost,
+  };
+  if (
+    state.portals.trajectorySlot !== nextPortals.trajectorySlot ||
+    state.portals.wakeupSlot !== nextPortals.wakeupSlot ||
+    state.portals.topbarMenuHost !== nextPortals.topbarMenuHost
+  ) {
+    state.portals = nextPortals;
+    emitPortals(state);
+  }
+}
+
+function syncAllTopbarControls(state: ChromeHostState): void {
+  syncIndicatorsButton(state);
+  syncLayersButton(state);
+  syncReplayButton(state);
+  syncWatchButton(state);
+  syncFreezeSnapshotButton(state);
+  syncMoreButton(state);
+}
+
+function isEditableShortcutTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  const tag = target.tagName.toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select") return true;
+  return Boolean(target.closest('[contenteditable=""], [contenteditable="true"]'));
+}
+
+function isDesktopHost(ctx: WidgetContext): boolean {
+  return ctx?.host?.dataset?.layout !== "mobile";
+}
+
+function isMobileHost(ctx: WidgetContext): boolean {
+  return ctx?.host?.dataset?.layout === "mobile";
+}
+
+export function getTalariaTopbarActionAnchor(
+  host: HTMLElement,
+  actionId: string,
+): HTMLElement | null {
+  return host.querySelector<HTMLElement>(`[data-action-id="${actionId}"]`);
+}
+
 function syncWatchButton(state: ChromeHostState): void {
   const btn = state.host.querySelector<HTMLButtonElement>(
     `[data-action-id="${TALARIA_ACTION_IDS.toggleWatch}"]`,
@@ -869,14 +1160,16 @@ function syncWatchButton(state: ChromeHostState): void {
   btn.setAttribute("aria-pressed", watched ? "true" : "false");
   btn.classList.toggle("is-watched", watched);
   const label = watched ? (isZh ? "已关注" : "Watching") : isZh ? "关注" : "Watch";
-  setTopbarActionLabel(btn, label);
-  btn.title = watched
+  const tip = watched
     ? isZh
       ? `已将 ${instrumentId} 加入人工观察清单（点击移出）`
       : `${instrumentId} is in Human Watchlist (click to remove)`
     : isZh
       ? `将 ${instrumentId} 加入人工观察清单并同步常驻采集`
       : `Add ${instrumentId} to Human Watchlist (and auto-pin perpetual collector)`;
+  btn.setAttribute("aria-label", `${label} · ${instrumentId}`);
+  btn.title = tip;
+  btn.dataset.tooltip = tip;
 }
 
 function syncDockStripUI(state: ChromeHostState): void {
@@ -2486,11 +2779,45 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
   });
 
   registerWidgetAction({
+    id: TALARIA_ACTION_IDS.layers,
+    target: "topbar",
+    label: MSG_ACTION_LAYERS,
+    icon: "talaria-layers",
+    iconOnly: false,
+    align: "left",
+    mobile: "menu",
+    order: 10,
+    when: isDesktopHost,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.lastCtx = ctx;
+      state.callbacks.onToggleTopbarMenu?.("layers");
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.replay,
+    target: "topbar",
+    label: MSG_ACTION_REPLAY,
+    icon: "talaria-replay",
+    iconOnly: false,
+    align: "left",
+    mobile: "menu",
+    order: 20,
+    when: isDesktopHost,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.lastCtx = ctx;
+      state.callbacks.onToggleTopbarMenu?.("replay");
+    },
+  });
+
+  registerWidgetAction({
     id: TALARIA_ACTION_IDS.toggleWatch,
     target: "topbar",
     label: MSG_ACTION_TOGGLE_WATCH,
     icon: "talaria-watch-star",
-    iconOnly: false,
+    iconOnly: true,
     align: "right",
     order: 5,
     run: (ctx) => {
@@ -2543,6 +2870,54 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
           ctx.toast(isZh ? "已冻结证据快照" : "Evidence snapshot frozen", "success");
         }
       });
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.more,
+    target: "topbar",
+    label: MSG_ACTION_MORE,
+    icon: "talaria-more",
+    iconOnly: true,
+    align: "right",
+    mobile: "menu",
+    order: 30,
+    when: isDesktopHost,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.lastCtx = ctx;
+      state.callbacks.onToggleTopbarMenu?.("more");
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.exportPngMobile,
+    target: "topbar",
+    label: MSG_ACTION_EXPORT_PNG,
+    icon: "talaria-export-png",
+    align: "right",
+    mobile: "menu",
+    order: 31,
+    when: isMobileHost,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.callbacks.onExportPng?.();
+    },
+  });
+
+  registerWidgetAction({
+    id: TALARIA_ACTION_IDS.manageAiMobile,
+    target: "topbar",
+    label: MSG_ACTION_MANAGE_AI,
+    icon: "talaria-more",
+    align: "right",
+    mobile: "menu",
+    order: 32,
+    when: (ctx) =>
+      isMobileHost(ctx) && !getOrCreateHostState(ctx.host).snapshot.inSnapshotReplay,
+    run: (ctx) => {
+      const state = getOrCreateHostState(ctx.host);
+      state.callbacks.onOpenManageAiDialog?.();
     },
   });
 
@@ -2604,23 +2979,50 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
 
       const dockStrip = createDockStripElements(state, ctx);
       const cleanupIntradayRanges = mountBottombarIntradayRanges(state, ctx);
+      // Hide built-in camera PNG button so topbar keeps only the shield+camera Evidence Snapshot icon;
+      // PNG export lives in `⋯ More` and preserves Mod+Alt+S via the scoped listener below.
+      ctx.topbar.setVisible("screenshot", false);
+      const win = ctx.host.ownerDocument.defaultView;
+      const handleExportShortcut = (ev: KeyboardEvent) => {
+        if (ev.defaultPrevented || ev.repeat) return;
+        if (!(ev.metaKey || ev.ctrlKey) || !ev.altKey || ev.shiftKey) return;
+        const isS = ev.key === "s" || ev.key === "S" || ev.code === "KeyS";
+        if (!isS || isEditableShortcutTarget(ev.target)) return;
+        ev.preventDefault();
+        state.callbacks.onExportPng?.();
+      };
+      win?.addEventListener("keydown", handleExportShortcut);
+
       state.dockStrip = dockStrip;
       state.portals = { ...state.portals, alertsDockBody: dockStrip.bodyEl };
+      ensureTopbarSlots(state);
       syncDockStripUI(state);
-      syncWatchButton(state);
+      syncAllTopbarControls(state);
       emitPortals(state);
       emitAlertsDockState(state);
 
       return () => {
+        win?.removeEventListener("keydown", handleExportShortcut);
         cleanupIntradayRanges();
         dockStrip.dockedStrip();
+        state.trajectorySlot?.remove();
+        state.wakeupSlot?.remove();
+        state.topbarMenuHost?.remove();
+        state.trajectorySlot = null;
+        state.wakeupSlot = null;
+        state.topbarMenuHost = null;
         if (state.dockStrip === dockStrip) {
           state.dockStrip = null;
         }
-        if (state.portals.alertsDockBody === dockStrip.bodyEl) {
-          state.portals = { ...state.portals, alertsDockBody: null };
-          emitPortals(state);
-        }
+        state.portals = {
+          ...state.portals,
+          alertsDockBody:
+            state.portals.alertsDockBody === dockStrip.bodyEl ? null : state.portals.alertsDockBody,
+          trajectorySlot: null,
+          wakeupSlot: null,
+          topbarMenuHost: null,
+        };
+        emitPortals(state);
         if (state.sidebarCtl === ctx.sidebar) {
           state.sidebarCtl = null;
         }
@@ -2719,8 +3121,9 @@ export function bindTalariaWorkspaceChrome(
   state.snapshot = snapshot;
   state.callbacks = callbacks;
   syncSidebarBadge(state);
+  ensureTopbarSlots(state);
   syncDockStripUI(state);
-  syncWatchButton(state);
+  syncAllTopbarControls(state);
   syncBottombarRangeTooltips(state);
   emitPortals(state);
   emitAlertsDockState(state);
@@ -2743,8 +3146,9 @@ export function updateTalariaWorkspaceChrome(
   if (!state) return;
   state.snapshot = snapshot;
   syncSidebarBadge(state);
+  ensureTopbarSlots(state);
   syncDockStripUI(state);
-  syncWatchButton(state);
+  syncAllTopbarControls(state);
   syncBottombarRangeTooltips(state);
   state.indicatorsDialog?.refresh();
 }
@@ -2791,6 +3195,10 @@ export function openTalariaSidePanel(
   if (!state?.lastCtx?.togglePanel) return false;
   state.lastCtx.togglePanel(panelId, open);
   return true;
+}
+
+export function getTalariaWidgetContext(host: HTMLElement): WidgetContext | null {
+  return hostStateMap.get(host)?.lastCtx ?? null;
 }
 
 export function getTalariaAlertsDockState(host: HTMLElement): TalariaAlertsDockState {

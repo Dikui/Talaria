@@ -1410,6 +1410,55 @@ export interface WorkbenchMessages {
     readonly clampedVolumeHint: string;
     readonly sourceLabels: Readonly<Record<OutputSource, string>>;
   };
+  readonly toolbarMenus: {
+    readonly layersLabel: string;
+    readonly layersTitle: string;
+    readonly layersDisplayOnlyNote: string;
+    readonly layersMenuAria: string;
+    readonly layersHiddenAria: (active: number, total: number) => string;
+    readonly indicatorsShortLabel: string;
+    readonly indicatorsTooltipCount: (enabled: number, total: number) => string;
+    readonly replayLabel: string;
+    readonly replayMenuTitle: string;
+    readonly replayMenuAria: string;
+    readonly replayStartLabel: string;
+    readonly replayStopLabel: string;
+    readonly replayBarBannerBadge: string;
+    readonly replaySnapshotsLabel: string;
+    readonly replaySnapshotsHint: (count: number) => string;
+    readonly wakeupSummaryCaretAria: string;
+    readonly wakeupSummaryTitle: string;
+    readonly wakeupSummaryEmpty: string;
+    readonly wakeupSummaryOpenComposer: string;
+    readonly wakeupSummaryWebhookLabel: string;
+    readonly wakeupSummaryWebhookOn: string;
+    readonly wakeupSummaryWebhookOff: string;
+    readonly wakeupSummaryCountHint: (count: number) => string;
+    readonly moreMenuAria: string;
+    readonly moreMenuTitle: string;
+    readonly moreObjectTree: string;
+    readonly moreDataWindow: string;
+    readonly moreChartSettings: string;
+    readonly moreTimezone: string;
+    readonly moreExportPng: string;
+    readonly moreExportPngShortcut: string;
+    readonly moreManageAiOutputs: string;
+    readonly moreManageAiDisabledTooltip: string;
+    readonly manageAiDialogTitle: string;
+    readonly manageAiScopeText: (instrumentId: string) => string;
+    readonly manageAiSoftDeactivateNote: string;
+    readonly manageAiLoadingCounts: string;
+    readonly manageAiCountsLabel: (overlays: number, briefings: number, capped: boolean) => string;
+    readonly manageAiCountsUnavailable: string;
+    readonly manageAiEmptyNote: string;
+    readonly manageAiReplayBlocked: string;
+    readonly manageAiConfirmBtn: string;
+    readonly manageAiConfirmingBtn: string;
+    readonly manageAiCancelBtn: string;
+    readonly manageAiCloseAria: string;
+    readonly freezeSnapshotLabel: string;
+    readonly freezeSnapshotDisabledTooltip: string;
+  };
   readonly trajectoryUi: {
     readonly splitLabel: string;
     readonly masterToggleOnTitle: string;
@@ -3532,6 +3581,58 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       SCRIPT: "脚本",
       AI: "AI",
     },
+  },
+  toolbarMenus: {
+    layersLabel: "图层",
+    layersTitle: "画线来源显示",
+    layersDisplayOnlyNote: "仅控制当前图上显示，不删除历史记录。管理 AI 输出请前往「⋯ 更多 → 管理 AI 输出…」。",
+    layersMenuAria: "展开图层来源筛选菜单",
+    layersHiddenAria: (active, total) => `图层（已显示 ${active}/${total} 个来源）`,
+    indicatorsShortLabel: "指标",
+    indicatorsTooltipCount: (enabled, total) => `指标与插件（已启用 ${enabled}/${total}）`,
+    replayLabel: "回放",
+    replayMenuTitle: "推演与证据快照",
+    replayMenuAria: "展开回放菜单",
+    replayStartLabel: "K 线推演",
+    replayStopLabel: "退出推演",
+    replayBarBannerBadge: "K 线推演",
+    replaySnapshotsLabel: "证据快照列表",
+    replaySnapshotsHint: (count) => `${count} 份快照`,
+    wakeupSummaryCaretAria: "展开最近唤醒与 Webhook 摘要",
+    wakeupSummaryTitle: "最近唤醒与 Webhook",
+    wakeupSummaryEmpty: "暂无唤醒记录。",
+    wakeupSummaryOpenComposer: "打开唤醒编辑器…",
+    wakeupSummaryWebhookLabel: "Webhook 推送",
+    wakeupSummaryWebhookOn: "已开启",
+    wakeupSummaryWebhookOff: "未开启",
+    wakeupSummaryCountHint: (count) => `共 ${count} 条`,
+    moreMenuAria: "更多图表工具",
+    moreMenuTitle: "更多工具",
+    moreObjectTree: "对象树",
+    moreDataWindow: "数据窗口",
+    moreChartSettings: "图表设置",
+    moreTimezone: "切换时区…",
+    moreExportPng: "导出 PNG",
+    moreExportPngShortcut: "⌘/Ctrl+Alt+S",
+    moreManageAiOutputs: "管理 AI 输出…",
+    moreManageAiDisabledTooltip: "快照回放只读模式下不可清理 AI 输出",
+    manageAiDialogTitle: "管理 AI 输出",
+    manageAiScopeText: (instrumentId) =>
+      `范围：${instrumentId || "当前品种"} 的所有周期（非仅当前可见周期）的 AI 标记与市场简报。`,
+    manageAiSoftDeactivateNote:
+      "操作将把这些 AI 标记与简报标记为软停用，不会影响人工或脚本内容，且全部变更可在审计日志中追溯。",
+    manageAiLoadingCounts: "正在统计该品种全部周期的 AI 输出数量…",
+    manageAiCountsLabel: (overlays, briefings, capped) =>
+      `当前有效：${overlays} 条 AI 标记 · ${briefings}${capped ? "+" : ""} 条 AI 简报（全部周期）`,
+    manageAiCountsUnavailable: "暂无法获取精确全周期数量；确认后仍将软停用该品种全部周期的 AI 标记与简报。",
+    manageAiEmptyNote: "该品种全部周期当前没有有效的 AI 标记或简报。",
+    manageAiReplayBlocked: "当前处于只读快照回放模式，无法执行 AI 输出停用操作。",
+    manageAiConfirmBtn: "确认软停用全部 AI 输出",
+    manageAiConfirmingBtn: "停用中…",
+    manageAiCancelBtn: "取消",
+    manageAiCloseAria: "关闭管理 AI 输出弹窗",
+    freezeSnapshotLabel: "冻结证据快照",
+    freezeSnapshotDisabledTooltip: "快照回放只读模式下不可冻结新快照",
   },
   trajectoryUi: {
     splitLabel: "AI 轨迹",
@@ -5704,6 +5805,58 @@ const EN_MESSAGES: WorkbenchMessages = {
       SCRIPT: "SCRIPT",
       AI: "AI",
     },
+  },
+  toolbarMenus: {
+    layersLabel: "Layers",
+    layersTitle: "Overlay Source Visibility",
+    layersDisplayOnlyNote: "Controls visibility on the chart only; never deletes history. To manage AI outputs, open ⋯ More → Manage AI Outputs…",
+    layersMenuAria: "Open overlay source layers menu",
+    layersHiddenAria: (active, total) => `Layers (${active}/${total} sources visible)`,
+    indicatorsShortLabel: "Indicators",
+    indicatorsTooltipCount: (enabled, total) => `Indicators & Plugins (${enabled}/${total} enabled)`,
+    replayLabel: "Replay",
+    replayMenuTitle: "Replay & Evidence Snapshots",
+    replayMenuAria: "Open replay menu",
+    replayStartLabel: "Bar Replay",
+    replayStopLabel: "Exit Replay",
+    replayBarBannerBadge: "BAR REPLAY",
+    replaySnapshotsLabel: "Evidence Snapshots",
+    replaySnapshotsHint: (count) => `${count} snapshots`,
+    wakeupSummaryCaretAria: "Open recent wakeups and Webhook summary",
+    wakeupSummaryTitle: "Recent Wakeups & Webhook",
+    wakeupSummaryEmpty: "No wakeups yet.",
+    wakeupSummaryOpenComposer: "Open Wake AI Composer…",
+    wakeupSummaryWebhookLabel: "Webhook Push",
+    wakeupSummaryWebhookOn: "Enabled",
+    wakeupSummaryWebhookOff: "Disabled",
+    wakeupSummaryCountHint: (count) => `${count} total`,
+    moreMenuAria: "More chart tools",
+    moreMenuTitle: "More Tools",
+    moreObjectTree: "Object Tree",
+    moreDataWindow: "Data Window",
+    moreChartSettings: "Chart Settings",
+    moreTimezone: "Timezone…",
+    moreExportPng: "Export PNG",
+    moreExportPngShortcut: "⌘/Ctrl+Alt+S",
+    moreManageAiOutputs: "Manage AI Outputs…",
+    moreManageAiDisabledTooltip: "Cannot manage AI outputs during read-only snapshot replay",
+    manageAiDialogTitle: "Manage AI Outputs",
+    manageAiScopeText: (instrumentId) =>
+      `Scope: ALL timeframes (not just the currently visible timeframe) of AI overlays and market briefings for ${instrumentId || "this instrument"}.`,
+    manageAiSoftDeactivateNote:
+      "Items will be soft-deactivated. Human and Script outputs remain untouched, and every change is traceable in the Audit log.",
+    manageAiLoadingCounts: "Counting active AI outputs across all timeframes…",
+    manageAiCountsLabel: (overlays, briefings, capped) =>
+      `Active across all timeframes: ${overlays} AI overlays · ${briefings}${capped ? "+" : ""} AI briefings`,
+    manageAiCountsUnavailable: "Exact all-timeframe counts are unavailable; confirming will still soft-deactivate all AI overlays and briefings for this instrument.",
+    manageAiEmptyNote: "There are no active AI overlays or briefings across any timeframe for this instrument.",
+    manageAiReplayBlocked: "Read-only snapshot replay is active. AI output deactivation is disabled.",
+    manageAiConfirmBtn: "Soft-deactivate all AI outputs",
+    manageAiConfirmingBtn: "Deactivating…",
+    manageAiCancelBtn: "Cancel",
+    manageAiCloseAria: "Close Manage AI Outputs dialog",
+    freezeSnapshotLabel: "Freeze Evidence Snapshot",
+    freezeSnapshotDisabledTooltip: "Cannot freeze snapshot during read-only snapshot replay",
   },
   trajectoryUi: {
     splitLabel: "AI Trajectory",

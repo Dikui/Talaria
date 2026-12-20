@@ -1211,6 +1211,7 @@ function createWorkbenchTestWorkspace(initialOhlcv?: OHLCV[]) {
       const panelsHost = document.createElement("div");
       const stripsHost = document.createElement("div");
       const actionsHost = document.createElement("div");
+      actionsHost.className = "vela-widget-topbar";
       root.append(actionsHost, panelsHost, stripsHost);
       container.appendChild(root);
 
@@ -2298,7 +2299,11 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     expect(within(banner).getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
       "Current Config Fallback",
     );
-    expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
+    await waitFor(() => {
+      expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(true);
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => {
       expect(
         Array.from(ws.getMountedModels().values()).some(
@@ -2311,6 +2316,9 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     fireEvent.click(screen.getByTestId("vela-snapshot-replay-exit-btn"));
     await waitFor(() => {
       expect(screen.queryByTestId("vela-snapshot-replay-banner")).toBeNull();
+    });
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
+    await waitFor(() => {
       expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(false);
     });
 
@@ -2567,6 +2575,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     expect(longTitleEl.className).toContain("wrap-anywhere");
 
     // Per-source visibility toggle hides AI overlays & briefings
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.layers}`));
     const aiToggle = screen.getByTestId("source-toggle-AI");
     expect(aiToggle.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(aiToggle);
@@ -2596,8 +2605,16 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(overlaysPanel.querySelector(".source-badge.source-script")?.textContent).toBe("Script");
     });
 
-    // One-click AI cleanup clears AI overlays & AI briefings while keeping HUMAN and SCRIPT intact
-    fireEvent.click(screen.getByTestId("clear-ai-outputs-btn"));
+    // Manage AI Outputs via More menu requires explicit confirmation and preserves HUMAN & SCRIPT
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.more}`));
+    fireEvent.click(await screen.findByTestId("more-manage-ai-outputs-btn"));
+    const manageDialog = await screen.findByTestId("manage-ai-outputs-dialog");
+    await waitFor(() => {
+      expect(
+        (within(manageDialog).getByTestId("manage-ai-confirm-btn") as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+    fireEvent.click(within(manageDialog).getByTestId("manage-ai-confirm-btn"));
     await waitFor(() => {
       expect(briefingsPanel.querySelectorAll(".briefing-card")).toHaveLength(1);
       expect(overlaysPanel.querySelectorAll(".overlay-card")).toHaveLength(2);
@@ -2606,6 +2623,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // Toggle off HUMAN and SCRIPT to verify empty states render cleanly
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.layers}`));
     fireEvent.click(screen.getByTestId("source-toggle-HUMAN"));
     fireEvent.click(screen.getByTestId("source-toggle-SCRIPT"));
     await waitFor(() => {
