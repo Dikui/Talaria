@@ -25,6 +25,7 @@ import {
   type AlertRuleStatus,
   type DataFoundationPort,
   type GatewayAction,
+  type Instrument,
   type ObservationWatchlist,
   type OutputSource,
   type Timeframe,
@@ -751,15 +752,51 @@ export async function setAlertRuleStatusForGateway(
   }
 }
 
-function validateWatchlistInstrumentsOrDeny(
+async function validateWatchlistInstrumentsOrDeny(
   host: AlertWatchlistHost,
   ctx: GatewayCallerContext,
   resource: string,
   instrumentIds: readonly string[],
   snapshotId: string | null,
-): string[] {
+): Promise<string[]> {
   const deduped = dedupeIds(instrumentIds);
   for (const instrumentId of deduped) {
+    if (!host.dataFoundation.instruments.get(instrumentId)) {
+      const ticker = host.dataFoundation
+        .getLatestMarketTickers?.()
+        .find((t) => t.instrumentId === instrumentId);
+      if (ticker && host.dataFoundation.registerInstrument) {
+        let registered = false;
+        if (host.dataFoundation.discoverVenueInstruments) {
+          const discovered = await host.dataFoundation
+            .discoverVenueInstruments(ticker.venue, { contractType: ticker.contractType })
+            .catch(() => [] as readonly Instrument[]);
+          const found = discovered.find((i) => i.instrumentId === instrumentId);
+          if (found) {
+            host.dataFoundation.registerInstrument(found);
+            registered = true;
+          }
+        }
+        if (!registered) {
+          const parts = ticker.symbol.split("/");
+          const baseAsset = parts[0] ?? ticker.symbol;
+          const quoteAsset = (parts[1] ?? "USDT").split(":")[0] ?? "USDT";
+          host.dataFoundation.registerInstrument({
+            instrumentId: ticker.instrumentId,
+            venue: ticker.venue,
+            symbol: ticker.symbol,
+            baseAsset,
+            quoteAsset,
+            contractType: ticker.contractType,
+            priceTick: assertDecimalStr("0.0001"),
+            qtyStep: assertDecimalStr("0.001"),
+            priceScale: 4,
+            qtyScale: 3,
+            active: true,
+          });
+        }
+      }
+    }
     if (!host.dataFoundation.instruments.get(instrumentId)) {
       host.denyGate(
         ctx,
@@ -857,7 +894,7 @@ export async function upsertWatchlistForGateway(
     );
   }
 
-  const validInstrumentIds = validateWatchlistInstrumentsOrDeny(
+  const validInstrumentIds = await validateWatchlistInstrumentsOrDeny(
     host,
     ctx,
     targetResource,
@@ -952,7 +989,7 @@ export async function patchWatchlistForGateway(
     nextInstrumentIds = nextInstrumentIds.filter((id) => !removeSet.has(id));
   }
 
-  const validInstrumentIds = validateWatchlistInstrumentsOrDeny(
+  const validInstrumentIds = await validateWatchlistInstrumentsOrDeny(
     host,
     ctx,
     resource,

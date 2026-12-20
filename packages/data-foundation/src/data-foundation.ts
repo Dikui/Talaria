@@ -337,6 +337,7 @@ export class TalariaDataFoundation implements DataFoundation {
     string,
     { readonly abortController: AbortController; readonly done: Promise<void> }
   >();
+  private readonly marketTickerRefCountByVenue = new Map<string, number>();
   private readonly throttledDerivativeBuckets = new Map<string, ThrottleEntry>();
   private readonly feedStatuses = new Map<string, FeedStreamStatus>();
   private readonly streamHealthStates = new Map<
@@ -1633,16 +1634,36 @@ export class TalariaDataFoundation implements DataFoundation {
 
       while (!ac.signal.aborted && !this.closed) {
         let attemptError: unknown = null;
+        let yieldedAny = false;
         try {
           for await (const batch of this.feed.streamMarketTickers(venue, ac.signal)) {
             if (ac.signal.aborted || this.closed) {
               break;
             }
+            yieldedAny = true;
             attempt = 0;
             this.applyMarketTickerBatch(batch);
+            this.health.recordComponentCheck({
+              componentId: `feed:${venue}:market_tickers`,
+              sourceLayer: "data-foundation",
+              status: "pass",
+              venue,
+              streamKey: `market_tickers:${venue}`,
+              checkedTs: this.now(),
+            });
           }
         } catch (err) {
           attemptError = err;
+          this.health.recordComponentCheck({
+            componentId: `feed:${venue}:market_tickers`,
+            sourceLayer: "data-foundation",
+            status: "warn",
+            venue,
+            streamKey: `market_tickers:${venue}`,
+            checkedTs: this.now(),
+            message: err instanceof Error ? err.message : String(err),
+            details: { advisory: true },
+          });
         }
         if (ac.signal.aborted || this.closed) {
           break;
@@ -1660,7 +1681,7 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         attempt += 1;
         const backoffMs =
-          attemptError === null
+          attemptError === null && yieldedAny
             ? Math.min(50, this.initialBackoffMs)
             : Math.min(this.maxBackoffMs, this.initialBackoffMs * (1 << Math.min(attempt - 1, 6)));
         await sleepWithAbort(backoffMs, ac.signal);
@@ -1683,15 +1704,21 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     const want = new Set(normalizedVenues);
     for (const venue of normalizedVenues) {
+      this.marketTickerRefCountByVenue.set(
+        venue,
+        (this.marketTickerRefCountByVenue.get(venue) ?? 0) + 1,
+      );
       this.ensureMarketTickerSupervisor(venue);
     }
 
-    const queue: (readonly MarketTickerSnapshot[])[] = [];
+    const pendingByVenue = new Map<string, readonly MarketTickerSnapshot[]>();
     const initial = this.getLatestMarketTickers().filter((snap) =>
       want.has(snap.venue.toLowerCase()),
     );
-    if (initial.length > 0) {
-      queue.push(initial);
+    for (const snap of initial) {
+      const v = snap.venue.toLowerCase();
+      const existing = pendingByVenue.get(v);
+      pendingByVenue.set(v, existing ? [...existing, snap] : [snap]);
     }
 
     let notify: (() => void) | null = null;
@@ -1708,22 +1735,32 @@ export class TalariaDataFoundation implements DataFoundation {
     this.closeAbortController.signal.addEventListener("abort", wake, { once: true });
 
     const unsub = this.onMarketTickersUpdated((batch) => {
-      const matching = batch.filter((snap) => want.has(snap.venue.toLowerCase()));
-      if (matching.length === 0) return;
-      if (queue.length > 0) {
-        queue[queue.length - 1] = matching;
-      } else {
-        queue.push(matching);
+      const grouped = new Map<string, MarketTickerSnapshot[]>();
+      for (const snap of batch) {
+        const v = snap.venue.toLowerCase();
+        if (!want.has(v)) continue;
+        const list = grouped.get(v);
+        if (list) {
+          list.push(snap);
+        } else {
+          grouped.set(v, [snap]);
+        }
+      }
+      if (grouped.size === 0) return;
+      for (const [v, list] of grouped.entries()) {
+        pendingByVenue.set(v, list);
       }
       wake();
     });
 
     try {
       while (!signal?.aborted && !this.closed) {
-        while (queue.length > 0) {
-          const next = queue.shift();
-          if (next && next.length > 0) {
-            yield next;
+        while (pendingByVenue.size > 0) {
+          const firstEntry = pendingByVenue.entries().next().value;
+          if (!firstEntry) break;
+          pendingByVenue.delete(firstEntry[0]);
+          if (firstEntry[1].length > 0) {
+            yield firstEntry[1];
           }
           if (signal?.aborted || this.closed) {
             return;
@@ -1737,6 +1774,19 @@ export class TalariaDataFoundation implements DataFoundation {
       unsub();
       abortSignal?.removeEventListener("abort", wake);
       this.closeAbortController.signal.removeEventListener("abort", wake);
+      for (const venue of normalizedVenues) {
+        const nextCount = Math.max(0, (this.marketTickerRefCountByVenue.get(venue) ?? 1) - 1);
+        if (nextCount === 0) {
+          this.marketTickerRefCountByVenue.delete(venue);
+          const sup = this.marketTickerSupervisors.get(venue);
+          if (sup) {
+            sup.abortController.abort();
+            this.marketTickerSupervisors.delete(venue);
+          }
+        } else {
+          this.marketTickerRefCountByVenue.set(venue, nextCount);
+        }
+      }
     }
   }
 
@@ -2963,6 +3013,28 @@ export class TalariaDataFoundation implements DataFoundation {
     }
   }
 
+  ingestSynthesizedClosedBar(bar: BarRecord): void {
+    if (this.closed || !bar.isClosed) {
+      return;
+    }
+    const parsed = BarRecordSchema.parse(bar);
+    if (this.isArchivedInstrument(parsed.instrumentId)) {
+      this.hotStore.appendBar(parsed);
+      return;
+    }
+    this.viewingCache.appendBar(parsed);
+    this.viewingCache.recordBarCoverage(
+      parsed.instrumentId,
+      parsed.timeframe,
+      [
+        {
+          startTs: parsed.tsEvent,
+          endTs: parsed.tsEvent + timeframeToMs(parsed.timeframe),
+        },
+      ],
+    );
+  }
+
   private async persistDerivativeForTier(
     record: DerivativeRecord,
     throttleStream: boolean,
@@ -3589,6 +3661,7 @@ export class TalariaDataFoundation implements DataFoundation {
         });
       }
       if (this.closed) {
+        this.warmupWaiters.shift()?.();
         return 0;
       }
       this.warmupActiveCount += 1;
@@ -6876,6 +6949,9 @@ export class TalariaDataFoundation implements DataFoundation {
       return;
     }
     this.closed = true;
+    while (this.warmupWaiters.length > 0) {
+      this.warmupWaiters.shift()?.();
+    }
     if (this.compactionTimer !== null) {
       clearTimeout(this.compactionTimer);
       this.compactionTimer = null;

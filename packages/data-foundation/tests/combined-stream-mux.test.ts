@@ -318,4 +318,100 @@ describe("warmupViewingHistory", () => {
     expect(second).toBe(0);
     expect(df.isArchivedInstrument("BINANCE:SOL-USDT-PERP")).toBe(false);
   });
+
+  it("paces >50-stream rotation chunks, retries failed rotation, settles close() with queued waiters, and stops L0 supervisor on zero subscribers", async () => {
+    // 1. Rotation pacing & retry on failed rotatingSocket
+    const sockets: FakeMuxSocket[] = [];
+    const mux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 200,
+      maxStreamsPerControlFrame: 50,
+      maxConnectionLifetimeMs: 60,
+      controlPaceMs: 40,
+      reconnectBaseMs: 30,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => mux.close());
+
+    for (let i = 0; i < 65; i += 1) {
+      mux.subscribe(`sym${i}usdt@kline_1m`, () => {});
+    }
+    sockets[0]!.open();
+    await new Promise((r) => setTimeout(r, 120));
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+
+    // First rotation socket fails -> must retry rotation while old socket stays alive
+    const failedRot = sockets[1]!;
+    failedRot.close();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sockets.length).toBeGreaterThanOrEqual(3);
+
+    // Second rotation succeeds -> sends ONLY first chunk synchronously (50), paces remainder (15)
+    const goodRot = sockets[2]!;
+    goodRot.open();
+    expect(goodRot.sent).toHaveLength(1);
+    expect(goodRot.sent[0]!.payload.params).toHaveLength(50);
+    await new Promise((r) => setTimeout(r, 70));
+    expect(goodRot.sent).toHaveLength(2);
+    expect(goodRot.sent[1]!.payload.params).toHaveLength(15);
+
+    // 2. close() with queued warmupWaiters settles promptly without deadlock
+    const dir = makeTempDir();
+    let fetchStopped = false;
+    const feed = new FixtureMarketFeed({ bars: [] });
+    let activeTickerStreams = 0;
+    feed.streamMarketTickers = async function* (venue, signal) {
+      activeTickerStreams += 1;
+      try {
+        await new Promise<void>((resolve) => {
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      } finally {
+        fetchStopped = true;
+        activeTickerStreams -= 1;
+      }
+      yield* [];
+    };
+    const df = new TalariaDataFoundation({
+      dataDir: dir,
+      feed,
+      warmupConcurrency: 1,
+      warmupPaceMs: 50,
+    });
+    const insts = ["A", "B", "C"].map((sym) => ({
+      instrumentId: `BINANCE:${sym}-USDT-PERP`,
+      venue: "binance",
+      symbol: `${sym}/USDT:USDT`,
+      baseAsset: sym,
+      quoteAsset: "USDT",
+      contractType: "perpetual" as const,
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.1"),
+      priceScale: 2,
+      qtyScale: 1,
+      active: true,
+    }));
+    for (const inst of insts) df.registerInstrument(inst);
+
+    // Verify L0 supervisor aborts cleanly when subscriber aborts
+    const ac = new AbortController();
+    const iter = df.subscribeMarketTickers(["binance"], ac.signal)[Symbol.asyncIterator]();
+    const nextPromise = iter.next();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(activeTickerStreams).toBe(1);
+    ac.abort();
+    await nextPromise;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(fetchStopped).toBe(true);
+
+    // Queue multiple warmups beyond concurrency=1 and close immediately
+    const warmups = insts.map((i) => df.warmupViewingHistory(i.instrumentId, "15m", 10));
+    await df.close();
+    const results = await Promise.all(warmups);
+    expect(results.every((n) => n === 0)).toBe(true);
+  });
 });

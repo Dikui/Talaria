@@ -3617,7 +3617,7 @@ export function App({
         await navigatorRef.current(targetTs, options);
         return;
       }
-      const targetInstrumentId = options?.instrumentId ?? activeMarketRef.current.instrumentId;
+      const targetInstrumentId = options?.instrumentId?.trim() || activeMarketRef.current.instrumentId;
       const targetTimeframe = options?.timeframe ?? activeMarketRef.current.timeframe;
       if (
         targetInstrumentId !== activeMarketRef.current.instrumentId ||
@@ -3751,23 +3751,24 @@ export function App({
         }
         return;
       }
-      if (target.ts !== undefined) {
+      const targetInstrument = target.instrumentId.trim();
+      if (targetInstrument.length > 0 && target.ts !== undefined) {
         await navigateToTimestamp(target.ts, {
-          instrumentId: target.instrumentId,
+          instrumentId: targetInstrument,
           ...(target.timeframe !== undefined ? { timeframe: target.timeframe } : {}),
         });
-      } else {
+      } else if (targetInstrument.length > 0) {
         const targetTimeframe = target.timeframe ?? activeMarketRef.current.timeframe;
         if (
-          target.instrumentId !== activeMarketRef.current.instrumentId ||
+          targetInstrument !== activeMarketRef.current.instrumentId ||
           targetTimeframe !== activeMarketRef.current.timeframe
         ) {
-          const instrumentChanged = target.instrumentId !== activeMarketRef.current.instrumentId;
-          const next = { instrumentId: target.instrumentId, timeframe: targetTimeframe };
+          const instrumentChanged = targetInstrument !== activeMarketRef.current.instrumentId;
+          const next = { instrumentId: targetInstrument, timeframe: targetTimeframe };
           activeMarketRef.current = next;
           setActiveMarket(next);
           if (instrumentChanged) {
-            void syncFocusedInstrumentMeta(target.instrumentId);
+            void syncFocusedInstrumentMeta(targetInstrument);
           }
         }
       }

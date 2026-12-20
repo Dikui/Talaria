@@ -32,7 +32,8 @@ const MINUTES_BY_TF: Readonly<Record<ConsolidatableTimeframe, number>> = {
 };
 
 const ONE_MINUTE_MS = 60_000;
-const MAX_PENDING_BUCKETS_PER_STREAM = 4;
+const MAX_PENDING_BUCKETS_PER_STREAM = 8;
+const MAX_FINALIZED_BUCKETS_PER_STREAM = 32;
 const ZERO_DEC = assertDecimalStr("0");
 
 export function isConsolidatableTimeframe(tf: Timeframe): tf is ConsolidatableTimeframe {
@@ -53,7 +54,7 @@ interface PendingBucket {
 export class BarConsolidator {
   private readonly targetsByInstrument = new Map<string, Set<ConsolidatableTimeframe>>();
   private readonly bucketsByStream = new Map<string, Map<number, PendingBucket>>();
-  private readonly lastFinalizedByStream = new Map<string, number>();
+  private readonly finalizedBucketsByStream = new Map<string, Set<number>>();
 
   setTargetTimeframes(instrumentId: string, timeframes: readonly Timeframe[]): void {
     const next = new Set<ConsolidatableTimeframe>();
@@ -73,7 +74,7 @@ export class BarConsolidator {
         if (!next.has(oldTf)) {
           const streamKey = `${instrumentId}:${oldTf}`;
           this.bucketsByStream.delete(streamKey);
-          this.lastFinalizedByStream.delete(streamKey);
+          this.finalizedBucketsByStream.delete(streamKey);
         }
       }
     }
@@ -94,7 +95,7 @@ export class BarConsolidator {
       for (const tf of prev) {
         const streamKey = `${instrumentId}:${tf}`;
         this.bucketsByStream.delete(streamKey);
-        this.lastFinalizedByStream.delete(streamKey);
+        this.finalizedBucketsByStream.delete(streamKey);
       }
     }
     this.targetsByInstrument.delete(instrumentId);
@@ -103,7 +104,7 @@ export class BarConsolidator {
   clear(): void {
     this.targetsByInstrument.clear();
     this.bucketsByStream.clear();
-    this.lastFinalizedByStream.clear();
+    this.finalizedBucketsByStream.clear();
   }
 
   ingest1mTick(tick: MarketTickEvent): readonly MarketTickEvent[] {
@@ -166,25 +167,19 @@ export class BarConsolidator {
     const bucketStart = Math.floor(bar.tsEvent / tfMs) * tfMs;
     const streamKey = `${instrumentId}:${targetTf}`;
 
-    const lastFinalized = this.lastFinalizedByStream.get(streamKey);
-    if (lastFinalized !== undefined && bucketStart <= lastFinalized) {
+    const finalizedSet = this.finalizedBucketsByStream.get(streamKey);
+    if (finalizedSet?.has(bucketStart)) {
       return null;
     }
 
     let buckets = this.bucketsByStream.get(streamKey);
     if (!buckets) {
-      if (backfillOnly) {
-        return null;
-      }
       buckets = new Map<number, PendingBucket>();
       this.bucketsByStream.set(streamKey, buckets);
     }
 
     let bucket = buckets.get(bucketStart);
     if (!bucket) {
-      if (backfillOnly) {
-        return null;
-      }
       bucket = {
         bucketStart,
         closedBarsByTs: new Map(),
@@ -215,7 +210,7 @@ export class BarConsolidator {
       if (buckets.size === 0) {
         this.bucketsByStream.delete(streamKey);
       }
-      this.lastFinalizedByStream.set(streamKey, bucketStart);
+      this.recordFinalizedBucket(streamKey, bucketStart);
       return finalized;
     }
 
@@ -223,6 +218,20 @@ export class BarConsolidator {
       return null;
     }
     return this.buildConsolidatedEvent(instrumentId, targetTf, bucketStart, bucket, false);
+  }
+
+  private recordFinalizedBucket(streamKey: string, bucketStart: number): void {
+    let set = this.finalizedBucketsByStream.get(streamKey);
+    if (!set) {
+      set = new Set<number>();
+      this.finalizedBucketsByStream.set(streamKey, set);
+    }
+    set.add(bucketStart);
+    while (set.size > MAX_FINALIZED_BUCKETS_PER_STREAM) {
+      const oldest = Array.from(set).sort((a, b) => a - b)[0];
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
   }
 
   private prunePendingBuckets(buckets: Map<number, PendingBucket>): void {

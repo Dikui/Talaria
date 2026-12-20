@@ -549,4 +549,85 @@ describe("WatchlistAlert engine", () => {
     expect(state.snapshotCalls).toHaveLength(2);
     expect(state.promoteCalls).toEqual([]);
   });
+
+  it("auto-registers unregistered dynamic candidate perpetuals and persists synthesized closed bars", async () => {
+    const dir = makeTempDir();
+    const insts = [makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC")];
+    const { df, state } = createStubDataFoundation(insts);
+    const registered: Instrument[] = [];
+    const synthesizedBars: BarRecord[] = [];
+    (df as { registerInstrument?: (inst: Instrument) => Instrument }).registerInstrument = (
+      inst: Instrument,
+    ) => {
+      registered.push(inst);
+      insts.push(inst);
+      return inst;
+    };
+    (df as { ingestSynthesizedClosedBar?: (bar: BarRecord) => void }).ingestSynthesizedClosedBar = (
+      bar: BarRecord,
+    ) => {
+      synthesizedBars.push(bar);
+    };
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => 1_700_000_900_000,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-unreg-pool",
+        target: { kind: "dynamic_candidate_pool" },
+        timeframe: "15m",
+        batchWindowMs: 0,
+        condition: { kind: "price_cross_above", threshold: assertDecimalStr("105") },
+      }),
+    );
+
+    state.tickers = [
+      {
+        instrumentId: "OKX:DOGE-USDT-PERP",
+        venue: "okx",
+        symbol: "DOGE/USDT:USDT",
+        contractType: "perpetual",
+        lastPrice: assertDecimalStr("0.42"),
+        priceChangePct24h: assertDecimalStr("14"),
+        quoteVolume24h: assertDecimalStr("80000000"),
+        tsEvent: 1_700_000_000_000,
+        tsAvailable: 1_700_000_000_000,
+      },
+    ];
+    core.refreshMarketScannerNow();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(registered.some((i) => i.instrumentId === "OKX:DOGE-USDT-PERP")).toBe(true);
+    expect(core.getManagedStreamKeys()).toContain("OKX:DOGE-USDT-PERP:1m");
+    expect(state.promoteCalls).toEqual([]);
+
+    const base = 1_700_000_100_000;
+    const aligned = base - (base % 900_000);
+    for (let i = 0; i < 15; i += 1) {
+      await core.processMarketTick(
+        makeTick(
+          "OKX:DOGE-USDT-PERP",
+          "1m",
+          aligned + i * 60_000,
+          "100",
+          i === 14 ? "107" : "101",
+          "99",
+          i === 14 ? "106" : "100",
+          true,
+          60_000,
+        ),
+      );
+    }
+    expect(synthesizedBars).toHaveLength(1);
+    expect(synthesizedBars[0]!.timeframe).toBe("15m");
+    expect(synthesizedBars[0]!.instrumentId).toBe("OKX:DOGE-USDT-PERP");
+    expect(state.promoteCalls).toEqual([]);
+  });
 });

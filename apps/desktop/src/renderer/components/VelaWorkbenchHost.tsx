@@ -1296,7 +1296,7 @@ export function VelaWorkbenchHost({
         if (snapshotReplayStateRef.current.active) return;
         const cell = ws?.active ?? ws?.cells()[0];
         if (!cell) return;
-        const targetInstrumentId = options?.instrumentId ?? cell.symbol;
+        const targetInstrumentId = options?.instrumentId?.trim() || cell.symbol;
         const currentTf = velaTimeframeToTalaria(cell.timeframe) ?? initialConfigRef.current.initialTimeframe;
         const targetTimeframe = options?.timeframe ?? currentTf;
         if (targetInstrumentId && targetInstrumentId !== cell.symbol && typeof cell.setSymbol === "function") {

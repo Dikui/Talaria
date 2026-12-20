@@ -92,6 +92,7 @@ export function WatchlistPanel({
     locale,
     messages: t,
     setInstrumentId,
+    selectInstrumentFromVenue,
     toggleWatchInstrument,
     createHumanWatchlist,
     updateHumanWatchlist,
@@ -128,8 +129,12 @@ export function WatchlistPanel({
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   const effectiveScannerConfig = scannerConfig ?? DEFAULT_SCANNER_CONFIG;
+  const effectiveScannerVenuesKey = effectiveScannerConfig.venues.join(",");
 
   useEffect(() => {
+    if (configOpen) {
+      return;
+    }
     setCfgEnabled(effectiveScannerConfig.enabled);
     setCfgVenues([...effectiveScannerConfig.venues]);
     setCfgRefreshMin(
@@ -142,8 +147,10 @@ export function WatchlistPanel({
     setCfgMinChangePct(effectiveScannerConfig.minAbsPriceChangePct24h);
     setCfgMinFundingPct(toPctInput(effectiveScannerConfig.minAbsFundingRate));
   }, [
+    configOpen,
+    effectiveScannerConfig.updatedTs,
     effectiveScannerConfig.enabled,
-    effectiveScannerConfig.venues,
+    effectiveScannerVenuesKey,
     effectiveScannerConfig.refreshIntervalMs,
     effectiveScannerConfig.topVolumeCount,
     effectiveScannerConfig.anomalyCount,
@@ -255,8 +262,12 @@ export function WatchlistPanel({
   const isActivePerp = Boolean(instrumentId) && isPerpetualInstrument(activeInstrument, instrumentId);
   const isActivePinned = Boolean(instrumentId) && pinnedCollectors.includes(instrumentId);
 
-  const handleSelectSymbol = (targetId: string) => {
+  const handleSelectSymbol = (targetId: string, venue?: string) => {
     if (!targetId) return;
+    if (venue && !instrumentById.has(targetId) && selectInstrumentFromVenue) {
+      void selectInstrumentFromVenue(venue, targetId);
+      return;
+    }
     if (onSelectInstrument) {
       onSelectInstrument(targetId);
     } else {
@@ -664,7 +675,7 @@ export function WatchlistPanel({
                       <button
                         type="button"
                         className="opportunity-row-jump"
-                        onClick={() => handleSelectSymbol(entry.instrumentId)}
+                        onClick={() => handleSelectSymbol(entry.instrumentId, entry.venue)}
                       >
                         <div className="opportunity-row-top">
                           <span className="opportunity-rank">#{entry.rank}</span>

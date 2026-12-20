@@ -17,6 +17,12 @@ export interface BinanceCombinedStreamMuxOptions {
   readonly reconnectMaxMs?: number;
   readonly now?: () => number;
   readonly explicitProxyUrl?: string | null;
+  readonly onSocketError?: (info: { readonly shardId: number; readonly error: unknown }) => void;
+  readonly onReconnect?: (info: {
+    readonly shardId: number;
+    readonly attempt: number;
+    readonly streamNames: readonly string[];
+  }) => void;
 }
 
 type StreamDataListener = (data: unknown) => void;
@@ -28,6 +34,7 @@ interface MuxShard {
   readonly pendingUnsub: Set<string>;
   socket: WebSocketLike | null;
   rotatingSocket: WebSocketLike | null;
+  rotationPending: boolean;
   socketOpen: boolean;
   controlTimer: ReturnType<typeof setTimeout> | null;
   lifetimeTimer: ReturnType<typeof setTimeout> | null;
@@ -67,6 +74,12 @@ export class BinanceCombinedStreamMux {
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly now: () => number;
+  private readonly onSocketError?: (info: { readonly shardId: number; readonly error: unknown }) => void;
+  private readonly onReconnect?: (info: {
+    readonly shardId: number;
+    readonly attempt: number;
+    readonly streamNames: readonly string[];
+  }) => void;
   private readonly shards: MuxShard[] = [];
   private nextShardId = 1;
   private closed = false;
@@ -98,6 +111,8 @@ export class BinanceCombinedStreamMux {
     this.reconnectBaseMs = Math.max(1, options.reconnectBaseMs ?? 200);
     this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 15_000);
     this.now = options.now ?? (() => Date.now());
+    this.onSocketError = options.onSocketError;
+    this.onReconnect = options.onReconnect;
   }
 
   getConnectionCount(): number {
@@ -189,6 +204,7 @@ export class BinanceCombinedStreamMux {
       pendingUnsub: new Set(),
       socket: null,
       rotatingSocket: null,
+      rotationPending: false,
       socketOpen: false,
       controlTimer: null,
       lifetimeTimer: null,
@@ -262,16 +278,23 @@ export class BinanceCombinedStreamMux {
         const oldSocket = shard.socket;
         shard.socket = socket;
         shard.rotatingSocket = null;
+        shard.rotationPending = false;
         shard.socketOpen = true;
         shard.reconnectAttempt = 0;
-        // Resubscribe every active stream on the new socket before closing the old one
-        const allStreams = Array.from(shard.streams.keys());
-        for (let i = 0; i < allStreams.length; i += this.maxStreamsPerControlFrame) {
-          const chunk = allStreams.slice(i, i + this.maxStreamsPerControlFrame);
-          this.sendControlFrame(shard, socket, "SUBSCRIBE", chunk);
-        }
-        shard.pendingSub.clear();
         shard.pendingUnsub.clear();
+        shard.pendingSub.clear();
+        // Send ONLY the first chunk immediately and pace remaining chunks via controlPaceMs
+        const allStreams = Array.from(shard.streams.keys());
+        if (allStreams.length > 0) {
+          const firstChunk = allStreams.slice(0, this.maxStreamsPerControlFrame);
+          for (const name of allStreams.slice(this.maxStreamsPerControlFrame)) {
+            shard.pendingSub.add(name);
+          }
+          this.sendControlFrame(shard, socket, "SUBSCRIBE", firstChunk);
+          if (shard.pendingSub.size > 0) {
+            this.scheduleControlFlush(shard);
+          }
+        }
         this.armLifetimeTimer(shard);
         if (oldSocket && oldSocket !== socket) {
           try {
@@ -284,6 +307,8 @@ export class BinanceCombinedStreamMux {
       }
 
       if (shard.socket !== socket) return;
+      const wasReconnect = shard.reconnectAttempt > 0;
+      const reconnectAttemptNum = shard.reconnectAttempt;
       shard.socketOpen = true;
       shard.reconnectAttempt = 0;
       for (const streamName of shard.streams.keys()) {
@@ -292,6 +317,13 @@ export class BinanceCombinedStreamMux {
       shard.pendingUnsub.clear();
       this.armLifetimeTimer(shard);
       this.scheduleControlFlush(shard);
+      if (wasReconnect) {
+        this.onReconnect?.({
+          shardId: shard.id,
+          attempt: reconnectAttemptNum,
+          streamNames: Array.from(shard.streams.keys()),
+        });
+      }
     };
 
     const handleMessage = (event: unknown): void => {
@@ -316,10 +348,12 @@ export class BinanceCombinedStreamMux {
       }
     };
 
-    const handleCloseOrError = (): void => {
+    const handleCloseOrError = (event: unknown): void => {
       if (shard.disposed || this.closed) return;
       if (shard.rotatingSocket === socket) {
         shard.rotatingSocket = null;
+        shard.rotationPending = true;
+        this.onSocketError?.({ shardId: shard.id, error: event });
         if (shard.streams.size > 0 && shard.reconnectTimer === null) {
           this.scheduleReconnect(shard);
         }
@@ -328,6 +362,7 @@ export class BinanceCombinedStreamMux {
       if (shard.socket !== socket) return;
       shard.socket = null;
       shard.socketOpen = false;
+      this.onSocketError?.({ shardId: shard.id, error: event });
       if (shard.lifetimeTimer !== null) {
         clearTimeout(shard.lifetimeTimer);
         shard.lifetimeTimer = null;
@@ -376,6 +411,8 @@ export class BinanceCombinedStreamMux {
       if (shard.disposed || this.closed || shard.streams.size === 0) return;
       if (shard.socket === null) {
         this.connectShardSocket(shard, false);
+      } else if (shard.rotationPending && shard.rotatingSocket === null) {
+        this.connectShardSocket(shard, true);
       }
     }, delayMs);
     shard.reconnectTimer.unref?.();

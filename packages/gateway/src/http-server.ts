@@ -1630,11 +1630,10 @@ export class GatewayServer {
 
       if (method === "GET" && pathname === "/api/scanner/tickers") {
         const venue = url.searchParams.get("venue") ?? undefined;
-        const rawLimit = url.searchParams.get("limit");
-        const limit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : undefined;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
         const tickers = await this.gateway.getMarketTickers(ctx, {
           ...(venue ? { venue } : {}),
-          ...(limit !== undefined && Number.isSafeInteger(limit) && limit > 0 ? { limit } : {}),
+          ...(limit !== undefined ? { limit } : {}),
         });
         sendJson(res, 200, tickers);
         return;

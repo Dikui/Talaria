@@ -237,4 +237,43 @@ describe("BarConsolidator", () => {
     expect(triggers1[0]!.timeframe).toBe("5m");
     expect(triggers1[0]!.alertId).toBe("alert-5m-cross");
   });
+
+  it("handles first-minute backfill before live minute 1 and out-of-order delayed bucket backfill", () => {
+    const consolidator = new BarConsolidator();
+    const instId = "BINANCE:BTC-USDT-PERP";
+    consolidator.setTargetTimeframes(instId, ["5m"]);
+
+    // Case A: First minute (0) arrives via backfill BEFORE live minute 1
+    const backfilledMin0 = make1mTick(instId, 0, "100", "101", "99", "100", "1", true).bar;
+    expect(consolidator.ingestBackfilled1mBars([backfilledMin0])).toEqual([]);
+    for (let m = 1; m <= 3; m += 1) {
+      const ev = consolidator.ingest1mTick(make1mTick(instId, m, "100", "102", "99", "101", "1", true));
+      expect(ev[0]?.isBarClosed).toBe(false);
+    }
+    const doneA = consolidator.ingest1mTick(make1mTick(instId, 4, "101", "103", "100", "102", "1", true));
+    expect(doneA).toHaveLength(1);
+    expect(doneA[0]!.isBarClosed).toBe(true);
+    expect(doneA[0]!.tsEvent).toBe(Date.UTC(2026, 0, 1, 0, 0, 0));
+
+    // Case B: Bucket T0 (min 5..9) misses min 7, Bucket T1 (min 10..14) finalizes first, then min 7 backfills
+    for (const m of [5, 6, 8, 9]) {
+      consolidator.ingest1mTick(make1mTick(instId, m, "100", "101", "99", "100", "1", true));
+    }
+    let finalizedT1 = false;
+    for (let m = 10; m <= 14; m += 1) {
+      const ev = consolidator.ingest1mTick(make1mTick(instId, m, "110", "111", "109", "110", "1", true));
+      if (ev.some((t) => t.isBarClosed && t.tsEvent === Date.UTC(2026, 0, 1, 0, 10, 0))) {
+        finalizedT1 = true;
+      }
+    }
+    expect(finalizedT1).toBe(true);
+
+    const lateFill = consolidator.ingestBackfilled1mBars([
+      make1mTick(instId, 7, "102", "105", "98", "104", "3", true).bar,
+    ]);
+    expect(lateFill).toHaveLength(1);
+    expect(lateFill[0]!.isBarClosed).toBe(true);
+    expect(lateFill[0]!.tsEvent).toBe(Date.UTC(2026, 0, 1, 0, 5, 0));
+    expect(lateFill[0]!.bar.high).toBe("105");
+  });
 });

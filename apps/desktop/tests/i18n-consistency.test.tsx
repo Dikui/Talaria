@@ -649,5 +649,20 @@ describe("i18n consistency regressions", () => {
     expect(en.watchlist.permanentArchiveBadge).not.toMatch(CJK_RE);
     expect(zh.wakeup.batchWakeupBadge(3)).toMatch(CJK_RE);
     expect(en.wakeup.batchWakeupBadge(3)).not.toMatch(CJK_RE);
+
+    const singleZh = localizeWakeupMessage(
+      "BINANCE:BTC-USDT-PERP: Price crossed above 100 (close=101)",
+      "zh-CN",
+    );
+    expect(singleZh).toContain("BINANCE:BTC-USDT-PERP");
+    expect(singleZh).not.toContain("Price crossed above");
+
+    const overflowBatchZh = localizeWakeupMessage(
+      "Pool Alert matched 8 instruments (A, B, C, D, E +3 more) (2 suppressed)",
+      "zh-CN",
+    );
+    expect(overflowBatchZh).toContain("等另 3 个");
+    expect(overflowBatchZh).toContain("已抑制 2 次");
+    expect(overflowBatchZh).not.toContain("more");
   });
 });

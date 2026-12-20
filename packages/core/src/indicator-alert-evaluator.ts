@@ -97,6 +97,7 @@ export async function evaluateIndicatorAlertRules(input: {
   readonly dataFoundation: DataFoundationPort;
   readonly attachExtraTimeframeBars: AttachExtraTimeframeBarsFn;
   readonly defaultLimitBars: number;
+  readonly localOnly?: boolean;
 }): Promise<ReadonlyMap<string, IndicatorRuleEvaluationMatch>> {
   const results = new Map<string, IndicatorRuleEvaluationMatch>();
   const indicatorRules = input.rules.filter(
@@ -167,6 +168,7 @@ export async function evaluateIndicatorAlertRules(input: {
     limitBars: input.defaultLimitBars,
     includeDerivatives: needDerivatives,
     strictCutoff: true,
+    ...(input.localOnly ? { localOnly: true } : {}),
   });
 
   // If the closed tick bar has not yet been mirrored into a test fake's store,

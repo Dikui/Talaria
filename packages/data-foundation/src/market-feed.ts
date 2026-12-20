@@ -636,6 +636,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly combinedStreamControlPaceMs: number | undefined;
   private readonly combinedStreamMaxLifetimeMs: number | undefined;
   private readonly combinedMuxByScope = new Map<"fapi" | "spot", BinanceCombinedStreamMux>();
+  private readonly combinedMuxFatalListeners = new Map<
+    "fapi" | "spot",
+    Set<(err: ExchangeAccessBlockedError) => void>
+  >();
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
   private readonly activeTickerSockets = new Set<WebSocketLike>();
@@ -2740,6 +2744,45 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       maxConnectionLifetimeMs: this.combinedStreamMaxLifetimeMs,
       now: this.now,
       explicitProxyUrl: this.explicitProxyUrl,
+      onSocketError: ({ shardId, error }) => {
+        const blockedStatus = parseExchangeAccessBlockedStatus(error);
+        const detail = error instanceof Error ? error.message : String(error);
+        if (blockedStatus !== null) {
+          const blockedErr = this.recordScopeAccessBlocked({
+            scope,
+            status: blockedStatus,
+            detail,
+            nowTs: this.now(),
+          });
+          const listeners = this.combinedMuxFatalListeners.get(scope);
+          if (listeners) {
+            for (const listener of Array.from(listeners)) {
+              listener(blockedErr);
+            }
+          }
+          return;
+        }
+        this.health.recordComponentCheck({
+          componentId: `feed:binance:combined_mux:${scope}`,
+          sourceLayer: "data-foundation",
+          status: "warn",
+          venue: BINANCE_VENUE,
+          streamKey: `binance:combined_mux:${scope}:${shardId}`,
+          checkedTs: this.now(),
+          message: `Binance combined stream shard ${shardId} error/disconnect: ${detail}`,
+          details: { advisory: true },
+        });
+      },
+      onReconnect: ({ shardId }) => {
+        this.health.recordComponentCheck({
+          componentId: `feed:binance:combined_mux:${scope}`,
+          sourceLayer: "data-foundation",
+          status: "pass",
+          venue: BINANCE_VENUE,
+          streamKey: `binance:combined_mux:${scope}:${shardId}`,
+          checkedTs: this.now(),
+        });
+      },
     });
     this.combinedMuxByScope.set(scope, mux);
     return mux;
@@ -2883,11 +2926,22 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       lastClosedTsEvent: -1,
     };
     let wake: (() => void) | null = null;
+    let fatalError: ExchangeAccessBlockedError | null = null;
     const notifyWake = (): void => {
       const fn = wake;
       wake = null;
       fn?.();
     };
+    let scopeListeners = this.combinedMuxFatalListeners.get(scope);
+    if (!scopeListeners) {
+      scopeListeners = new Set();
+      this.combinedMuxFatalListeners.set(scope, scopeListeners);
+    }
+    const onFatalError = (err: ExchangeAccessBlockedError): void => {
+      fatalError = err;
+      notifyWake();
+    };
+    scopeListeners.add(onFatalError);
     const unsubscribe = mux.subscribe(streamName, (data) => {
       try {
         if (this.processKlineEnvelope(data, instrument, timeframe, rawSymbol, klineState, queue)) {
@@ -2902,10 +2956,16 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
     try {
       while (!signal?.aborted && !this.closed) {
+        if (fatalError !== null) {
+          throw fatalError;
+        }
         while (queue.length > 0) {
           const next = queue.shift()!;
           yield next;
           if (signal?.aborted || this.closed) return;
+        }
+        if (fatalError !== null) {
+          throw fatalError;
         }
         await new Promise<void>((resolve) => {
           wake = resolve;
@@ -2913,6 +2973,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     } finally {
       unsubscribe();
+      scopeListeners.delete(onFatalError);
       signal?.removeEventListener("abort", notifyWake);
       this.closeController.signal.removeEventListener("abort", notifyWake);
     }
@@ -3834,6 +3895,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         if (pendingBatch !== null) {
           const batch = pendingBatch;
           pendingBatch = null;
+          this.health.recordComponentCheck({
+            componentId: "feed:binance:market_tickers_ws",
+            sourceLayer: "data-foundation",
+            status: "pass",
+            venue: BINANCE_VENUE,
+            streamKey: "binance:market_tickers_ws",
+            checkedTs: this.now(),
+          });
           yield batch;
           continue;
         }
@@ -3842,6 +3911,16 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         }
         const err = session.getError();
         if (err) {
+          this.health.recordComponentCheck({
+            componentId: "feed:binance:market_tickers_ws",
+            sourceLayer: "data-foundation",
+            status: "warn",
+            venue: BINANCE_VENUE,
+            streamKey: "binance:market_tickers_ws",
+            checkedTs: this.now(),
+            message: err instanceof Error ? err.message : String(err),
+            details: { advisory: true },
+          });
           throw err;
         }
         if (session.isClosed()) {

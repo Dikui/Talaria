@@ -683,7 +683,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
   }, [watchlistAlertPrefill]);
 
   useEffect(() => {
-    setConditionDraft((cur) => {
+    const syncDraft = (cur: IndicatorConditionDraft): IndicatorConditionDraft => {
       let nextLhs = cur.lhs;
       let nextRhs = cur.rhs;
       let changed = false;
@@ -704,7 +704,9 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
         changed = true;
       }
       return changed ? { ...cur, lhs: nextLhs, rhs: nextRhs } : cur;
-    });
+    };
+    setConditionDraft(syncDraft);
+    setWlConditionDraft(syncDraft);
   }, [pluginById, seriesPlugins]);
 
   useEffect(() => {
