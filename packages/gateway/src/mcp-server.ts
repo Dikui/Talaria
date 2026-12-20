@@ -39,6 +39,7 @@ import {
   PluginSignalDirectionSchema,
   PrincipalSchema,
   ResearchScanParameterSetSchema,
+  ScannerVenueSchema,
   SizingModeSchema,
   SnapshotPluginContextEntrySchema,
   SnapshotReasonSchema,
@@ -1277,7 +1278,7 @@ export function createMcpServer(
         "Update L0 Market Scanner configuration (venues, refreshIntervalMs, topVolumeCount, anomalyCount, maxPoolSize, min thresholds) and refresh the candidate pool immediately.",
       inputSchema: {
         enabled: z.boolean().optional(),
-        venues: z.array(z.string().min(1)).min(1).optional(),
+        venues: z.array(ScannerVenueSchema).min(1).optional(),
         refreshIntervalMs: z.number().int().min(10_000).max(3_600_000).optional(),
         topVolumeCount: z.number().int().min(0).max(100).optional(),
         anomalyCount: z.number().int().min(0).max(100).optional(),

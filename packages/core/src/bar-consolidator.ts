@@ -55,6 +55,8 @@ export class BarConsolidator {
   private readonly targetsByInstrument = new Map<string, Set<ConsolidatableTimeframe>>();
   private readonly bucketsByStream = new Map<string, Map<number, PendingBucket>>();
   private readonly finalizedBucketsByStream = new Map<string, Set<number>>();
+  private readonly finalizedWatermarkByStream = new Map<string, number>();
+  private readonly minLiveBucketByStream = new Map<string, number>();
 
   setTargetTimeframes(instrumentId: string, timeframes: readonly Timeframe[]): void {
     const next = new Set<ConsolidatableTimeframe>();
@@ -75,6 +77,8 @@ export class BarConsolidator {
           const streamKey = `${instrumentId}:${oldTf}`;
           this.bucketsByStream.delete(streamKey);
           this.finalizedBucketsByStream.delete(streamKey);
+          this.finalizedWatermarkByStream.delete(streamKey);
+          this.minLiveBucketByStream.delete(streamKey);
         }
       }
     }
@@ -96,6 +100,8 @@ export class BarConsolidator {
         const streamKey = `${instrumentId}:${tf}`;
         this.bucketsByStream.delete(streamKey);
         this.finalizedBucketsByStream.delete(streamKey);
+        this.finalizedWatermarkByStream.delete(streamKey);
+        this.minLiveBucketByStream.delete(streamKey);
       }
     }
     this.targetsByInstrument.delete(instrumentId);
@@ -105,6 +111,8 @@ export class BarConsolidator {
     this.targetsByInstrument.clear();
     this.bucketsByStream.clear();
     this.finalizedBucketsByStream.clear();
+    this.finalizedWatermarkByStream.clear();
+    this.minLiveBucketByStream.clear();
   }
 
   ingest1mTick(tick: MarketTickEvent): readonly MarketTickEvent[] {
@@ -167,9 +175,23 @@ export class BarConsolidator {
     const bucketStart = Math.floor(bar.tsEvent / tfMs) * tfMs;
     const streamKey = `${instrumentId}:${targetTf}`;
 
+    const watermark = this.finalizedWatermarkByStream.get(streamKey);
+    if (watermark !== undefined && bucketStart <= watermark) {
+      return null;
+    }
     const finalizedSet = this.finalizedBucketsByStream.get(streamKey);
     if (finalizedSet?.has(bucketStart)) {
       return null;
+    }
+
+    const minLiveBucket = this.minLiveBucketByStream.get(streamKey);
+    if (backfillOnly) {
+      // Never synthesize or finalize pre-live historical buckets from backfill/warmup.
+      if (minLiveBucket === undefined || bucketStart < minLiveBucket) {
+        return null;
+      }
+    } else if (minLiveBucket === undefined || bucketStart < minLiveBucket) {
+      this.minLiveBucketByStream.set(streamKey, bucketStart);
     }
 
     let buckets = this.bucketsByStream.get(streamKey);
@@ -231,6 +253,10 @@ export class BarConsolidator {
       const oldest = Array.from(set).sort((a, b) => a - b)[0];
       if (oldest === undefined) break;
       set.delete(oldest);
+      const prevWatermark = this.finalizedWatermarkByStream.get(streamKey);
+      if (prevWatermark === undefined || oldest > prevWatermark) {
+        this.finalizedWatermarkByStream.set(streamKey, oldest);
+      }
     }
   }
 

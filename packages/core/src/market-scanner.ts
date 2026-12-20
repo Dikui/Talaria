@@ -117,15 +117,17 @@ export function evaluateDynamicCandidatePool(
   const nextRefreshTs = nowTs + config.refreshIntervalMs;
 
   const venueSet = new Set(config.venues.map((v) => v.trim().toLowerCase()));
-  const eligible = input.snapshots.filter(
+  const maxAgeMs = Math.max(config.refreshIntervalMs * 2, 120_000);
+  const freshInUniverse = input.snapshots.filter(
     (snap) =>
       snap.contractType === "perpetual" &&
       venueSet.has(snap.venue.trim().toLowerCase()) &&
-      cmpDec(snap.quoteVolume24h, config.minQuoteVolume24h) >= 0,
+      nowTs - snap.tsEvent <= maxAgeMs,
   );
-  const totalUniverseCount = input.snapshots.filter(
-    (snap) => snap.contractType === "perpetual" && venueSet.has(snap.venue.trim().toLowerCase()),
-  ).length;
+  const eligible = freshInUniverse.filter(
+    (snap) => cmpDec(snap.quoteVolume24h, config.minQuoteVolume24h) >= 0,
+  );
+  const totalUniverseCount = freshInUniverse.length;
 
   const prevById = new Map<string, DynamicCandidateEntry>();
   for (const prevEntry of input.previousPool?.entries ?? []) {
@@ -221,7 +223,7 @@ export function evaluateDynamicCandidatePool(
       score: picked.score,
       snapshot: picked.snapshot,
       enteredPoolTs: prev ? prev.enteredPoolTs : nowTs,
-      lastSeenTs: nowTs,
+      lastSeenTs: picked.snapshot.tsEvent,
     });
   }
 

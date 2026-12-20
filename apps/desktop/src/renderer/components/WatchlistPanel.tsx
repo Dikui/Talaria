@@ -63,18 +63,49 @@ function formatPct(raw: string): { readonly text: string; readonly tone: "up" | 
   };
 }
 
+function shiftDecimalString(raw: string, powerOf10: number): string {
+  const trimmed = raw.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) return "";
+  const [intPartRaw = "0", fracPart = ""] = trimmed.split(".");
+  const intTrimmed = intPartRaw.replace(/^0+/, "");
+  const digits = (intTrimmed + fracPart).replace(/^0+/, "");
+  if (!digits) return "0";
+  const leadingZeros = intTrimmed.length === 0 ? fracPart.length - fracPart.replace(/^0+/, "").length : 0;
+  const newDotPos = (intTrimmed.length > 0 ? intTrimmed.length : -leadingZeros) + powerOf10;
+  if (newDotPos <= 0) {
+    return `0.${"0".repeat(-newDotPos)}${digits}`.replace(/\.?0+$/, "") || "0";
+  }
+  if (newDotPos >= digits.length) {
+    return `${digits}${"0".repeat(newDotPos - digits.length)}`;
+  }
+  return `${digits.slice(0, newDotPos)}.${digits.slice(newDotPos)}`.replace(/\.?0+$/, "") || "0";
+}
+
 function toMillionsInput(raw: string): string {
-  const val = Number(raw);
-  if (!Number.isFinite(val)) return "5";
-  const m = val / 1_000_000;
-  return Number.isInteger(m) ? String(m) : m.toFixed(2).replace(/\.?0+$/, "");
+  return shiftDecimalString(raw, -6) || "5";
 }
 
 function toPctInput(raw: string): string {
-  const val = Number(raw);
-  if (!Number.isFinite(val)) return "0.05";
-  return (val * 100).toFixed(4).replace(/\.?0+$/, "");
+  return shiftDecimalString(raw, 2) || "0.05";
 }
+
+function msToMinutesInput(ms: number): string {
+  if (ms % 60_000 === 0) {
+    return String(ms / 60_000);
+  }
+  return (ms / 60_000).toFixed(4).replace(/\.?0+$/, "");
+}
+
+type ScannerConfigDirtyField =
+  | "enabled"
+  | "venues"
+  | "refreshIntervalMs"
+  | "topVolumeCount"
+  | "anomalyCount"
+  | "maxPoolSize"
+  | "minQuoteVolume24h"
+  | "minAbsPriceChangePct24h"
+  | "minAbsFundingRate";
 
 export function WatchlistPanel({
   compactHeader = false,
@@ -125,8 +156,22 @@ export function WatchlistPanel({
   const [cfgMinVolM, setCfgMinVolM] = useState("5");
   const [cfgMinChangePct, setCfgMinChangePct] = useState("5");
   const [cfgMinFundingPct, setCfgMinFundingPct] = useState("0.05");
+  const [cfgDirtyFields, setCfgDirtyFields] = useState<ReadonlySet<ScannerConfigDirtyField>>(
+    () => new Set(),
+  );
   const [refreshingPool, setRefreshingPool] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
+
+  const markCfgDirty = (field: ScannerConfigDirtyField) => {
+    setCfgSaved(false);
+    setCfgError(null);
+    setCfgDirtyFields((prev) => {
+      if (prev.has(field)) return prev;
+      const next = new Set(prev);
+      next.add(field);
+      return next;
+    });
+  };
 
   const effectiveScannerConfig = scannerConfig ?? DEFAULT_SCANNER_CONFIG;
   const effectiveScannerVenuesKey = effectiveScannerConfig.venues.join(",");
@@ -137,15 +182,14 @@ export function WatchlistPanel({
     }
     setCfgEnabled(effectiveScannerConfig.enabled);
     setCfgVenues([...effectiveScannerConfig.venues]);
-    setCfgRefreshMin(
-      String(Math.max(1, Math.round(effectiveScannerConfig.refreshIntervalMs / 60_000))),
-    );
+    setCfgRefreshMin(msToMinutesInput(effectiveScannerConfig.refreshIntervalMs));
     setCfgTopVol(String(effectiveScannerConfig.topVolumeCount));
     setCfgAnomaly(String(effectiveScannerConfig.anomalyCount));
     setCfgMaxPool(String(effectiveScannerConfig.maxPoolSize));
     setCfgMinVolM(toMillionsInput(effectiveScannerConfig.minQuoteVolume24h));
     setCfgMinChangePct(effectiveScannerConfig.minAbsPriceChangePct24h);
     setCfgMinFundingPct(toPctInput(effectiveScannerConfig.minAbsFundingRate));
+    setCfgDirtyFields(new Set());
   }, [
     configOpen,
     effectiveScannerConfig.updatedTs,
@@ -262,10 +306,17 @@ export function WatchlistPanel({
   const isActivePerp = Boolean(instrumentId) && isPerpetualInstrument(activeInstrument, instrumentId);
   const isActivePinned = Boolean(instrumentId) && pinnedCollectors.includes(instrumentId);
 
-  const handleSelectSymbol = (targetId: string, venue?: string) => {
+  const handleSelectSymbol = async (targetId: string, venue?: string) => {
     if (!targetId) return;
     if (venue && !instrumentById.has(targetId) && selectInstrumentFromVenue) {
-      void selectInstrumentFromVenue(venue, targetId);
+      const selectedId = await selectInstrumentFromVenue(venue, targetId);
+      if (typeof selectedId === "string" && selectedId.length > 0) {
+        if (onSelectInstrument) {
+          onSelectInstrument(selectedId);
+        } else {
+          setInstrumentId(selectedId);
+        }
+      }
       return;
     }
     if (onSelectInstrument) {
@@ -298,7 +349,7 @@ export function WatchlistPanel({
     }
     if (createHumanWatchlist) {
       const created = await createHumanWatchlist(
-        locale === "zh-CN" ? "我的关注" : "My Watchlist",
+        wt.defaultWatchlistName,
         [candidateId],
       );
       if (created) {
@@ -330,8 +381,7 @@ export function WatchlistPanel({
   };
 
   const handleToggleVenue = (venue: string) => {
-    setCfgSaved(false);
-    setCfgError(null);
+    markCfgDirty("venues");
     setCfgVenues((prev) =>
       prev.includes(venue) ? prev.filter((v) => v !== venue) : [...prev, venue],
     );
@@ -351,34 +401,69 @@ export function WatchlistPanel({
   const handleSaveScannerConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!updateScannerConfig) return;
-    if (cfgVenues.length === 0) {
+    if (cfgDirtyFields.has("venues") && cfgVenues.length === 0) {
       setCfgError(wt.cfgVenuesRequiredError);
       return;
     }
-    const refreshMin = Math.max(1, Math.min(60, Number(cfgRefreshMin) || 5));
-    const topVol = Math.max(0, Math.min(100, Math.floor(Number(cfgTopVol) || 0)));
-    const anomaly = Math.max(0, Math.min(100, Math.floor(Number(cfgAnomaly) || 0)));
-    const maxPool = Math.max(1, Math.min(200, Math.floor(Number(cfgMaxPool) || 50)));
-    const minVolM = Math.max(0, Number(cfgMinVolM) || 0);
-    const minVolUsd = Math.round(minVolM * 1_000_000);
-    const minChange = Math.max(0, Number(cfgMinChangePct) || 0);
-    const minFunding = Math.max(0, (Number(cfgMinFundingPct) || 0) / 100);
+    const patch: Record<string, unknown> = {};
+    if (cfgDirtyFields.has("enabled")) {
+      patch.enabled = cfgEnabled;
+    }
+    if (cfgDirtyFields.has("venues")) {
+      patch.venues = cfgVenues;
+    }
+    if (cfgDirtyFields.has("refreshIntervalMs")) {
+      const parsedMin = Number(cfgRefreshMin);
+      if (!Number.isFinite(parsedMin) || parsedMin <= 0) {
+        setCfgError(wt.cfgInvalidNumberError);
+        return;
+      }
+      patch.refreshIntervalMs = Math.max(10_000, Math.min(3_600_000, Math.round(parsedMin * 60_000)));
+    }
+    if (cfgDirtyFields.has("topVolumeCount")) {
+      patch.topVolumeCount = Math.max(0, Math.min(100, Math.floor(Number(cfgTopVol) || 0)));
+    }
+    if (cfgDirtyFields.has("anomalyCount")) {
+      patch.anomalyCount = Math.max(0, Math.min(100, Math.floor(Number(cfgAnomaly) || 0)));
+    }
+    if (cfgDirtyFields.has("maxPoolSize")) {
+      patch.maxPoolSize = Math.max(1, Math.min(200, Math.floor(Number(cfgMaxPool) || 50)));
+    }
+    if (cfgDirtyFields.has("minQuoteVolume24h")) {
+      const shiftedVol = shiftDecimalString(cfgMinVolM, 6);
+      if (!shiftedVol) {
+        setCfgError(wt.cfgInvalidNumberError);
+        return;
+      }
+      patch.minQuoteVolume24h = assertDecimalStr(shiftedVol);
+    }
+    if (cfgDirtyFields.has("minAbsPriceChangePct24h")) {
+      const normalized = cfgMinChangePct.trim();
+      if (!/^\d+(?:\.\d+)?$/.test(normalized)) {
+        setCfgError(wt.cfgInvalidNumberError);
+        return;
+      }
+      patch.minAbsPriceChangePct24h = assertDecimalStr(normalized);
+    }
+    if (cfgDirtyFields.has("minAbsFundingRate")) {
+      const shiftedFunding = shiftDecimalString(cfgMinFundingPct, -2);
+      if (!shiftedFunding) {
+        setCfgError(wt.cfgInvalidNumberError);
+        return;
+      }
+      patch.minAbsFundingRate = assertDecimalStr(shiftedFunding);
+    }
+    if (Object.keys(patch).length === 0) {
+      setCfgSaved(true);
+      return;
+    }
 
     setCfgSaving(true);
     setCfgSaved(false);
     setCfgError(null);
     try {
-      await updateScannerConfig({
-        enabled: cfgEnabled,
-        venues: cfgVenues,
-        refreshIntervalMs: refreshMin * 60_000,
-        topVolumeCount: topVol,
-        anomalyCount: anomaly,
-        maxPoolSize: maxPool,
-        minQuoteVolume24h: assertDecimalStr(String(minVolUsd)),
-        minAbsPriceChangePct24h: assertDecimalStr(String(minChange)),
-        minAbsFundingRate: assertDecimalStr(minFunding.toFixed(6).replace(/\.?0+$/, "") || "0"),
-      });
+      await updateScannerConfig(patch);
+      setCfgDirtyFields(new Set());
       setCfgSaved(true);
       setNowTick(Date.now());
     } catch (err) {
@@ -489,8 +574,7 @@ export function WatchlistPanel({
                     onClick={() =>
                       openWatchlistAlertComposer({
                         target: { kind: "dynamic_candidate_pool" },
-                        suggestedName:
-                          locale === "zh-CN" ? "热池监控预警" : "Hot Pool Watchlist Alert",
+                        suggestedName: wt.defaultPoolAlertName,
                       })
                     }
                   >
@@ -513,7 +597,7 @@ export function WatchlistPanel({
                     data-testid="scanner-cfg-enabled"
                     onChange={(e) => {
                       setCfgEnabled(e.target.checked);
-                      setCfgSaved(false);
+                      markCfgDirty("enabled");
                     }}
                   />
                   <span>{wt.cfgEnabled}</span>
@@ -541,12 +625,16 @@ export function WatchlistPanel({
                     <span>{wt.cfgRefreshIntervalMin}</span>
                     <input
                       type="number"
-                      min={1}
+                      min={0.1}
                       max={60}
+                      step="any"
                       className="compact-input"
                       value={cfgRefreshMin}
                       data-testid="scanner-cfg-interval"
-                      onChange={(e) => setCfgRefreshMin(e.target.value)}
+                      onChange={(e) => {
+                        setCfgRefreshMin(e.target.value);
+                        markCfgDirty("refreshIntervalMs");
+                      }}
                     />
                   </label>
                   <label className="scanner-config-field">
@@ -558,7 +646,10 @@ export function WatchlistPanel({
                       className="compact-input"
                       value={cfgTopVol}
                       data-testid="scanner-cfg-top-vol"
-                      onChange={(e) => setCfgTopVol(e.target.value)}
+                      onChange={(e) => {
+                        setCfgTopVol(e.target.value);
+                        markCfgDirty("topVolumeCount");
+                      }}
                     />
                   </label>
                   <label className="scanner-config-field">
@@ -570,7 +661,10 @@ export function WatchlistPanel({
                       className="compact-input"
                       value={cfgAnomaly}
                       data-testid="scanner-cfg-anomaly"
-                      onChange={(e) => setCfgAnomaly(e.target.value)}
+                      onChange={(e) => {
+                        setCfgAnomaly(e.target.value);
+                        markCfgDirty("anomalyCount");
+                      }}
                     />
                   </label>
                   <label className="scanner-config-field">
@@ -582,7 +676,10 @@ export function WatchlistPanel({
                       className="compact-input"
                       value={cfgMaxPool}
                       data-testid="scanner-cfg-max-pool"
-                      onChange={(e) => setCfgMaxPool(e.target.value)}
+                      onChange={(e) => {
+                        setCfgMaxPool(e.target.value);
+                        markCfgDirty("maxPoolSize");
+                      }}
                     />
                   </label>
                   <label className="scanner-config-field">
@@ -590,11 +687,14 @@ export function WatchlistPanel({
                     <input
                       type="number"
                       min={0}
-                      step="0.5"
+                      step="any"
                       className="compact-input"
                       value={cfgMinVolM}
                       data-testid="scanner-cfg-min-vol"
-                      onChange={(e) => setCfgMinVolM(e.target.value)}
+                      onChange={(e) => {
+                        setCfgMinVolM(e.target.value);
+                        markCfgDirty("minQuoteVolume24h");
+                      }}
                     />
                   </label>
                   <label className="scanner-config-field">
@@ -602,11 +702,14 @@ export function WatchlistPanel({
                     <input
                       type="number"
                       min={0}
-                      step="0.5"
+                      step="any"
                       className="compact-input"
                       value={cfgMinChangePct}
                       data-testid="scanner-cfg-min-chg"
-                      onChange={(e) => setCfgMinChangePct(e.target.value)}
+                      onChange={(e) => {
+                        setCfgMinChangePct(e.target.value);
+                        markCfgDirty("minAbsPriceChangePct24h");
+                      }}
                     />
                   </label>
                   <label className="scanner-config-field">
@@ -614,11 +717,14 @@ export function WatchlistPanel({
                     <input
                       type="number"
                       min={0}
-                      step="0.01"
+                      step="any"
                       className="compact-input"
                       value={cfgMinFundingPct}
                       data-testid="scanner-cfg-min-funding"
-                      onChange={(e) => setCfgMinFundingPct(e.target.value)}
+                      onChange={(e) => {
+                        setCfgMinFundingPct(e.target.value);
+                        markCfgDirty("minAbsFundingRate");
+                      }}
                     />
                   </label>
                 </div>
@@ -649,7 +755,7 @@ export function WatchlistPanel({
                     type="button"
                     className="btn-primary btn-xs"
                     data-testid="scanner-quick-enable-btn"
-                    onClick={() => void updateScannerConfig({ enabled: true })}
+                    onClick={() => void updateScannerConfig({ enabled: true }).catch(() => {})}
                   >
                     {wt.scannerQuickEnableBtn}
                   </button>
@@ -774,9 +880,7 @@ export function WatchlistPanel({
                     onClick={() =>
                       openWatchlistAlertComposer({
                         target: { kind: "watchlist", watchlistId: activeWatchlist.watchlistId },
-                        suggestedName: `${activeWatchlist.name} · ${
-                          locale === "zh-CN" ? "清单预警" : "Alert"
-                        }`,
+                        suggestedName: `${activeWatchlist.name} · ${wt.defaultWatchlistAlertSuffix}`,
                       })
                     }
                   >

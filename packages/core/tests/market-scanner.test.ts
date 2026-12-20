@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_SCANNER_CONFIG,
+  ScannerConfigSchema,
   assertDecimalStr,
   type CoreEvent,
   type DataFoundationPort,
@@ -129,6 +130,33 @@ describe("evaluateDynamicCandidatePool", () => {
     expect(spikeEntry?.reasons).toContain("oi_mover");
     expect(second.entries[0]!.enteredPoolTs).toBe(1_700_000_000_000);
     expect(second.removedInstrumentIds.length).toBeGreaterThan(0);
+  });
+
+  it("excludes stale tsEvent snapshots, keeps real lastSeenTs, and rejects unsupported venues", () => {
+    const nowTs = 1_700_000_900_000;
+    const pool = evaluateDynamicCandidatePool({
+      snapshots: [
+        makeSnap("BINANCE:FRESH-USDT-PERP", "binance", "100000000", "8.0", {
+          tsEvent: nowTs - 15_000,
+          tsAvailable: nowTs - 15_000,
+        }),
+        makeSnap("OKX:STALE-USDT-PERP", "okx", "900000000", "25.0", {
+          tsEvent: nowTs - 700_000,
+          tsAvailable: nowTs - 700_000,
+        }),
+      ],
+      config: DEFAULT_SCANNER_CONFIG,
+      previousPool: null,
+      previousBaseline: new Map(),
+      nowTs,
+    });
+    expect(pool.totalUniverseCount).toBe(1);
+    expect(pool.entries.map((e) => e.instrumentId)).toEqual(["BINANCE:FRESH-USDT-PERP"]);
+    expect(pool.entries[0]!.lastSeenTs).toBe(nowTs - 15_000);
+
+    expect(() =>
+      ScannerConfigSchema.parse({ ...DEFAULT_SCANNER_CONFIG, venues: ["bybit"] }),
+    ).toThrow();
   });
 });
 

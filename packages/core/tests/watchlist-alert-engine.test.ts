@@ -20,6 +20,7 @@ import {
 import {
   CrossSourceMutationError,
   DeterministicCore,
+  WatchlistAlertAggregator,
   WatchlistAlertRuleDeactivatedError,
 } from "../src/index.js";
 
@@ -556,6 +557,11 @@ describe("WatchlistAlert engine", () => {
     const { df, state } = createStubDataFoundation(insts);
     const registered: Instrument[] = [];
     const synthesizedBars: BarRecord[] = [];
+    (df as { discoverVenueInstruments?: DataFoundationPort["discoverVenueInstruments"] }).discoverVenueInstruments =
+      async (venue) =>
+        venue === "okx"
+          ? [makeInstrument("OKX:DOGE-USDT-PERP", "okx", "DOGE")]
+          : [];
     (df as { registerInstrument?: (inst: Instrument) => Instrument }).registerInstrument = (
       inst: Instrument,
     ) => {
@@ -597,8 +603,8 @@ describe("WatchlistAlert engine", () => {
         lastPrice: assertDecimalStr("0.42"),
         priceChangePct24h: assertDecimalStr("14"),
         quoteVolume24h: assertDecimalStr("80000000"),
-        tsEvent: 1_700_000_000_000,
-        tsAvailable: 1_700_000_000_000,
+        tsEvent: 1_700_000_900_000,
+        tsAvailable: 1_700_000_900_000,
       },
     ];
     core.refreshMarketScannerNow();
@@ -629,5 +635,158 @@ describe("WatchlistAlert engine", () => {
     expect(synthesizedBars[0]!.timeframe).toBe("15m");
     expect(synthesizedBars[0]!.instrumentId).toBe("OKX:DOGE-USDT-PERP");
     expect(state.promoteCalls).toEqual([]);
+  });
+
+  it("deduplicates same-symbol hits within batch window and splits across windows even with cooldown=0", () => {
+    vi.useFakeTimers();
+    try {
+      let nowTs = 1_700_000_000_000;
+      const emitted: WatchlistAlertBatchEvent[] = [];
+      const agg = new WatchlistAlertAggregator({
+        now: () => nowTs,
+        onFlushBatch: (b) => emitted.push(b),
+      });
+      const rule = makeRule({
+        watchlistAlertId: "walert-dedup-0",
+        perInstrumentCooldownMs: 0,
+        batchWindowMs: 10_000,
+      });
+      const makeHit = (id: string, inst: string, ts: number) => ({
+        triggerId: id,
+        instrumentId: inst,
+        snapshotId: `snap-${id}`,
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: ts,
+        message: "Price crossed above 100",
+      });
+
+      agg.enqueueHit(rule, makeHit("t1", "BINANCE:BTC-USDT-PERP", nowTs));
+      agg.enqueueHit(rule, makeHit("t2", "BINANCE:BTC-USDT-PERP", nowTs + 200));
+      // Out-of-window hit flushes first batch (deduplicated to 1 BTC hit) and opens batch 2
+      agg.enqueueHit(rule, makeHit("t3", "BINANCE:BTC-USDT-PERP", nowTs + 12_000));
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]!.hits).toHaveLength(1);
+      expect(emitted[0]!.hits[0]!.snapshotId).toBe("snap-t2");
+
+      vi.advanceTimersByTime(10_000);
+      expect(emitted).toHaveLength(2);
+      expect(emitted[1]!.hits).toHaveLength(1);
+      expect(emitted[1]!.hits[0]!.snapshotId).toBe("snap-t3");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prevents stale syncWatchlistAlertSubscriptions races and blocks enqueueHit after deactivation during freeze", async () => {
+    const dir = makeTempDir();
+    const insts = [makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC")];
+    const { df, state } = createStubDataFoundation(insts);
+    const derivedSubs: string[] = [];
+    (df as { subscribeDerivatives?: DataFoundationPort["subscribeDerivatives"] }).subscribeDerivatives =
+      async function* (instrumentId) {
+        derivedSubs.push(instrumentId);
+        await new Promise<void>(() => {});
+      };
+    let resolveDiscovery!: () => void;
+    (df as { discoverVenueInstruments?: DataFoundationPort["discoverVenueInstruments"] }).discoverVenueInstruments =
+      async () => {
+        await new Promise<void>((r) => {
+          resolveDiscovery = r;
+        });
+        return [makeInstrument("OKX:AVAX-USDT-PERP", "okx", "AVAX")];
+      };
+    (df as { registerInstrument?: (inst: Instrument) => Instrument }).registerInstrument = (inst) => {
+      insts.push(inst);
+      return inst;
+    };
+
+    let releaseFreeze!: () => void;
+    const origFreeze = df.freezeEvidenceSnapshot.bind(df);
+    let freezeStartedResolve!: () => void;
+    const freezeStarted = new Promise<void>((r) => {
+      freezeStartedResolve = r;
+    });
+    const freezeCalls: Array<{ localOnly?: boolean; includeDerivatives?: boolean; limitBars?: number }> = [];
+    df.freezeEvidenceSnapshot = async (opts, reason, fOpts) => {
+      freezeCalls.push({
+        localOnly: opts.localOnly,
+        includeDerivatives: opts.includeDerivatives,
+        limitBars: opts.limitBars,
+      });
+      freezeStartedResolve();
+      await new Promise<void>((r) => {
+        releaseFreeze = r;
+      });
+      return origFreeze(opts, reason, fOpts);
+    };
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => 1_700_000_000_000,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    const batches: WatchlistAlertBatchEvent[] = [];
+    core.eventStream.subscribe((e) => {
+      if (e.type === "watchlist_alert.triggered") batches.push(e.batch);
+    });
+
+    // Pure-price watchlist alert opens ZERO derivative streams
+    await core.upsertWatchlist(makeWatchlist("wl-p", ["BINANCE:BTC-USDT-PERP"]));
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-pure-price",
+        target: { kind: "watchlist", watchlistId: "wl-p" },
+        batchWindowMs: 0,
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(derivedSubs).toEqual([]);
+
+    // Deactivate rule while freezeEvidenceSnapshot is in flight -> must NOT enqueueHit
+    await core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "1m", 1_699_999_940_000, "99", "99", "98", "99"),
+    );
+    const tickPromise = core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "1m", 1_700_000_000_000, "99", "105", "99", "104"),
+    );
+    await freezeStarted;
+    await core.setWatchlistAlertRuleStatus("walert-pure-price", "deactivated");
+    releaseFreeze();
+    await tickPromise;
+    expect(batches).toHaveLength(0);
+    expect(freezeCalls[0]).toMatchObject({ localOnly: true, includeDerivatives: false });
+    expect((freezeCalls[0]!.limitBars ?? 999) <= 300).toBe(true);
+
+    // Stale sync race: start slow sync for dynamic pool rule, deactivate before discovery resolves
+    state.tickers = [
+      {
+        instrumentId: "OKX:AVAX-USDT-PERP",
+        venue: "okx",
+        symbol: "AVAX/USDT:USDT",
+        contractType: "perpetual",
+        lastPrice: assertDecimalStr("40"),
+        priceChangePct24h: assertDecimalStr("10"),
+        quoteVolume24h: assertDecimalStr("90000000"),
+        tsEvent: 1_700_000_000_000,
+        tsAvailable: 1_700_000_000_000,
+      },
+    ];
+    core.refreshMarketScannerNow();
+    const upsertPool = core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-race",
+        target: { kind: "dynamic_candidate_pool" },
+        timeframe: "1m",
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    await core.setWatchlistAlertRuleStatus("walert-race", "deactivated");
+    resolveDiscovery?.();
+    await upsertPool;
+    expect(core.getManagedStreamKeys()).not.toContain("OKX:AVAX-USDT-PERP:1m");
   });
 });

@@ -41,6 +41,7 @@ import {
   WatchlistAlertRuleDeactivatedError,
   WatchlistAlertRuleNotFoundError,
   WatchlistNotFoundError,
+  resolveVerifiedInstrumentsFromVenues,
   type AlertRuleListFilter,
   type DeterministicCore,
   type WatchlistAlertRuleListFilter,
@@ -760,53 +761,77 @@ async function validateWatchlistInstrumentsOrDeny(
   snapshotId: string | null,
 ): Promise<string[]> {
   const deduped = dedupeIds(instrumentIds);
-  for (const instrumentId of deduped) {
-    if (!host.dataFoundation.instruments.get(instrumentId)) {
-      const ticker = host.dataFoundation
-        .getLatestMarketTickers?.()
-        .find((t) => t.instrumentId === instrumentId);
-      if (ticker && host.dataFoundation.registerInstrument) {
-        let registered = false;
-        if (host.dataFoundation.discoverVenueInstruments) {
-          const discovered = await host.dataFoundation
-            .discoverVenueInstruments(ticker.venue, { contractType: ticker.contractType })
-            .catch(() => [] as readonly Instrument[]);
-          const found = discovered.find((i) => i.instrumentId === instrumentId);
-          if (found) {
-            host.dataFoundation.registerInstrument(found);
-            registered = true;
-          }
-        }
-        if (!registered) {
-          const parts = ticker.symbol.split("/");
-          const baseAsset = parts[0] ?? ticker.symbol;
-          const quoteAsset = (parts[1] ?? "USDT").split(":")[0] ?? "USDT";
-          host.dataFoundation.registerInstrument({
-            instrumentId: ticker.instrumentId,
-            venue: ticker.venue,
-            symbol: ticker.symbol,
-            baseAsset,
-            quoteAsset,
-            contractType: ticker.contractType,
-            priceTick: assertDecimalStr("0.0001"),
-            qtyStep: assertDecimalStr("0.001"),
-            priceScale: 4,
-            qtyScale: 3,
-            active: true,
-          });
-        }
-      }
+  const missing = deduped.filter((id) => !host.dataFoundation.instruments.get(id));
+  if (missing.length === 0) {
+    return deduped;
+  }
+
+  const tickers = host.dataFoundation.getLatestMarketTickers?.() ?? [];
+  const tickerById = new Map(tickers.map((t) => [t.instrumentId, t]));
+  const lookupRequests = missing.map((instrumentId) => {
+    const ticker = tickerById.get(instrumentId);
+    if (!ticker) {
+      return null;
     }
-    if (!host.dataFoundation.instruments.get(instrumentId)) {
-      host.denyGate(
-        ctx,
-        "watchlist.write",
-        resource,
-        "BAD_REQUEST",
-        400,
-        `Unknown instrumentId in watchlist: ${instrumentId}`,
-        snapshotId,
-      );
+    return {
+      instrumentId: ticker.instrumentId,
+      venue: ticker.venue,
+      contractType: ticker.contractType,
+    };
+  });
+
+  if (lookupRequests.some((r) => r === null) || !host.dataFoundation.registerInstrument) {
+    const firstUnknown = missing.find(
+      (id) => !tickerById.has(id) || !host.dataFoundation.registerInstrument,
+    )!;
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "BAD_REQUEST",
+      400,
+      `Unknown instrumentId in watchlist: ${firstUnknown}`,
+      snapshotId,
+    );
+  }
+
+  const { resolved, unresolved } = await resolveVerifiedInstrumentsFromVenues(
+    host.dataFoundation,
+    lookupRequests as Array<{
+      readonly instrumentId: string;
+      readonly venue: string;
+      readonly contractType: Instrument["contractType"];
+    }>,
+  );
+  if (unresolved.length > 0) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "BAD_REQUEST",
+      400,
+      `Unknown or unverified instrumentId in watchlist: ${unresolved[0]}`,
+      snapshotId,
+    );
+  }
+
+  const toRegister = Array.from(resolved.values()).filter(
+    (inst) => !host.dataFoundation.instruments.get(inst.instrumentId),
+  );
+  if (toRegister.length > 0) {
+    host.authorizeOrThrow(ctx, "catalog.write", `catalog:watchlist_register:${resource}`, snapshotId, true);
+    for (const inst of toRegister) {
+      if (!host.dataFoundation.instruments.get(inst.instrumentId)) {
+        host.dataFoundation.registerInstrument(inst);
+        host.recordAudit(
+          ctx,
+          "catalog.write",
+          `catalog:watchlist_register:${inst.instrumentId}`,
+          "ALLOW",
+          `Registered verified instrument ${inst.instrumentId} for ${resource}`,
+          snapshotId,
+        );
+      }
     }
   }
   return deduped;
@@ -964,6 +989,18 @@ export async function patchWatchlistForGateway(
     );
   }
 
+  if (!existing.active) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "CONFLICT",
+      409,
+      `Watchlist is deactivated and cannot be patched: ${normalizedId}`,
+      snapRef,
+    );
+  }
+
   const parsed = PatchWatchlistInputSchema.safeParse(patch);
   if (!parsed.success) {
     host.denyGate(ctx, "watchlist.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
@@ -980,7 +1017,41 @@ export async function patchWatchlistForGateway(
     );
   }
 
-  let nextInstrumentIds: readonly string[] = parsed.data.instrumentIds ?? existing.instrumentIds;
+  const idsToValidate = [
+    ...(parsed.data.instrumentIds ?? []),
+    ...(parsed.data.addInstrumentIds ?? []),
+  ];
+  await validateWatchlistInstrumentsOrDeny(host, ctx, resource, idsToValidate, snapRef);
+
+  // Re-read after awaiting validation/discovery so concurrent edits or deactivation are preserved.
+  const latest = host.core.getWatchlist(normalizedId);
+  if (!latest) {
+    host.denyGate(ctx, "watchlist.write", resource, "NOT_FOUND", 404, `Watchlist not found: ${normalizedId}`, snapRef);
+  }
+  if (latest.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "FORBIDDEN",
+      403,
+      `Cross-source mutation forbidden: ${ctx.principal} (${expectedSource}) cannot update ${latest.source} watchlist ${normalizedId}`,
+      snapRef,
+    );
+  }
+  if (!latest.active) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      resource,
+      "CONFLICT",
+      409,
+      `Watchlist was deactivated concurrently: ${normalizedId}`,
+      snapRef,
+    );
+  }
+
+  let nextInstrumentIds: readonly string[] = parsed.data.instrumentIds ?? latest.instrumentIds;
   if (parsed.data.addInstrumentIds && parsed.data.addInstrumentIds.length > 0) {
     nextInstrumentIds = [...nextInstrumentIds, ...parsed.data.addInstrumentIds];
   }
@@ -988,23 +1059,17 @@ export async function patchWatchlistForGateway(
     const removeSet = new Set(parsed.data.removeInstrumentIds);
     nextInstrumentIds = nextInstrumentIds.filter((id) => !removeSet.has(id));
   }
+  const validInstrumentIds = dedupeIds(nextInstrumentIds);
 
-  const validInstrumentIds = await validateWatchlistInstrumentsOrDeny(
-    host,
-    ctx,
-    resource,
-    nextInstrumentIds,
-    snapRef,
-  );
   const updated = ObservationWatchlistSchema.parse({
-    ...existing,
+    ...latest,
     ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
     ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
     ...(parsed.data.snapshotId !== undefined ? { snapshotId: parsed.data.snapshotId } : {}),
     instrumentIds: validInstrumentIds,
     actorId: ctx.reportedActor ?? ctx.actorId,
     updatedTs: host.now(),
-    active: true,
+    active: latest.active,
   });
 
   const saved = await host.core.upsertWatchlist(updated);

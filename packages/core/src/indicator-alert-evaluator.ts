@@ -42,6 +42,7 @@ export type AttachExtraTimeframeBarsFn = (
   limitBars: number,
   extraTimeframesSet: ReadonlySet<Timeframe>,
   strictCutoff?: boolean,
+  localOnly?: boolean,
 ) => Promise<PointInTimeView>;
 
 function stableJsonKey(value: unknown): string {
@@ -190,6 +191,7 @@ export async function evaluateIndicatorAlertRules(input: {
     input.defaultLimitBars,
     extraTimeframesSet,
     true,
+    input.localOnly,
   );
   const ctx = createPluginReadonlyContext(view);
 

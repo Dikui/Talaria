@@ -267,13 +267,14 @@ export function localizeWakeupMessage(
       text,
     );
   if (batchMatch) {
+    const ruleName = batchMatch[1]!;
     const count = batchMatch[2]!;
     const symbols = batchMatch[3]!;
     const suppressed = batchMatch[4];
     if (isZh) {
       const zhSymbols = symbols.replace(/\s+\+(\d+)\s+more$/, " 等另 $1 个");
       const supText = suppressed ? `（已抑制 ${suppressed} 次）` : "";
-      return `批量命中 ${count} 个标的：${zhSymbols}${supText}`;
+      return `${ruleName}：批量命中 ${count} 个标的（${zhSymbols}）${supText}`;
     }
     return text;
   }

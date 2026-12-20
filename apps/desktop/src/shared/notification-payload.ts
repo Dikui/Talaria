@@ -206,8 +206,14 @@ export function buildDesktopNotificationPayload(
       : isZh
         ? `清单预警批量命中 · ${batch.hits.length} 个标的`
         : `Watchlist Alert Batch · ${batch.hits.length} symbols`;
+    const suppressedSuffix =
+      batch.suppressedCount > 0
+        ? isZh
+          ? `（已抑制 ${batch.suppressedCount} 次）`
+          : ` (${batch.suppressedCount} suppressed)`
+        : "";
     const body = isSingle
-      ? `${batch.watchlistAlertName}: ${localizeAlertTriggerMessage(primary.message, locale)} (${batch.timeframe} @ ${primary.triggerPrice})`
+      ? `${batch.watchlistAlertName}: ${localizeAlertTriggerMessage(primary.message, locale)} (${batch.timeframe} @ ${primary.triggerPrice})${suppressedSuffix}`
       : (() => {
           const preview = batch.hits
             .slice(0, 5)
@@ -219,15 +225,9 @@ export function buildDesktopNotificationPayload(
                 ? ` 等 ${batch.hits.length} 个标的`
                 : ` +${batch.hits.length - 5} more`
               : "";
-          const suppressed =
-            batch.suppressedCount > 0
-              ? isZh
-                ? `（已抑制 ${batch.suppressedCount} 次）`
-                : ` (${batch.suppressedCount} suppressed)`
-              : "";
           return isZh
-            ? `${batch.watchlistAlertName}：命中 ${preview}${overflow}${suppressed}`
-            : `${batch.watchlistAlertName}: ${preview}${overflow}${suppressed}`;
+            ? `${batch.watchlistAlertName}：命中 ${preview}${overflow}${suppressedSuffix}`
+            : `${batch.watchlistAlertName}: ${preview}${overflow}${suppressedSuffix}`;
         })();
     return finalizeDesktopNotificationPayload("trading_alerts", config, {
       title,

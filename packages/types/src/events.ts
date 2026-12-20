@@ -60,7 +60,7 @@ export type CoreEvent =
       readonly instrumentId: string;
       readonly timeframe: Timeframe;
       readonly bars: readonly BarRecord[];
-      readonly reason: "gap_heal" | "catchup";
+      readonly reason: "gap_heal" | "catchup" | "warmup";
     }
   | {
       readonly type: "market.derivatives_backfilled";

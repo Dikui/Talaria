@@ -119,8 +119,8 @@ export interface DataFoundationPort {
     limitBars?: number,
   ): Promise<number>;
   /**
-   * Persists a locally synthesized closed bar into `Viewing Cache` (or hot store if the
-   * instrument is already archived). Must NEVER promote an unarchived instrument into `Archived Dataset`.
+   * Persists a locally synthesized closed bar strictly into `Viewing Cache`.
+   * Must NEVER write to hot store or promote an instrument into `Archived Dataset`.
    */
   ingestSynthesizedClosedBar?(bar: BarRecord): void;
   getLatestDerivatives?(
@@ -135,7 +135,7 @@ export interface DataFoundationPort {
       readonly instrumentId: string;
       readonly timeframe: Timeframe;
       readonly bars: readonly BarRecord[];
-      readonly reason: "gap_heal" | "catchup";
+      readonly reason: "gap_heal" | "catchup" | "warmup";
     }) => void,
   ): () => void;
   onDerivativesBackfilled?(

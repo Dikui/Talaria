@@ -289,7 +289,7 @@ export interface WorkbenchContextValue {
       readonly contractType?: ContractType;
     },
   ): Promise<readonly Instrument[]>;
-  selectInstrumentFromVenue(venue: string, instrumentId: string): Promise<void>;
+  selectInstrumentFromVenue(venue: string, instrumentId: string): Promise<string | void>;
   setLocale(locale: WorkbenchLocale): void;
   toggleLocale(): void;
   toggleTheme(): void;

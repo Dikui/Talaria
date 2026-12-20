@@ -870,8 +870,8 @@ describe("3-domain desktop notification routing", () => {
         source: "HUMAN",
         windowStartedTs: 1_700_000_000_000,
         windowEndedTs: 1_700_000_010_000,
-        suppressedCount: 0,
-        summaryMessage: "BINANCE:BTC-USDT-PERP: Price crossed above 100",
+        suppressedCount: 2,
+        summaryMessage: "BINANCE:BTC-USDT-PERP: Price crossed above 100 (2 suppressed)",
         hits: [
           {
             triggerId: "wtrig-1",
@@ -887,6 +887,7 @@ describe("3-domain desktop notification routing", () => {
     const zhSingle = buildDesktopNotificationPayload(singleEvent, "zh-CN", dedup);
     expect(zhSingle?.domain).toBe("trading_alerts");
     expect(zhSingle?.title).toContain("BINANCE:BTC-USDT-PERP");
+    expect(zhSingle?.body).toContain("已抑制 2 次");
     expect(buildDesktopNotificationPayload(singleEvent, "zh-CN", dedup)).toBeNull();
 
     const multiEvent: CoreEvent = {

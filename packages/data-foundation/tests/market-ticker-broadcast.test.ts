@@ -311,19 +311,26 @@ describe("L0 market ticker broadcasts and batch snapshots", () => {
         },
       ],
     });
-    const df = new TalariaDataFoundation({ dataDir: dir, feed });
+    const df = new TalariaDataFoundation({
+      dataDir: dir,
+      feed,
+      now: () => 1_700_000_000_000,
+    });
     cleanups.push(() => df.close());
 
     const ac = new AbortController();
     let firstBatch: readonly MarketTickerSnapshot[] = [];
+    let inLoopCount = 0;
     for await (const batch of df.subscribeMarketTickers(["binance"], ac.signal)) {
       firstBatch = batch;
+      inLoopCount = df.getLatestMarketTickers("binance").length;
       ac.abort();
       break;
     }
 
     expect(firstBatch).toHaveLength(1);
-    expect(df.getLatestMarketTickers("binance")).toHaveLength(1);
+    expect(inLoopCount).toBe(1);
+    expect(df.getLatestMarketTickers("binance")).toHaveLength(0);
     expect(df.isArchivedInstrument("BINANCE:PEPE-USDT-PERP")).toBe(false);
     expect(df.getViewingCacheStats().barCount).toBe(0);
     expect(df.getViewingCacheStats().derivativeCount).toBe(0);

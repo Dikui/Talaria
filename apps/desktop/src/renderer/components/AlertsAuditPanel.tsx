@@ -670,6 +670,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
       return;
     }
     appliedWlPrefillRef.current = watchlistAlertPrefill;
+    clearIndicatorAlertPrefill?.();
     setAlertModeTab("watchlist");
     setWlTargetKey(
       watchlistAlertPrefill.target.kind === "dynamic_candidate_pool"
@@ -714,6 +715,8 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
       return;
     }
     appliedPrefillRef.current = indicatorAlertPrefill;
+    clearWatchlistAlertPrefill?.();
+    setAlertModeTab("single");
     setAlertKind("indicator_condition");
     setAlertError(null);
     const lhsDraft = createDefaultOperandDraft("series", seriesPlugins, {

@@ -661,6 +661,7 @@ describe("i18n consistency regressions", () => {
       "Pool Alert matched 8 instruments (A, B, C, D, E +3 more) (2 suppressed)",
       "zh-CN",
     );
+    expect(overflowBatchZh).toContain("Pool Alert");
     expect(overflowBatchZh).toContain("等另 3 个");
     expect(overflowBatchZh).toContain("已抑制 2 次");
     expect(overflowBatchZh).not.toContain("more");

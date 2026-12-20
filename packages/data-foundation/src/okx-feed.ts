@@ -2347,7 +2347,9 @@ export class CcxtOkxFeed implements MarketFeed {
           instType === "SWAP"
             ? (m.settleCcy ?? m.instId.split("-")[1])?.toUpperCase()
             : m.quoteCcy?.toUpperCase();
-        if (!base || quote !== "USDT") continue;
+        const allowedQuote =
+          instType === "SWAP" ? quote === "USDT" || quote === "USDC" : quote === "USDT";
+        if (!base || !quote || !allowedQuote) continue;
 
         const priceTick = m.tickSz ? normalizeExchangeDecimal(m.tickSz) : assertDecimalStr("0.01");
         const contractSize =
@@ -2359,15 +2361,15 @@ export class CcxtOkxFeed implements MarketFeed {
             : rawLot;
 
         const suffix = instType === "SWAP" ? "PERP" : "SPOT";
-        const instrumentId = `OKX:${base}-USDT-${suffix}`;
-        const symbol = instType === "SWAP" ? `${base}/USDT:USDT` : `${base}/USDT`;
+        const instrumentId = `OKX:${base}-${quote}-${suffix}`;
+        const symbol = instType === "SWAP" ? `${base}/${quote}:${quote}` : `${base}/${quote}`;
 
         byId.set(instrumentId, {
           instrumentId,
           venue: OKX_VENUE,
           symbol,
           baseAsset: base,
-          quoteAsset: "USDT",
+          quoteAsset: quote,
           contractType: instType === "SWAP" ? "perpetual" : "spot",
           priceTick,
           qtyStep,

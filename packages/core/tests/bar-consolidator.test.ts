@@ -243,10 +243,14 @@ describe("BarConsolidator", () => {
     const instId = "BINANCE:BTC-USDT-PERP";
     consolidator.setTargetTimeframes(instId, ["5m"]);
 
-    // Case A: First minute (0) arrives via backfill BEFORE live minute 1
+    // Case A: Live minute 1 starts tracking bucket 0, then missing minute 0 arrives via gap backfill
+    expect(
+      consolidator.ingest1mTick(make1mTick(instId, 1, "100", "102", "99", "101", "1", true))[0]
+        ?.isBarClosed,
+    ).toBe(false);
     const backfilledMin0 = make1mTick(instId, 0, "100", "101", "99", "100", "1", true).bar;
     expect(consolidator.ingestBackfilled1mBars([backfilledMin0])).toEqual([]);
-    for (let m = 1; m <= 3; m += 1) {
+    for (let m = 2; m <= 3; m += 1) {
       const ev = consolidator.ingest1mTick(make1mTick(instId, m, "100", "102", "99", "101", "1", true));
       expect(ev[0]?.isBarClosed).toBe(false);
     }
@@ -275,5 +279,41 @@ describe("BarConsolidator", () => {
     expect(lateFill[0]!.isBarClosed).toBe(true);
     expect(lateFill[0]!.tsEvent).toBe(Date.UTC(2026, 0, 1, 0, 5, 0));
     expect(lateFill[0]!.bar.high).toBe("105");
+  });
+
+  it("ignores pre-live historical backfill and rejects buckets at or below evicted watermark", () => {
+    const consolidator = new BarConsolidator();
+    const instId = "BINANCE:BTC-USDT-PERP";
+    consolidator.setTargetTimeframes(instId, ["5m"]);
+
+    // 250 historical 1m bars arriving before any live tick must yield ZERO synthesized closes
+    const histBars: BarRecord[] = [];
+    for (let m = 0; m < 250; m += 1) {
+      histBars.push(make1mTick(instId, m, "100", "105", "95", "102", "1", true).bar);
+    }
+    expect(consolidator.ingestBackfilled1mBars(histBars)).toEqual([]);
+
+    // Start live tracking at bucket 50 (minutes 250..254)
+    consolidator.ingest1mTick(make1mTick(instId, 250, "100", "101", "99", "100", "1", true));
+    // Pre-live backfill (minute 249 and earlier) is still ignored
+    expect(
+      consolidator.ingestBackfilled1mBars([
+        make1mTick(instId, 249, "100", "101", "99", "100", "1", true).bar,
+      ]),
+    ).toEqual([]);
+
+    // Finalize 34 live buckets (buckets 50..83) so bucket 50 is evicted past MAX_FINALIZED=32
+    for (let b = 50; b <= 83; b += 1) {
+      for (let off = 0; off < 5; off += 1) {
+        consolidator.ingest1mTick(
+          make1mTick(instId, b * 5 + off, "100", "101", "99", "100", "1", true),
+        );
+      }
+    }
+    // Replaying bucket 50 (evicted below watermark) must never re-finalize
+    const replayOld = [0, 1, 2, 3, 4].map(
+      (off) => make1mTick(instId, 50 * 5 + off, "100", "200", "50", "150", "10", true).bar,
+    );
+    expect(consolidator.ingestBackfilled1mBars(replayOld)).toEqual([]);
   });
 });

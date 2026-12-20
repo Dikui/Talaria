@@ -333,4 +333,58 @@ describe("Watchlist Alerts & Batch Wakeup UI", () => {
     expect(enPacket).toContain("Batch Hits (2)");
     expect(enPacket).toContain("snap-btc-batch");
   });
+
+  it("preserves draft on failed watchlist alert save and switches back to single tab on indicatorAlertPrefill", async () => {
+    const createWatchlistAlertRule = vi.fn(async () => {
+      throw new Error("create rejected");
+    });
+    const clearWatchlistAlertPrefill = vi.fn();
+    const { rerender } = render(
+      <WorkbenchContext.Provider
+        value={makeContext({
+          watchlistAlertPrefill: {
+            target: { kind: "watchlist", watchlistId: "wl-main" },
+            suggestedName: "Keep Draft",
+            nonce: 1,
+          },
+          createWatchlistAlertRule,
+          clearWatchlistAlertPrefill,
+        })}
+      >
+        <AlertsAuditPanel section="alerts" />
+      </WorkbenchContext.Provider>,
+    );
+
+    fireEvent.change(screen.getByTestId("watchlist-alert-threshold"), {
+      target: { value: "250" },
+    });
+    fireEvent.click(screen.getByTestId("watchlist-alert-submit"));
+    await waitFor(() => expect(screen.getByText("create rejected")).toBeTruthy());
+    expect((screen.getByTestId("watchlist-alert-name") as HTMLInputElement).value).toBe(
+      "Keep Draft",
+    );
+    expect((screen.getByTestId("watchlist-alert-threshold") as HTMLInputElement).value).toBe(
+      "250",
+    );
+    expect(clearWatchlistAlertPrefill).not.toHaveBeenCalled();
+
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeContext({
+          indicatorAlertPrefill: {
+            pluginId: "rsi",
+            seriesKey: "rsi",
+            op: "cross_above",
+            params: { period: 14 },
+            nonce: 2,
+          },
+          clearWatchlistAlertPrefill,
+        })}
+      >
+        <AlertsAuditPanel section="alerts" />
+      </WorkbenchContext.Provider>,
+    );
+    await waitFor(() => expect(screen.queryByTestId("watchlist-alerts-section")).toBeNull());
+    expect(clearWatchlistAlertPrefill).toHaveBeenCalledTimes(1);
+  });
 });

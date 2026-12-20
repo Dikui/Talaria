@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertDecimalStr,
@@ -370,9 +370,7 @@ describe("WatchlistPanel", () => {
     fireEvent.click(screen.getByTestId("scanner-config-toggle"));
     fireEvent.change(screen.getByTestId("scanner-cfg-max-pool"), { target: { value: "40" } });
     fireEvent.click(screen.getByTestId("scanner-cfg-save"));
-    expect(updateScannerConfig).toHaveBeenCalledWith(
-      expect.objectContaining({ maxPoolSize: 40, venues: ["binance", "okx"] }),
-    );
+    expect(updateScannerConfig).toHaveBeenCalledWith({ maxPoolSize: 40 });
   });
 
   it("shows disabled and empty states on Opportunity Board cleanly", () => {
@@ -454,5 +452,103 @@ describe("WatchlistPanel", () => {
     expect(screen.getByTestId("watchlist-row-BINANCE:ETH-USDT-PERP")).toBeTruthy();
     expect(screen.queryByTestId("watchlist-remove-btn-BINANCE:ETH-USDT-PERP")).toBeNull();
     expect(screen.queryByTestId("watchlist-add-search")).toBeNull();
+  });
+
+  it("awaits selectInstrumentFromVenue before calling onSelectInstrument and saves dirty-only exact scanner config without falsely showing saved on error", async () => {
+    const onSelectInstrument = vi.fn();
+    const selectInstrumentFromVenue = vi.fn(async () => "OKX:DOGE-USDT-PERP");
+    let failSave = true;
+    const updateScannerConfig = vi.fn(async () => {
+      if (failSave) throw new Error("save failed");
+    });
+
+    render(
+      <WorkbenchContext.Provider
+        value={makeContext({
+          selectInstrumentFromVenue,
+          updateScannerConfig,
+          scannerConfig: {
+            enabled: true,
+            venues: ["binance", "okx"],
+            refreshIntervalMs: 10_000,
+            topVolumeCount: 30,
+            anomalyCount: 20,
+            maxPoolSize: 50,
+            minQuoteVolume24h: assertDecimalStr("5000000"),
+            minAbsPriceChangePct24h: assertDecimalStr("5"),
+            minAbsFundingRate: assertDecimalStr("0.0005"),
+            updatedTs: 1_700_000_000_000,
+          },
+          candidatePool: {
+            refreshedTs: 1_700_000_000_000,
+            nextRefreshTs: 1_700_000_010_000,
+            config: {
+              enabled: true,
+              venues: ["binance", "okx"],
+              refreshIntervalMs: 10_000,
+              topVolumeCount: 30,
+              anomalyCount: 20,
+              maxPoolSize: 50,
+              minQuoteVolume24h: assertDecimalStr("5000000"),
+              minAbsPriceChangePct24h: assertDecimalStr("5"),
+              minAbsFundingRate: assertDecimalStr("0.0005"),
+              updatedTs: 1_700_000_000_000,
+            },
+            entries: [
+              {
+                instrumentId: "OKX:DOGE-USDT-PERP",
+                venue: "okx",
+                symbol: "DOGE/USDT:USDT",
+                reasons: ["price_mover"],
+                rank: 1,
+                score: assertDecimalStr("10"),
+                enteredPoolTs: 1_700_000_000_000,
+                lastSeenTs: 1_700_000_000_000,
+                snapshot: {
+                  instrumentId: "OKX:DOGE-USDT-PERP",
+                  venue: "okx",
+                  symbol: "DOGE/USDT:USDT",
+                  contractType: "perpetual",
+                  lastPrice: assertDecimalStr("0.42"),
+                  priceChangePct24h: assertDecimalStr("12"),
+                  quoteVolume24h: assertDecimalStr("90000000"),
+                  tsEvent: 1_700_000_000_000,
+                  tsAvailable: 1_700_000_000_000,
+                },
+              },
+            ],
+            totalUniverseCount: 1,
+            addedInstrumentIds: [],
+            removedInstrumentIds: [],
+          },
+        })}
+      >
+        <WatchlistPanel onSelectInstrument={onSelectInstrument} />
+      </WorkbenchContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByTestId("watchlist-view-opportunities"));
+    const dogeRow = screen.getByTestId("opportunity-row-OKX:DOGE-USDT-PERP");
+    fireEvent.click(dogeRow.querySelector("button.opportunity-row-jump")!);
+    await waitFor(() => expect(onSelectInstrument).toHaveBeenCalledWith("OKX:DOGE-USDT-PERP"));
+    expect(selectInstrumentFromVenue).toHaveBeenCalledWith("okx", "OKX:DOGE-USDT-PERP");
+
+    // Edit ONLY minQuoteVolume24h and minAbsFundingRate -> patch omits untouched refreshIntervalMs (10_000ms)
+    fireEvent.click(screen.getByTestId("scanner-config-toggle"));
+    fireEvent.change(screen.getByTestId("scanner-cfg-min-vol"), { target: { value: "12.345678" } });
+    fireEvent.change(screen.getByTestId("scanner-cfg-min-funding"), {
+      target: { value: "0.051234" },
+    });
+    fireEvent.click(screen.getByTestId("scanner-cfg-save"));
+    await waitFor(() => expect(screen.getByText("save failed")).toBeTruthy());
+    expect(screen.queryByText(/已保存|Saved/)).toBeNull();
+    expect(updateScannerConfig).toHaveBeenCalledWith({
+      minQuoteVolume24h: "12345678",
+      minAbsFundingRate: "0.00051234",
+    });
+
+    failSave = false;
+    fireEvent.click(screen.getByTestId("scanner-cfg-save"));
+    await waitFor(() => expect(screen.getByText(/已保存|Saved/)).toBeTruthy());
   });
 });

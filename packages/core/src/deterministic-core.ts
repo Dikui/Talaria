@@ -73,6 +73,7 @@ import {
   isConsolidatableTimeframe,
   type ConsolidatableTimeframe,
 } from "./bar-consolidator.js";
+import { resolveVerifiedInstrumentsFromVenues } from "./catalog-discovery.js";
 import {
   isClassicPlugin,
   type ClassicAdaptedPlugin,
@@ -428,6 +429,7 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly alertPausedInstruments = new Set<string>();
   private queueTail: Promise<void> = Promise.resolve();
   private readonly lastCloseByStream = new Map<string, DecimalStr>();
+  private readonly lastCloseTsByStream = new Map<string, number>();
   private readonly lastBarExtremeByStream = new Map<
     string,
     { readonly tsEvent: number; readonly high: DecimalStr; readonly low: DecimalStr }
@@ -457,6 +459,7 @@ export class DeterministicCore implements DeterministicCorePort {
   >();
   private readonly watchlistAlertAggregator: WatchlistAlertAggregator;
   private activeWatchlistAlertsByStreamKey = new Map<string, readonly WatchlistAlertRule[]>();
+  private watchlistSyncVersion = 0;
   private readonly foundationUnsubscribers: Array<() => void> = [];
   private executionRoundUnsubscribe: (() => void) | null = null;
   private lastActiveRoundInstrumentKey = "";
@@ -593,7 +596,12 @@ export class DeterministicCore implements DeterministicCorePort {
             tsUtc: this.now(),
             ...payload,
           });
-          if (payload.timeframe === "1m" && payload.bars.length > 0 && !this.isClosed) {
+          if (
+            payload.timeframe === "1m" &&
+            payload.reason !== "warmup" &&
+            payload.bars.length > 0 &&
+            !this.isClosed
+          ) {
             void this.enqueue(async () => {
               if (this.isClosed) return;
               const finalized = this.barConsolidator.ingestBackfilled1mBars(payload.bars);
@@ -713,6 +721,8 @@ export class DeterministicCore implements DeterministicCorePort {
     this.barConsolidator.clear();
     this.lazyWarmupInFlight.clear();
     this.activeWatchlistAlertsByStreamKey.clear();
+    this.lastCloseTsByStream.clear();
+    this.watchlistSyncVersion += 1;
     this.watchlistAlertAggregator.close();
     this.executionEngine?.close();
     this.store.close();
@@ -733,15 +743,6 @@ export class DeterministicCore implements DeterministicCorePort {
     for (const instrumentId of pinned) {
       if (this.dataFoundation.instruments.get(instrumentId)) {
         await this.dataFoundation.promoteToArchivedDataset?.(instrumentId, "pinned_collector");
-      }
-    }
-    for (const rule of this.store.listAlertRules()) {
-      if (
-        resolveAlertStatus(rule) === "active" &&
-        rule.enabled &&
-        this.dataFoundation.instruments.get(rule.instrumentId)
-      ) {
-        await this.dataFoundation.promoteToArchivedDataset?.(rule.instrumentId, "alert_rule");
       }
     }
     if (
@@ -1296,13 +1297,6 @@ export class DeterministicCore implements DeterministicCorePort {
 
   async upsertAlertRule(rule: AlertRule): Promise<AlertRule> {
     const saved = this.store.upsertAlertRule(rule);
-    if (
-      resolveAlertStatus(saved) === "active" &&
-      saved.enabled &&
-      this.dataFoundation.instruments.get(saved.instrumentId)
-    ) {
-      await this.dataFoundation.promoteToArchivedDataset?.(saved.instrumentId, "alert_rule");
-    }
     this.eventStreamImpl.emit({
       type: "alert.updated",
       tsUtc: this.now(),
@@ -1318,13 +1312,6 @@ export class DeterministicCore implements DeterministicCorePort {
     allowedSources?: readonly OutputSource[],
   ): Promise<AlertRule> {
     const updated = this.store.setAlertRuleStatus(alertId, status, this.now(), allowedSources);
-    if (
-      resolveAlertStatus(updated) === "active" &&
-      updated.enabled &&
-      this.dataFoundation.instruments.get(updated.instrumentId)
-    ) {
-      await this.dataFoundation.promoteToArchivedDataset?.(updated.instrumentId, "alert_rule");
-    }
     this.eventStreamImpl.emit({
       type: "alert.updated",
       tsUtc: this.now(),
@@ -1456,24 +1443,53 @@ export class DeterministicCore implements DeterministicCorePort {
     return condition.kind === "indicator_condition" || condition.kind === "plugin_signal";
   }
 
-  private buildFallbackPerpetualInstrument(entry: DynamicCandidateEntry): Instrument {
-    const slashParts = entry.symbol.split("/");
-    const baseAsset = slashParts[0] ?? entry.symbol;
-    const quotePart = slashParts[1] ?? "USDT";
-    const quoteAsset = quotePart.split(":")[0] ?? "USDT";
-    return {
-      instrumentId: entry.instrumentId,
-      venue: entry.venue,
-      symbol: entry.symbol,
-      baseAsset,
-      quoteAsset,
-      contractType: "perpetual",
-      priceTick: assertDecimalStr("0.0001"),
-      qtyStep: assertDecimalStr("0.001"),
-      priceScale: 4,
-      qtyScale: 3,
-      active: true,
+  private conditionRequiresDerivatives(
+    condition: AlertCondition | WatchlistAlertCondition,
+    timeframe: Timeframe,
+  ): boolean {
+    const pluginNeedsDerivs = (
+      pluginId: string,
+      params: Readonly<Record<string, unknown>>,
+    ): boolean => {
+      const plugin = this.registry.get(pluginId);
+      if (!plugin) return false;
+      if (isClassicPlugin(plugin)) return false;
+      try {
+        const reqs = resolveEffectivePluginDataRequirements(plugin, params, timeframe);
+        return reqs === undefined || (reqs.derivativeKinds?.length ?? 0) > 0;
+      } catch {
+        return false;
+      }
     };
+    if (condition.kind === "indicator_condition") {
+      if (
+        condition.lhs.kind === "series" &&
+        pluginNeedsDerivs(condition.lhs.pluginId, condition.lhs.params ?? {})
+      ) {
+        return true;
+      }
+      if (
+        condition.rhs.kind === "series" &&
+        pluginNeedsDerivs(condition.rhs.pluginId, condition.rhs.params ?? {})
+      ) {
+        return true;
+      }
+      return false;
+    }
+    if (condition.kind === "plugin_signal") {
+      if (condition.pluginId) {
+        const cfg = this.store.getPluginConfig(condition.pluginId);
+        return pluginNeedsDerivs(condition.pluginId, cfg?.params ?? {});
+      }
+      return this.registry
+        .list()
+        .filter((p) => this.isPluginEffectivelyEnabled(p))
+        .some((p) => {
+          const cfg = this.store.getPluginConfig(p.manifest.id);
+          return pluginNeedsDerivs(p.manifest.id, cfg?.params ?? {});
+        });
+    }
+    return false;
   }
 
   private async ensureCandidateInstrumentsRegistered(
@@ -1488,29 +1504,33 @@ export class DeterministicCore implements DeterministicCorePort {
     if (missing.length === 0) {
       return;
     }
-    const missingVenues = new Set(missing.map((entry) => entry.venue.toLowerCase()));
-    const discoveredMap = new Map<string, Instrument>();
-    if (this.dataFoundation.discoverVenueInstruments) {
-      for (const venue of missingVenues) {
-        const discovered = await this.dataFoundation
-          .discoverVenueInstruments(venue, { contractType: "perpetual" })
-          .catch(() => [] as readonly Instrument[]);
-        for (const inst of discovered) {
-          discoveredMap.set(inst.instrumentId, inst);
-        }
-      }
-    }
-    for (const entry of missing) {
-      if (this.dataFoundation.instruments.get(entry.instrumentId)) {
+    const { resolved, unresolved } = await resolveVerifiedInstrumentsFromVenues(
+      this.dataFoundation,
+      missing.map((entry) => ({
+        instrumentId: entry.instrumentId,
+        venue: entry.venue,
+        contractType: "perpetual" as const,
+      })),
+    );
+    for (const inst of resolved.values()) {
+      if (this.dataFoundation.instruments.get(inst.instrumentId)) {
         continue;
       }
-      const resolved =
-        discoveredMap.get(entry.instrumentId) ?? this.buildFallbackPerpetualInstrument(entry);
       try {
-        this.dataFoundation.registerInstrument(resolved);
+        this.dataFoundation.registerInstrument(inst);
       } catch {
         // Ignore transient catalog registration errors for individual candidates
       }
+    }
+    if (unresolved.length > 0) {
+      this.healthReporter.recordComponentCheck({
+        componentId: "core:scanner:catalog_unresolved",
+        sourceLayer: "core",
+        status: "warn",
+        checkedTs: this.now(),
+        message: `Unresolved dynamic candidate metadata skipped (no fallback tick/step fabricated): ${unresolved.slice(0, 5).join(", ")}`,
+        details: { advisory: true, unresolvedCount: unresolved.length },
+      });
     }
   }
 
@@ -1518,12 +1538,20 @@ export class DeterministicCore implements DeterministicCorePort {
     if (this.isClosed) {
       return;
     }
+    const syncVersion = ++this.watchlistSyncVersion;
+    const initialRules = this.store
+      .listWatchlistAlertRules()
+      .filter((r) => resolveWatchlistAlertStatus(r) === "active" && r.enabled);
+    if (initialRules.some((r) => r.target.kind === "dynamic_candidate_pool")) {
+      await this.ensureCandidateInstrumentsRegistered(this.latestCandidatePool.entries);
+    }
+    if (this.isClosed || syncVersion !== this.watchlistSyncVersion) {
+      return;
+    }
+    // Re-read rules after awaiting discovery so concurrent deactivations are never reverted.
     const activeRules = this.store
       .listWatchlistAlertRules()
       .filter((r) => resolveWatchlistAlertStatus(r) === "active" && r.enabled);
-    if (activeRules.some((r) => r.target.kind === "dynamic_candidate_pool")) {
-      await this.ensureCandidateInstrumentsRegistered(this.latestCandidatePool.entries);
-    }
     const nextSynth = new Map<string, Set<ConsolidatableTimeframe>>();
     const nextDirect = new Map<
       string,
@@ -1842,11 +1870,38 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     const desiredPerpInstruments = new Set<string>();
-    for (const target of desiredBars.values()) {
-      const inst = this.dataFoundation.instruments.get(target.instrumentId);
-      if (!inst) continue;
-      if (inst.contractType === "perpetual") {
+    const addPerpIfKnown = (instrumentId: string): void => {
+      const inst = this.dataFoundation.instruments.get(instrumentId);
+      if (inst && inst.contractType === "perpetual") {
         desiredPerpInstruments.add(inst.instrumentId);
+      }
+    };
+    for (const target of this.focusedStreamTargets) {
+      addPerpIfKnown(target.instrumentId);
+    }
+    for (const instrumentId of this.store.listPinnedCollectors()) {
+      addPerpIfKnown(instrumentId);
+    }
+    if (this.executionEngine) {
+      for (const instrumentId of this.executionEngine.listActiveRoundInstruments()) {
+        addPerpIfKnown(instrumentId);
+      }
+    }
+    for (const rule of this.store.listAlertRules()) {
+      if (
+        resolveAlertStatus(rule) === "active" &&
+        rule.enabled &&
+        this.conditionRequiresDerivatives(rule.condition, rule.timeframe)
+      ) {
+        addPerpIfKnown(rule.instrumentId);
+      }
+    }
+    for (const rules of this.activeWatchlistAlertsByStreamKey.values()) {
+      for (const rule of rules) {
+        if (!this.conditionRequiresDerivatives(rule.condition, rule.timeframe)) continue;
+        for (const instrumentId of this.resolveWatchlistAlertInstruments(rule)) {
+          addPerpIfKnown(instrumentId);
+        }
       }
     }
 
@@ -2217,6 +2272,7 @@ export class DeterministicCore implements DeterministicCorePort {
     limitBars: number,
     extraTimeframesSet: ReadonlySet<Timeframe>,
     strictCutoff?: boolean,
+    localOnly?: boolean,
   ): Promise<PointInTimeView> {
     if (extraTimeframesSet.size === 0) {
       return baseView;
@@ -2235,6 +2291,7 @@ export class DeterministicCore implements DeterministicCorePort {
         limitBars,
         includeDerivatives: false,
         ...(strictCutoff ? { strictCutoff: true } : {}),
+        ...(localOnly ? { localOnly: true } : {}),
       });
       extraTimeframeBars[extraTf] = extraView.bars;
     }
@@ -2546,6 +2603,7 @@ export class DeterministicCore implements DeterministicCorePort {
       limitBars,
       extraTimeframesSet,
       options.strictCutoff,
+      options.localOnly,
     );
     const ctx = createPluginReadonlyContext(view);
 
@@ -2714,7 +2772,52 @@ export class DeterministicCore implements DeterministicCorePort {
     });
   }
 
-  private shouldComputeChartStateForSynthesizedTick(tick: MarketTickEvent): boolean {
+  private hasNonWatchlistStreamOwner(instrumentId: string, timeframe: Timeframe): boolean {
+    if (
+      this.focusedStreamTargets.some(
+        (t) => t.instrumentId === instrumentId && t.timeframe === timeframe,
+      )
+    ) {
+      return true;
+    }
+    if (
+      this.store
+        .listAlertRules(instrumentId)
+        .some(
+          (r) =>
+            resolveAlertStatus(r) === "active" &&
+            r.enabled &&
+            r.timeframe === timeframe,
+        )
+    ) {
+      return true;
+    }
+    if (timeframe === "1m") {
+      if (this.explicitSynthesizedTargets.has(instrumentId)) {
+        return true;
+      }
+      if (this.store.listPinnedCollectors().includes(instrumentId)) {
+        return true;
+      }
+      if (this.executionEngine?.listActiveRoundInstruments().includes(instrumentId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isWatchlistOnlyStream(instrumentId: string, timeframe: Timeframe): boolean {
+    if (this.hasNonWatchlistStreamOwner(instrumentId, timeframe)) {
+      return false;
+    }
+    const directWl = this.activeWatchlistAlertsByStreamKey.get(`${timeframe}|${instrumentId}`);
+    if (directWl && directWl.length > 0) {
+      return true;
+    }
+    return timeframe === "1m" && this.watchlistSynthesizedTargets.has(instrumentId);
+  }
+
+  private shouldComputeChartStateForStream(tick: MarketTickEvent): boolean {
     if (
       this.focusedStreamTargets.some(
         (t) => t.instrumentId === tick.instrumentId && t.timeframe === tick.timeframe,
@@ -2743,6 +2846,8 @@ export class DeterministicCore implements DeterministicCorePort {
     options: { readonly synthesized?: boolean } = {},
   ): Promise<readonly AlertTriggerEvent[]> {
     const isSynthesized = options.synthesized === true;
+    const isWatchlistOnly = this.isWatchlistOnlyStream(tick.instrumentId, tick.timeframe);
+    const localOnlyEval = isSynthesized || isWatchlistOnly;
     if (isSynthesized && tick.isBarClosed) {
       this.dataFoundation.ingestSynthesizedClosedBar?.(tick.bar);
     }
@@ -2756,7 +2861,7 @@ export class DeterministicCore implements DeterministicCorePort {
     let projection: ChartStateProjection | null = null;
     if (
       tick.isBarClosed &&
-      (!isSynthesized || this.shouldComputeChartStateForSynthesizedTick(tick))
+      (!localOnlyEval || this.shouldComputeChartStateForStream(tick))
     ) {
       projection = await this.computeChartStateInternal(
         tick.instrumentId,
@@ -2765,14 +2870,17 @@ export class DeterministicCore implements DeterministicCorePort {
         {
           persistOverlays: true,
           strictCutoff: true,
-          ...(isSynthesized ? { localOnly: true } : {}),
+          ...(localOnlyEval ? { localOnly: true } : {}),
         },
       );
     }
 
     const triggered = await this.evaluateAlertsForTick(tick, projection);
-    await this.evaluateWatchlistAlertsForTick(tick, projection, isSynthesized);
-    if (this.executionEngine) {
+    await this.evaluateWatchlistAlertsForTick(tick, projection, localOnlyEval);
+    const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
+    const prevCloseTs = this.lastCloseTsByStream.get(streamKey);
+    const isFreshOrEqual = prevCloseTs === undefined || tick.tsEvent >= prevCloseTs;
+    if (this.executionEngine && isFreshOrEqual) {
       const currentFinest = this.executionTickTimeframeByInstrument.get(tick.instrumentId);
       if (
         currentFinest === undefined ||
@@ -2787,21 +2895,23 @@ export class DeterministicCore implements DeterministicCorePort {
         await this.executionEngine.processMarketBar(tick.bar, tick.tsAvailable);
       }
     }
-    const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
-    const barClose = assertDecimalStr(tick.bar.close);
-    const barHigh = assertDecimalStr(tick.bar.high);
-    const barLow = assertDecimalStr(tick.bar.low);
-    this.lastCloseByStream.set(streamKey, barClose);
-    if (tick.isBarClosed) {
-      this.lastBarExtremeByStream.delete(streamKey);
-    } else {
-      const prevExtreme = this.lastBarExtremeByStream.get(streamKey);
-      const sameBar = prevExtreme !== undefined && prevExtreme.tsEvent === tick.tsEvent;
-      this.lastBarExtremeByStream.set(streamKey, {
-        tsEvent: tick.tsEvent,
-        high: sameBar && cmpDec(prevExtreme.high, barHigh) > 0 ? prevExtreme.high : barHigh,
-        low: sameBar && cmpDec(prevExtreme.low, barLow) < 0 ? prevExtreme.low : barLow,
-      });
+    if (isFreshOrEqual) {
+      const barClose = assertDecimalStr(tick.bar.close);
+      const barHigh = assertDecimalStr(tick.bar.high);
+      const barLow = assertDecimalStr(tick.bar.low);
+      this.lastCloseByStream.set(streamKey, barClose);
+      this.lastCloseTsByStream.set(streamKey, tick.tsEvent);
+      if (tick.isBarClosed) {
+        this.lastBarExtremeByStream.delete(streamKey);
+      } else {
+        const prevExtreme = this.lastBarExtremeByStream.get(streamKey);
+        const sameBar = prevExtreme !== undefined && prevExtreme.tsEvent === tick.tsEvent;
+        this.lastBarExtremeByStream.set(streamKey, {
+          tsEvent: tick.tsEvent,
+          high: sameBar && cmpDec(prevExtreme.high, barHigh) > 0 ? prevExtreme.high : barHigh,
+          low: sameBar && cmpDec(prevExtreme.low, barLow) < 0 ? prevExtreme.low : barLow,
+        });
+      }
     }
     return triggered;
   }
@@ -3043,7 +3153,7 @@ export class DeterministicCore implements DeterministicCorePort {
   private async evaluateWatchlistAlertsForTick(
     tick: MarketTickEvent,
     projection: ChartStateProjection | null,
-    isSynthesized = false,
+    _isSynthesized = false,
   ): Promise<void> {
     const rules =
       this.activeWatchlistAlertsByStreamKey.get(`${tick.timeframe}|${tick.instrumentId}`) ?? [];
@@ -3088,7 +3198,7 @@ export class DeterministicCore implements DeterministicCorePort {
             dataFoundation: this.dataFoundation,
             attachExtraTimeframeBars: this.attachExtraTimeframeBars.bind(this),
             defaultLimitBars: this.defaultLimitBars,
-            localOnly: isSynthesized,
+            localOnly: true,
           })
         : new Map<string, IndicatorRuleEvaluationMatch>();
 
@@ -3114,7 +3224,7 @@ export class DeterministicCore implements DeterministicCorePort {
             {
               persistOverlays: false,
               strictCutoff: true,
-              ...(isSynthesized ? { localOnly: true } : {}),
+              localOnly: true,
               pluginIds: missingSignalPluginIds,
             },
           )
@@ -3205,12 +3315,33 @@ export class DeterministicCore implements DeterministicCorePort {
           instrumentId: tick.instrumentId,
           timeframe: tick.timeframe,
           cutoffTs: tick.tsAvailable,
-          limitBars: this.defaultLimitBars,
-          includeDerivatives: true,
+          limitBars: Math.min(this.defaultLimitBars, 300),
+          includeDerivatives: this.conditionRequiresDerivatives(rule.condition, tick.timeframe),
+          localOnly: true,
         },
         "ALERT_TRIGGER",
         { pluginContext },
       );
+
+      // Re-check rule lifecycle, membership, health, and cooldown after awaiting snapshot freeze.
+      if (this.isClosed) {
+        return;
+      }
+      const latestRule = this.store.getWatchlistAlertRule(rule.watchlistAlertId);
+      if (
+        !latestRule ||
+        resolveWatchlistAlertStatus(latestRule) !== "active" ||
+        !latestRule.enabled ||
+        !this.resolveWatchlistAlertInstruments(latestRule).includes(tick.instrumentId) ||
+        this.healthReader.getInstrumentHealth(tick.instrumentId).pauseAlerts ||
+        this.watchlistAlertAggregator.isInCooldown(
+          latestRule,
+          tick.instrumentId,
+          tick.tsAvailable,
+        )
+      ) {
+        continue;
+      }
 
       const hit: WatchlistAlertHit = {
         triggerId: `wtrig-${randomUUID()}`,
@@ -3223,7 +3354,7 @@ export class DeterministicCore implements DeterministicCorePort {
         ...(prevClose !== undefined ? { prevClose } : {}),
         ...(match.pluginId ? { pluginId: match.pluginId } : {}),
       };
-      this.watchlistAlertAggregator.enqueueHit(rule, hit);
+      this.watchlistAlertAggregator.enqueueHit(latestRule, hit);
     }
   }
 

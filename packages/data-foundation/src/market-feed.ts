@@ -68,6 +68,7 @@ export interface HistoricalQueryOptions {
   readonly granularity?: string;
   /** When true, fallback/backfill paths must not widen queries earlier than `sinceTs`. */
   readonly strictSince?: boolean;
+  readonly signal?: AbortSignal;
 }
 
 export interface HistoricalBarsFetchResult {
@@ -639,6 +640,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly combinedMuxFatalListeners = new Map<
     "fapi" | "spot",
     Set<(err: ExchangeAccessBlockedError) => void>
+  >();
+  private readonly combinedMuxReconnectListeners = new Map<
+    "fapi" | "spot",
+    Set<(streamNames: ReadonlySet<string>) => void>
   >();
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
@@ -2745,8 +2750,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       now: this.now,
       explicitProxyUrl: this.explicitProxyUrl,
       onSocketError: ({ shardId, error }) => {
-        const blockedStatus = parseExchangeAccessBlockedStatus(error);
-        const detail = error instanceof Error ? error.message : String(error);
+        const detail = extractWebSocketErrorMessage(error, error instanceof Error ? error.message : String(error));
+        const blockedStatus = parseExchangeAccessBlockedStatus(detail) ?? parseExchangeAccessBlockedStatus(error);
         if (blockedStatus !== null) {
           const blockedErr = this.recordScopeAccessBlocked({
             scope,
@@ -2773,7 +2778,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           details: { advisory: true },
         });
       },
-      onReconnect: ({ shardId }) => {
+      onReconnect: ({ shardId, streamNames }) => {
+        const reconnectedSet = new Set(streamNames);
+        const listeners = this.combinedMuxReconnectListeners.get(scope);
+        if (listeners) {
+          for (const listener of Array.from(listeners)) {
+            listener(reconnectedSet);
+          }
+        }
         this.health.recordComponentCheck({
           componentId: `feed:binance:combined_mux:${scope}`,
           sourceLayer: "data-foundation",
@@ -2848,18 +2860,24 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       tsOpen > state.currentOpenBar.tsEvent &&
       state.currentOpenBar.tsEvent > state.lastClosedTsEvent
     ) {
-      const closedPrev: BarRecord = { ...state.currentOpenBar, isClosed: true, tsAvailable };
-      state.lastClosedTsEvent = closedPrev.tsEvent;
-      state.currentOpenBar = null;
-      queue.push({
-        instrumentId: instrument.instrumentId,
-        timeframe,
-        tsEvent: closedPrev.tsEvent,
-        tsAvailable,
-        bar: closedPrev,
-        isBarClosed: true,
-      });
-      pushed = true;
+      const gapMs = tsOpen - state.currentOpenBar.tsEvent;
+      if (gapMs === timeframeToMs(timeframe)) {
+        const closedPrev: BarRecord = { ...state.currentOpenBar, isClosed: true, tsAvailable };
+        state.lastClosedTsEvent = closedPrev.tsEvent;
+        state.currentOpenBar = null;
+        queue.push({
+          instrumentId: instrument.instrumentId,
+          timeframe,
+          tsEvent: closedPrev.tsEvent,
+          tsAvailable,
+          bar: closedPrev,
+          isBarClosed: true,
+        });
+        pushed = true;
+      } else {
+        // Skipped across a gap/disconnect: drop unclosed preview instead of fabricating a close.
+        state.currentOpenBar = null;
+      }
     }
 
     if (isClosed) {
@@ -2942,6 +2960,17 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       notifyWake();
     };
     scopeListeners.add(onFatalError);
+    let reconnectListeners = this.combinedMuxReconnectListeners.get(scope);
+    if (!reconnectListeners) {
+      reconnectListeners = new Set();
+      this.combinedMuxReconnectListeners.set(scope, reconnectListeners);
+    }
+    const onReconnectStream = (streamNames: ReadonlySet<string>): void => {
+      if (streamNames.has(streamName)) {
+        klineState.currentOpenBar = null;
+      }
+    };
+    reconnectListeners.add(onReconnectStream);
     const unsubscribe = mux.subscribe(streamName, (data) => {
       try {
         if (this.processKlineEnvelope(data, instrument, timeframe, rawSymbol, klineState, queue)) {
@@ -2974,6 +3003,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     } finally {
       unsubscribe();
       scopeListeners.delete(onFatalError);
+      reconnectListeners.delete(onReconnectStream);
       signal?.removeEventListener("abort", notifyWake);
       this.closeController.signal.removeEventListener("abort", notifyWake);
     }
@@ -3967,17 +3997,20 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         };
         const matchesKind =
           kind === "perpetual"
-            ? s.contractType === "PERPETUAL" && s.quoteAsset === "USDT" && s.status === "TRADING"
+            ? s.contractType === "PERPETUAL" &&
+              (s.quoteAsset === "USDT" || s.quoteAsset === "USDC") &&
+              s.status === "TRADING"
             : s.quoteAsset === "USDT" &&
               s.status === "TRADING" &&
               s.isSpotTradingAllowed !== false;
         if (!matchesKind || typeof s.baseAsset !== "string" || s.baseAsset.length === 0) {
           continue;
         }
+        const quote = s.quoteAsset === "USDC" ? "USDC" : "USDT";
         const base = s.baseAsset.toUpperCase();
         const suffix = kind === "perpetual" ? "PERP" : "SPOT";
-        const instrumentId = `BINANCE:${base}-USDT-${suffix}`;
-        const symbol = kind === "perpetual" ? `${base}/USDT:USDT` : `${base}/USDT`;
+        const instrumentId = `BINANCE:${base}-${quote}-${suffix}`;
+        const symbol = kind === "perpetual" ? `${base}/${quote}:${quote}` : `${base}/${quote}`;
 
         let rawTickSize: unknown;
         let rawStepSize: unknown;
@@ -4012,7 +4045,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           venue: BINANCE_VENUE,
           symbol,
           baseAsset: base,
-          quoteAsset: "USDT",
+          quoteAsset: quote,
           contractType: kind,
           priceTick,
           qtyStep,

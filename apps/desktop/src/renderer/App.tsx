@@ -2091,14 +2091,20 @@ export function App({
     );
   }, []);
 
-  const runMutation = useCallback(async (action: () => Promise<void>) => {
-    setErrorBanner(null);
-    try {
-      await action();
-    } catch (error) {
-      setErrorBanner(error instanceof Error ? error.message : String(error));
-    }
-  }, []);
+  const runMutation = useCallback(
+    async (action: () => Promise<void>, options?: { readonly rethrow?: boolean }) => {
+      setErrorBanner(null);
+      try {
+        await action();
+      } catch (error) {
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+        if (options?.rethrow) {
+          throw error;
+        }
+      }
+    },
+    [],
+  );
 
   const refreshPluginAndChartState = useCallback(async () => {
     const market = activeMarketRef.current;
@@ -2929,7 +2935,8 @@ export function App({
   );
 
   const selectInstrumentFromVenue = useCallback(
-    async (venue: string, nextInstrumentId: string) => {
+    async (venue: string, nextInstrumentId: string): Promise<string | void> => {
+      let selectedId: string | undefined;
       await runMutation(async () => {
         const selected = await gatewayClient.selectVenueInstrument(venue, nextInstrumentId);
         const [instrumentList, auditList] = await Promise.all([
@@ -2939,7 +2946,9 @@ export function App({
         setInstruments(instrumentList);
         setAudits(auditList);
         setInstrumentId(selected.instrumentId);
+        selectedId = selected.instrumentId;
       });
+      return selectedId;
     },
     [gatewayClient, runMutation, setInstrumentId],
   );
@@ -3165,15 +3174,18 @@ export function App({
   const updateScannerConfig = useCallback(
     async (patch: UpdateScannerConfigInput): Promise<void> => {
       if (!gatewayClient.updateScannerConfig) return;
-      await runMutation(async () => {
-        const res = await gatewayClient.updateScannerConfig!(patch);
-        setScannerConfig(res.config);
-        setCandidatePool(res.pool);
-        if (gatewayClient.getMarketTickers) {
-          setMarketTickers(await gatewayClient.getMarketTickers());
-        }
-        setAudits(await gatewayClient.listAuditRecords(20));
-      });
+      await runMutation(
+        async () => {
+          const res = await gatewayClient.updateScannerConfig!(patch);
+          setScannerConfig(res.config);
+          setCandidatePool(res.pool);
+          if (gatewayClient.getMarketTickers) {
+            setMarketTickers(await gatewayClient.getMarketTickers());
+          }
+          setAudits(await gatewayClient.listAuditRecords(20));
+        },
+        { rethrow: true },
+      );
     },
     [gatewayClient, runMutation],
   );
@@ -3193,17 +3205,20 @@ export function App({
   const createWatchlistAlertRule = useCallback(
     async (input: UpsertWatchlistAlertPayload): Promise<void> => {
       if (!gatewayClient.upsertWatchlistAlertRule) return;
-      await runMutation(async () => {
-        await gatewayClient.upsertWatchlistAlertRule!(input);
-        const [rules, auditList] = await Promise.all([
-          gatewayClient.listWatchlistAlertRules
-            ? gatewayClient.listWatchlistAlertRules()
-            : Promise.resolve([] as readonly WatchlistAlertRule[]),
-          gatewayClient.listAuditRecords(20),
-        ]);
-        setWatchlistAlerts(rules);
-        setAudits(auditList);
-      });
+      await runMutation(
+        async () => {
+          await gatewayClient.upsertWatchlistAlertRule!(input);
+          const [rules, auditList] = await Promise.all([
+            gatewayClient.listWatchlistAlertRules
+              ? gatewayClient.listWatchlistAlertRules()
+              : Promise.resolve([] as readonly WatchlistAlertRule[]),
+            gatewayClient.listAuditRecords(20),
+          ]);
+          setWatchlistAlerts(rules);
+          setAudits(auditList);
+        },
+        { rethrow: true },
+      );
     },
     [gatewayClient, runMutation],
   );

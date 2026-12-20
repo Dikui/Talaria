@@ -1448,6 +1448,9 @@ export interface WorkbenchMessages {
     readonly scannerEmptyPool: string;
     readonly attachPoolAlertBtn: string;
     readonly attachWatchlistAlertBtn: string;
+    readonly defaultWatchlistName: string;
+    readonly defaultPoolAlertName: string;
+    readonly defaultWatchlistAlertSuffix: string;
     readonly addToWatchlistBtn: string;
     readonly inWatchlistBadge: string;
     readonly reasonLabels: Readonly<Record<string, string>>;
@@ -1465,6 +1468,7 @@ export interface WorkbenchMessages {
     readonly cfgSavingBtn: string;
     readonly cfgSavedHint: string;
     readonly cfgVenuesRequiredError: string;
+    readonly cfgInvalidNumberError: string;
   };
   readonly watchlistAlerts: {
     readonly singleSymbolTab: string;
@@ -3551,6 +3555,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     scannerEmptyPool: "当前筛选条件下暂无入选永续合约，可点击立即刷新或放宽阈值。",
     attachPoolAlertBtn: "给热池挂预警",
     attachWatchlistAlertBtn: "挂清单预警",
+    defaultWatchlistName: "我的关注",
+    defaultPoolAlertName: "热池监控预警",
+    defaultWatchlistAlertSuffix: "清单预警",
     addToWatchlistBtn: "+ 关注",
     inWatchlistBadge: "已关注",
     reasonLabels: {
@@ -3577,6 +3584,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     cfgSavingBtn: "保存中...",
     cfgSavedHint: "配置已保存",
     cfgVenuesRequiredError: "请至少选择一个交易所。",
+    cfgInvalidNumberError: "请输入有效的非负数值。",
   },
   watchlistAlerts: {
     singleSymbolTab: "单币预警",
@@ -5711,6 +5719,9 @@ const EN_MESSAGES: WorkbenchMessages = {
     scannerEmptyPool: "No perpetuals matched the current thresholds. Refresh or relax the filters.",
     attachPoolAlertBtn: "Alert Pool",
     attachWatchlistAlertBtn: "Alert List",
+    defaultWatchlistName: "My Watchlist",
+    defaultPoolAlertName: "Hot Pool Watchlist Alert",
+    defaultWatchlistAlertSuffix: "Alert",
     addToWatchlistBtn: "+ Watch",
     inWatchlistBadge: "Watching",
     reasonLabels: {
@@ -5737,6 +5748,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     cfgSavingBtn: "Saving...",
     cfgSavedHint: "Saved",
     cfgVenuesRequiredError: "Select at least one venue.",
+    cfgInvalidNumberError: "Enter a valid non-negative number.",
   },
   watchlistAlerts: {
     singleSymbolTab: "Single Symbol",

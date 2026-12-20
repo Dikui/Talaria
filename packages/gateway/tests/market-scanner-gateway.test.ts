@@ -64,7 +64,11 @@ describe("Market Scanner Gateway HTTP, WS, and MCP", () => {
         },
       ],
     });
-    const df = new TalariaDataFoundation({ dataDir: dir, feed });
+    const df = new TalariaDataFoundation({
+      dataDir: dir,
+      feed,
+      now: () => 1_700_000_000_000,
+    });
     cleanups.push(() => df.close());
     const core = new DeterministicCore({
       dataFoundation: df,
@@ -182,5 +186,152 @@ describe("Market Scanner Gateway HTTP, WS, and MCP", () => {
     );
     expect(audits.some((a) => a.resource === "scanner:config" && a.decision === "ALLOW")).toBe(true);
     expect(audits.some((a) => a.resource === "scanner:refresh" && a.decision === "ALLOW")).toBe(true);
+  });
+
+  it("enforces catalog.write on watchlist auto-registration, leaves zero side effects on invalid members, rejects fallback ticks, and preserves concurrent patchWatchlist edits", async () => {
+    const dir = makeTempDir();
+    const feed = new FixtureMarketFeed({
+      marketTickers: [
+        {
+          instrumentId: "BINANCE:DOGE-USDC-PERP",
+          venue: "binance",
+          symbol: "DOGE/USDC:USDC",
+          contractType: "perpetual",
+          lastPrice: assertDecimalStr("0.42"),
+          priceChangePct24h: assertDecimalStr("12"),
+          quoteVolume24h: assertDecimalStr("80000000"),
+          tsEvent: 1_700_000_000_000,
+          tsAvailable: 1_700_000_000_000,
+        },
+        {
+          instrumentId: "OKX:GHOST-USDT-PERP",
+          venue: "okx",
+          symbol: "GHOST/USDT:USDT",
+          contractType: "perpetual",
+          lastPrice: assertDecimalStr("1.5"),
+          priceChangePct24h: assertDecimalStr("9"),
+          quoteVolume24h: assertDecimalStr("20000000"),
+          tsEvent: 1_700_000_000_000,
+          tsAvailable: 1_700_000_000_000,
+        },
+      ],
+    });
+    const origDiscover = feed.discoverInstruments?.bind(feed);
+    feed.discoverInstruments = async (venue) => {
+      if (venue === "binance") {
+        return [
+          {
+            instrumentId: "BINANCE:DOGE-USDC-PERP",
+            venue: "binance",
+            symbol: "DOGE/USDC:USDC",
+            baseAsset: "DOGE",
+            quoteAsset: "USDC",
+            contractType: "perpetual",
+            priceTick: assertDecimalStr("0.00001"),
+            qtyStep: assertDecimalStr("1"),
+            priceScale: 5,
+            qtyScale: 0,
+            active: true,
+          },
+        ];
+      }
+      return origDiscover ? origDiscover(venue) : [];
+    };
+
+    const df = new TalariaDataFoundation({
+      dataDir: dir,
+      feed,
+      now: () => 1_700_000_000_000,
+    });
+    cleanups.push(() => df.close());
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => 1_700_000_000_000,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+    const gateway = new PermissionGateway({
+      dataFoundation: df,
+      core,
+      dbPath: path.join(dir, "gateway.sqlite"),
+      now: () => 1_700_000_000_000,
+    });
+    cleanups.push(() => gateway.dispose());
+
+    const ac = new AbortController();
+    const iter = df.subscribeMarketTickers(["binance", "okx"], ac.signal)[Symbol.asyncIterator]();
+    await iter.next();
+    cleanups.push(() => ac.abort());
+
+    const humanCtx = { principal: "HUMAN" as const, actorId: "human-1" };
+    const agentCtx = { principal: "EXTERNAL_AGENT" as const, actorId: "agent-1" };
+
+    // Missing metadata (GHOST) must NOT register guessed fallback tick/step
+    await expect(
+      gateway.upsertWatchlist(humanCtx, {
+        watchlistId: "wl-bad",
+        name: "Bad",
+        instrumentIds: ["BINANCE:DOGE-USDC-PERP", "OKX:GHOST-USDT-PERP"],
+      }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+    expect(df.instruments.get("BINANCE:DOGE-USDC-PERP")).toBeNull();
+    expect(df.instruments.get("OKX:GHOST-USDT-PERP")).toBeNull();
+
+    // EXTERNAL_AGENT lacks catalog.write -> 403 when watchlist requires registering DOGE-USDC
+    await expect(
+      gateway.upsertWatchlist(agentCtx, {
+        watchlistId: "wl-ai-unreg",
+        name: "AI Unreg",
+        instrumentIds: ["BINANCE:DOGE-USDC-PERP"],
+      }),
+    ).rejects.toMatchObject({ statusCode: 403 });
+    expect(df.instruments.get("BINANCE:DOGE-USDC-PERP")).toBeNull();
+
+    // HUMAN succeeds (authorized for catalog.write) and records real USDC tick/step
+    const created = await gateway.upsertWatchlist(humanCtx, {
+      watchlistId: "wl-ok",
+      name: "OK",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+    });
+    expect(created.instrumentIds).toEqual(["BINANCE:BTC-USDT-PERP"]);
+
+    // Concurrent patchWatchlist: force first patch to suspend during discovery while second commits ETH-USDT
+    let slowStartedResolve!: () => void;
+    const slowStarted = new Promise<void>((r) => {
+      slowStartedResolve = r;
+    });
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    const origDfDiscover = df.discoverVenueInstruments.bind(df);
+    df.discoverVenueInstruments = async (venue, opts) => {
+      if (venue === "binance") {
+        slowStartedResolve();
+        await slowGate;
+      }
+      return origDfDiscover(venue, opts);
+    };
+
+    const patchSlow = gateway.patchWatchlist(humanCtx, "wl-ok", {
+      addInstrumentIds: ["BINANCE:DOGE-USDC-PERP"],
+    });
+    await slowStarted;
+    await gateway.patchWatchlist(humanCtx, "wl-ok", {
+      addInstrumentIds: ["BINANCE:ETH-USDT-PERP"],
+    });
+    releaseSlow();
+    const merged = await patchSlow;
+    expect(merged.instrumentIds).toContain("BINANCE:ETH-USDT-PERP");
+    expect(merged.instrumentIds).toContain("BINANCE:DOGE-USDC-PERP");
+    expect(df.instruments.get("BINANCE:DOGE-USDC-PERP")?.priceTick).toBe("0.00001");
+
+    // Deactivated watchlist cannot be patched back to active
+    await gateway.deactivateWatchlist(humanCtx, "wl-ok");
+    await expect(
+      gateway.patchWatchlist(humanCtx, "wl-ok", { addInstrumentIds: ["BINANCE:BTC-USDT-PERP"] }),
+    ).rejects.toMatchObject({ statusCode: 409 });
   });
 });

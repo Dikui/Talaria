@@ -414,4 +414,165 @@ describe("warmupViewingHistory", () => {
     const results = await Promise.all(warmups);
     expect(results.every((n) => n === 0)).toBe(true);
   });
+
+  it("enforces UNSUBSCRIBE-before-SUBSCRIBE capacity, retries failed unsubs, reports control errors, keeps oldSocket open during multi-chunk rotation, and unwraps ErrorEvent 451", async () => {
+    const sockets: FakeMuxSocket[] = [];
+    const seenErrors: unknown[] = [];
+    let failNextUnsub = true;
+    const mux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 2,
+      maxStreamsPerControlFrame: 1,
+      controlPaceMs: 15,
+      maxConnectionLifetimeMs: 80,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        const origSend = ws.send.bind(ws);
+        ws.send = (raw: string) => {
+          const parsed = JSON.parse(raw) as { method?: string };
+          if (parsed.method === "UNSUBSCRIBE" && failNextUnsub) {
+            failNextUnsub = false;
+            throw new Error("temp unsub send error");
+          }
+          origSend(raw);
+        };
+        sockets.push(ws);
+        return ws;
+      },
+      onSocketError: ({ error }) => {
+        seenErrors.push(error);
+      },
+    });
+    cleanups.push(() => mux.close());
+
+    const u1 = mux.subscribe("btcusdt@kline_1m", () => {});
+    const u2 = mux.subscribe("ethusdt@kline_1m", () => {});
+    const s0 = sockets[0]!;
+    s0.open();
+    await new Promise((r) => setTimeout(r, 45));
+
+    // Unsubscribe 1 and subscribe 1 immediately: pendingUnsub keeps server capacity <= 2 on shard 0
+    u1();
+    const u3 = mux.subscribe("solusdt@kline_1m", () => {});
+    await new Promise((r) => setTimeout(r, 90));
+    const methods = s0.sent.map((m: { payload: { method?: string } }) => m.payload.method);
+    const unsubIdx = methods.indexOf("UNSUBSCRIBE");
+    expect(unsubIdx).toBeGreaterThanOrEqual(0);
+    // Shard 1 created while s0 had pendingUnsub so s0 never exceeds cap 2
+    expect(sockets.length).toBeGreaterThanOrEqual(2);
+
+    // Control error frame & ErrorEvent unwrap
+    s0.emit("message", { data: JSON.stringify({ code: -1003, msg: "Too many requests" }) });
+    s0.emit("error", { error: new Error("Unexpected server response: 451") });
+    expect(seenErrors.some((e) => String(e).includes("-1003"))).toBe(true);
+    expect(seenErrors.some((e) => String(e).includes("451"))).toBe(true);
+
+    // Rotation test with >1 chunk (maxStreamsPerControlFrame=1) keeps old socket open until all chunks sent
+    const rotSockets: FakeMuxSocket[] = [];
+    const rotMux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 10,
+      maxStreamsPerControlFrame: 1,
+      controlPaceMs: 25,
+      maxConnectionLifetimeMs: 60,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        rotSockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => rotMux.close());
+    rotMux.subscribe("a@kline_1m", () => {});
+    rotMux.subscribe("b@kline_1m", () => {});
+    const oldSock = rotSockets[0]!;
+    oldSock.open();
+    await new Promise((r) => setTimeout(r, 90));
+    expect(rotSockets.length).toBeGreaterThanOrEqual(2);
+    const newSock = rotSockets[1]!;
+    newSock.open();
+    // After first chunk only, oldSock MUST remain open
+    expect(newSock.sent).toHaveLength(1);
+    expect(oldSock.closed).toBe(false);
+    await new Promise((r) => setTimeout(r, 45));
+    expect(newSock.sent).toHaveLength(2);
+    expect(oldSock.closed).toBe(true);
+    u2();
+    u3();
+  });
+
+  it("serializes warmup pacing slots, evicts stale L0 tickers on unsubscribe, and closes promptly when feed.close releases in-flight fetch", async () => {
+    const dir = makeTempDir();
+    const fetchStarts: number[] = [];
+    const nowStart = Date.now();
+    let releaseFetch!: () => void;
+    let feedClosed = false;
+    const feed = new FixtureMarketFeed({
+      bars: [],
+      marketTickers: [
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          venue: "binance",
+          symbol: "BTC/USDT:USDT",
+          contractType: "perpetual",
+          lastPrice: assertDecimalStr("95000"),
+          priceChangePct24h: assertDecimalStr("2"),
+          quoteVolume24h: assertDecimalStr("900000000"),
+          tsEvent: nowStart,
+          tsAvailable: nowStart,
+        },
+      ],
+    });
+    feed.fetchHistoricalBars = async () => {
+      fetchStarts.push(Date.now());
+      await new Promise<void>((r) => {
+        releaseFetch = r;
+      });
+      return [];
+    };
+    (feed as unknown as { close?: () => Promise<void> }).close = async () => {
+      feedClosed = true;
+      releaseFetch?.();
+    };
+    const df = new TalariaDataFoundation({
+      dataDir: dir,
+      feed,
+      warmupConcurrency: 2,
+      warmupPaceMs: 80,
+    });
+    for (const sym of ["BTC", "ETH"]) {
+      df.registerInstrument({
+        instrumentId: `BINANCE:${sym}-USDT-PERP`,
+        venue: "binance",
+        symbol: `${sym}/USDT:USDT`,
+        baseAsset: sym,
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.01"),
+        qtyStep: assertDecimalStr("0.1"),
+        priceScale: 2,
+        qtyScale: 1,
+        active: true,
+      });
+    }
+
+    // L0 tickers cleared when last subscriber stops
+    const ac = new AbortController();
+    for await (const _batch of df.subscribeMarketTickers(["binance"], ac.signal)) {
+      ac.abort();
+      break;
+    }
+    expect(df.getLatestMarketTickers("binance")).toHaveLength(0);
+
+    // Concurrent warmups reserve serialized >=80ms slots
+    const p1 = df.warmupViewingHistory("BINANCE:BTC-USDT-PERP", "1h", 250);
+    const p2 = df.warmupViewingHistory("BINANCE:ETH-USDT-PERP", "1h", 250);
+    await new Promise((r) => setTimeout(r, 130));
+    expect(fetchStarts.length).toBe(2);
+    expect(fetchStarts[1]! - fetchStarts[0]!).toBeGreaterThanOrEqual(60);
+
+    // close() calls feed.close() first so blocked in-flight fetch unblocks immediately
+    await df.close();
+    expect(feedClosed).toBe(true);
+    await Promise.all([p1, p2]);
+  });
 });

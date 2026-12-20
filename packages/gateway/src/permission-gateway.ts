@@ -1463,6 +1463,12 @@ export class PermissionGateway {
       try {
         const discovered = await this.dataFoundation.discoverVenueInstruments(venue);
         target = discovered.find((inst) => inst.instrumentId === instrumentId);
+        if (!target) {
+          const refreshed = await this.dataFoundation.discoverVenueInstruments(venue, {
+            refreshFromExchange: true,
+          });
+          target = refreshed.find((inst) => inst.instrumentId === instrumentId);
+        }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, msg);

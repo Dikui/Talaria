@@ -21,7 +21,7 @@ interface PendingBatch {
   readonly target: WatchlistAlertTarget;
   readonly timeframe: Timeframe;
   readonly source: OutputSource;
-  readonly windowStartedTs: number;
+  windowStartedTs: number;
   lastHitTs: number;
   readonly hits: WatchlistAlertHit[];
   suppressedCount: number;
@@ -149,11 +149,20 @@ export class WatchlistAlertAggregator {
 
     const existing = this.pendingByRule.get(ruleId);
     if (existing) {
-      existing.hits.push(hit);
-      if (hit.tsTriggered > existing.lastHitTs) {
-        existing.lastHitTs = hit.tsTriggered;
+      const nextStart = Math.min(existing.windowStartedTs, hit.tsTriggered);
+      const nextEnd = Math.max(existing.lastHitTs, hit.tsTriggered);
+      if (nextEnd - nextStart < rule.batchWindowMs) {
+        existing.windowStartedTs = nextStart;
+        existing.lastHitTs = nextEnd;
+        const dupIdx = existing.hits.findIndex((h) => h.instrumentId === hit.instrumentId);
+        if (dupIdx >= 0) {
+          existing.hits[dupIdx] = hit;
+        } else {
+          existing.hits.push(hit);
+        }
+        return null;
       }
-      return null;
+      this.flushRule(ruleId);
     }
 
     const carried = this.takeCarriedSuppressed(ruleId);
@@ -169,9 +178,13 @@ export class WatchlistAlertAggregator {
       suppressedCount: carried,
       timer: null,
     };
+    const delayMs = Math.max(
+      0,
+      Math.min(rule.batchWindowMs, hit.tsTriggered + rule.batchWindowMs - this.now()),
+    );
     const timer = setTimeout(() => {
       this.flushRule(ruleId);
-    }, rule.batchWindowMs);
+    }, delayMs);
     timer.unref?.();
     pending.timer = timer;
     this.pendingByRule.set(ruleId, pending);

@@ -44,9 +44,17 @@ export const CANDIDATE_SELECTION_REASONS = [
 export const CandidateSelectionReasonSchema = z.enum(CANDIDATE_SELECTION_REASONS);
 export type CandidateSelectionReason = z.infer<typeof CandidateSelectionReasonSchema>;
 
+export const SUPPORTED_SCANNER_VENUES = ["binance", "okx"] as const;
+export type SupportedScannerVenue = (typeof SUPPORTED_SCANNER_VENUES)[number];
+
+export const ScannerVenueSchema = z.preprocess(
+  (value) => (typeof value === "string" ? value.trim().toLowerCase() : value),
+  z.enum(SUPPORTED_SCANNER_VENUES),
+);
+
 export const ScannerConfigSchema = z.object({
   enabled: z.boolean(),
-  venues: z.array(z.string().min(1)).min(1),
+  venues: z.array(ScannerVenueSchema).min(1),
   refreshIntervalMs: z.number().int().min(10_000).max(3_600_000),
   topVolumeCount: z.number().int().min(0).max(100),
   anomalyCount: z.number().int().min(0).max(100),
@@ -75,7 +83,7 @@ export const DEFAULT_SCANNER_CONFIG: ScannerConfig = ScannerConfigSchema.parse({
 
 export const UpdateScannerConfigInputSchema = z.object({
   enabled: z.boolean().optional(),
-  venues: z.array(z.string().min(1)).min(1).optional(),
+  venues: z.array(ScannerVenueSchema).min(1).optional(),
   refreshIntervalMs: z.number().int().min(10_000).max(3_600_000).optional(),
   topVolumeCount: z.number().int().min(0).max(100).optional(),
   anomalyCount: z.number().int().min(0).max(100).optional(),

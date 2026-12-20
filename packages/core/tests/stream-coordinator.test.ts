@@ -254,9 +254,7 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
       createdTs: t0,
       updatedTs: t0,
     });
-    expect(stub.promotions).toEqual([
-      { instrumentId: "OKX:ETH-USDT-PERP", reason: "alert_rule" },
-    ]);
+    expect(stub.promotions).toEqual([]);
     await core.setFocusedStreams([{ instrumentId: "OKX:SOL-USDT-PERP", timeframe: "1m" }]);
 
     expect(core.getManagedStreamKeys()).toEqual([

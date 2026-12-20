@@ -52,6 +52,19 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
 
     const feed = new FixtureMarketFeed({});
     const df = new TalariaDataFoundation({ dataDir: dir, feed });
+    df.registerInstrument({
+      instrumentId: "OKX:SOL-USDT-PERP",
+      venue: "okx",
+      symbol: "SOL/USDT:USDT",
+      baseAsset: "SOL",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.1"),
+      priceScale: 2,
+      qtyScale: 1,
+      active: true,
+    });
     cleanups.push(() => df.close());
     const core = new DeterministicCore({
       dataFoundation: df,
@@ -93,19 +106,23 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
       "content-type": "application/json",
     };
 
-    // Create a HUMAN watchlist
+    // Create a HUMAN watchlist with 3 perpetuals
     const wlRes = await fetch(`${desc.baseUrl}/api/watchlists`, {
       method: "POST",
       headers: humanHeaders,
       body: JSON.stringify({
         watchlistId: "wl-main",
         name: "Main",
-        instrumentIds: ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"],
+        instrumentIds: [
+          "BINANCE:BTC-USDT-PERP",
+          "BINANCE:ETH-USDT-PERP",
+          "OKX:SOL-USDT-PERP",
+        ],
       }),
     });
     expect(wlRes.status).toBe(201);
 
-    // Create HUMAN WatchlistAlertRule via HTTP
+    // Create HUMAN WatchlistAlertRule via HTTP (short 50ms batch window, cap=2 to test suppression)
     const createRes = await fetch(`${desc.baseUrl}/api/watchlist-alerts`, {
       method: "POST",
       headers: humanHeaders,
@@ -115,7 +132,8 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
         target: { kind: "watchlist", watchlistId: "wl-main" },
         timeframe: "1m",
         condition: { kind: "price_cross_above", threshold: "95000" },
-        batchWindowMs: 0,
+        batchWindowMs: 50,
+        maxTriggersPerWindow: 2,
       }),
     });
     expect(createRes.status).toBe(201);
@@ -145,43 +163,46 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     const beforeFocus = await gateway.getActiveWakeupFocus(humanCtx, { markRead: false });
     expect(beforeFocus.activeWakeup?.source).toBe("HUMAN");
 
-    // Emit a multi-hit WatchlistAlertBatchEvent into core store/stream via direct trigger path
-    const batch: WatchlistAlertBatchEvent = {
-      batchId: "wbatch-test-multi",
-      watchlistAlertId: "walert-human-1",
-      watchlistAlertName: "Human Breakout",
-      target: { kind: "watchlist", watchlistId: "wl-main" },
-      timeframe: "1m",
-      source: "HUMAN",
-      windowStartedTs: 1_700_000_000_000,
-      windowEndedTs: 1_700_000_010_000,
-      suppressedCount: 2,
-      summaryMessage: "Human Breakout matched 2 instruments (BINANCE:BTC-USDT-PERP, BINANCE:ETH-USDT-PERP) (2 suppressed)",
-      hits: [
-        {
-          triggerId: "wtrig-1",
-          instrumentId: "BINANCE:BTC-USDT-PERP",
-          snapshotId: "snap-btc-1",
-          triggerPrice: assertDecimalStr("95100"),
-          tsTriggered: 1_700_000_001_000,
-          message: "Price crossed above 95000",
-        },
-        {
-          triggerId: "wtrig-2",
-          instrumentId: "BINANCE:ETH-USDT-PERP",
-          snapshotId: "snap-eth-1",
-          triggerPrice: assertDecimalStr("3600"),
-          tsTriggered: 1_700_000_003_000,
-          message: "Price crossed above 95000",
-        },
-      ],
-    };
-    const coreInternal = core as unknown as {
-      handleWatchlistAlertBatchFlushed: (b: WatchlistAlertBatchEvent) => void;
-    };
-    coreInternal.handleWatchlistAlertBatchFlushed(batch);
+    // Drive real public ticks through core -> aggregator timer -> store -> WakeupHub -> NotificationHub
+    const makeBarTick = (inst: string, ts: number, o: string, h: string, l: string, c: string) => ({
+      instrumentId: inst,
+      timeframe: "1m" as const,
+      tsEvent: ts,
+      tsAvailable: ts + 60_000,
+      isBarClosed: true,
+      bar: {
+        instrumentId: inst,
+        timeframe: "1m" as const,
+        tsEvent: ts,
+        tsAvailable: ts + 60_000,
+        open: assertDecimalStr(o),
+        high: assertDecimalStr(h),
+        low: assertDecimalStr(l),
+        close: assertDecimalStr(c),
+        volume: assertDecimalStr("1"),
+        isClosed: true,
+      },
+    });
+    const tPrev = 1_699_999_880_000;
+    const tHit = 1_699_999_940_000;
+    for (const inst of [
+      "BINANCE:BTC-USDT-PERP",
+      "BINANCE:ETH-USDT-PERP",
+      "OKX:SOL-USDT-PERP",
+    ]) {
+      await core.processMarketTick(makeBarTick(inst, tPrev, "94000", "94500", "93900", "94500"));
+    }
+    await core.processMarketTick(
+      makeBarTick("BINANCE:BTC-USDT-PERP", tHit, "94500", "95200", "94500", "95100"),
+    );
+    await core.processMarketTick(
+      makeBarTick("BINANCE:ETH-USDT-PERP", tHit + 10, "94500", "95300", "94500", "95200"),
+    );
+    await core.processMarketTick(
+      makeBarTick("OKX:SOL-USDT-PERP", tHit + 20, "94500", "95400", "94500", "95300"),
+    );
 
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 120));
 
     // Focus stays on HUMAN wakeup
     const afterFocus = await gateway.getActiveWakeupFocus(humanCtx, { markRead: false });
@@ -189,12 +210,11 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
 
     // Batch WakeupEvent persisted with all batchHits & distinct snapshotIds
     const wakeups = await gateway.listWakeupEvents(humanCtx, { limit: 10 });
-    const batchWakeup = wakeups.find((w) => w.batchId === "wbatch-test-multi");
+    const batchWakeup = wakeups.find((w) => w.watchlistAlertId === "walert-human-1");
     expect(batchWakeup).toBeDefined();
-    expect(batchWakeup?.watchlistAlertId).toBe("walert-human-1");
-    expect(batchWakeup?.suppressedCount).toBe(2);
+    expect(batchWakeup?.suppressedCount).toBe(1);
     expect(batchWakeup?.batchHits).toHaveLength(2);
-    expect(batchWakeup?.batchHits?.map((h) => h.snapshotId)).toEqual(["snap-btc-1", "snap-eth-1"]);
+    expect(new Set(batchWakeup?.batchHits?.map((h) => h.snapshotId)).size).toBe(2);
 
     // NotificationHub delivered under trading_alerts (single batch notification)
     const batchHooks = webhookBodies.filter((b) => b.eventType === "watchlist_alert.triggered");
@@ -208,7 +228,7 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     expect(batchesRes.status).toBe(200);
     const batchesJson = (await batchesRes.json()) as WatchlistAlertBatchEvent[];
     expect(batchesJson).toHaveLength(1);
-    expect(batchesJson[0]!.batchId).toBe("wbatch-test-multi");
+    expect(batchesJson[0]!.batchId).toBe(batchWakeup?.batchId);
 
     // Pause, resume, soft-deactivate, and conflict on re-modify
     expect(
@@ -336,5 +356,135 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     expect(legacy?.wakeupId).toBe("wk-legacy-1");
     expect(legacy?.batchHits).toBeUndefined();
     expect(legacy?.watchlistAlertId).toBeUndefined();
+  });
+
+  it("isolates archived warmup & synthesized bars strictly to Viewing Cache and never runs REST backfill on pure-price rules", async () => {
+    const dir = makeTempDir();
+    const restCalls: Array<{ inst: string; tf: string }> = [];
+    const nowTs = 1_700_000_000_000;
+    const feed = new FixtureMarketFeed({ bars: [] });
+    feed.fetchHistoricalBars = async (inst, tf) => {
+      restCalls.push({ inst: inst.instrumentId, tf });
+      return Array.from({ length: 250 }, (_, idx) => {
+        const tsEvent = nowTs - (250 - idx) * 60_000;
+        return {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent,
+          tsAvailable: tsEvent + 60_000,
+          open: assertDecimalStr("100"),
+          high: assertDecimalStr("120"),
+          low: assertDecimalStr("90"),
+          close: assertDecimalStr(idx === 249 ? "115" : "95"),
+          volume: assertDecimalStr("1"),
+          isClosed: true,
+        };
+      });
+    };
+
+    const df = new TalariaDataFoundation({
+      dataDir: dir,
+      feed,
+      autoBackfillOnEmpty: true,
+      now: () => nowTs,
+    });
+    cleanups.push(() => df.close());
+    await df.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
+    const hotBefore = df.getHotStats().hotBarCount;
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => nowTs,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    const batches: WatchlistAlertBatchEvent[] = [];
+    core.eventStream.subscribe((e) => {
+      if (e.type === "watchlist_alert.triggered") batches.push(e.batch);
+    });
+
+    await core.upsertWatchlist({
+      watchlistId: "wl-real",
+      name: "Real",
+      source: "HUMAN",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      createdTs: nowTs,
+      updatedTs: nowTs,
+      active: true,
+    });
+    await core.upsertWatchlistAlertRule({
+      watchlistAlertId: "walert-real-5m",
+      name: "Real 5m Price",
+      source: "HUMAN",
+      target: { kind: "watchlist", watchlistId: "wl-real" },
+      timeframe: "5m",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("110") },
+      enabled: true,
+      status: "active",
+      perInstrumentCooldownMs: 900_000,
+      batchWindowMs: 0,
+      rateLimitWindowMs: 180_000,
+      maxTriggersPerWindow: 30,
+      createdTs: nowTs,
+      updatedTs: nowTs,
+    });
+
+    // Pure-price watchlist rule + 1m warmup must NOT trigger live 5m alerts
+    await df.warmupViewingHistory("BINANCE:BTC-USDT-PERP", "1m", 250);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(batches).toHaveLength(0);
+    expect(df.getHotStats().hotBarCount).toBe(hotBefore);
+    expect(df.getViewingCacheStats().barCount).toBe(250);
+
+    // Synthesized 5m closed bar on archived instrument stays strictly in Viewing Cache
+    const synthTs = nowTs - (nowTs % 300_000) - 300_000;
+    df.ingestSynthesizedClosedBar({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "5m",
+      tsEvent: synthTs,
+      tsAvailable: synthTs + 300_000,
+      open: assertDecimalStr("100"),
+      high: assertDecimalStr("105"),
+      low: assertDecimalStr("99"),
+      close: assertDecimalStr("104"),
+      volume: assertDecimalStr("5"),
+      isClosed: true,
+    });
+    expect(df.getHotStats().hotBarCount).toBe(hotBefore);
+    const merged = await df.queryPit({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "5m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeDerivatives: false,
+      localOnly: true,
+    });
+    expect(merged.bars.some((b) => b.tsEvent === synthTs)).toBe(true);
+
+    // Pure-price watchlist tick evaluation does NOT call REST history even with autoBackfillOnEmpty=true
+    restCalls.length = 0;
+    await core.processMarketTick({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "5m",
+      tsEvent: synthTs + 300_000,
+      tsAvailable: synthTs + 600_000,
+      isBarClosed: true,
+      bar: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "5m",
+        tsEvent: synthTs + 300_000,
+        tsAvailable: synthTs + 600_000,
+        open: assertDecimalStr("104"),
+        high: assertDecimalStr("112"),
+        low: assertDecimalStr("104"),
+        close: assertDecimalStr("111"),
+        volume: assertDecimalStr("2"),
+        isClosed: true,
+      },
+    });
+    expect(restCalls).toEqual([]);
   });
 });
