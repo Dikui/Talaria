@@ -27,6 +27,7 @@ export interface WatchlistHitReservation {
   readonly ruleVersion: number;
   readonly batchWindowMs: number;
   readonly immediate: boolean;
+  readonly rule: WatchlistAlertRule;
 }
 
 interface CommittedHitEntry {
@@ -45,8 +46,9 @@ interface RuleEventBuffer {
   readonly committedHits: CommittedHitEntry[];
   latestRuleVersion: number;
   timer: ReturnType<typeof setTimeout> | null;
+  armedRuleVersion: number | null;
   armedWindowEndTs: number | null;
-  expiredUntilTs: number | null;
+  readonly expiredUntilTsByVersion: Map<number, number>;
 }
 
 function cooldownKey(watchlistAlertId: string, instrumentId: string): string {
@@ -90,6 +92,7 @@ export class WatchlistAlertAggregator {
   ) => void;
   private readonly lastTriggerTsByRuleInstrument = new Map<string, number>();
   private readonly rateWindowTimestampsByRule = new Map<string, number[]>();
+  private readonly prunedRateLimitWatermarkByRule = new Map<string, number>();
   private readonly buffersByRule = new Map<string, RuleEventBuffer>();
   private readonly carriedSuppressedByRule = new Map<string, number>();
   private readonly totalSuppressedByRule = new Map<string, number>();
@@ -135,8 +138,9 @@ export class WatchlistAlertAggregator {
       committedHits: [],
       latestRuleVersion: ruleVersion,
       timer: null,
+      armedRuleVersion: null,
       armedWindowEndTs: null,
-      expiredUntilTs: null,
+      expiredUntilTsByVersion: new Map(),
     };
     this.buffersByRule.set(watchlistAlertId, created);
     return created;
@@ -147,13 +151,14 @@ export class WatchlistAlertAggregator {
       clearTimeout(buffer.timer);
       buffer.timer = null;
     }
+    buffer.armedRuleVersion = null;
     buffer.armedWindowEndTs = null;
   }
 
   private deleteBufferIfIdle(buffer: RuleEventBuffer): void {
     if (buffer.committedHits.length === 0 && buffer.pendingReservations.size === 0) {
       this.clearBufferTimer(buffer);
-      buffer.expiredUntilTs = null;
+      buffer.expiredUntilTsByVersion.clear();
       this.buffersByRule.delete(buffer.watchlistAlertId);
     }
   }
@@ -194,24 +199,77 @@ export class WatchlistAlertAggregator {
     const lastTs = this.lastTriggerTsByRuleInstrument.get(
       cooldownKey(rule.watchlistAlertId, instrumentId),
     );
-    return (
-      lastTs !== undefined &&
-      tsAvailable >= lastTs &&
-      tsAvailable - lastTs < rule.perInstrumentCooldownMs
-    );
+    return lastTs !== undefined && tsAvailable - lastTs < rule.perInstrumentCooldownMs;
+  }
+
+  private getMinPendingTsAcrossRule(watchlistAlertId: string): number | null {
+    let minTs: number | null = null;
+    const buffer = this.buffersByRule.get(watchlistAlertId);
+    if (buffer) {
+      for (const entry of buffer.committedHits) {
+        if (minTs === null || entry.hit.tsTriggered < minTs) {
+          minTs = entry.hit.tsTriggered;
+        }
+      }
+      for (const reservation of buffer.pendingReservations) {
+        if (minTs === null || reservation.tsTriggered < minTs) {
+          minTs = reservation.tsTriggered;
+        }
+      }
+    }
+    const minQueuedTs = this.getMinPendingQueuedTickTs?.() ?? null;
+    if (minQueuedTs !== null && (minTs === null || minQueuedTs < minTs)) {
+      minTs = minQueuedTs;
+    }
+    return minTs;
   }
 
   private tryConsumeRateLimitDirect(rule: WatchlistAlertRule, tsAvailable: number): boolean {
-    const ruleId = rule.watchlistAlertId;
-    const cutoff = tsAvailable - rule.rateLimitWindowMs;
-    const existing = this.rateWindowTimestampsByRule.get(ruleId) ?? [];
-    const active = existing.filter((ts) => ts > cutoff);
-    if (active.length >= rule.maxTriggersPerWindow) {
-      this.rateWindowTimestampsByRule.set(ruleId, active);
+    const cap = rule.maxTriggersPerWindow;
+    if (cap <= 0) {
       return false;
     }
-    active.push(tsAvailable);
-    this.rateWindowTimestampsByRule.set(ruleId, active);
+    const ruleId = rule.watchlistAlertId;
+    const windowMs = rule.rateLimitWindowMs;
+    const prunedWatermark = this.prunedRateLimitWatermarkByRule.get(ruleId);
+    if (prunedWatermark !== undefined && tsAvailable < prunedWatermark + windowMs) {
+      return false;
+    }
+
+    const existing = this.rateWindowTimestampsByRule.get(ruleId) ?? [];
+    const candidate = [...existing];
+    let insertIdx = candidate.length;
+    while (insertIdx > 0 && candidate[insertIdx - 1]! > tsAvailable) {
+      insertIdx -= 1;
+    }
+    candidate.splice(insertIdx, 0, tsAvailable);
+
+    const checkStart = Math.max(0, insertIdx - cap);
+    const checkEnd = Math.min(candidate.length - 1 - cap, insertIdx);
+    for (let i = checkStart; i <= checkEnd; i += 1) {
+      if (candidate[i + cap]! - candidate[i]! < windowMs) {
+        return false;
+      }
+    }
+
+    const maxTs = candidate[candidate.length - 1]!;
+    const minPendingTs = this.getMinPendingTsAcrossRule(ruleId);
+    const retentionAnchor = minPendingTs !== null ? Math.min(maxTs, minPendingTs) : maxTs;
+    const retainCutoff = retentionAnchor - Math.max(windowMs * 2, windowMs + 60_000);
+    let pruneCount = 0;
+    while (pruneCount < candidate.length && candidate[pruneCount]! <= retainCutoff) {
+      pruneCount += 1;
+    }
+    if (pruneCount > 0) {
+      const highestPruned = candidate[pruneCount - 1]!;
+      const prevWatermark = this.prunedRateLimitWatermarkByRule.get(ruleId);
+      if (prevWatermark === undefined || highestPruned > prevWatermark) {
+        this.prunedRateLimitWatermarkByRule.set(ruleId, highestPruned);
+      }
+      candidate.splice(0, pruneCount);
+    }
+
+    this.rateWindowTimestampsByRule.set(ruleId, candidate);
     return true;
   }
 
@@ -253,6 +311,7 @@ export class WatchlistAlertAggregator {
       ruleVersion: rule.updatedTs,
       batchWindowMs: rule.batchWindowMs,
       immediate: rule.batchWindowMs === 0,
+      rule,
     };
     buffer.pendingReservations.add(reservation);
     if (!reservation.immediate) {
@@ -358,7 +417,7 @@ export class WatchlistAlertAggregator {
     const buffer = this.buffersByRule.get(watchlistAlertId);
     if (buffer) {
       this.clearBufferTimer(buffer);
-      buffer.expiredUntilTs = null;
+      buffer.expiredUntilTsByVersion.clear();
       this.buffersByRule.delete(watchlistAlertId);
     }
     this.notifyPersistedSuppressed(watchlistAlertId);
@@ -379,6 +438,9 @@ export class WatchlistAlertAggregator {
     let minTs: number | null = null;
     for (const reservation of buffer.pendingReservations) {
       if (!reservation.immediate && reservation.ruleVersion === ruleVersion) {
+        if (this.isInCooldown(reservation.rule, reservation.instrumentId, reservation.tsTriggered)) {
+          continue;
+        }
         if (minTs === null || reservation.tsTriggered < minTs) {
           minTs = reservation.tsTriggered;
         }
@@ -424,6 +486,9 @@ export class WatchlistAlertAggregator {
       if (reservation.immediate) {
         continue;
       }
+      if (this.isInCooldown(reservation.rule, reservation.instrumentId, reservation.tsTriggered)) {
+        continue;
+      }
       if (
         reservation.ruleVersion < earliestVersion ||
         (reservation.ruleVersion === earliestVersion && reservation.tsTriggered < earliestTs)
@@ -436,30 +501,38 @@ export class WatchlistAlertAggregator {
 
     if (!Number.isFinite(earliestTs)) {
       this.clearBufferTimer(buffer);
-      buffer.expiredUntilTs = null;
+      buffer.expiredUntilTsByVersion.clear();
       this.deleteBufferIfIdle(buffer);
       return;
     }
 
     const desiredWindowEndTs = earliestTs + earliestWindowMs;
-    if (buffer.expiredUntilTs !== null && buffer.expiredUntilTs >= desiredWindowEndTs) {
+    const versionExpiredUntil = buffer.expiredUntilTsByVersion.get(earliestVersion);
+    if (versionExpiredUntil !== undefined && versionExpiredUntil >= desiredWindowEndTs) {
       this.clearBufferTimer(buffer);
       return;
     }
-    if (buffer.timer !== null && buffer.armedWindowEndTs === desiredWindowEndTs) {
+    if (
+      buffer.timer !== null &&
+      buffer.armedRuleVersion === earliestVersion &&
+      buffer.armedWindowEndTs === desiredWindowEndTs
+    ) {
       return;
     }
 
     this.clearBufferTimer(buffer);
     const delayMs = Math.max(0, Math.min(earliestWindowMs, desiredWindowEndTs - this.now()));
+    buffer.armedRuleVersion = earliestVersion;
     buffer.armedWindowEndTs = desiredWindowEndTs;
     const timer = setTimeout(() => {
       buffer.timer = null;
+      buffer.armedRuleVersion = null;
       buffer.armedWindowEndTs = null;
-      buffer.expiredUntilTs =
-        buffer.expiredUntilTs === null
-          ? desiredWindowEndTs
-          : Math.max(buffer.expiredUntilTs, desiredWindowEndTs);
+      const prevExpired = buffer.expiredUntilTsByVersion.get(earliestVersion);
+      buffer.expiredUntilTsByVersion.set(
+        earliestVersion,
+        prevExpired === undefined ? desiredWindowEndTs : Math.max(prevExpired, desiredWindowEndTs),
+      );
       this.drainRuleBuffer(buffer, false);
     }, delayMs);
     timer.unref?.();
@@ -491,26 +564,27 @@ export class WatchlistAlertAggregator {
     );
 
     if (forceFlush) {
-      let maxCommittedWEnd = Number.NEGATIVE_INFINITY;
       for (const entry of buffer.committedHits) {
         if (entry.batchWindowMs > 0) {
           const end = entry.hit.tsTriggered + entry.batchWindowMs;
-          if (end > maxCommittedWEnd) {
-            maxCommittedWEnd = end;
+          const prevExpired = buffer.expiredUntilTsByVersion.get(entry.ruleVersion);
+          if (prevExpired === undefined || end > prevExpired) {
+            buffer.expiredUntilTsByVersion.set(entry.ruleVersion, end);
           }
         }
-      }
-      if (Number.isFinite(maxCommittedWEnd)) {
-        buffer.expiredUntilTs =
-          buffer.expiredUntilTs === null
-            ? maxCommittedWEnd
-            : Math.max(buffer.expiredUntilTs, maxCommittedWEnd);
       }
     }
 
     const emitted: WatchlistAlertBatchEvent[] = [];
     while (buffer.committedHits.length > 0) {
       const front = buffer.committedHits[0]!;
+      if (
+        front.enforceCooldown &&
+        this.isInCooldown(front.rule, front.hit.instrumentId, front.hit.tsTriggered)
+      ) {
+        buffer.committedHits.shift();
+        continue;
+      }
       const isImmediate = front.batchWindowMs === 0;
       const wStart = front.hit.tsTriggered;
       const wEnd = wStart + front.batchWindowMs;
@@ -529,7 +603,8 @@ export class WatchlistAlertAggregator {
           if (minPendingTs !== null && minPendingTs < wEnd) {
             break;
           }
-          const timerExpired = buffer.expiredUntilTs !== null && buffer.expiredUntilTs >= wEnd;
+          const versionExpiredUntil = buffer.expiredUntilTsByVersion.get(front.ruleVersion);
+          const timerExpired = versionExpiredUntil !== undefined && versionExpiredUntil >= wEnd;
           const hasLaterWindowOrVersion = buffer.committedHits.some(
             (e) => e.ruleVersion !== front.ruleVersion || e.hit.tsTriggered >= wEnd,
           );
@@ -621,6 +696,21 @@ export class WatchlistAlertAggregator {
       const remainingCarry = this.computePersistedSuppressed(buffer.watchlistAlertId);
       this.onFlushBatch(batch, remainingCarry);
       emitted.push(batch);
+    }
+
+    if (buffer.expiredUntilTsByVersion.size > 0) {
+      const activeVersions = new Set<number>();
+      for (const entry of buffer.committedHits) {
+        activeVersions.add(entry.ruleVersion);
+      }
+      for (const reservation of buffer.pendingReservations) {
+        activeVersions.add(reservation.ruleVersion);
+      }
+      for (const version of Array.from(buffer.expiredUntilTsByVersion.keys())) {
+        if (!activeVersions.has(version)) {
+          buffer.expiredUntilTsByVersion.delete(version);
+        }
+      }
     }
 
     this.syncBufferTimer(buffer);

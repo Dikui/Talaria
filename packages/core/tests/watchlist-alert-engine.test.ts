@@ -531,9 +531,11 @@ describe("WatchlistAlert engine", () => {
     nowTs += 10_000;
     vi.advanceTimersByTime(10_000);
 
-    // Duplicate BTC cross inside 15m cooldown after emit -> ignored (not counted as suppressed, no extra snapshot)
+    // Genuine BTC pullback below 100 then fresh cross inside 15m cooldown -> ignored (not suppressed, no extra snapshot)
     nowTs += 50_000;
-    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1 + 60_000, "99", "103", "99", "102"));
+    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1 + 60_000, "101", "101", "97", "98"));
+    nowTs += 60_000;
+    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1 + 120_000, "98", "103", "98", "102"));
 
     expect(batches).toHaveLength(1);
     expect(batches[0]!.hits).toHaveLength(2);
@@ -548,6 +550,16 @@ describe("WatchlistAlert engine", () => {
     // Rate limit is settled at commitHit after dedup + post-freeze revalidation (3 matched snapshots evaluated, 1 suppressed).
     expect(state.snapshotCalls).toHaveLength(3);
     expect(state.promoteCalls).toEqual([]);
+
+    // Positive control: once 15m cooldown expires, a fresh BTC cross triggers batch 2
+    nowTs = t1 + 960_000;
+    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1 + 960_000, "101", "101", "97", "98"));
+    nowTs = t1 + 1_020_000;
+    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1 + 1_020_000, "98", "103", "98", "102"));
+    nowTs += 10_000;
+    vi.advanceTimersByTime(10_000);
+    expect(batches).toHaveLength(2);
+    expect(batches[1]!.hits.map((h) => h.instrumentId)).toEqual(["BINANCE:BTC-USDT-PERP"]);
   });
 
   it("auto-registers unregistered dynamic candidate perpetuals and persists synthesized closed bars", async () => {
@@ -1419,6 +1431,212 @@ describe("WatchlistAlert engine", () => {
         "BINANCE:A-USDT-PERP",
         "BINANCE:B-USDT-PERP",
       ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("evicts cooled-down front hits before windowing so [B, C] stays grouped in backlog and settled-first paths", () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      const mkHit = (id: string, inst: string, ts: number) => ({
+        triggerId: id,
+        instrumentId: inst,
+        snapshotId: `snap-${id}`,
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: ts,
+        message: "hit",
+      });
+
+      // (a) Backlog: A@0, A@60s, B@69s, C@71s all committed while earlier queued tick holds watermark
+      let nowA = t0;
+      let minQueued: number | null = t0 - 1;
+      const emittedA: WatchlistAlertBatchEvent[] = [];
+      const aggA = new WatchlistAlertAggregator({
+        now: () => nowA,
+        onFlushBatch: (b) => emittedA.push(b),
+        getMinPendingQueuedTickTs: () => minQueued,
+      });
+      const rule = makeRule({
+        watchlistAlertId: "walert-cd-window-backlog",
+        batchWindowMs: 10_000,
+        perInstrumentCooldownMs: 900_000,
+        rateLimitWindowMs: 180_000,
+        maxTriggersPerWindow: 30,
+      });
+      const ra0 = aggA.reserveHit(rule, "BINANCE:A-USDT-PERP", t0)!;
+      const ra60 = aggA.reserveHit(rule, "BINANCE:A-USDT-PERP", t0 + 60_000)!;
+      const rb69 = aggA.reserveHit(rule, "BINANCE:B-USDT-PERP", t0 + 69_000)!;
+      const rc71 = aggA.reserveHit(rule, "BINANCE:C-USDT-PERP", t0 + 71_000)!;
+      aggA.commitHit(ra0, rule, mkHit("a0", "BINANCE:A-USDT-PERP", t0));
+      aggA.commitHit(ra60, rule, mkHit("a60", "BINANCE:A-USDT-PERP", t0 + 60_000));
+      aggA.commitHit(rb69, rule, mkHit("b69", "BINANCE:B-USDT-PERP", t0 + 69_000));
+      aggA.commitHit(rc71, rule, mkHit("c71", "BINANCE:C-USDT-PERP", t0 + 71_000));
+      expect(emittedA).toHaveLength(0);
+
+      minQueued = null;
+      aggA.onQueuedTickSettled();
+      expect(emittedA).toHaveLength(1);
+      expect(emittedA[0]!.hits.map((h) => h.triggerId)).toEqual(["a0"]);
+
+      nowA = t0 + 79_000;
+      vi.advanceTimersByTime(10_000);
+      expect(emittedA).toHaveLength(2);
+      expect(emittedA[1]!.hits.map((h) => h.triggerId)).toEqual(["b69", "c71"]);
+
+      // (b) Settled-first control
+      let nowB = t0;
+      const emittedB: WatchlistAlertBatchEvent[] = [];
+      const aggB = new WatchlistAlertAggregator({
+        now: () => nowB,
+        onFlushBatch: (b) => emittedB.push(b),
+      });
+      const ruleB = { ...rule, watchlistAlertId: "walert-cd-window-settled" };
+      const sb0 = aggB.reserveHit(ruleB, "BINANCE:A-USDT-PERP", t0)!;
+      aggB.commitHit(sb0, ruleB, mkHit("sa0", "BINANCE:A-USDT-PERP", t0));
+      nowB = t0 + 10_000;
+      vi.advanceTimersByTime(10_000);
+      expect(emittedB).toHaveLength(1);
+
+      expect(aggB.reserveHit(ruleB, "BINANCE:A-USDT-PERP", t0 + 60_000)).toBeNull();
+      const sb69 = aggB.reserveHit(ruleB, "BINANCE:B-USDT-PERP", t0 + 69_000)!;
+      const sc71 = aggB.reserveHit(ruleB, "BINANCE:C-USDT-PERP", t0 + 71_000)!;
+      aggB.commitHit(sb69, ruleB, mkHit("sb69", "BINANCE:B-USDT-PERP", t0 + 69_000));
+      aggB.commitHit(sc71, ruleB, mkHit("sc71", "BINANCE:C-USDT-PERP", t0 + 71_000));
+      nowB = t0 + 79_000;
+      vi.advanceTimersByTime(10_000);
+      expect(emittedB).toHaveLength(2);
+      expect(emittedB[1]!.hits.map((h) => h.triggerId)).toEqual(["sb69", "sc71"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces exact non-destructive sliding-window rate limits for out-of-order immediate (0ms) hits", () => {
+    const t0 = 1_700_000_000_000;
+    const emitted: WatchlistAlertBatchEvent[] = [];
+    const agg = new WatchlistAlertAggregator({
+      now: () => t0,
+      onFlushBatch: (b) => emitted.push(b),
+    });
+    const rule = makeRule({
+      watchlistAlertId: "walert-imm-ooo-limit",
+      batchWindowMs: 0,
+      perInstrumentCooldownMs: 0,
+      rateLimitWindowMs: 180_000,
+      maxTriggersPerWindow: 2,
+    });
+    const emitImm = (id: string, inst: string, ts: number) => {
+      const r = agg.reserveHit(rule, inst, ts)!;
+      return agg.commitHit(r, rule, {
+        triggerId: id,
+        instrumentId: inst,
+        snapshotId: `snap-${id}`,
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: ts,
+        message: id,
+      });
+    };
+
+    emitImm("x0", "BINANCE:X-USDT-PERP", t0);
+    emitImm("y1", "BINANCE:Y-USDT-PERP", t0 + 1_000);
+    // Out-of-order A@182s precedes late B@176s: B must NOT slip past the 2/180s cap
+    emitImm("a182", "BINANCE:A-USDT-PERP", t0 + 182_000);
+    emitImm("b176", "BINANCE:B-USDT-PERP", t0 + 176_000);
+
+    expect(emitted.map((b) => b.hits[0]!.triggerId)).toEqual(["x0", "y1", "a182"]);
+    expect(agg.getSuppressedCount("walert-imm-ooo-limit")).toBe(1);
+
+    emitImm("c400", "BINANCE:C-USDT-PERP", t0 + 400_000);
+    expect(emitted).toHaveLength(4);
+    expect(emitted[3]!.hits[0]!.triggerId).toBe("c400");
+    expect(emitted[3]!.suppressedCount).toBe(1);
+  });
+
+  it("rejects late clock-rollback duplicates under positive cooldown while keeping cooldown=0 short-circuited", () => {
+    const t0 = 1_700_000_000_000;
+    const emitted: WatchlistAlertBatchEvent[] = [];
+    const agg = new WatchlistAlertAggregator({
+      now: () => t0,
+      onFlushBatch: (b) => emitted.push(b),
+    });
+    const rulePos = makeRule({
+      watchlistAlertId: "walert-cd-rollback",
+      batchWindowMs: 0,
+      perInstrumentCooldownMs: 900_000,
+    });
+    const r1 = agg.reserveHit(rulePos, "BINANCE:A-USDT-PERP", t0 + 100_000)!;
+    agg.commitHit(r1, rulePos, {
+      triggerId: "a100",
+      instrumentId: "BINANCE:A-USDT-PERP",
+      snapshotId: "snap-a100",
+      triggerPrice: assertDecimalStr("101"),
+      tsTriggered: t0 + 100_000,
+      message: "a100",
+    });
+
+    expect(agg.isInCooldown(rulePos, "BINANCE:A-USDT-PERP", t0 + 98_000)).toBe(true);
+    expect(agg.reserveHit(rulePos, "BINANCE:A-USDT-PERP", t0 + 98_000)).toBeNull();
+    expect(emitted.map((b) => b.hits[0]!.triggerId)).toEqual(["a100"]);
+
+    const ruleZero = { ...rulePos, perInstrumentCooldownMs: 0 };
+    expect(agg.isInCooldown(ruleZero, "BINANCE:A-USDT-PERP", t0 + 98_000)).toBe(false);
+  });
+
+  it("isolates flushAll expiration per rule version so newer in-flight reservations keep their full window", () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      let nowTs = t0;
+      const emitted: WatchlistAlertBatchEvent[] = [];
+      const agg = new WatchlistAlertAggregator({
+        now: () => nowTs,
+        onFlushBatch: (b) => emitted.push(b),
+      });
+      const v1 = makeRule({
+        watchlistAlertId: "walert-flush-ver-iso",
+        batchWindowMs: 10_000,
+        perInstrumentCooldownMs: 0,
+        updatedTs: 1_000,
+      });
+      const v2 = makeRule({
+        watchlistAlertId: "walert-flush-ver-iso",
+        batchWindowMs: 5_000,
+        perInstrumentCooldownMs: 0,
+        updatedTs: 2_000,
+      });
+
+      const rA = agg.reserveHit(v1, "BINANCE:A-USDT-PERP", t0)!;
+      agg.commitHit(rA, v1, {
+        triggerId: "v1-a",
+        instrumentId: "BINANCE:A-USDT-PERP",
+        snapshotId: "snap-v1-a",
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: t0,
+        message: "v1-a",
+      });
+      const rB = agg.reserveHit(v2, "BINANCE:B-USDT-PERP", t0 + 1_000)!;
+
+      const flushed = agg.flushAll();
+      expect(flushed).toHaveLength(1);
+      expect(flushed[0]!.hits[0]!.triggerId).toBe("v1-a");
+
+      // v2 B@1s must NOT inherit v1's forced expiry (10s) when it commits
+      agg.commitHit(rB, v2, {
+        triggerId: "v2-b",
+        instrumentId: "BINANCE:B-USDT-PERP",
+        snapshotId: "snap-v2-b",
+        triggerPrice: assertDecimalStr("102"),
+        tsTriggered: t0 + 1_000,
+        message: "v2-b",
+      });
+      expect(emitted).toHaveLength(1);
+
+      nowTs = t0 + 6_000;
+      vi.advanceTimersByTime(5_000);
+      expect(emitted).toHaveLength(2);
+      expect(emitted[1]!.hits[0]!.triggerId).toBe("v2-b");
     } finally {
       vi.useRealTimers();
     }
