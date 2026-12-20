@@ -22,8 +22,12 @@ import {
   formatSignedReadableDecimal,
 } from "../lib/format.js";
 import {
+  localizeAuditAction,
+  localizeAuditReason,
+  localizeInterventionSummary,
   localizeLedgerAccountCode,
   localizeLedgerPurpose,
+  localizeReconciliationDiscrepancyMessage,
   type WorkbenchMessages,
 } from "../lib/i18n.js";
 import { AuditConclusionsTrajectoryView } from "./AuditConclusionsTrajectoryView.js";
@@ -539,7 +543,11 @@ export function LedgerJournalWorkspace() {
                       <td className={Number(entry.realizedNetPnl) >= 0 ? "is-up" : "is-down"}>
                         {formatSignedReadableDecimal(entry.realizedNetPnl, 2)}
                       </td>
-                      <td>{entry.interventionsSummary || "—"}</td>
+                      <td>
+                        {entry.interventionsSummary
+                          ? localizeInterventionSummary(entry.interventionsSummary, locale)
+                          : "—"}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -711,7 +719,7 @@ export function LedgerJournalWorkspace() {
                       <tr key={a.requestId} data-testid={`audit-security-row-${a.requestId}`}>
                         <td>{formatLocalTimestamp(a.tsUtc)}</td>
                         <td>{t.localizeAuditPrincipal(a.principal)}</td>
-                        <td>{a.action}</td>
+                        <td title={a.action}>{localizeAuditAction(a.action, locale)}</td>
                         <td>
                           <span
                             className={`kind-badge ${a.decision === "ALLOW" ? "is-up" : "is-down"}`}
@@ -720,7 +728,7 @@ export function LedgerJournalWorkspace() {
                             {t.auditDecisions[a.decision]}
                           </span>
                         </td>
-                        <td>{a.reason}</td>
+                        <td>{localizeAuditReason(a.reason, locale)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -769,7 +777,10 @@ export function LedgerJournalWorkspace() {
                           {rep.discrepancies.length === 0
                             ? au.zeroDiscrepancies
                             : rep.discrepancies
-                                .map((d) => `[${au.discrepancyKinds[d.kind]}] ${d.message}`)
+                                .map(
+                                  (d) =>
+                                    `[${au.discrepancyKinds[d.kind]}] ${localizeReconciliationDiscrepancyMessage(d, locale)}`,
+                                )
                                 .join(" · ")}
                         </td>
                       </tr>

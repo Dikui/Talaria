@@ -734,7 +734,7 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
 
     // ProposalDraftInboxPanel structured trade_plan + DRAFT_STALE retry
     const inbox = within(container).getByTestId("panel-draft-inbox");
-    expect(within(inbox).getByTestId("draft-trade-plan-preview").textContent).toContain("LONG MARKET");
+    expect(within(inbox).getByTestId("draft-trade-plan-preview").textContent).toContain("Long Market");
     fireEvent.click(within(inbox).getByText("Confirm & Promote"));
     await waitFor(() => expect(within(inbox).getByTestId("draft-stale-warning")).toBeTruthy());
     fireEvent.click(within(inbox).getByTestId("draft-stale-ack-btn"));
@@ -1107,7 +1107,7 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     fireEvent.click(within(dock).getByTestId("dock-be-all-btn"));
     await waitFor(() => expect(interveneMock).toHaveBeenCalledTimes(1));
     fireEvent.click(within(dock).getByTestId("dock-tab-orders"));
-    expect(within(dock).getByTestId("dock-orders-table").textContent).toContain("HARD_STOP");
+    expect(within(dock).getByTestId("dock-orders-table").textContent).toContain("Hard Stop (Stop Market)");
     fireEvent.click(within(dock).getByTestId("dock-toggle-btn"));
     expect(dock.getAttribute("data-collapsed")).toBe("true");
 
@@ -1126,16 +1126,16 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     expect(within(audit).getByTestId("audit-journal-table").textContent).toContain("ETH-USDT-PERP");
     // Switch to Double-Entry Ledger sub-tab
     fireEvent.click(within(audit).getByTestId("audit-subtab-ledger"));
-    expect(within(audit).getByTestId("audit-ledger-table").textContent).toContain("INITIAL_DEPOSIT");
+    expect(within(audit).getByTestId("audit-ledger-table").textContent).toContain("Initial Deposit");
     expect(within(audit).getByTestId("audit-ledger-table").textContent).toContain("Σ=0");
     // Switch to Security Audit & Reconcile sub-tab (DENY-only filter active by default)
     fireEvent.click(within(audit).getByTestId("audit-subtab-security"));
     const secTable = within(audit).getByTestId("audit-security-table");
-    expect(secTable.textContent).toContain("DENY");
+    expect(secTable.textContent).toContain("Deny");
     expect(secTable.textContent).not.toContain("Routine read");
     fireEvent.click(within(audit).getByTestId("audit-filter-all"));
     expect(within(audit).getByTestId("audit-security-table").textContent).toContain("Routine read");
-    expect(within(audit).getByTestId("audit-reconcile-reports").textContent).toContain("MATCHED");
+    expect(within(audit).getByTestId("audit-reconcile-reports").textContent).toContain("Matched");
   });
 
   it("supports Agent Replay tab in StrategyLabWorkspace with Monte Carlo A/B and external_mcp wakeup stepping", async () => {
@@ -1414,11 +1414,11 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     fireEvent.click(within(lab).getByTestId("lab-mode-agent"));
 
     await waitFor(() => expect(within(lab).getByTestId("agent-wakeup-console")).toBeTruthy());
-    expect(within(lab).getByTestId("agent-wakeup-regime").textContent).toContain("TREND_EXPANSION");
+    expect(within(lab).getByTestId("agent-wakeup-regime").textContent).toContain("Trend Expansion");
     expect(within(lab).getByTestId("agent-wakeup-regime").textContent).toContain("BFTR 0.62");
     expect(within(lab).getByTestId("agent-wakeup-regime").textContent).toContain("HTF 15m");
-    expect(within(lab).getByTestId("agent-wakeup-key-levels").textContent).toContain("15m support 99.5");
-    expect(within(lab).getByTestId("agent-wakeup-key-levels").textContent).toContain("1m resistance 102.8");
+    expect(within(lab).getByTestId("agent-wakeup-key-levels").textContent).toContain("15m Support 99.5");
+    expect(within(lab).getByTestId("agent-wakeup-key-levels").textContent).toContain("1m Resistance 102.8");
     expect(within(lab).getByTestId("agent-sandbox-mcp-hint").textContent).toContain(
       "/mcp?replaySessionId=ar-mcp-1",
     );
@@ -1502,7 +1502,7 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     );
 
     const panel = within(container).getByTestId("panel-execution");
-    expect(within(panel).getByTestId("execution-autonomy-badge").textContent).toContain("DRAFT_ONLY");
+    expect(within(panel).getByTestId("execution-autonomy-badge").textContent).toContain("Draft Review (Human Approval)");
     fireEvent.click(within(panel).getByTestId("execution-autonomy-toggle-btn"));
     await waitFor(() => expect(upsertMock).toHaveBeenCalledTimes(1));
     expect(upsertMock.mock.calls[0]?.[0]).toMatchObject({

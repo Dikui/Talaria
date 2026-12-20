@@ -601,7 +601,7 @@ describe("VelaWorkbenchHost", () => {
 
     expect(screen.getByTestId("vela-empty-instruments")).toBeTruthy();
     expect(screen.getByTestId("vela-workspace-fallback")).toBeTruthy();
-    expect(screen.getByTestId("vela-fallback-providers").textContent).toContain("binance, okx");
+    expect(screen.getByTestId("vela-fallback-providers").textContent).toContain("数据源：binance、okx");
     expect(screen.getByTestId("vela-attribution").textContent).toContain("Apache-2.0");
 
     fireEvent.click(screen.getByText("历史数据下载"));

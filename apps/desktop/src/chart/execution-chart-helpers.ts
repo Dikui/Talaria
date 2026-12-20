@@ -9,6 +9,11 @@ import {
   type TradeDirection,
   type TradePlanPayload,
 } from "@talaria/types";
+import {
+  getWorkbenchMessages,
+  localizeReplayExitReason,
+  type WorkbenchLocale,
+} from "../renderer/lib/i18n.js";
 
 export interface PositionToolPlanCandidate {
   readonly direction: TradeDirection;
@@ -126,7 +131,9 @@ export function classifyStopDragIntervention(
 export function buildActiveRoundBarrierPriceLines(
   rounds: readonly PositionRound[],
   instrumentId: string,
+  locale: WorkbenchLocale = "en",
 ): PriceLine[] {
+  const isZh = locale === "zh-CN";
   const lines: PriceLine[] = [];
   for (const round of rounds) {
     if (round.instrumentId !== instrumentId) continue;
@@ -144,7 +151,9 @@ export function buildActiveRoundBarrierPriceLines(
         paneId: "price",
         price: entryNum,
         color: round.direction === "long" ? "#26a69a" : "#ef5350",
-        title: `ENTRY (${round.direction.toUpperCase()})`,
+        title: isZh
+          ? `开仓均价 (${round.direction === "long" ? "多" : "空"})`
+          : `ENTRY (${round.direction.toUpperCase()})`,
         lineStyle: "solid",
         width: 1,
       });
@@ -156,7 +165,7 @@ export function buildActiveRoundBarrierPriceLines(
         paneId: "price",
         price: slNum,
         color: "#ef4444",
-        title: "HARD SL",
+        title: isZh ? "硬止损" : "HARD SL",
         lineStyle: "dashed",
         width: 2,
       });
@@ -170,7 +179,7 @@ export function buildActiveRoundBarrierPriceLines(
           paneId: "price",
           price: tpNum,
           color: "#22c55e",
-          title: tp.label ?? `TP ${idx + 1}`,
+          title: tp.label ?? (isZh ? `止盈 ${idx + 1}` : `TP ${idx + 1}`),
           lineStyle: "dotted",
           width: 1,
         });
@@ -185,7 +194,10 @@ export function buildActiveRoundBarrierPriceLines(
  */
 export function projectBacktestReportToTradeExecutions(
   report: BacktestReport,
+  locale: WorkbenchLocale = "en",
 ): TradeExecution[] {
+  const isZh = locale === "zh-CN";
+  const t = isZh ? getWorkbenchMessages("zh-CN") : null;
   const markers: TradeExecution[] = [];
   for (const trade of report.trades) {
     const qtyNum = Number(trade.qty);
@@ -198,7 +210,7 @@ export function projectBacktestReportToTradeExecutions(
         price: entryPrice,
         side: isLong ? "buy" : "sell",
         kind: "entry",
-        label: isLong ? "BT LONG" : "BT SHORT",
+        label: isZh ? (isLong ? "回测做多" : "回测做空") : isLong ? "BT LONG" : "BT SHORT",
         ...(Number.isFinite(qtyNum) ? { qty: qtyNum } : {}),
         tradeId: trade.roundId,
       });
@@ -209,7 +221,7 @@ export function projectBacktestReportToTradeExecutions(
         price: exitPrice,
         side: isLong ? "sell" : "buy",
         kind: "exit",
-        label: trade.exitReason,
+        label: t ? localizeReplayExitReason(t, trade.exitReason) : trade.exitReason,
         ...(Number.isFinite(qtyNum) ? { qty: qtyNum } : {}),
         tradeId: trade.roundId,
       });

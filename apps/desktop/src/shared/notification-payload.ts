@@ -9,6 +9,15 @@ import {
   type NotificationDomain,
 } from "@talaria/types";
 import type { DesktopLocale, DesktopNotificationTarget } from "./bridge.js";
+import {
+  localizeAlertTriggerMessage,
+  localizeAnalysisMode,
+  localizeAuditReason,
+  localizeHealthAnomalyMessage,
+  localizeOverlayKind,
+  localizeSystemTradingMode,
+  localizeWakeupMessage,
+} from "./localize-runtime.js";
 
 export const DEFAULT_ANOMALY_NOTIFICATION_COOLDOWN_MS = 300_000;
 export const MAX_DESKTOP_SEEN_IDS = 2_000;
@@ -161,7 +170,7 @@ export function buildDesktopNotificationPayload(
     const title = isZh
       ? `盘面预警触发 · ${trig.instrumentId}`
       : `Alert Triggered · ${trig.instrumentId}`;
-    const body = `${trig.message} (${trig.timeframe} @ ${trig.triggerPrice})`;
+    const body = `${localizeAlertTriggerMessage(trig.message, locale)} (${trig.timeframe} @ ${trig.triggerPrice})`;
     return finalizeDesktopNotificationPayload("trading_alerts", config, {
       title,
       body,
@@ -192,7 +201,7 @@ export function buildDesktopNotificationPayload(
       ? `AI 新增图表标记 · ${ov.instrumentId}`
       : `New AI Overlay · ${ov.instrumentId}`;
     const scopeLabel = ov.timeframe ?? (isZh ? "全周期" : "All TF");
-    const body = `${ov.title} (${scopeLabel} · ${ov.kind})`;
+    const body = `${ov.title} (${scopeLabel} · ${localizeOverlayKind(ov.kind, locale)})`;
     const anchorTs = extractOverlayAnchorTs(ov);
     return finalizeDesktopNotificationPayload("ai_updates", config, {
       title,
@@ -281,10 +290,13 @@ export function buildDesktopNotificationPayload(
     const title = isZh
       ? `AI 协同已完成 · ${wakeup.instrumentId}`
       : `AI Collaboration Completed · ${wakeup.instrumentId}`;
-    const summaryText = wakeup.resultSummary?.trim() || wakeup.note?.trim();
+    const rawSummaryText = wakeup.resultSummary?.trim() || wakeup.note?.trim();
+    const summaryText = rawSummaryText
+      ? localizeWakeupMessage(rawSummaryText, locale)
+      : undefined;
     const body = summaryText
       ? `${summaryText.slice(0, 120)} (${wakeup.timeframe})`
-      : `${wakeup.timeframe} (${wakeup.analysisMode})`;
+      : `${wakeup.timeframe} (${localizeAnalysisMode(wakeup.analysisMode, locale)})`;
     return finalizeDesktopNotificationPayload("ai_updates", config, {
       title,
       body,
@@ -389,7 +401,7 @@ export function buildDesktopNotificationPayload(
     const title = isZh
       ? `系统异常 (${severityText}) · ${scopeLabel}`
       : `System Anomaly (${severityText}) · ${scopeLabel}`;
-    const body = `[${anomaly.code}] ${anomaly.message}`;
+    const body = `[${anomaly.code}] ${localizeHealthAnomalyMessage(anomaly.code, anomaly.message, locale)}`;
     return finalizeDesktopNotificationPayload("system_health", config, {
       title,
       body,
@@ -419,15 +431,20 @@ export function buildDesktopNotificationPayload(
     ) {
       return null;
     }
+    const prevLabel = localizeSystemTradingMode(event.previousMode, locale);
+    const nextLabel = localizeSystemTradingMode(event.nextMode, locale);
     const isLatched = event.nextMode === "LATCHED_STOP";
     const title = isZh
       ? isLatched
-        ? "单向停止已触发 (LATCHED_STOP)"
-        : `系统模式已恢复 · ${event.nextMode}`
+        ? "单向停机已触发"
+        : `系统模式已恢复 · ${nextLabel}`
       : isLatched
-        ? "Latching Stop Triggered (LATCHED_STOP)"
-        : `System Mode Restored · ${event.nextMode}`;
-    const body = `${event.previousMode} -> ${event.nextMode}: ${event.reason}`;
+        ? "Latching Stop Triggered"
+        : `System Mode Restored · ${nextLabel}`;
+    const reasonText = localizeAuditReason(event.reason, locale);
+    const body = isZh
+      ? `${prevLabel} → ${nextLabel}：${reasonText}`
+      : `${prevLabel} -> ${nextLabel}: ${reasonText}`;
     return finalizeDesktopNotificationPayload("system_health", config, {
       title,
       body,

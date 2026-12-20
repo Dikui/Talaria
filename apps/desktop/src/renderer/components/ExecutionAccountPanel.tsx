@@ -17,6 +17,11 @@ import {
   formatReadableDecimal,
   formatSignedReadableDecimal,
 } from "../lib/format.js";
+import {
+  formatSubAccountOptionLabel,
+  localizeInterventionSummary,
+  localizeLedgerPurpose,
+} from "../lib/i18n.js";
 
 export interface ExecutionAccountPanelProps {
   readonly compactHeader?: boolean;
@@ -36,6 +41,7 @@ export function ExecutionAccountPanel({
   compactHeader = false,
 }: ExecutionAccountPanelProps = {}) {
   const {
+    locale,
     messages: t,
     instrumentId = "BINANCE:BTC-USDT-PERP",
     bars = [],
@@ -192,7 +198,7 @@ export function ExecutionAccountPanel({
     try {
       stopDec = assertDecimalStr(raw);
     } catch {
-      setInterventionError(`Invalid stop price: ${raw}`);
+      setInterventionError(t.invalidStopPriceError(raw));
       return;
     }
     const cls = classifyStopDragIntervention(round, stopDec);
@@ -255,8 +261,12 @@ export function ExecutionAccountPanel({
       const tpDec = ticketTp.trim() ? assertDecimalStr(ticketTp.trim()) : undefined;
       await submitTradePlanDraft({
         instrumentId,
-        title: `${ticketDir.toUpperCase()} ${instrumentId} (${ticketRUnit}% R)`,
-        rationale: "Created from Execution Sizing Ticket",
+        title: t.executionRoundUi.ticketDraftTitle(
+          t.tradeDirections[ticketDir],
+          instrumentId,
+          ticketRUnit,
+        ),
+        rationale: t.executionRoundUi.ticketDraftRationale,
         payload: {
           subAccountId: targetSub,
           instrumentId,
@@ -289,7 +299,7 @@ export function ExecutionAccountPanel({
           {!compactHeader && <h3>{ep.panelTitle}</h3>}
           {compactHeader && <h3>{ep.panelTitle}</h3>}
           <span className="kind-badge" data-testid="execution-current-mode">
-            {systemMode}
+            {t.systemMode[systemMode]}
           </span>
         </div>
 
@@ -303,7 +313,7 @@ export function ExecutionAccountPanel({
               disabled={!setTradingMode || (systemMode === "LATCHED_STOP" && mode !== "LATCHED_STOP")}
               onClick={() => void setTradingMode?.(mode, `Workbench mode -> ${mode}`)}
             >
-              {mode}
+              {t.systemMode[mode]}
             </button>
           ))}
           {systemMode === "LATCHED_STOP" && (
@@ -332,7 +342,7 @@ export function ExecutionAccountPanel({
               ) : (
                 subAccounts.map((sa) => (
                   <option key={sa.subAccountId} value={sa.subAccountId}>
-                    {sa.displayName} ({sa.mode})
+                    {formatSubAccountOptionLabel(sa, locale)}
                   </option>
                 ))
               )}
@@ -486,31 +496,37 @@ export function ExecutionAccountPanel({
                   >
                     <div className="item-row">
                       <div className="badge-row">
-                        <span className="kind-badge">{round.direction.toUpperCase()}</span>
-                        <span className="kind-badge">{round.status}</span>
+                        <span className="kind-badge">{t.tradeDirections[round.direction]}</span>
+                        <span className="kind-badge">
+                          {t.positionRoundStatuses[round.status] ?? round.status}
+                        </span>
                         <span
                           className={`kind-badge ${round.complianceStatus === "COMPLIANT" ? "is-up" : "is-down"}`}
                         >
-                          {round.complianceStatus}
+                          {bu.audit.complianceStatuses[round.complianceStatus] ??
+                            round.complianceStatus}
                         </span>
                       </div>
                       <span className="mono-small">{round.instrumentId}</span>
                     </div>
 
                     <div className="mono-small" style={{ marginTop: 4 }}>
-                      Qty: {formatReadableDecimal(round.currentQty, 4)} (peak{" "}
-                      {formatReadableDecimal(round.peakQty, 4)}) · Entry:{" "}
-                      {formatDisplayPrice(round.entryAvgPrice)} · SL:{" "}
-                      {formatDisplayPrice(round.stopLossPrice)} · {round.marginMode}{" "}
-                      {round.leverage}x
+                      {t.executionRoundUi.qtyLabel}: {formatReadableDecimal(round.currentQty, 4)} (
+                      {t.executionRoundUi.peakLabel} {formatReadableDecimal(round.peakQty, 4)}) ·{" "}
+                      {t.executionRoundUi.entryLabel}: {formatDisplayPrice(round.entryAvgPrice)} ·{" "}
+                      {t.executionRoundUi.slLabel}: {formatDisplayPrice(round.stopLossPrice)} ·{" "}
+                      {t.marginModes[round.marginMode] ?? round.marginMode} {round.leverage}x
                     </div>
                     <div
                       className="mono-small"
-                      title={`Realized=${round.realizedPnl} Unrealized=${round.unrealizedPnl} Fees=${round.totalFees} Funding=${round.netFunding}`}
+                      title={`${t.executionRoundUi.realizedLabel}=${round.realizedPnl} ${t.executionRoundUi.unrealizedLabel}=${round.unrealizedPnl} ${t.executionRoundUi.feesLabel}=${round.totalFees} ${t.executionRoundUi.fundingLabel}=${round.netFunding}`}
                     >
-                      Realized: {formatSignedReadableDecimal(round.realizedPnl, 2)} · Unrealized:{" "}
-                      {formatSignedReadableDecimal(round.unrealizedPnl, 2)} · Fees:{" "}
-                      {formatReadableDecimal(round.totalFees, 2)} · Funding:{" "}
+                      {t.executionRoundUi.realizedLabel}:{" "}
+                      {formatSignedReadableDecimal(round.realizedPnl, 2)} ·{" "}
+                      {t.executionRoundUi.unrealizedLabel}:{" "}
+                      {formatSignedReadableDecimal(round.unrealizedPnl, 2)} ·{" "}
+                      {t.executionRoundUi.feesLabel}: {formatReadableDecimal(round.totalFees, 2)} ·{" "}
+                      {t.executionRoundUi.fundingLabel}:{" "}
                       {formatSignedReadableDecimal(round.netFunding, 2)}
                     </div>
 
@@ -644,11 +660,14 @@ export function ExecutionAccountPanel({
                   data-testid={`execution-ledger-transfer-${tr.transferId}`}
                 >
                   <div className="item-row">
-                    <strong>{tr.purpose}</strong>
-                    <span className="kind-badge">{tr.status}</span>
+                    <strong>{localizeLedgerPurpose(t, tr.purpose)}</strong>
+                    <span className="kind-badge">
+                      {bu.audit.ledgerStatuses[tr.status] ?? tr.status}
+                    </span>
                   </div>
                   <div title={`${tr.amount} ${tr.asset}`}>
-                    #{tr.seq} · {formatReadableDecimal(tr.amount, 2)} {tr.asset} ({tr.entries.length} postings) ·{" "}
+                    #{tr.seq} · {formatReadableDecimal(tr.amount, 2)} {tr.asset} (
+                    {t.executionRoundUi.postingsCount(tr.entries.length)}) ·{" "}
                     {formatLocalTimestamp(tr.createdTs)}
                   </div>
                 </article>
@@ -712,23 +731,28 @@ export function ExecutionAccountPanel({
                 >
                   <div className="item-row">
                     <strong>
-                      {entry.instrumentId} ({entry.direction.toUpperCase()})
+                      {entry.instrumentId} ({t.tradeDirections[entry.direction]})
                     </strong>
                     <span
                       className={`kind-badge ${entry.complianceStatus === "COMPLIANT" ? "is-up" : "is-down"}`}
                     >
-                      {entry.complianceStatus}
+                      {bu.audit.complianceStatuses[entry.complianceStatus] ??
+                        entry.complianceStatus}
                     </span>
                   </div>
                   <div
-                    title={`Planned ${entry.plannedR}R / Actual ${entry.actualR}R / Leakage ${entry.complianceLeakageR}R / Net ${entry.realizedNetPnl}`}
+                    title={`${t.executionRoundUi.plannedLabel} ${entry.plannedR}R / ${t.executionRoundUi.actualLabel} ${entry.actualR}R / ${t.executionRoundUi.leakageLabel} ${entry.complianceLeakageR}R / ${t.executionRoundUi.netLabel} ${entry.realizedNetPnl}`}
                   >
-                    Planned: {formatReadableDecimal(entry.plannedR, 2)}R · Actual:{" "}
-                    {formatReadableDecimal(entry.actualR, 2)}R · Leakage:{" "}
-                    {formatReadableDecimal(entry.complianceLeakageR, 2)}R · Net:{" "}
+                    {t.executionRoundUi.plannedLabel}: {formatReadableDecimal(entry.plannedR, 2)}R ·{" "}
+                    {t.executionRoundUi.actualLabel}: {formatReadableDecimal(entry.actualR, 2)}R ·{" "}
+                    {t.executionRoundUi.leakageLabel}:{" "}
+                    {formatReadableDecimal(entry.complianceLeakageR, 2)}R ·{" "}
+                    {t.executionRoundUi.netLabel}:{" "}
                     {formatSignedReadableDecimal(entry.realizedNetPnl, 2)}
                   </div>
-                  {entry.interventionsSummary && <div>{entry.interventionsSummary}</div>}
+                  {entry.interventionsSummary && (
+                    <div>{localizeInterventionSummary(entry.interventionsSummary, locale)}</div>
+                  )}
                 </article>
               ))}
             </div>
@@ -751,7 +775,7 @@ export function ExecutionAccountPanel({
                 data-testid={`execution-ticket-dir-${dir}`}
                 onClick={() => setTicketDir(dir)}
               >
-                {dir.toUpperCase()}
+                {t.tradeDirections[dir]}
               </button>
             ))}
           </div>

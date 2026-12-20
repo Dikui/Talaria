@@ -482,6 +482,7 @@ export function summarizeUpstreamFeedHealth(input: {
   readonly activeInstrumentId?: string;
   readonly activeTimeframe?: Timeframe;
   readonly wsStatus: "connected" | "connecting" | "disconnected";
+  readonly feedStatusLabels?: Readonly<Record<FeedConnectionMode, string>>;
 }): UpstreamFeedHealthSummary {
   if (input.wsStatus === "disconnected") {
     return {
@@ -560,7 +561,8 @@ export function summarizeUpstreamFeedHealth(input: {
   const detailLines = targetStreams.map((s) => {
     const attemptSuffix = s.reconnectAttempt > 0 ? ` #${s.reconnectAttempt}` : "";
     const msgSuffix = s.message?.trim() ? `: ${s.message.trim()}` : "";
-    return `${s.streamKey} [${s.mode}${attemptSuffix}]${msgSuffix}`;
+    const modeLabel = input.feedStatusLabels?.[s.mode] ?? s.mode;
+    return `${s.streamKey} [${modeLabel}${attemptSuffix}]${msgSuffix}`;
   });
 
   return {

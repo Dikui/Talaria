@@ -118,7 +118,7 @@ export function ExecutionTerminalDock() {
     try {
       stopDec = assertDecimalStr(raw);
     } catch {
-      setDockError(`Invalid stop price: ${raw}`);
+      setDockError(t.invalidStopPriceError(raw));
       return;
     }
     const cls = classifyStopDragIntervention(round, stopDec);
@@ -242,7 +242,12 @@ export function ExecutionTerminalDock() {
           {accountSummary && (
             <span
               className="dock-account-pill"
-              title={`Equity=${accountSummary.equity} Avail=${accountSummary.balances.ASSET_AVAILABLE ?? "0"} Locked=${accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0"} Lev=${accountSummary.compositeLeverage}`}
+              title={t.executionDock.accountTooltip(
+                accountSummary.equity,
+                accountSummary.balances.ASSET_AVAILABLE ?? "0",
+                accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0",
+                accountSummary.compositeLeverage,
+              )}
             >
               {ep.equityLabel}: <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong> ·{" "}
               {ep.availableLabel}:{" "}
@@ -361,14 +366,14 @@ export function ExecutionTerminalDock() {
               <table className="terminal-table mono-small" data-testid="dock-positions-table">
                 <thead>
                   <tr>
-                    <th>Instrument</th>
-                    <th>Side / Margin</th>
-                    <th>Qty (Peak)</th>
-                    <th>Entry</th>
-                    <th>Hard SL</th>
-                    <th>PnL / Fees</th>
-                    <th>Compliance</th>
-                    <th>Inline Intervention</th>
+                    <th>{t.executionDock.positionsCols.instrument}</th>
+                    <th>{t.executionDock.positionsCols.sideMargin}</th>
+                    <th>{t.executionDock.positionsCols.qtyPeak}</th>
+                    <th>{t.executionDock.positionsCols.entry}</th>
+                    <th>{t.executionDock.positionsCols.hardSl}</th>
+                    <th>{t.executionDock.positionsCols.pnlFees}</th>
+                    <th>{t.executionDock.positionsCols.compliance}</th>
+                    <th>{t.executionDock.positionsCols.actions}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -376,10 +381,13 @@ export function ExecutionTerminalDock() {
                     <tr key={round.roundId} data-testid={`dock-round-row-${round.roundId}`}>
                       <td>
                         <strong>{round.instrumentId}</strong>{" "}
-                        <span className="kind-badge">{round.status}</span>
+                        <span className="kind-badge">
+                          {t.positionRoundStatuses[round.status] ?? round.status}
+                        </span>
                       </td>
                       <td className={round.direction === "long" ? "is-up" : "is-down"}>
-                        {round.direction.toUpperCase()} · {round.leverage}x {round.marginMode}
+                        {t.tradeDirections[round.direction]} · {round.leverage}x{" "}
+                        {t.marginModes[round.marginMode] ?? round.marginMode}
                       </td>
                       <td>
                         {formatReadableDecimal(round.currentQty, 4)} (
@@ -389,15 +397,21 @@ export function ExecutionTerminalDock() {
                       <td className="is-down">
                         <strong>{formatDisplayPrice(round.stopLossPrice)}</strong>
                       </td>
-                      <td title={`Unrealized=${round.unrealizedPnl} Fees=${round.totalFees}`}>
-                        {formatSignedReadableDecimal(round.unrealizedPnl, 2)} / Fee{" "}
-                        {formatReadableDecimal(round.totalFees, 2)}
+                      <td
+                        title={t.executionDock.pnlFeeTooltip(
+                          round.unrealizedPnl,
+                          round.totalFees,
+                        )}
+                      >
+                        {formatSignedReadableDecimal(round.unrealizedPnl, 2)} /{" "}
+                        {t.executionDock.feeLabel} {formatReadableDecimal(round.totalFees, 2)}
                       </td>
                       <td>
                         <span
                           className={`kind-badge ${round.complianceStatus === "COMPLIANT" ? "is-up" : "is-down"}`}
                         >
-                          {round.complianceStatus}
+                          {bu.audit.complianceStatuses[round.complianceStatus] ??
+                            round.complianceStatus}
                         </span>
                       </td>
                       <td>
@@ -472,12 +486,12 @@ export function ExecutionTerminalDock() {
               <table className="terminal-table mono-small" data-testid="dock-orders-table">
                 <thead>
                   <tr>
-                    <th>Instrument</th>
-                    <th>Custody</th>
-                    <th>Type</th>
-                    <th>Trigger / Price</th>
-                    <th>Qty / Ratio</th>
-                    <th>Round</th>
+                    <th>{t.executionDock.ordersCols.instrument}</th>
+                    <th>{t.executionDock.ordersCols.custody}</th>
+                    <th>{t.executionDock.ordersCols.type}</th>
+                    <th>{t.executionDock.ordersCols.triggerPrice}</th>
+                    <th>{t.executionDock.ordersCols.qtyRatio}</th>
+                    <th>{t.executionDock.ordersCols.round}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -486,21 +500,28 @@ export function ExecutionTerminalDock() {
                       <td>{round.instrumentId}</td>
                       <td>
                         <span className="kind-badge">
-                          {round.venueStopOrderId ? "Exchange Algo + Core" : "Core Dual Guard"}
+                          {round.venueStopOrderId
+                            ? t.executionDock.custodyAlgoPlusCore
+                            : t.executionDock.custodyCoreDual}
                         </span>
                       </td>
-                      <td className="is-down">HARD_STOP (STOP_MARKET)</td>
+                      <td className="is-down">{t.executionDock.orderTypeHardStop}</td>
                       <td>{formatDisplayPrice(round.stopLossPrice)}</td>
-                      <td>{formatReadableDecimal(round.currentQty, 4)} (reduceOnly)</td>
+                      <td>
+                        {formatReadableDecimal(round.currentQty, 4)}
+                        {t.executionDock.reduceOnlySuffix}
+                      </td>
                       <td>{round.roundId}</td>
                     </tr>,
                     ...round.takeProfitTargets.map((tp, idx) => (
                       <tr key={`${round.roundId}-tp-${idx}`}>
                         <td>{round.instrumentId}</td>
                         <td>
-                          <span className="kind-badge">Core Target #{idx + 1}</span>
+                          <span className="kind-badge">
+                            {t.executionDock.custodyCoreTarget(idx + 1)}
+                          </span>
                         </td>
-                        <td className="is-up">TAKE_PROFIT</td>
+                        <td className="is-up">{t.executionDock.orderTypeTakeProfit}</td>
                         <td>{formatDisplayPrice(tp.price)}</td>
                         <td>{formatReadableDecimal(tp.ratioPct, 1)}%</td>
                         <td>{round.roundId}</td>
@@ -520,11 +541,11 @@ export function ExecutionTerminalDock() {
               <table className="terminal-table mono-small" data-testid="dock-drafts-table">
                 <thead>
                   <tr>
-                    <th>Title</th>
-                    <th>Instrument</th>
-                    <th>Plan</th>
-                    <th>Sizing</th>
-                    <th>Action</th>
+                    <th>{t.executionDock.draftsCols.title}</th>
+                    <th>{t.executionDock.draftsCols.instrument}</th>
+                    <th>{t.executionDock.draftsCols.plan}</th>
+                    <th>{t.executionDock.draftsCols.sizing}</th>
+                    <th>{t.executionDock.draftsCols.action}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -540,12 +561,12 @@ export function ExecutionTerminalDock() {
                         <td>{draft.instrumentId}</td>
                         <td>
                           {tp
-                            ? `${tp.direction.toUpperCase()} ${tp.entryType}${tp.entryPrice ? ` @ ${formatDisplayPrice(tp.entryPrice)}` : ""} · SL ${formatDisplayPrice(tp.stopLossPrice)}`
+                            ? `${t.tradeDirections[tp.direction]} ${bu.agentReplay.entryTypes[tp.entryType] ?? tp.entryType}${tp.entryPrice ? ` @ ${formatDisplayPrice(tp.entryPrice)}` : ""} · ${t.tradePlanPreview.slLabel} ${formatDisplayPrice(tp.stopLossPrice)}`
                             : formatLocalizedDraftPayloadSummary(draft, locale)}
                         </td>
                         <td>
                           {tp
-                            ? `${tp.sizingMode} · ${tp.marginMode ?? "isolated"} ${tp.leverage ?? 10}x`
+                            ? `${t.sizingModes[tp.sizingMode] ?? tp.sizingMode} · ${t.marginModes[tp.marginMode ?? "isolated"] ?? (tp.marginMode ?? "isolated")} ${tp.leverage ?? 10}x`
                             : "—"}
                         </td>
                         <td>
@@ -594,14 +615,14 @@ export function ExecutionTerminalDock() {
               <table className="terminal-table mono-small" data-testid="dock-history-table">
                 <thead>
                   <tr>
-                    <th>Instrument</th>
-                    <th>Side / Status</th>
-                    <th>Entry</th>
-                    <th>Final SL</th>
-                    <th>Realized PnL</th>
-                    <th>Fees / Funding</th>
-                    <th>Compliance</th>
-                    <th>Closed</th>
+                    <th>{t.executionDock.historyCols.instrument}</th>
+                    <th>{t.executionDock.historyCols.sideStatus}</th>
+                    <th>{t.executionDock.historyCols.entry}</th>
+                    <th>{t.executionDock.historyCols.finalSl}</th>
+                    <th>{t.executionDock.historyCols.realizedPnl}</th>
+                    <th>{t.executionDock.historyCols.feesFunding}</th>
+                    <th>{t.executionDock.historyCols.compliance}</th>
+                    <th>{t.executionDock.historyCols.closed}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -609,7 +630,8 @@ export function ExecutionTerminalDock() {
                     <tr key={round.roundId}>
                       <td>{round.instrumentId}</td>
                       <td>
-                        {round.direction.toUpperCase()} · {round.status}
+                        {t.tradeDirections[round.direction]} ·{" "}
+                        {t.positionRoundStatuses[round.status] ?? round.status}
                       </td>
                       <td>{formatDisplayPrice(round.entryAvgPrice)}</td>
                       <td>{formatDisplayPrice(round.stopLossPrice)}</td>
@@ -624,7 +646,8 @@ export function ExecutionTerminalDock() {
                         <span
                           className={`kind-badge ${round.complianceStatus === "COMPLIANT" ? "is-up" : "is-down"}`}
                         >
-                          {round.complianceStatus}
+                          {bu.audit.complianceStatuses[round.complianceStatus] ??
+                            round.complianceStatus}
                         </span>
                       </td>
                       <td>{formatLocalTimestamp(round.closedTs ?? round.openedTs)}</td>

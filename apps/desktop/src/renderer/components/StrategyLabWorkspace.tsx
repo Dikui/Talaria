@@ -17,7 +17,7 @@ import {
   formatSignedReadableDecimal,
   timeframeToMs,
 } from "../lib/format.js";
-import { localizePluginDisplayName } from "../lib/i18n.js";
+import { localizePluginDisplayName, localizeReplayExitReason } from "../lib/i18n.js";
 import { AgentReplayLabView } from "./AgentReplayLabView.js";
 import { BacktestEquityCurveSvg, SixDimWaterfallSvg } from "./ResearchPanel.js";
 
@@ -176,7 +176,7 @@ export function StrategyLabWorkspace() {
     e.preventDefault();
     setErrorMsg(null);
     if (!submitBacktestJob) {
-      setErrorMsg("Backtest API unavailable");
+      setErrorMsg(t.strategyLabUi.errApiUnavailable);
       return;
     }
     try {
@@ -187,11 +187,11 @@ export function StrategyLabWorkspace() {
       const parsedStart = parseUtcDateStartTs(startDate);
       const parsedEnd = parseUtcDateEndTs(endDate);
       if (parsedStart === null || parsedEnd === null) {
-        setErrorMsg("Invalid start/end date (expected YYYY-MM-DD)");
+        setErrorMsg(t.strategyLabUi.errInvalidDate);
         return;
       }
       if (parsedEnd < parsedStart) {
-        setErrorMsg("endTs must be >= startTs");
+        setErrorMsg(t.strategyLabUi.errDateOrder);
         return;
       }
       const startTs = parsedStart;
@@ -282,7 +282,7 @@ export function StrategyLabWorkspace() {
           </strong>
         </div>
         <div className="lab-kpi-card">
-          <span className="lab-kpi-label">{ep.equityLabel} / PnL</span>
+          <span className="lab-kpi-label">{t.strategyLabUi.equityPnlLabel}</span>
           <strong
             className={`mono-small ${btReport && Number(btReport.metrics.netPnl) >= 0 ? "is-up" : "is-down"}`}
             title={btReport ? `${btReport.finalEquity} (${btReport.metrics.netPnl})` : undefined}
@@ -293,18 +293,18 @@ export function StrategyLabWorkspace() {
           </strong>
         </div>
         <div className="lab-kpi-card">
-          <span className="lab-kpi-label">Win Rate / MaxDD</span>
+          <span className="lab-kpi-label">{t.strategyLabUi.winRateMaxDdLabel}</span>
           <strong className="mono-small">
             {btReport
-              ? `${formatReadableDecimal(btReport.metrics.winRatePct, 1)}% (${btReport.metrics.wins}W/${btReport.metrics.losses}L) · DD ${formatReadableDecimal(btReport.metrics.maxDrawdownPct, 2)}%`
+              ? `${formatReadableDecimal(btReport.metrics.winRatePct, 1)}% (${t.strategyLabUi.winLossShort(btReport.metrics.wins, btReport.metrics.losses)}) · ${t.strategyLabUi.ddShortLabel} ${formatReadableDecimal(btReport.metrics.maxDrawdownPct, 2)}%`
               : "—"}
           </strong>
         </div>
         <div className="lab-kpi-card">
-          <span className="lab-kpi-label">ExpR / PF</span>
+          <span className="lab-kpi-label">{t.strategyLabUi.expRPfLabel}</span>
           <strong className="mono-small">
             {btReport
-              ? `${formatReadableDecimal(btReport.metrics.meanR, 2)}R · PF ${formatReadableDecimal(btReport.metrics.profitFactor, 2)}`
+              ? `${formatReadableDecimal(btReport.metrics.meanR, 2)}R · ${t.strategyLabUi.pfShortLabel} ${formatReadableDecimal(btReport.metrics.profitFactor, 2)}`
               : "—"}
           </strong>
         </div>
@@ -312,7 +312,7 @@ export function StrategyLabWorkspace() {
           <span className="lab-kpi-label">{bu.lab.lookAheadLabel} / {bu.lab.warmupDriftLabel}</span>
           <strong className={`mono-small ${btReport?.validation?.lookAheadAuditPassed === false ? "is-down" : "is-up"}`}>
             {btReport?.validation
-              ? `${btReport.validation.lookAheadAuditPassed ? "PASS" : "FAIL"} · ${formatReadableDecimal(btReport.validation.warmupDriftDeltaPct ?? "0", 1)}%`
+              ? `${btReport.validation.lookAheadAuditPassed ? t.passLabel : t.failLabel} · ${formatReadableDecimal(btReport.validation.warmupDriftDeltaPct ?? "0", 1)}%`
               : "—"}
           </strong>
         </div>
@@ -320,7 +320,7 @@ export function StrategyLabWorkspace() {
           <span className="lab-kpi-label">{bu.lab.flatnessLabel} / {ep.residualZeroLabel}</span>
           <strong className="mono-small is-up">
             {btReport
-              ? `${formatReadableDecimal(btReport.validation?.neighborhoodFlatness?.flatnessScore, 3)} · Res=${btReport.waterfall.identityResidual}`
+              ? `${formatReadableDecimal(btReport.validation?.neighborhoodFlatness?.flatnessScore, 3)} · ${t.strategyLabUi.residualShortLabel}=${btReport.waterfall.identityResidual}`
               : "—"}
           </strong>
         </div>
@@ -374,9 +374,9 @@ export function StrategyLabWorkspace() {
                   value={entryType}
                   onChange={(e) => setEntryType(e.target.value as EntryOrderType)}
                 >
-                  <option value="MARKET">MARKET</option>
-                  <option value="LIMIT">LIMIT</option>
-                  <option value="POST_ONLY">POST_ONLY</option>
+                  <option value="MARKET">{bu.agentReplay.entryTypes.MARKET}</option>
+                  <option value="LIMIT">{bu.agentReplay.entryTypes.LIMIT}</option>
+                  <option value="POST_ONLY">{bu.agentReplay.entryTypes.POST_ONLY}</option>
                 </select>
               </label>
             </div>
@@ -387,21 +387,21 @@ export function StrategyLabWorkspace() {
                 className="btn-secondary btn-xs"
                 onClick={() => applyDatePreset(7)}
               >
-                7D
+                {rp.preset7d}
               </button>
               <button
                 type="button"
                 className="btn-secondary btn-xs"
                 onClick={() => applyDatePreset(30)}
               >
-                30D
+                {rp.preset30d}
               </button>
               <button
                 type="button"
                 className="btn-secondary btn-xs"
                 onClick={() => applyDatePreset(90)}
               >
-                90D
+                {rp.preset90d}
               </button>
               <button
                 type="button"
@@ -450,7 +450,7 @@ export function StrategyLabWorkspace() {
                   value={pluginId}
                   onChange={(e) => setPluginId(e.target.value)}
                 >
-                  <option value="">Default / Condition Plan</option>
+                  <option value="">{t.strategyLabUi.defaultPluginOption}</option>
                   {signalPlugins.map((p) => (
                     <option key={p.manifest.id} value={p.manifest.id}>
                       {localizePluginDisplayName(locale, p.manifest.id, p.manifest.displayName)}
@@ -616,6 +616,7 @@ export function StrategyLabWorkspace() {
                       waterfall={btReport.waterfall}
                       title={ep.waterfallTitle}
                       residualLabel={ep.residualZeroLabel}
+                      stepLabels={t.waterfallStepLabels}
                       width={440}
                       height={180}
                       testIdPrefix="lab"
@@ -631,14 +632,21 @@ export function StrategyLabWorkspace() {
                   <div className="item-card mono-small" style={{ marginTop: 10 }}>
                     <div>{bu.lab.waterfallFormulaLabel}</div>
                     <div style={{ marginTop: 4 }}>
-                      Gross: <strong>{formatSignedReadableDecimal(btReport.waterfall.grossTheoreticalPnl, 2)}</strong> ·
-                      Latency: <strong>-{formatReadableDecimal(btReport.waterfall.latencyDriftCost, 2)}</strong> ·
-                      Slippage: <strong>-{formatReadableDecimal(btReport.waterfall.slippageCost, 2)}</strong> ·
-                      Fees: <strong>-{formatReadableDecimal(btReport.waterfall.tradingFees, 2)}</strong> ·
-                      Funding: <strong>{formatSignedReadableDecimal(btReport.waterfall.netFunding, 2)}</strong> ·
-                      Liq: <strong>-{formatReadableDecimal(btReport.waterfall.liquidationPenalty, 2)}</strong> ⇒{" "}
-                      Net: <strong>{formatSignedReadableDecimal(btReport.waterfall.netPnl, 2)}</strong>{" "}
-                      (Residual: {btReport.waterfall.identityResidual})
+                      {t.strategyLabUi.waterfallBreakdown.gross}:{" "}
+                      <strong>{formatSignedReadableDecimal(btReport.waterfall.grossTheoreticalPnl, 2)}</strong> ·{" "}
+                      {t.strategyLabUi.waterfallBreakdown.latency}:{" "}
+                      <strong>-{formatReadableDecimal(btReport.waterfall.latencyDriftCost, 2)}</strong> ·{" "}
+                      {t.strategyLabUi.waterfallBreakdown.slippage}:{" "}
+                      <strong>-{formatReadableDecimal(btReport.waterfall.slippageCost, 2)}</strong> ·{" "}
+                      {t.strategyLabUi.waterfallBreakdown.fees}:{" "}
+                      <strong>-{formatReadableDecimal(btReport.waterfall.tradingFees, 2)}</strong> ·{" "}
+                      {t.strategyLabUi.waterfallBreakdown.funding}:{" "}
+                      <strong>{formatSignedReadableDecimal(btReport.waterfall.netFunding, 2)}</strong> ·{" "}
+                      {t.strategyLabUi.waterfallBreakdown.liq}:{" "}
+                      <strong>-{formatReadableDecimal(btReport.waterfall.liquidationPenalty, 2)}</strong> ⇒{" "}
+                      {t.strategyLabUi.waterfallBreakdown.net}:{" "}
+                      <strong>{formatSignedReadableDecimal(btReport.waterfall.netPnl, 2)}</strong>{" "}
+                      ({t.strategyLabUi.waterfallBreakdown.residual}: {btReport.waterfall.identityResidual})
                     </div>
                   </div>
                 </div>
@@ -649,15 +657,15 @@ export function StrategyLabWorkspace() {
                   <table className="terminal-table mono-small" data-testid="lab-trades-table">
                     <thead>
                       <tr>
-                        <th>Round</th>
-                        <th>Side</th>
-                        <th>Qty</th>
-                        <th>Entry → Exit</th>
-                        <th>Reason</th>
-                        <th>MFE / MAE</th>
-                        <th>Fees / Slip</th>
-                        <th>Net PnL (R)</th>
-                        <th>Chart</th>
+                        <th>{t.strategyLabUi.tradesCols.round}</th>
+                        <th>{t.strategyLabUi.tradesCols.side}</th>
+                        <th>{t.strategyLabUi.tradesCols.qty}</th>
+                        <th>{t.strategyLabUi.tradesCols.entryExit}</th>
+                        <th>{t.strategyLabUi.tradesCols.reason}</th>
+                        <th>{t.strategyLabUi.tradesCols.mfeMae}</th>
+                        <th>{t.strategyLabUi.tradesCols.feesSlip}</th>
+                        <th>{t.strategyLabUi.tradesCols.netPnlR}</th>
+                        <th>{t.strategyLabUi.tradesCols.chart}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -665,14 +673,16 @@ export function StrategyLabWorkspace() {
                         <tr key={tr.roundId} data-testid={`lab-trade-row-${idx}`}>
                           <td>{tr.roundId}</td>
                           <td className={tr.side === "long" ? "is-up" : "is-down"}>
-                            {tr.side.toUpperCase()}
+                            {t.tradeDirections[tr.side]}
                           </td>
                           <td>{formatReadableDecimal(tr.qty, 4)}</td>
                           <td>
                             {formatDisplayPrice(tr.entryPrice)} → {formatDisplayPrice(tr.exitPrice)}
                           </td>
                           <td>
-                            <span className="kind-badge">{tr.exitReason}</span>
+                            <span className="kind-badge">
+                              {localizeReplayExitReason(t, tr.exitReason)}
+                            </span>
                           </td>
                           <td>
                             +{formatReadableDecimal(tr.mfePct, 2)}% / -{formatReadableDecimal(tr.maePct, 2)}%
@@ -716,18 +726,21 @@ export function StrategyLabWorkspace() {
                       <table className="terminal-table mono-small">
                         <thead>
                           <tr>
-                            <th>Split</th>
-                            <th>Window</th>
-                            <th>Return %</th>
-                            <th>Sharpe</th>
-                            <th>Rounds</th>
+                            <th>{t.strategyLabUi.splitsCols.split}</th>
+                            <th>{t.strategyLabUi.splitsCols.window}</th>
+                            <th>{t.strategyLabUi.splitsCols.returnPct}</th>
+                            <th>{t.strategyLabUi.splitsCols.sharpe}</th>
+                            <th>{t.strategyLabUi.splitsCols.rounds}</th>
                           </tr>
                         </thead>
                         <tbody>
                           {btReport.validation.splits.map((sp) => (
                             <tr key={sp.name}>
                               <td>
-                                <strong>{sp.name.toUpperCase()}</strong>
+                                <strong>
+                                  {t.strategyLabUi.splitNames[sp.name.toLowerCase()] ??
+                                    sp.name.toUpperCase()}
+                                </strong>
                               </td>
                               <td>
                                 {formatLocalDateTimeMinute(sp.startTs)} →{" "}
@@ -750,20 +763,21 @@ export function StrategyLabWorkspace() {
                       <div className="section-header">
                         <h3>{bu.lab.sensitivityTitle}</h3>
                         <span className="kind-badge">
-                          Flatness:{" "}
-                          {formatReadableDecimal(
-                            btReport.validation.neighborhoodFlatness.flatnessScore,
-                            3,
+                          {t.strategyLabUi.flatnessBadge(
+                            formatReadableDecimal(
+                              btReport.validation.neighborhoodFlatness.flatnessScore,
+                              3,
+                            ),
                           )}
                         </span>
                       </div>
                       <table className="terminal-table mono-small">
                         <thead>
                           <tr>
-                            <th>Neighbor</th>
-                            <th>Perturb %</th>
-                            <th>Net Return %</th>
-                            <th>Sharpe</th>
+                            <th>{t.strategyLabUi.sensitivityCols.neighbor}</th>
+                            <th>{t.strategyLabUi.sensitivityCols.perturbPct}</th>
+                            <th>{t.strategyLabUi.sensitivityCols.netReturnPct}</th>
+                            <th>{t.strategyLabUi.sensitivityCols.sharpe}</th>
                           </tr>
                         </thead>
                         <tbody>

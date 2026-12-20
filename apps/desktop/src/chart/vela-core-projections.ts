@@ -57,6 +57,13 @@ import {
   isMarketDataSubpaneAvailable,
   type MarketDataSubpaneKey,
 } from "../renderer/lib/market-data-subpanes.js";
+import {
+  getWorkbenchMessages,
+  localizePluginOverlayTitle,
+  localizePluginParamLabel,
+  localizePluginSeriesLabel,
+  type WorkbenchLocale,
+} from "../renderer/lib/i18n.js";
 import { isEditableDrawingOverlay } from "./overlay-drawing-codec.js";
 import {
   buildActiveRoundBarrierPriceLines,
@@ -558,10 +565,13 @@ export function resolveContractTypeForSymbol(
 
 export function pluginParamsToVelaInputsSchema(
   paramsSchema: Readonly<Record<string, PluginParamField>>,
+  pluginId?: string,
+  locale?: WorkbenchLocale,
 ): InputSchema[] {
+  const effectiveLocale = locale ?? projectionRegistry.locale;
   const schemas: InputSchema[] = [];
   for (const [key, field] of Object.entries(paramsSchema)) {
-    const title = field.label ?? key;
+    const title = localizePluginParamLabel(effectiveLocale, key, field.label ?? key, pluginId);
     const tooltip = field.description;
     switch (field.type) {
       case "integer":
@@ -783,6 +793,7 @@ function projectAlignedSeries(
   forcePane?: "price" | "subpane",
   seriesIdPrefix = "core",
   options?: ProjectAlignedSeriesOptions,
+  locale?: WorkbenchLocale,
 ): LineLikeSeries[] {
   if (points.length === 0 || barTimes.length === 0) {
     return [];
@@ -826,9 +837,15 @@ function projectAlignedSeries(
       ? `${seriesIdPrefix}:${pluginId}:${options.instanceIdSuffix}:${field}`
       : `${seriesIdPrefix}:${pluginId}:${field}`;
 
+    const effectiveLocale = locale ?? projectionRegistry.locale;
     seriesList.push({
       id: seriesId,
-      title: meta.label || `${pluginId} (${field})`,
+      title: localizePluginSeriesLabel(
+        effectiveLocale,
+        pluginId,
+        field,
+        meta.label || `${pluginId} (${field})`,
+      ),
       paneId: targetPane === "price" ? "price" : "",
       overlay: targetPane === "price",
       kind: isHistogram ? "columns" : "line",
@@ -907,9 +924,10 @@ function projectSignalsToMarkerSeries(
   }
 
   markers.sort((a, b) => a.time - b.time);
+  const sigSuffix = projectionRegistry.locale === "zh-CN" ? "信号" : "Signals";
   return {
     id: `core:${pluginId}:signals`,
-    title: `${title} Signals`,
+    title: `${title} ${sigSuffix}`,
     paneId: "price",
     overlay: true,
     kind: "markers",
@@ -955,6 +973,10 @@ function projectOverlaysToNativePrimitives(
     const g = overlay.geometry;
     switch (g.kind) {
       case "key_level": {
+        const displayTitle =
+          overlay.source === "SCRIPT"
+            ? localizePluginOverlayTitle(overlay.title, projectionRegistry.locale)
+            : overlay.title;
         const isAutoFib = overlay.pluginId === "structure.auto-fibonacci";
         const isFibExt = isAutoFib && overlay.overlayId.includes(":ext:");
         const isFibKey =
@@ -973,7 +995,7 @@ function projectOverlaysToNativePrimitives(
               ? "solid"
               : "dashed",
           width: overlay.source === "HUMAN" ? 2 : isFibKey ? 1.5 : 1,
-          title: overlay.title,
+          title: displayTitle,
           ...(isFibExt ? { includeInAutoscale: false } : {}),
         });
         if (isAutoFib && Number.isFinite(priceNum) && overlay.title.trim().length > 0) {
@@ -984,7 +1006,7 @@ function projectOverlaysToNativePrimitives(
             x: lastTs,
             y: priceNum,
             yloc: "price",
-            text: overlay.title,
+            text: displayTitle,
             style: "none",
             color,
             textColor: color,
@@ -1015,7 +1037,10 @@ function projectOverlaysToNativePrimitives(
           borderWidth: 1,
           borderStyle:
             g.kind === "confluence_band" || isAutoFibGp ? "dashed" : "solid",
-          text: overlay.title,
+          text:
+            overlay.source === "SCRIPT"
+              ? localizePluginOverlayTitle(overlay.title, projectionRegistry.locale)
+              : overlay.title,
           textColor: color,
           textSize: "tiny",
           hAlign: isAutoFibGp ? "right" : "left",
@@ -1098,7 +1123,10 @@ function projectOverlaysToNativePrimitives(
               x: labelTs,
               y: labelPrice,
               yloc: "price",
-              text: overlay.title,
+              text:
+                overlay.source === "SCRIPT"
+                  ? localizePluginOverlayTitle(overlay.title, projectionRegistry.locale)
+                  : overlay.title,
               style: "none",
               color,
               textColor: color,
@@ -1299,13 +1327,33 @@ export function projectMarketSubpaneOutput(
   const prealigned = input.marketData.prealignedSeriesByPlugin?.[spec.seriesPluginKey];
 
   if (prealigned) {
+    const msgs = getWorkbenchMessages(projectionRegistry.locale);
+    const localizedFallbackMeta: Record<string, PluginSeriesRenderMeta> = {};
+    for (const [k, v] of Object.entries(spec.seriesMeta)) {
+      localizedFallbackMeta[k] = {
+        ...v,
+        label:
+          projectionRegistry.locale === "zh-CN"
+            ? k === "openInterestUsd"
+              ? `${msgs.derivOi} (USDT)`
+              : k === "basisBps"
+                ? `${msgs.derivBasis} (bps)`
+                : k === "fundingBps"
+                  ? `${msgs.derivFunding} (bps)`
+                  : k === "topTraderLsRatio"
+                    ? msgs.derivTopLs
+                    : v.label
+            : v.label,
+      };
+    }
     const series = projectAlignedSeries(
       spec.seriesPluginKey,
       prealigned,
       barTimes,
       {
         [spec.seriesPluginKey]:
-          input.marketData.prealignedSeriesMetaByPlugin?.[spec.seriesPluginKey] ?? spec.seriesMeta,
+          input.marketData.prealignedSeriesMetaByPlugin?.[spec.seriesPluginKey] ??
+          localizedFallbackMeta,
       },
       "subpane",
       "market",
@@ -1392,6 +1440,11 @@ class VelaCoreProjectionRegistry {
   readonly pluginDescriptors = new Map<string, PluginDescriptor>();
   readonly registeredNativeTypes = new Set<string>();
   readonly instruments: Instrument[] = [];
+  locale: WorkbenchLocale = "en";
+
+  setLocale(locale: WorkbenchLocale): void {
+    this.locale = locale;
+  }
 
   setInstruments(list: readonly Instrument[]): void {
     this.instruments.length = 0;
@@ -1465,7 +1518,7 @@ function buildCoreNativeDescriptor(
     shortTitle: msg(`${nativeType}.short`, shortTitle),
     paneHint,
     overlay: isOverlay,
-    inputsSchema: () => pluginParamsToVelaInputsSchema(paramsSchema),
+    inputsSchema: () => pluginParamsToVelaInputsSchema(paramsSchema, pluginId),
     defaultInputs: () => pluginParamsToDefaultInputs(paramsSchema, configParams),
     isSupported: (symbol: string, _data: DataControl) => {
       if (!perpetualOnly) return true;
@@ -1685,11 +1738,15 @@ function buildBacktestTradesNativeDescriptor(): NativeIndicatorDescriptor {
         }
         boundEntry = entry;
         const trades = entry.backtestReplayReport
-          ? projectBacktestReportToTradeExecutions(entry.backtestReplayReport)
+          ? projectBacktestReportToTradeExecutions(
+              entry.backtestReplayReport,
+              projectionRegistry.locale,
+            )
           : [];
         const priceLines = buildActiveRoundBarrierPriceLines(
           entry.activeExecutionRounds,
           entry.instrumentId,
+          projectionRegistry.locale,
         );
         ctx.emit({
           series: [],
@@ -2358,6 +2415,17 @@ export class VelaCoreProjectionController {
 
   setGatewayClient(client: TalariaGatewayClient): void {
     this.gatewayClient = client;
+  }
+
+  setLocale(locale: WorkbenchLocale): void {
+    projectionRegistry.setLocale(locale);
+    for (const entry of projectionRegistry.charts.values()) {
+      for (const inst of entry.instances.values()) {
+        if (!inst.suspended) {
+          inst.emitLatest();
+        }
+      }
+    }
   }
 
   setInstruments(instruments: readonly Instrument[]): void {

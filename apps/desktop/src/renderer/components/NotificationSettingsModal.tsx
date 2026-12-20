@@ -169,7 +169,10 @@ export function NotificationSettingsModal({
     if (!sendFn) {
       setDomainTestStatus((prev) => ({
         ...prev,
-        [domain]: { state: "error", detail: "Bridge unavailable" },
+        [domain]: {
+          state: "error",
+          detail: getWorkbenchMessages(locale).bridgeUnavailableError,
+        },
       }));
       return;
     }

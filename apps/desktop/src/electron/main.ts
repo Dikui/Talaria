@@ -368,7 +368,11 @@ export function registerWorkbenchIpcHandlers(
           : undefined;
       return deps.sendTestNotification(domain);
     }
-    return Promise.resolve({ ok: false, error: "Notifications unavailable" });
+    const isZh = (deps.getLocale?.() ?? "zh-CN") === "zh-CN";
+    return Promise.resolve({
+      ok: false,
+      error: isZh ? "系统通知功能不可用" : "Notifications unavailable",
+    });
   });
 
   ipc.handle(TALARIA_IPC_CHANNELS.CONSUME_PENDING_NOTIFICATION_NAVIGATION, (event) => {
@@ -622,6 +626,90 @@ export async function resolveElectronSystemProxy(
   return null;
 }
 
+export function buildApplicationMenuTemplate(
+  locale: DesktopLocale,
+  platform: NodeJS.Platform = process.platform,
+): Electron.MenuItemConstructorOptions[] {
+  const isZh = locale === "zh-CN";
+  const isMac = platform === "darwin";
+  const menu: Electron.MenuItemConstructorOptions[] = [];
+
+  if (isMac) {
+    menu.push({
+      label: app?.name || "Talaria",
+      submenu: [
+        { role: "about", label: isZh ? "关于 Talaria" : "About Talaria" },
+        { type: "separator" },
+        { role: "services", label: isZh ? "服务" : "Services" },
+        { type: "separator" },
+        { role: "hide", label: isZh ? "隐藏 Talaria" : "Hide Talaria" },
+        { role: "hideOthers", label: isZh ? "隐藏其他" : "Hide Others" },
+        { role: "unhide", label: isZh ? "全部显示" : "Show All" },
+        { type: "separator" },
+        { role: "quit", label: isZh ? "退出 Talaria" : "Quit Talaria" },
+      ],
+    });
+  }
+
+  menu.push({
+    label: isZh ? "文件" : "File",
+    submenu: [
+      isMac
+        ? { role: "close", label: isZh ? "关闭窗口" : "Close Window" }
+        : { role: "quit", label: isZh ? "退出" : "Quit" },
+    ],
+  });
+
+  menu.push({
+    label: isZh ? "编辑" : "Edit",
+    submenu: [
+      { role: "undo", label: isZh ? "撤销" : "Undo" },
+      { role: "redo", label: isZh ? "重做" : "Redo" },
+      { type: "separator" },
+      { role: "cut", label: isZh ? "剪切" : "Cut" },
+      { role: "copy", label: isZh ? "复制" : "Copy" },
+      { role: "paste", label: isZh ? "粘贴" : "Paste" },
+      { role: "selectAll", label: isZh ? "全选" : "Select All" },
+    ],
+  });
+
+  menu.push({
+    label: isZh ? "视图" : "View",
+    submenu: [
+      { role: "reload", label: isZh ? "重新加载" : "Reload" },
+      { role: "forceReload", label: isZh ? "强制重新加载" : "Force Reload" },
+      { role: "toggleDevTools", label: isZh ? "开发者工具" : "Toggle Developer Tools" },
+      { type: "separator" },
+      { role: "resetZoom", label: isZh ? "实际大小" : "Actual Size" },
+      { role: "zoomIn", label: isZh ? "放大" : "Zoom In" },
+      { role: "zoomOut", label: isZh ? "缩小" : "Zoom Out" },
+      { type: "separator" },
+      { role: "togglefullscreen", label: isZh ? "切换全屏" : "Toggle Full Screen" },
+    ],
+  });
+
+  menu.push({
+    label: isZh ? "窗口" : "Window",
+    submenu: [
+      { role: "minimize", label: isZh ? "最小化" : "Minimize" },
+      { role: "zoom", label: isZh ? "缩放" : "Zoom" },
+      ...(isMac
+        ? [
+            { type: "separator" as const },
+            { role: "front" as const, label: isZh ? "前置全部窗口" : "Bring All to Front" },
+          ]
+        : [{ role: "close" as const, label: isZh ? "关闭" : "Close" }]),
+    ],
+  });
+
+  menu.push({
+    label: isZh ? "帮助" : "Help",
+    submenu: [],
+  });
+
+  return menu;
+}
+
 export async function startElectronWorkbench(
   argv: readonly string[] = process.argv.slice(1),
 ): Promise<void> {
@@ -656,6 +744,15 @@ export async function startElectronWorkbench(
 
   let currentConnection = await manager.ensureDaemon();
   let currentLocale: DesktopLocale = resolveInitialDesktopLocale(app.getLocale());
+  const syncApplicationMenu = (locale: DesktopLocale): void => {
+    if (
+      typeof Menu?.buildFromTemplate === "function" &&
+      typeof Menu?.setApplicationMenu === "function"
+    ) {
+      Menu.setApplicationMenu(Menu.buildFromTemplate(buildApplicationMenuTemplate(locale)));
+    }
+  };
+  syncApplicationMenu(currentLocale);
   let currentTheme: DesktopTheme = "dark";
   applyWorkbenchWindowTheme(currentTheme, { nativeTheme });
   let daemonStatus: DesktopDaemonStatus = {
@@ -774,7 +871,10 @@ export async function startElectronWorkbench(
     if (!Notification.isSupported()) {
       return Promise.resolve({
         ok: false,
-        error: "OS notifications are not supported on this platform",
+        error:
+          currentLocale === "zh-CN"
+            ? "当前平台不支持系统原生通知"
+            : "OS notifications are not supported on this platform",
       });
     }
     const isZh = currentLocale === "zh-CN";
@@ -793,7 +893,7 @@ export async function startElectronWorkbench(
         ? "盘面预警触发 (测试) · BINANCE:BTC-USDT-PERP"
         : "Alert Triggered (Test) · BINANCE:BTC-USDT-PERP";
       body = isZh
-        ? "[ALERT_TEST] 盘面预警通道测试通知，点击可跳转触发记录。"
+        ? "[预警测试] 盘面预警通道测试通知，点击可跳转触发记录。"
         : "[ALERT_TEST] Test notification for Trading Alerts domain. Click to open Triggers.";
       target = {
         kind: "alert_triggered",
@@ -806,7 +906,7 @@ export async function startElectronWorkbench(
         ? "AI 新增市场简报 (测试) · BINANCE:BTC-USDT-PERP"
         : "New AI Briefing (Test) · BINANCE:BTC-USDT-PERP";
       body = isZh
-        ? "[AI_TEST] AI 协同动态通道测试通知，点击可打开简报面板。"
+        ? "[AI 测试] AI 协同动态通道测试通知，点击可打开简报面板。"
         : "[AI_TEST] Test notification for AI Updates domain. Click to open Briefings.";
       target = {
         kind: "ai_briefing_created",
@@ -819,7 +919,7 @@ export async function startElectronWorkbench(
         ? "系统异常 (测试) · BINANCE:BTC-USDT-PERP"
         : "System Anomaly (Test) · BINANCE:BTC-USDT-PERP";
       body = isZh
-        ? "[HEALTH_TEST] 这是来自 Talaria 系统健康监控的测试通知，点击可打开监控面板。"
+        ? "[健康测试] 这是来自 Talaria 系统健康监控的测试通知，点击可打开监控面板。"
         : "[HEALTH_TEST] Test notification from Talaria System Health Monitor. Click to open the health panel.";
       target = {
         kind: "system_anomaly",
@@ -851,7 +951,8 @@ export async function startElectronWorkbench(
       const timer = setTimeout(() => finish({ ok: true, forcedWhileDisabled }), 1_500);
       notification.once("show", () => finish({ ok: true, forcedWhileDisabled }));
       notification.once("failed", (_event, err) => {
-        const msg = typeof err === "string" ? err : String(err ?? "Notification failed");
+        const fallbackErr = isZh ? "系统通知发送失败" : "Notification failed";
+        const msg = typeof err === "string" ? err : String(err ?? fallbackErr);
         process.stderr.write(`[talaria-desktop] Test OS notification failed: ${msg}\n`);
         finish({ ok: false, error: msg });
       });
@@ -946,6 +1047,7 @@ export async function startElectronWorkbench(
     setLocale: (locale) => {
       currentLocale = locale;
       trayController.updateState({ locale });
+      syncApplicationMenu(locale);
     },
     setTheme: (theme) => {
       currentTheme = theme;
@@ -1102,7 +1204,10 @@ if (isEntrypoint) {
     void app.whenReady().then(() =>
       startElectronWorkbench().catch((error: unknown) => {
         const msg = error instanceof Error ? (error.stack ?? error.message) : String(error);
-        dialog.showErrorBox("Talaria 启动失败", msg);
+        const startupErrorTitle = app.getLocale().toLowerCase().startsWith("zh")
+          ? "Talaria 启动失败"
+          : "Talaria Startup Failed";
+        dialog.showErrorBox(startupErrorTitle, msg);
         app.quit();
       }),
     );

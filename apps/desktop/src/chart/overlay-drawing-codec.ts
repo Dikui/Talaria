@@ -927,21 +927,71 @@ const DRAWING_TYPE_TITLE_NAMES: Readonly<Record<string, string>> = {
   pricenote: "Price Note",
 };
 
-export function buildDefaultOverlayTitle(geometry: ChartOverlayGeometry): string {
+const DRAWING_TYPE_TITLE_NAMES_ZH: Readonly<Record<string, string>> = {
+  hray: "水平射线",
+  vline: "垂直线",
+  crossline: "十字线",
+  ray: "射线",
+  extendedline: "延长线",
+  arrow: "箭头",
+  trendangle: "趋势角度",
+  infoline: "信息线",
+  disjointchannel: "分离通道",
+  flattopbottom: "平顶/平底通道",
+  pitchfork: "分叉线",
+  fibretracement: "斐波那契回撤",
+  fibextensiontrend: "趋势斐波那契延伸",
+  fibextension: "斐波那契延伸",
+  fibchannel: "斐波那契通道",
+  fibtimezones: "斐波那契时间周期",
+  fibfan: "斐波那契扇形",
+  triangle: "三角形",
+  ellipse: "椭圆",
+  circle: "圆",
+  arc: "弧线",
+  polyline: "折线",
+  path: "路径",
+  freehand: "画笔",
+  position: "仓位工具",
+  datepricerange: "时间与价格区间",
+  headshoulders: "头肩形态",
+  xabcd: "XABCD 形态",
+  abcd: "ABCD 形态",
+  elliottimpulse: "艾略特推动浪 (1-5)",
+  elliottcorrection: "艾略特调整浪 (ABC)",
+  callout: "标注框",
+  pricelabel: "价格标签",
+  pricenote: "价格备注",
+};
+
+export function buildDefaultOverlayTitle(
+  geometry: ChartOverlayGeometry,
+  locale: "zh-CN" | "en" = "en",
+): string {
+  const isZh = locale === "zh-CN";
   switch (geometry.kind) {
     case "key_level":
-      return `Key Level @ ${geometry.price}`;
+      return isZh ? `关键价位 @ ${geometry.price}` : `Key Level @ ${geometry.price}`;
     case "trendline":
-      return `Trendline ${geometry.start.price} → ${geometry.end.price}`;
+      return isZh
+        ? `趋势线 ${geometry.start.price} → ${geometry.end.price}`
+        : `Trendline ${geometry.start.price} → ${geometry.end.price}`;
     case "zone":
     case "confluence_band":
-      return `Zone ${geometry.lowerPrice} – ${geometry.upperPrice}`;
+      return isZh
+        ? `区间 ${geometry.lowerPrice} – ${geometry.upperPrice}`
+        : `Zone ${geometry.lowerPrice} – ${geometry.upperPrice}`;
     case "channel":
-      return `Channel ${geometry.lowerStart.price}..${geometry.upperStart.price}`;
+      return isZh
+        ? `通道 ${geometry.lowerStart.price}..${geometry.upperStart.price}`
+        : `Channel ${geometry.lowerStart.price}..${geometry.upperStart.price}`;
     case "annotation":
       return geometry.text.slice(0, 48);
     case "drawing": {
-      const label = DRAWING_TYPE_TITLE_NAMES[geometry.drawingType] ?? geometry.drawingType;
+      const label =
+        (isZh ? DRAWING_TYPE_TITLE_NAMES_ZH[geometry.drawingType] : undefined) ??
+        DRAWING_TYPE_TITLE_NAMES[geometry.drawingType] ??
+        geometry.drawingType;
       const trimmedText = geometry.text?.value?.trim();
       if (trimmedText) {
         return `${label}: ${trimmedText}`.slice(0, 48);

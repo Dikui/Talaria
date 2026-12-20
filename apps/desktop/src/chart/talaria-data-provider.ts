@@ -363,6 +363,11 @@ export class TalariaGatewayProvider implements DataProvider {
   private readonly marketsWithGapSlots = new Set<string>();
   private gatewayEventUnsub: (() => void) | null = null;
   private destroyed = false;
+  private locale: "zh-CN" | "en" = "en";
+
+  setLocale(locale: "zh-CN" | "en"): void {
+    this.locale = locale;
+  }
 
   constructor(options: TalariaGatewayProviderOptions) {
     const normalizedVenue = options.venue.trim().toLowerCase();
@@ -431,11 +436,31 @@ export class TalariaGatewayProvider implements DataProvider {
       const canonical = this.isCanonicalVenueInstrument(inst);
       const existing = byTicker.get(key);
       if (!existing || (!existing.canonical && canonical)) {
+        const contractLabel =
+          this.locale === "zh-CN"
+            ? inst.contractType === "perpetual"
+              ? "永续"
+              : inst.contractType === "spot"
+                ? "现货"
+                : inst.contractType === "futures"
+                  ? "交割"
+                  : inst.contractType === "equity"
+                    ? "股票"
+                    : inst.contractType
+            : inst.contractType === "perpetual"
+              ? "Perpetual"
+              : inst.contractType === "spot"
+                ? "Spot"
+                : inst.contractType === "futures"
+                  ? "Futures"
+                  : inst.contractType === "equity"
+                    ? "Equity"
+                    : inst.contractType;
         byTicker.set(key, {
           canonical,
           item: {
             ticker,
-            description: `${inst.baseAsset}/${inst.quoteAsset} · ${inst.contractType} (${inst.symbol})`,
+            description: `${inst.baseAsset}/${inst.quoteAsset} · ${contractLabel} (${inst.symbol})`,
             type: mapContractTypeToSymbolType(inst.contractType),
             prefix,
             provider: this.venue,

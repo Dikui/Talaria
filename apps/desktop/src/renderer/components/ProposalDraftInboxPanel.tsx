@@ -4,7 +4,10 @@ import { OUTPUT_SOURCES, TradePlanPayloadSchema } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import { formatLocalTimestamp } from "../lib/format.js";
 import { GatewayHttpError } from "../lib/gateway-client.js";
-import { formatLocalizedDraftPayloadSummary } from "../lib/i18n.js";
+import {
+  formatLocalizedDraftPayloadSummary,
+  localizePluginOverlayTitle,
+} from "../lib/i18n.js";
 
 export interface ProposalDraftInboxPanelProps {
   readonly compactHeader?: boolean;
@@ -72,7 +75,8 @@ export function ProposalDraftInboxPanel({
       if (isStale) {
         setStaleDraftIds((prev) => ({
           ...prev,
-          [draft.draftId]: error instanceof Error ? error.message : "DRAFT_STALE",
+          [draft.draftId]:
+            error instanceof Error ? error.message : t.executionPanel.draftStaleTitle,
         }));
       }
     }
@@ -293,7 +297,11 @@ export function ProposalDraftInboxPanel({
                     )}
                   </div>
 
-                  <h4 className="item-title wrap-anywhere">{overlay.title}</h4>
+                  <h4 className="item-title wrap-anywhere">
+                    {overlay.source === "SCRIPT"
+                      ? localizePluginOverlayTitle(overlay.title, locale)
+                      : overlay.title}
+                  </h4>
                   {lastLineage && (
                     <div className="lineage-badge wrap-anywhere">
                       {t.lineageSummary(
@@ -356,15 +364,20 @@ export function ProposalDraftInboxPanel({
                         style={{ marginBottom: 6 }}
                       >
                         <div>
-                          <strong>{tp.direction.toUpperCase()}</strong> {tp.entryType} @{" "}
-                          {tp.entryPrice ?? "MKT"} · SL: {tp.stopLossPrice} ·{" "}
+                          <strong>{t.tradeDirections[tp.direction]}</strong>{" "}
+                          {t.benchmarkUi.agentReplay.entryTypes[tp.entryType] ?? tp.entryType} @{" "}
+                          {tp.entryPrice ?? t.tradePlanPreview.marketPrice} ·{" "}
+                          {t.tradePlanPreview.slLabel}: {tp.stopLossPrice} ·{" "}
                           {tp.takeProfitTargets?.[0]
-                            ? `TP: ${tp.takeProfitTargets[0].price}`
-                            : "No TP"}
+                            ? `${t.tradePlanPreview.tpLabel}: ${tp.takeProfitTargets[0].price}`
+                            : t.tradePlanPreview.noTp}
                         </div>
                         <div>
-                          Sizing: {tp.sizingMode} {tp.rUnitPct ? `(${tp.rUnitPct}R%)` : ""} ·{" "}
-                          {tp.marginMode ?? "isolated"} {tp.leverage ?? 10}x
+                          {t.tradePlanPreview.sizingLabel}:{" "}
+                          {t.sizingModes[tp.sizingMode] ?? tp.sizingMode}{" "}
+                          {tp.rUnitPct ? `(${tp.rUnitPct}R%)` : ""} ·{" "}
+                          {t.marginModes[tp.marginMode ?? "isolated"] ?? (tp.marginMode ?? "isolated")}{" "}
+                          {tp.leverage ?? 10}x
                           {draft.contentHash ? ` · #${draft.contentHash.slice(0, 8)}` : ""}
                         </div>
                       </div>

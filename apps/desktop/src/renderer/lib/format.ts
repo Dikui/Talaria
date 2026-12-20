@@ -187,6 +187,7 @@ export function formatLocalTimeSeconds(ts: number): string {
 export function summarizePluginParams(
   paramsSchema: Readonly<Record<string, { readonly defaultValue?: unknown }>> | undefined,
   currentParams: Readonly<Record<string, unknown>> | undefined,
+  locale: "zh-CN" | "en" = "en",
 ): string {
   if (!paramsSchema) return "";
   const entries = Object.entries(paramsSchema);
@@ -202,7 +203,7 @@ export function summarizePluginParams(
       const num = Number(val);
       parts.push(Number.isFinite(num) && val.trim() !== "" ? formatCompactParamNumber(num) : val);
     } else if (typeof val === "boolean") {
-      parts.push(val ? "on" : "off");
+      parts.push(locale === "zh-CN" ? (val ? "开" : "关") : val ? "on" : "off");
     } else {
       parts.push(String(val));
     }

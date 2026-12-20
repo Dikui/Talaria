@@ -35,8 +35,11 @@ import {
   type PluginParamField,
 } from "../lib/gateway-client.js";
 import {
+  localizeCoverageWarning,
   localizePluginDisplayName,
   localizePluginParamLabel,
+  localizePluginParamOption,
+  localizeReplayExitReason,
   type WorkbenchLocale,
   type WorkbenchMessages,
 } from "../lib/i18n.js";
@@ -295,12 +298,14 @@ function CoverageWarningsBanner({
   showAllBtn,
   collapseBtn,
   moreCountText,
+  locale,
 }: {
   readonly warnings: readonly ResearchCoverageWarning[];
   readonly heading: string;
   readonly showAllBtn: (count: number) => string;
   readonly collapseBtn: string;
   readonly moreCountText: (count: number) => string;
+  readonly locale: WorkbenchLocale;
 }) {
   const [expanded, setExpanded] = useState(false);
   if (warnings.length === 0) return null;
@@ -331,14 +336,18 @@ function CoverageWarningsBanner({
         )}
       </div>
       <ul className="research-warnings-list">
-        {visibleWarnings.map((w, idx) => (
-          <li key={`${w.code}-${w.dataKind}-${idx}`} className="wrap-anywhere">
-            <span className="research-warning-code">
-              {w.code} ({w.dataKind})
-            </span>
-            <span>: {w.message}</span>
-          </li>
-        ))}
+        {visibleWarnings.map((w, idx) => {
+          const localized = localizeCoverageWarning(w, locale);
+          return (
+            <li key={`${w.code}-${w.dataKind}-${idx}`} className="wrap-anywhere">
+              <span className="research-warning-code" title={w.code}>
+                {localized.codeLabel}
+                {localized.dataKindLabel ? ` (${localized.dataKindLabel})` : ""}
+              </span>
+              <span>: {localized.message}</span>
+            </li>
+          );
+        })}
         {!expanded && hiddenCount > 0 && (
           <li className="muted-count">{moreCountText(hiddenCount)}</li>
         )}
@@ -351,6 +360,7 @@ export function SixDimWaterfallSvg({
   waterfall,
   title,
   residualLabel,
+  stepLabels,
   width = 320,
   height = 110,
   testIdPrefix = "backtest",
@@ -358,18 +368,20 @@ export function SixDimWaterfallSvg({
   readonly waterfall: SixDimCostWaterfall;
   readonly title: string;
   readonly residualLabel: string;
+  readonly stepLabels?: readonly [string, string, string, string, string, string, string];
   readonly width?: number;
   readonly height?: number;
   readonly testIdPrefix?: string;
 }) {
+  const labels = stepLabels ?? ["Gross", "Latency", "Slip", "Fees", "Fund", "Liq", "Net"];
   const steps = [
-    { label: "Gross", value: Number(waterfall.grossTheoreticalPnl) || 0 },
-    { label: "Latency", value: -(Number(waterfall.latencyDriftCost) || 0) },
-    { label: "Slip", value: -(Number(waterfall.slippageCost) || 0) },
-    { label: "Fees", value: -(Number(waterfall.tradingFees) || 0) },
-    { label: "Fund", value: Number(waterfall.netFunding) || 0 },
-    { label: "Liq", value: -(Number(waterfall.liquidationPenalty) || 0) },
-    { label: "Net", value: Number(waterfall.netPnl) || 0 },
+    { label: labels[0], value: Number(waterfall.grossTheoreticalPnl) || 0 },
+    { label: labels[1], value: -(Number(waterfall.latencyDriftCost) || 0) },
+    { label: labels[2], value: -(Number(waterfall.slippageCost) || 0) },
+    { label: labels[3], value: -(Number(waterfall.tradingFees) || 0) },
+    { label: labels[4], value: Number(waterfall.netFunding) || 0 },
+    { label: labels[5], value: -(Number(waterfall.liquidationPenalty) || 0) },
+    { label: labels[6], value: Number(waterfall.netPnl) || 0 },
   ];
   const maxMag = Math.max(1, ...steps.map((s) => Math.abs(s.value)));
   const padX = 16;
@@ -548,7 +560,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
     e.preventDefault();
     setBtError(null);
     if (!submitBacktestJob) {
-      setBtError("Backtest API unavailable");
+      setBtError(t.strategyLabUi.errApiUnavailable);
       return;
     }
     const startTs = parseUtcDateStartTs(startDateStr) ?? Math.max(0, anchorEndTs - 7 * DAY_MS);
@@ -1044,9 +1056,9 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                   value={btEntryType}
                   onChange={(e) => setBtEntryType(e.target.value as EntryOrderType)}
                 >
-                  <option value="MARKET">MARKET</option>
-                  <option value="LIMIT">LIMIT</option>
-                  <option value="POST_ONLY">POST_ONLY</option>
+                  <option value="MARKET">{t.benchmarkUi.agentReplay.entryTypes.MARKET}</option>
+                  <option value="LIMIT">{t.benchmarkUi.agentReplay.entryTypes.LIMIT}</option>
+                  <option value="POST_ONLY">{t.benchmarkUi.agentReplay.entryTypes.POST_ONLY}</option>
                 </select>
               </label>
               <label className="research-field">
@@ -1128,15 +1140,23 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
             <section style={{ marginTop: 10 }} data-testid="backtest-results">
               <div className="item-card mono-small" data-testid="backtest-metrics-grid">
                 <div>
-                  CAGR: {formatReadableDecimal(btReport.metrics.cagrPct, 2)}% · MaxDD:{" "}
-                  {formatReadableDecimal(btReport.metrics.maxDrawdownPct, 2)}% · Sharpe:{" "}
-                  {formatReadableDecimal(btReport.metrics.sharpeRatio, 2)} · Sortino:{" "}
+                  {t.researchBacktestMetrics.cagr}:{" "}
+                  {formatReadableDecimal(btReport.metrics.cagrPct, 2)}% ·{" "}
+                  {t.researchBacktestMetrics.maxDd}:{" "}
+                  {formatReadableDecimal(btReport.metrics.maxDrawdownPct, 2)}% ·{" "}
+                  {t.researchBacktestMetrics.sharpe}:{" "}
+                  {formatReadableDecimal(btReport.metrics.sharpeRatio, 2)} ·{" "}
+                  {t.researchBacktestMetrics.sortino}:{" "}
                   {formatReadableDecimal(btReport.metrics.sortinoRatio, 2)}
                 </div>
                 <div>
-                  Calmar: {formatReadableDecimal(btReport.metrics.calmarRatio, 2)} · PF:{" "}
-                  {formatReadableDecimal(btReport.metrics.profitFactor, 2)} · ExpR:{" "}
-                  {formatReadableDecimal(btReport.metrics.meanR, 2)}R · Win:{" "}
+                  {t.researchBacktestMetrics.calmar}:{" "}
+                  {formatReadableDecimal(btReport.metrics.calmarRatio, 2)} ·{" "}
+                  {t.researchBacktestMetrics.pf}:{" "}
+                  {formatReadableDecimal(btReport.metrics.profitFactor, 2)} ·{" "}
+                  {t.researchBacktestMetrics.expR}:{" "}
+                  {formatReadableDecimal(btReport.metrics.meanR, 2)}R ·{" "}
+                  {t.researchBacktestMetrics.win}:{" "}
                   {formatReadableDecimal(btReport.metrics.winRatePct, 1)}%
                 </div>
                 {btReport.validation?.neighborhoodFlatness && (
@@ -1144,9 +1164,10 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                     data-testid="backtest-validation-summary"
                     title={btReport.validation.neighborhoodFlatness.flatnessScore}
                   >
-                    Flatness:{" "}
+                    {t.researchBacktestMetrics.flatness}:{" "}
                     {formatReadableDecimal(btReport.validation.neighborhoodFlatness.flatnessScore, 3)}{" "}
-                    · LookAhead: {btReport.validation.lookAheadAuditPassed ? "PASS" : "FAIL"}
+                    · {t.researchBacktestMetrics.lookAhead}:{" "}
+                    {btReport.validation.lookAheadAuditPassed ? t.passLabel : t.failLabel}
                   </div>
                 )}
               </div>
@@ -1155,6 +1176,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                 waterfall={btReport.waterfall}
                 title={ep.waterfallTitle}
                 residualLabel={ep.residualZeroLabel}
+                stepLabels={t.waterfallStepLabels}
               />
 
               <BacktestEquityCurveSvg
@@ -1201,9 +1223,9 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                       }
                     >
                       <span>
-                        {tr.side.toUpperCase()} {formatReadableDecimal(tr.qty, 4)} @{" "}
+                        {t.tradeDirections[tr.side]} {formatReadableDecimal(tr.qty, 4)} @{" "}
                         {formatDisplayPrice(tr.entryPrice)} → {formatDisplayPrice(tr.exitPrice)} (
-                        {tr.exitReason})
+                        {localizeReplayExitReason(t, tr.exitReason)})
                       </span>
                       <span
                         className={Number(tr.netPnl) >= 0 ? "is-up" : "is-down"}
@@ -1560,7 +1582,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                                   >
                                     {spec.options.map((opt) => (
                                       <option key={opt} value={opt}>
-                                        {opt}
+                                        {localizePluginParamOption(locale, opt)}
                                       </option>
                                     ))}
                                   </select>
@@ -1694,6 +1716,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
             showAllBtn={rp.warningsShowAllBtn}
             collapseBtn={rp.warningsCollapseBtn}
             moreCountText={rp.warningsMoreCount}
+            locale={locale}
           />
 
           <div className="research-section-title">{rp.summaryTitle}</div>

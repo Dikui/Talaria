@@ -46,7 +46,29 @@ import type {
   WakeupStatus,
   WebhookReceiverFormat,
 } from "@talaria/types";
+import enVelaLocale from "@talaria/vela/locales/en";
+import zhHansVelaLocale from "@talaria/vela/locales/zh-Hans";
 import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
+export {
+  formatSubAccountOptionLabel,
+  localizeAgentReplayOutcomeDetail,
+  localizeAgentReplayRationale,
+  localizeAlertTriggerMessage,
+  localizeAnalysisMode,
+  localizeAuditAction,
+  localizeAuditReason,
+  localizeCoverageWarning,
+  localizeDownloadStep,
+  localizeHealthAnomalyMessage,
+  localizeHealthResolutionReason,
+  localizeHealthSummaryNotice,
+  localizeInterventionSummary,
+  localizeOverlayKind,
+  localizePluginOverlayTitle,
+  localizeReconciliationDiscrepancyMessage,
+  localizeSystemTradingMode,
+  localizeWakeupMessage,
+} from "../../shared/localize-runtime.js";
 import type { PluginDescriptor } from "./gateway-client.js";
 import type { DesktopDaemonState } from "../../shared/bridge.js";
 import {
@@ -1403,6 +1425,163 @@ export interface WorkbenchMessages {
     readonly pinnedSectionTitle: (count: number, max: number) => string;
     readonly pinnedEmpty: string;
   };
+  readonly fundingRateShortLabel: string;
+  readonly priceTickLabel: string;
+  readonly workspaceModesAria: string;
+  readonly fundingIntervalLabel: (hours: number) => string;
+  readonly apiUnavailableError: (name?: string) => string;
+  readonly invalidStopPriceError: (raw: string) => string;
+  readonly snapshotReplayContextCount: (count: number) => string;
+  readonly snapshotReplayWarningsFallback: (count: number) => string;
+  readonly passLabel: string;
+  readonly failLabel: string;
+  readonly booleanLabels: {
+    readonly yes: string;
+    readonly no: string;
+  };
+  readonly tradeDirections: {
+    readonly long: string;
+    readonly short: string;
+  };
+  readonly marginModes: Readonly<Record<string, string>>;
+  readonly sizingModes: Readonly<Record<string, string>>;
+  readonly positionRoundStatuses: Readonly<Record<string, string>>;
+  readonly webhookDeliveryStatuses: Readonly<Record<string, string>>;
+  readonly externalAiModes: Readonly<Record<string, string>>;
+  readonly externalAgentFallbackLabel: string;
+  readonly bridgeUnavailableError: string;
+  readonly waterfallStepLabels: readonly [string, string, string, string, string, string, string];
+  readonly executionDock: {
+    readonly accountTooltip: (equity: string, avail: string, locked: string, lev: string) => string;
+    readonly pnlFeeTooltip: (unrealized: string, fees: string) => string;
+    readonly feeLabel: string;
+    readonly positionsCols: {
+      readonly instrument: string;
+      readonly sideMargin: string;
+      readonly qtyPeak: string;
+      readonly entry: string;
+      readonly hardSl: string;
+      readonly pnlFees: string;
+      readonly compliance: string;
+      readonly actions: string;
+    };
+    readonly ordersCols: {
+      readonly instrument: string;
+      readonly custody: string;
+      readonly type: string;
+      readonly triggerPrice: string;
+      readonly qtyRatio: string;
+      readonly round: string;
+    };
+    readonly draftsCols: {
+      readonly title: string;
+      readonly instrument: string;
+      readonly plan: string;
+      readonly sizing: string;
+      readonly action: string;
+    };
+    readonly historyCols: {
+      readonly instrument: string;
+      readonly sideStatus: string;
+      readonly entry: string;
+      readonly finalSl: string;
+      readonly realizedPnl: string;
+      readonly feesFunding: string;
+      readonly compliance: string;
+      readonly closed: string;
+    };
+    readonly custodyAlgoPlusCore: string;
+    readonly custodyCoreDual: string;
+    readonly custodyCoreTarget: (index: number) => string;
+    readonly orderTypeHardStop: string;
+    readonly orderTypeTakeProfit: string;
+    readonly reduceOnlySuffix: string;
+  };
+  readonly executionRoundUi: {
+    readonly qtyLabel: string;
+    readonly peakLabel: string;
+    readonly entryLabel: string;
+    readonly slLabel: string;
+    readonly realizedLabel: string;
+    readonly unrealizedLabel: string;
+    readonly feesLabel: string;
+    readonly fundingLabel: string;
+    readonly postingsCount: (count: number) => string;
+    readonly plannedLabel: string;
+    readonly actualLabel: string;
+    readonly leakageLabel: string;
+    readonly netLabel: string;
+    readonly ticketDraftTitle: (dirLabel: string, instrumentId: string, rUnit: string) => string;
+    readonly ticketDraftRationale: string;
+  };
+  readonly tradePlanPreview: {
+    readonly marketPrice: string;
+    readonly slLabel: string;
+    readonly tpLabel: string;
+    readonly noTp: string;
+    readonly sizingLabel: string;
+  };
+  readonly strategyLabUi: {
+    readonly errApiUnavailable: string;
+    readonly errInvalidDate: string;
+    readonly errDateOrder: string;
+    readonly equityPnlLabel: string;
+    readonly winRateMaxDdLabel: string;
+    readonly winLossShort: (wins: number, losses: number) => string;
+    readonly ddShortLabel: string;
+    readonly expRPfLabel: string;
+    readonly pfShortLabel: string;
+    readonly residualShortLabel: string;
+    readonly defaultPluginOption: string;
+    readonly waterfallBreakdown: {
+      readonly gross: string;
+      readonly latency: string;
+      readonly slippage: string;
+      readonly fees: string;
+      readonly funding: string;
+      readonly liq: string;
+      readonly net: string;
+      readonly residual: string;
+    };
+    readonly tradesCols: {
+      readonly round: string;
+      readonly side: string;
+      readonly qty: string;
+      readonly entryExit: string;
+      readonly reason: string;
+      readonly mfeMae: string;
+      readonly feesSlip: string;
+      readonly netPnlR: string;
+      readonly chart: string;
+    };
+    readonly splitsCols: {
+      readonly split: string;
+      readonly window: string;
+      readonly returnPct: string;
+      readonly sharpe: string;
+      readonly rounds: string;
+    };
+    readonly splitNames: Readonly<Record<string, string>>;
+    readonly sensitivityCols: {
+      readonly neighbor: string;
+      readonly perturbPct: string;
+      readonly netReturnPct: string;
+      readonly sharpe: string;
+    };
+    readonly flatnessBadge: (score: string) => string;
+  };
+  readonly researchBacktestMetrics: {
+    readonly cagr: string;
+    readonly maxDd: string;
+    readonly sharpe: string;
+    readonly sortino: string;
+    readonly calmar: string;
+    readonly pf: string;
+    readonly expR: string;
+    readonly win: string;
+    readonly flatness: string;
+    readonly lookAhead: string;
+  };
 }
 
 const ZH_CN_MESSAGES: WorkbenchMessages = {
@@ -1437,7 +1616,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   currentInstrumentBadge: "当前看盘",
   selectInstrumentBtn: "选用",
   reservedVenueNotice: (venueName) =>
-    `「${venueName}」跨市场连接器插槽已在数据底座（Data Foundation）预留；当前默认启用 Binance 与 OKX。`,
+    `「${venueName}」跨市场连接器插槽已在数据底座预留；当前默认启用 Binance 与 OKX。`,
   switchToOkxBtn: "切换至 OKX",
   switchToBinanceBtn: "切换至 Binance",
   emptyMarketsMatch: "未找到匹配的交易标的。",
@@ -1532,7 +1711,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   datasetTimeframesSubheading: "K 线周期明细",
   datasetDerivsSubheading: "衍生品覆盖明细",
   datasetDerivAllGransSummary: (first, last, count) => `全周期 ${first}–${last} (${count} 项)`,
-  viewingCacheHeading: "临时看盘缓存 (Viewing Cache)",
+  viewingCacheHeading: "临时看盘缓存",
   viewingCachePolicyBadge: "每标的 ≤ 7 天 · ≤ 1,000 根 K 线",
   viewingCacheEmpty: "当前临时看盘缓存为空（仅浏览未归档标的时临时写入）。",
   viewingCacheSummary: (instruments, bars, totalRows, sizeLabel) =>
@@ -1672,7 +1851,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   coverageSpotBadgeTooltip: "查看当前已加载 K 线时间覆盖边界与本地归档状态",
   storageTierArchivedBadge: "已归档",
   storageTierArchivedTooltip:
-    "已归档数据集：Cold Parquet + HotStore 本地持久化，支持断层检测与增量续更（点击管理/下载）",
+    "已归档数据集：冷热分层本地库持久化，支持断层检测与增量续更（点击管理/下载）",
   storageTierViewingCacheBadge: "临时缓存",
   storageTierViewingCacheTooltip:
     "临时看盘缓存：滚动保留近 7 天 / 1,000 根与当前会话左滑数据，尚未持久化归档（点击下载归档）",
@@ -1688,10 +1867,10 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   localConnOffline: "本地离线",
   localConnTooltip: (status) =>
     status === "connected"
-      ? "本地连接正常：界面已连接本地 Permission Gateway 守护进程（不代表交易所上游行情状态）"
+      ? "本地连接正常：界面已连接本地权限网关守护进程（不代表交易所上游行情状态）"
       : status === "connecting"
-        ? "本地连接中：正在连接本地 Permission Gateway 守护进程"
-        : "本地连接已断开：未连上本地 Permission Gateway 守护进程",
+        ? "本地连接中：正在连接本地权限网关守护进程"
+        : "本地连接已断开：未连上本地权限网关守护进程",
   upstreamLabels: {
     LIVE: "上游行情: 实时",
     DEMO: "上游行情: 演示流",
@@ -1968,8 +2147,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     indicator_condition: "指标条件触发",
   },
   indicatorAlert: {
-    lhsLabel: "左侧 (LHS)",
-    rhsLabel: "右侧 (RHS)",
+    lhsLabel: "左侧指标",
+    rhsLabel: "右侧指标",
     opLabel: "条件",
     operandKindLabel: "操作数类型",
     indicatorLabel: "指标",
@@ -1977,7 +2156,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     priceFieldLabel: "K线价格",
     constantPlaceholder: "数值（如 70 或 50000）",
     paramsHint: "规则独立持有参数快照，调整图表样式不会篡改预警",
-    evaluationModeNote: "严格在已收盘 K 线确认触发 (on_bar_close)",
+    evaluationModeNote: "严格在已收盘 K 线确认触发",
     onBarCloseBadge: "收盘确认",
     emptyIndicators: "暂无可用于条件预警的序列指标。",
     requiredError: "请输入预警名称并完善指标条件两侧参数或常量值。",
@@ -1999,10 +2178,10 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       constant: "固定数值",
     },
     priceFields: {
-      open: "开盘价 (open)",
-      high: "最高价 (high)",
-      low: "最低价 (low)",
-      close: "收盘价 (close)",
+      open: "开盘价",
+      high: "最高价",
+      low: "最低价",
+      close: "收盘价",
     },
   },
   alertTargetOverlayPlaceholder: "图表标记 ID",
@@ -2011,7 +2190,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   alertPluginAria: "选择信号插件",
   alertSignalAria: "选择插件信号",
   alertSignalAllOption: "全部信号 (*)",
-  emptySignalPlugins: "暂无声明信号的可用插件（需包含 signalsSchema）。",
+  emptySignalPlugins: "暂无声明信号的可用插件（需声明信号输出）。",
   alertPluginDisabledWarning: "该插件当前已禁用，预警不会触发。",
   alertPluginDisabledBadge: "插件已禁用（不会触发）",
   alertPluginDisabledShort: "已禁用",
@@ -2087,7 +2266,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     customGroupLabel: "结构与信号插件",
     showAllPluginsBtn: (count) => `展开全部 (${count})`,
     selectedCountBadge: (count) => `已选 ${count} 项`,
-    conditionsTitle: "指标条件扫描 (indicatorConditions · 可选)",
+    conditionsTitle: "指标条件扫描（可选）",
     addConditionBtn: "添加条件",
     removeConditionAria: "移除指标条件",
     emptyConditionsHint:
@@ -2281,7 +2460,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     endpointHeading: "固定本机回环端点与持久化凭据",
     mcpUrlLabel: "MCP 端点地址",
     copyUrlBtn: "复制地址",
-    credentialLabel: "EXTERNAL_AGENT 令牌 (0600)",
+    credentialLabel: "外部智能体令牌（0600 权限）",
     showTokenBtn: "显示",
     hideTokenBtn: "隐藏",
     copyTokenBtn: "复制令牌",
@@ -2450,9 +2629,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     desktopDistinctSoundsLabel: "macOS 按通知域区分提示音",
     minHealthSeverityLabel: "健康异常最低弹窗级别",
     healthSeverityOptions: {
-      warn: "警告及以上 (warn+)",
-      error: "错误及以上 (error+)",
-      critical: "仅严重 / 单向停止 (critical)",
+      warn: "警告及以上",
+      error: "错误及以上",
+      critical: "仅严重（单向停机）",
     },
     domainLabels: {
       trading_alerts: "盘面预警",
@@ -2462,12 +2641,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     domainDescriptions: {
       trading_alerts: "所有盘面预警规则触发（含人工、脚本与 AI 创建的预警）",
       ai_updates: "外部 AI 新增图表标记、市场简报、预警规则、完成协同或保存插件",
-      system_health: "error/critical 系统异常（5 分钟冷却，升级立即穿透）与单向停止切换",
+      system_health: "错误或严重级系统异常（5 分钟冷却，升级立即穿透）与单向停机切换",
     },
     domainSounds: {
-      trading_alerts: "Glass",
-      ai_updates: "Pop",
-      system_health: "Basso",
+      trading_alerts: "清脆提示音",
+      ai_updates: "轻快提示音",
+      system_health: "低沉提示音",
     },
     modeLabels: {
       on: "响铃弹窗",
@@ -2482,7 +2661,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       detail ? `发送失败：${detail}` : "发送失败，请检查系统通知权限。",
     receiversSectionTitle: "外部 HTTP Webhook 接收端（独立订阅域）",
     separationNote:
-      "说明：此处仅向人推送交易预警、AI 动态或系统健康通知；用于唤醒外部 AI 代理的 WakeupHub Webhook 仍在「外部 AI」面板中独立配置，互不干扰。",
+      "说明：此处仅向人推送交易预警、AI 动态或系统健康通知；用于唤醒外部 AI 智能体的协同唤醒回调仍在「外部 AI」面板中独立配置，互不干扰。",
     addReceiverBtn: "新增接收端",
     editReceiverBtn: "编辑",
     deleteReceiverBtn: "删除",
@@ -2498,9 +2677,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       generic: "通用 JSON (Talaria)",
       feishu: "飞书机器人",
       dingtalk: "钉钉机器人",
-      telegram: "Telegram Bot",
-      slack: "Slack Webhook",
-      discord: "Discord Webhook",
+      telegram: "Telegram 机器人",
+      slack: "Slack 回调",
+      discord: "Discord 回调",
     },
     receiverFormatPlaceholders: {
       generic: "https://example.com/webhook",
@@ -2510,11 +2689,11 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       slack: "https://hooks.slack.com/services/...",
       discord: "https://discord.com/api/webhooks/...",
     },
-    receiverUrlLabel: "Webhook URL",
+    receiverUrlLabel: "回调地址 (URL)",
     receiverUrlPlaceholder: "https://example.com/webhook",
-    receiverChatIdLabel: "Telegram Chat ID",
+    receiverChatIdLabel: "Telegram 会话 ID",
     receiverChatIdPlaceholder: "例如：-1001234567890 或个人数字 ID",
-    receiverValidationTelegramChatId: "使用 Telegram Bot 时请填写 Chat ID（或在 URL 中附带 ?chat_id=...）。",
+    receiverValidationTelegramChatId: "使用 Telegram 机器人时请填写会话 ID（或在 URL 中附带 ?chat_id=...）。",
     receiverEnabledLabel: "启用此接收端",
     receiverNotifyOnResolvedLabel: "异常恢复时推送回执通知",
     receiverNotifyOnResolvedBadge: "恢复通知",
@@ -2551,8 +2730,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     releaseStopBtn: "解除急停锁定",
     subAccountLabel: "子账户",
     autonomyLabel: "模拟盘 AI 自治",
-    autonomyDraftOnly: "DRAFT_ONLY（人工审阅）",
-    autonomyEnabled: "PAPER_AUTONOMOUS（AI 全接管）",
+    autonomyDraftOnly: "草案审阅（人工确认）",
+    autonomyEnabled: "模拟盘自主（AI 全接管）",
     autonomyEnableBtn: "开启模拟盘 AI 全接管",
     autonomyDisableBtn: "切回人工审阅",
     autonomyLiveLocked: "实盘锁定（仅人工审批）",
@@ -2564,7 +2743,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     lockedMarginLabel: "已锁定保证金",
     compositeLeverageLabel: "综合杠杆",
     lossStreakLabel: "连亏计数",
-    activeRoundsTitle: "仓位回合 (PositionRound)",
+    activeRoundsTitle: "仓位回合",
     emptyRounds: "当前无活跃或历史仓位回合。",
     tightenStopBtn: "调整硬止损",
     newStopPlaceholder: "输入新止损价",
@@ -2584,7 +2763,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     compliantPnlLabel: "守规净盈亏",
     violationPnlLabel: "违规净盈亏",
     emptyJournal: "暂无已平仓回合复盘记录。",
-    draftStaleTitle: "价格已显著偏离草案锚定价 (DRAFT_STALE)",
+    draftStaleTitle: "价格已显著偏离草案锚定价",
     draftStaleAckBtn: "知悉偏离并确认执行",
     scanTab: "结构反应扫描",
     backtestTab: "全成本回测",
@@ -2600,7 +2779,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     stopLossPctLabel: "止损幅度 (%)",
     takeProfitRRLabel: "止盈 R:R",
     slippageBpsLabel: "基础滑点 (bps)",
-    enableValidationLabel: "启用 OOS + Embargo + 步进 + 平坦度检验",
+    enableValidationLabel: "启用样本外 + 隔离期 + 步进 + 平坦度检验",
   },
   benchmarkUi: {
     workspaces: {
@@ -2625,7 +2804,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     },
     ticket: {
       tabLabel: "定仓试算",
-      title: "r_unit 定仓器下单票",
+      title: "按风险单位定仓下单票",
       previewBtn: "试算仓位",
       riskPctLabel: "单笔风险比例 (%)",
       entryLabel: "计划入场价",
@@ -2642,7 +2821,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     lab: {
       title: "离线研究与全成本回测工作区",
       deterministicModeBtn: "确定性策略回测",
-      agentReplayModeBtn: "Agent 盯盘回测",
+      agentReplayModeBtn: "智能体盯盘回测",
       startDateLabel: "开始日期 (UTC)",
       endDateLabel: "结束日期 (UTC)",
       rangePresetAll: "全部",
@@ -2654,20 +2833,20 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       replayOnChartBtn: "跳主图复盘",
       noReportHint: "配置右侧/左侧参数后点击「运行全成本回测」，即可查看六维成本瀑布、权益曲线与逐笔成交复盘。",
       waterfallFormulaLabel: "六维恒等式：毛盈亏 − 延迟 − 滑点 − 费用 + 净资金费 − 强平罚金 ≡ 净盈亏",
-      splitsTitle: "Train / Validation / Holdout OOS 切分",
+      splitsTitle: "训练集 / 验证集 / 样本外切分",
       sensitivityTitle: "参数邻域扰动平坦度 (±5% / ±10%)",
       lookAheadLabel: "防前视审计",
       warmupDriftLabel: "预热漂移",
       flatnessLabel: "邻域平坦度",
     },
     agentReplay: {
-      title: "Agent 历史盯盘与随机分布回测",
+      title: "智能体历史盯盘与随机分布回测",
       driverLabel: "驱动引擎模式",
       driverStochastic: "内置随机驱动 (多轮蒙特卡洛)",
-      driverExternalMcp: "外部 MCP Agent 步进 (Claude/Codex)",
-      driverLlmEndpoint: "内置 LLM API Endpoint 一键跑",
+      driverExternalMcp: "外部 MCP 智能体步进 (Claude/Codex)",
+      driverLlmEndpoint: "内置大模型接口一键回放",
       driverHintStochastic: "无需外部密钥：同源 PIT 唤醒 + 温度随机扰动，多轮对比静态基线。",
-      driverHintExternalMcp: "外部客户端通过 get/submit_agent_replay_decision 逐唤醒点交互步进。",
+      driverHintExternalMcp: "外部客户端通过回放决策接口逐唤醒点交互步进。",
       driverHintLlmEndpoint: "由守护进程按历史唤醒包自动调用兼容 OpenAI 接口；密钥仅驻留内存。",
       triggerModeLabel: "唤醒触发条件",
       triggerHybrid: "混合 (信号插件 + 周期检查点)",
@@ -2675,27 +2854,27 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       triggerSignalPlugin: "仅策略信号触发",
       strideBarsLabel: "检查点步长 (K线数)",
       runsLabel: "蒙特卡洛轮次 N",
-      temperatureLabel: "采样温度 Temp",
+      temperatureLabel: "采样温度",
       thinkingLatencyLabel: "思考延迟 (ms)",
-      anonymizeLabel: "防记忆脱敏沙盒 (ASSET-A + 时间平移 + 价格归一化)",
+      anonymizeLabel: "防记忆脱敏沙盒（匿名标的 + 时间平移 + 价格归一化）",
       baselineLabel: "同窗口运行静态策略 A/B 对照",
-      llmBaseUrlLabel: "API Base URL",
-      llmModelLabel: "模型名 (Model)",
-      llmApiKeyLabel: "API Key (可选·不落盘)",
+      llmBaseUrlLabel: "接口地址",
+      llmModelLabel: "模型名称",
+      llmApiKeyLabel: "接口密钥（可选·不落盘）",
       llmApiKeyNote: "仅本次内存调用携带，严禁存入历史会话或审计。",
       llmPromptLabel: "系统角色提示词",
-      startReplayBtn: "启动 Agent 盯盘回测",
+      startReplayBtn: "启动智能体盯盘回测",
       startingBtn: "初始化回放...",
       cancelReplayBtn: "停止回放",
       sessionsHistoryLabel: "历史回放会话",
-      emptyHint: "选择驱动模式并启动回放，系统将严格按 ts_available <= cutoffTs 投喂历史切片，计量思考延迟与随机分布。",
+      emptyHint: "选择驱动模式并启动回放，系统将严格按截断时间前的历史切片投喂，计量思考延迟与随机分布。",
       driverKpiLabel: "驱动与会话进度",
       medianP10P90Label: "中位收益 (P10 ~ P90)",
-      abAlphaLabel: "vs 静态基线 Alpha (胜率)",
+      abAlphaLabel: "相对静态基线超额收益（胜率）",
       medianWorstDdLabel: "中位 / 最差最大回撤",
       agreementLatencyLabel: "决策一致率 / 思考延迟",
       sandboxResidualLabel: "防记忆沙盒 / 账本残差",
-      sandboxOn: "脱敏沙盒 ON",
+      sandboxOn: "脱敏沙盒已开启",
       sandboxOff: "原始标的",
       overviewTab: "收益瀑布与 A/B 对照",
       distributionTab: "多轮蒙特卡洛分布",
@@ -2709,8 +2888,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       stepRationaleLabel: "推理理由",
       stepLatencyLabel: "思考耗时 (ms)",
       stepSubmitBtn: "提交决策并步进",
-      abComparisonTitle: "Agent 盯盘 vs 静态确定性基线 A/B 对照",
-      distributionTitle: "多轮收益区间分布 (Worst / P10 / Median / P90 / Best)",
+      abComparisonTitle: "智能体盯盘与静态确定性基线 A/B 对照",
+      distributionTitle: "多轮收益区间分布（最差 / P10 / 中位数 / P90 / 最佳）",
       runsTableTitle: "各随机种子运行明细",
       tracesTitle: "逐唤醒点决策轨迹与风控裁决",
       exportMarkdownBtn: "导出 Markdown",
@@ -2724,7 +2903,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       distMax: "最高",
       defaultStepRationale: "基于近期价格结构的手动检查点决策",
       manualStepFallback: (actionLabel) => `手动步进（${actionLabel}）`,
-      errApiUnavailable: "Agent 回放接口不可用",
+      errApiUnavailable: "智能体回放接口不可用",
       errInvalidDate: "开始/结束日期无效（需为 YYYY-MM-DD）",
       errDateOrder: "结束日期必须不早于开始日期",
       residualShort: "残差=",
@@ -2807,9 +2986,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
         `第 #${runNumber} 轮（种子=${seed}，收益=${retPct}%）`,
       waitingStepsLabel: (count) => `当前等待决策，已记录 ${count} 步`,
       winVsBaselineBadge: (wins, total) => `胜过基线：${wins}/${total}`,
-      abRowAgent: "Agent 回放（中位数）",
+      abRowAgent: "智能体回放（中位数）",
       abRowBaseline: "确定性基线",
-      abRowAlpha: "超额收益（Agent − 基线）",
+      abRowAlpha: "超额收益（智能体 − 基线）",
       recentBarsCols: {
         displayTs: "时间",
         open: "开盘",
@@ -2860,7 +3039,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
         netPnlR: "净盈亏 (R)",
         chart: "图表",
       },
-      exportMdTitle: (sessionId) => `# Agent 回放决策轨迹：${sessionId}`,
+      exportMdTitle: (sessionId) => `# 智能体回放决策轨迹：${sessionId}`,
       exportMdInstrument: "标的",
       exportMdDriver: "驱动模式",
       exportMdStatus: "状态",
@@ -2878,7 +3057,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     },
     audit: {
       title: "两阶段复式账本与行为复盘中心",
-      journalTab: "交易复盘 (Trade Journal)",
+      journalTab: "交易复盘日志",
       ledgerTab: "资金账本 (复式流水)",
       securityTab: "安全审计与对账",
       conclusionsTab: "分析结论档案",
@@ -2888,10 +3067,10 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       filterDenyOnly: "仅越权拦截",
       filterAllowOnly: "仅放行",
       principalAll: "全部主体",
-      ledgerSectionTitle: "execution_ledger.sqlite 两阶段复式流水",
-      journalSectionTitle: "Trade Journal：守规执行 vs 违规越权拆账归因",
-      auditSectionTitle: "PermissionGateway 安全审计日志",
-      conclusionsSectionTitle: "gateway.sqlite 不可变分析结论档案（跨标的 · 无快照 · 可导出）",
+      ledgerSectionTitle: "两阶段复式账本流水",
+      journalSectionTitle: "交易复盘：守规执行与违规越权拆账归因",
+      auditSectionTitle: "权限网关安全审计日志",
+      conclusionsSectionTitle: "不可变分析结论档案（跨标的 · 无快照 · 可导出）",
       conclusionsCountLabel: (shown, total) => `已加载 ${shown} / 共 ${total} 条`,
       conclusionsSearchPlaceholder: "搜索标的、标题、摘要或依据...",
       conclusionsModeAll: "全部模式",
@@ -2902,7 +3081,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       conclusionsLoadMoreBtn: "加载更早结论",
       conclusionsLoading: "加载中...",
       emptyConclusions: "暂无符合筛选条件的分析结论记录。",
-      reconcileSectionTitle: "场外交易所对账报告 (Fail-Closed)",
+      reconcileSectionTitle: "交易所对账报告（异常即锁停）",
       emptyReconcile: "暂无场外对账报告，可点击右上角「执行场外对账」。",
       emptyDenyHint: "当前暂无越权拦截记录。",
       showAllAuditsBtn: "查看全部审计日志",
@@ -2956,6 +3135,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
         INTERVENTION_REDUCE: "干预减仓",
         INTERVENTION_CLOSE: "干预全平",
         LIQUIDATION: "强平",
+        POSITION_CLOSE: "平仓结算",
+        FUNDING_SETTLEMENT: "资金费率结算",
+        PARTIAL_ENTRY_SLICE: "分批入场成交",
       },
       ledgerAccountCodes: {
         EQUITY_CAPITAL: "权益资本",
@@ -3215,7 +3397,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       openInAuditBtn: "去复盘页检索 ↗",
       legacyNotice: "该旧版结论未携带结构化决策轨迹，仅展示标题、摘要与快照入口。",
       noOpsNotice: "未记录工具执行统计。",
-      noJsonNotice: "无结构化 decisionTrace 协议负载。",
+      noJsonNotice: "无结构化决策轨迹数据。",
       keyFindingsLabel: "关键发现",
       zeroCotNote: "仅展示结构化决策结果与门禁状态，不含原始思考链。",
       opsLabels: {
@@ -3272,6 +3454,193 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     emptyWatchlist: "暂无关注标的。点击顶栏「关注」或在上方搜索加入。",
     pinnedSectionTitle: (count, max) => `后台常驻采集 (${count}/${max})`,
     pinnedEmpty: "暂无后台常驻采集永续标的。",
+  },
+  fundingRateShortLabel: "费率",
+  priceTickLabel: "最小跳动",
+  workspaceModesAria: "工作区模式",
+  fundingIntervalLabel: (hours) => ` · 每 ${hours} 小时`,
+  apiUnavailableError: (name) => (name ? `${name}接口未配置` : "接口未配置"),
+  invalidStopPriceError: (raw) => `无效的止损价格：${raw}`,
+  snapshotReplayContextCount: (count) => `快照插件上下文 (${count})`,
+  snapshotReplayWarningsFallback: (count) => `${count} 条警告`,
+  passLabel: "通过",
+  failLabel: "未通过",
+  booleanLabels: {
+    yes: "是",
+    no: "否",
+  },
+  tradeDirections: {
+    long: "做多",
+    short: "做空",
+  },
+  marginModes: {
+    isolated: "逐仓",
+    cross: "全仓",
+  },
+  sizingModes: {
+    r_unit: "按风险单位",
+    fixed_qty: "固定数量",
+    fixed_notional: "固定名义金额",
+    percent_equity: "按权益比例",
+  },
+  positionRoundStatuses: {
+    PENDING_ENTRY: "待入场",
+    OPEN: "持仓中",
+    PARTIALLY_CLOSED: "部分平仓",
+    CLOSED: "已平仓",
+    CANCELLED: "已撤单",
+    LIQUIDATED: "已强平",
+  },
+  webhookDeliveryStatuses: {
+    DELIVERED: "已投递",
+    FAILED: "投递失败",
+    QUEUED: "排队中",
+    PENDING: "待投递",
+  },
+  externalAiModes: {
+    live: "实盘",
+    demo: "演示",
+  },
+  externalAgentFallbackLabel: "外部智能体",
+  bridgeUnavailableError: "桌面端桥接不可用",
+  waterfallStepLabels: ["毛盈亏", "延迟", "滑点", "手续费", "资金费", "强平", "净盈亏"],
+  executionDock: {
+    accountTooltip: (equity, avail, locked, lev) =>
+      `总权益=${equity} 可用=${avail} 锁定=${locked} 杠杆=${lev}x`,
+    pnlFeeTooltip: (unrealized, fees) => `未实现=${unrealized} 手续费=${fees}`,
+    feeLabel: "手续费",
+    positionsCols: {
+      instrument: "标的",
+      sideMargin: "方向 / 保证金",
+      qtyPeak: "数量（峰值）",
+      entry: "开仓均价",
+      hardSl: "硬止损",
+      pnlFees: "盈亏 / 手续费",
+      compliance: "合规状态",
+      actions: "快捷干预",
+    },
+    ordersCols: {
+      instrument: "标的",
+      custody: "托管方式",
+      type: "订单类型",
+      triggerPrice: "触发 / 价格",
+      qtyRatio: "数量 / 比例",
+      round: "所属回合",
+    },
+    draftsCols: {
+      title: "标题",
+      instrument: "标的",
+      plan: "交易计划",
+      sizing: "定仓参数",
+      action: "操作",
+    },
+    historyCols: {
+      instrument: "标的",
+      sideStatus: "方向 / 状态",
+      entry: "开仓均价",
+      finalSl: "最终止损",
+      realizedPnl: "已实现盈亏",
+      feesFunding: "手续费 / 资金费",
+      compliance: "合规状态",
+      closed: "结束时间",
+    },
+    custodyAlgoPlusCore: "交易所条件单 + 核心双保险",
+    custodyCoreDual: "核心双保险",
+    custodyCoreTarget: (index) => `核心目标 #${index}`,
+    orderTypeHardStop: "硬止损（市价止损）",
+    orderTypeTakeProfit: "止盈目标",
+    reduceOnlySuffix: "（只减仓）",
+  },
+  executionRoundUi: {
+    qtyLabel: "数量",
+    peakLabel: "峰值",
+    entryLabel: "均价",
+    slLabel: "止损",
+    realizedLabel: "已实现",
+    unrealizedLabel: "未实现",
+    feesLabel: "手续费",
+    fundingLabel: "资金费",
+    postingsCount: (count) => `${count} 条分录`,
+    plannedLabel: "计划",
+    actualLabel: "实际",
+    leakageLabel: "偏差",
+    netLabel: "净盈亏",
+    ticketDraftTitle: (dirLabel, instrumentId, rUnit) =>
+      `${dirLabel} ${instrumentId}（${rUnit}% R）`,
+    ticketDraftRationale: "由执行定仓票创建",
+  },
+  tradePlanPreview: {
+    marketPrice: "市价",
+    slLabel: "止损",
+    tpLabel: "止盈",
+    noTp: "无止盈",
+    sizingLabel: "定仓",
+  },
+  strategyLabUi: {
+    errApiUnavailable: "回测接口不可用",
+    errInvalidDate: "开始或结束日期无效（应为 YYYY-MM-DD）",
+    errDateOrder: "结束日期不能早于开始日期",
+    equityPnlLabel: "总权益 / 净盈亏",
+    winRateMaxDdLabel: "胜率 / 最大回撤",
+    winLossShort: (wins, losses) => `${wins}胜/${losses}负`,
+    ddShortLabel: "回撤",
+    expRPfLabel: "期望 R / 盈亏比",
+    pfShortLabel: "盈亏比",
+    residualShortLabel: "残差",
+    defaultPluginOption: "默认 / 条件计划",
+    waterfallBreakdown: {
+      gross: "毛盈亏",
+      latency: "延迟",
+      slippage: "滑点",
+      fees: "手续费",
+      funding: "资金费",
+      liq: "强平",
+      net: "净盈亏",
+      residual: "残差",
+    },
+    tradesCols: {
+      round: "回合",
+      side: "方向",
+      qty: "数量",
+      entryExit: "入场 → 离场",
+      reason: "离场原因",
+      mfeMae: "MFE / MAE",
+      feesSlip: "手续费 / 滑点",
+      netPnlR: "净盈亏 (R)",
+      chart: "图表",
+    },
+    splitsCols: {
+      split: "切分",
+      window: "时间窗口",
+      returnPct: "收益率 %",
+      sharpe: "夏普",
+      rounds: "回合数",
+    },
+    splitNames: {
+      train: "训练集",
+      validation: "验证集",
+      oos: "样本外",
+      holdout: "留出集",
+    },
+    sensitivityCols: {
+      neighbor: "邻域",
+      perturbPct: "扰动 %",
+      netReturnPct: "净收益率 %",
+      sharpe: "夏普",
+    },
+    flatnessBadge: (score) => `平坦度：${score}`,
+  },
+  researchBacktestMetrics: {
+    cagr: "年化收益",
+    maxDd: "最大回撤",
+    sharpe: "夏普",
+    sortino: "索提诺",
+    calmar: "卡玛",
+    pf: "盈亏比",
+    expR: "期望 R",
+    win: "胜率",
+    flatness: "平坦度",
+    lookAhead: "防前视",
   },
 };
 
@@ -3472,16 +3841,16 @@ const EN_MESSAGES: WorkbenchMessages = {
   downloadActiveJobsBadge: (activeCount) => `${activeCount} active`,
   emptyDownloadJobs: "No background download jobs yet. Select an instrument above to start.",
   downloadStateLabels: {
-    QUEUED: "QUEUED",
-    RUNNING: "RUNNING",
-    PAUSED: "PAUSED",
-    COMPLETED: "COMPLETED",
-    FAILED: "FAILED",
-    CANCELLED: "CANCELLED",
+    QUEUED: "Queued",
+    RUNNING: "Running",
+    PAUSED: "Paused",
+    COMPLETED: "Completed",
+    FAILED: "Failed",
+    CANCELLED: "Cancelled",
   },
   downloadSourceLabels: {
-    HUMAN: "HUMAN",
-    SCRIPT: "SCRIPT",
+    HUMAN: "Human",
+    SCRIPT: "System",
     AI: "AI-initiated",
   },
   pauseJobBtn: "Pause",
@@ -3491,12 +3860,12 @@ const EN_MESSAGES: WorkbenchMessages = {
     `Bars: ${bars.toLocaleString()} · Derivatives: ${derivs.toLocaleString()} · Disk: ${sizeLabel}`,
   downloadCoveragePrefix: "Coverage: ",
   feedStatus: {
-    LIVE: "LIVE",
-    DEMO: "DEMO",
-    RECONNECTING: "RECONNECTING",
-    BACKFILLING: "BACKFILLING",
-    STALE: "STALE",
-    OFFLINE: "OFFLINE",
+    LIVE: "Live",
+    DEMO: "Demo",
+    RECONNECTING: "Reconnecting",
+    BACKFILLING: "Backfilling",
+    STALE: "Stale",
+    OFFLINE: "Offline",
   },
   feedStatusTooltip: (mode, detail) => {
     const base =
@@ -3611,10 +3980,10 @@ const EN_MESSAGES: WorkbenchMessages = {
   statusbarRefreshTooltip:
     "Backfill missing & latest candles from exchange, reconnect stalled upstream stream, and reload chart",
   systemMode: {
-    ANALYSIS_ONLY: "ANALYSIS_ONLY",
-    ACTIVE: "ACTIVE",
-    REDUCING: "REDUCING",
-    LATCHED_STOP: "LATCHED_STOP",
+    ANALYSIS_ONLY: "Analysis Only",
+    ACTIVE: "Active",
+    REDUCING: "Reducing Only",
+    LATCHED_STOP: "Latched Stop",
   },
   keepDaemon: "Keep Running When Window Closed",
   newChartBtn: "New Chart",
@@ -3658,9 +4027,9 @@ const EN_MESSAGES: WorkbenchMessages = {
   localeButtonAria: "切换中英文 / Switch language",
   triggerLatchingStop: "Trigger Latching Stop",
   manualStopReason: "Manual workbench stop",
-  latchedStopTitle: "LATCHED_STOP ACTIVE",
+  latchedStopTitle: "Latched Stop Active",
   latchedStopBody:
-    " — System execution seam is locked. Only an authenticated HUMAN operator can release this stop.",
+    " — System execution seam is locked. Only an authenticated human operator can release this stop.",
   unlockSystem: "Unlock System",
   gatewayErrorPrefix: "Gateway error: ",
   retry: "Retry",
@@ -3725,7 +4094,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   pluginGroupIndicators: "Technical Indicators",
   pluginGroupStructures: "Market Structures",
   pluginGroupSignals: "Signals & Event Monitors",
-  pluginKindSignalMonitor: "monitor",
+  pluginKindSignalMonitor: "Monitor",
   pluginMarketDataSeparationNote:
     "Raw market data (Volume / OI / Funding & Basis / L/S Ratio) can be toggled directly from the Market Data bar below the chart.",
   applyBtn: "Apply",
@@ -3735,26 +4104,26 @@ const EN_MESSAGES: WorkbenchMessages = {
   sourceFilterLabel: "Source",
   kindFilterLabel: "Kind",
   outputSources: {
-    HUMAN: "HUMAN",
-    SCRIPT: "SCRIPT",
+    HUMAN: "Human",
+    SCRIPT: "Script",
     AI: "AI",
   },
   kindGroups: {
-    KEY_LEVEL: "KEY_LEVEL",
-    MARKET_STRUCTURE: "MARKET_STRUCTURE",
-    TRENDLINE: "TRENDLINE",
-    CHANNEL: "CHANNEL",
-    ANNOTATION: "ANNOTATION",
-    DRAWING: "DRAWING",
+    KEY_LEVEL: "Key Level",
+    MARKET_STRUCTURE: "Market Structure",
+    TRENDLINE: "Trendline",
+    CHANNEL: "Channel",
+    ANNOTATION: "Annotation",
+    DRAWING: "Drawing",
   },
   overlayKinds: {
-    key_level: "key_level",
-    zone: "zone",
-    confluence_band: "confluence_band",
-    trendline: "trendline",
-    channel: "channel",
-    annotation: "annotation",
-    drawing: "drawing",
+    key_level: "Key Level",
+    zone: "Zone",
+    confluence_band: "Confluence Band",
+    trendline: "Trendline",
+    channel: "Channel",
+    annotation: "Annotation",
+    drawing: "Drawing",
   },
   keyLevelTitlePlaceholder: "Human key level title",
   keyLevelTitleAria: "Key level title",
@@ -3780,7 +4149,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   briefingAuthorLabel: "Author",
   briefingEvidenceLabel: "Evidence",
   emptyBriefings:
-    "No market briefings match the current filters. Briefings published by AI or analysts bound to an EvidenceSnapshot will appear here.",
+    "No market briefings match the current filters. Briefings published by AI or analysts bound to an Evidence Snapshot will appear here.",
   clearAiOutputsBtn: "Clear AI",
   clearingAiOutputsBtn: "Clearing...",
   deactivateBtn: "Deactivate",
@@ -3790,20 +4159,28 @@ const EN_MESSAGES: WorkbenchMessages = {
   draftInboxTitle: "Proposal Draft Inbox",
   pendingDraftsCount: (count) => `${count} pending`,
   emptyDrafts:
-    "No pending proposal drafts. External agent submissions bound to an EvidenceSnapshot will appear here for human review.",
+    "No pending proposal drafts. External agent submissions bound to an Evidence Snapshot will appear here for human review.",
   draftKinds: {
-    chart_overlay: "chart_overlay",
-    market_brief: "market_brief",
-    trade_plan: "trade_plan",
+    chart_overlay: "Chart Overlay",
+    market_brief: "Market Briefing",
+    trade_plan: "Trade Plan",
   },
   snapshotBtn: (id) => `Snapshot: ${id}`,
   confirmPromoteBtn: "Confirm & Promote",
   discardBtn: "Discard",
-  snapshotInspectorTitle: (id) => `EvidenceSnapshot: ${id}`,
+  snapshotInspectorTitle: (id) => `Evidence Snapshot: ${id}`,
   closeBtn: "Close",
   snapshotStats: (bars, derivs, cutoffIso) =>
     `Bars: ${bars} · Derivatives: ${derivs} · Cutoff: ${cutoffIso}`,
-  localizeSnapshotReason: (reason) => reason,
+  localizeSnapshotReason: (reason) => {
+    const map: Record<string, string> = {
+      ALERT_TRIGGER: "Alert Trigger",
+      AGENT_PROPOSAL: "Agent Proposal",
+      MANUAL_VIEW: "Manual View",
+      RESEARCH_AUDIT: "Research Audit",
+    };
+    return map[reason] ?? reason;
+  },
   snapshotReplayReadonlyBadge: "READ-ONLY REPLAY",
   snapshotReplayCutoffLabel: "Cutoff",
   snapshotReplayReasonLabel: "Reason",
@@ -3847,7 +4224,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     priceFieldLabel: "Candle Price",
     constantPlaceholder: "Numeric value (e.g. 70)",
     paramsHint: "Rule-owned params snapshot (isolated from chart edits)",
-    evaluationModeNote: "Evaluates strictly on closed bars (on_bar_close)",
+    evaluationModeNote: "Evaluates strictly on closed bars",
     onBarCloseBadge: "On Bar Close",
     emptyIndicators: "No series-capable indicators available.",
     requiredError: "Alert name and valid indicator condition operands are required.",
@@ -3881,7 +4258,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   alertPluginAria: "Signal plugin",
   alertSignalAria: "Plugin signal",
   alertSignalAllOption: "All Signals (*)",
-  emptySignalPlugins: "No signal-capable plugins available (requires signalsSchema).",
+  emptySignalPlugins: "No signal-capable plugins available (requires declared signals).",
   alertPluginDisabledWarning: "This plugin is currently disabled; alerts will not trigger.",
   alertPluginDisabledBadge: "Plugin disabled (will not trigger)",
   alertPluginDisabledShort: "Disabled",
@@ -3908,16 +4285,24 @@ const EN_MESSAGES: WorkbenchMessages = {
   disableBtn: "Disable",
   alertSourceScopeHint: (sourceLabel) => `${sourceLabel}-owned`,
   alertSourceFilterAll: "All sources",
-  triggersTitle: "Alert Triggers & EvidenceSnapshots",
+  triggersTitle: "Alert Triggers & Evidence Snapshots",
   emptyTriggers: "No alert triggers recorded yet.",
   auditTitle: "Gateway Audit Log",
   recentAuditsCount: (count) => `${count} recent`,
   emptyAudits: "No audit records yet.",
   auditDecisions: {
-    ALLOW: "ALLOW",
-    DENY: "DENY",
+    ALLOW: "Allow",
+    DENY: "Deny",
   },
-  localizeAuditPrincipal: (principal) => principal,
+  localizeAuditPrincipal: (principal) => {
+    const map: Record<AuditPrincipal, string> = {
+      HUMAN: "Human Operator",
+      EXTERNAL_AGENT: "External Agent",
+      RESEARCH_SCRIPT: "Research Tool",
+      ANONYMOUS: "Unauthenticated",
+    };
+    return map[principal] ?? principal;
+  },
 
   railChart: "Chart",
   railPlugins: "Plugins",
@@ -4363,9 +4748,9 @@ const EN_MESSAGES: WorkbenchMessages = {
       generic: "Generic JSON (Talaria)",
       feishu: "Feishu / Lark Bot",
       dingtalk: "DingTalk Bot",
-      telegram: "Telegram Bot",
-      slack: "Slack Webhook",
-      discord: "Discord Webhook",
+      telegram: "Telegram 机器人",
+      slack: "Slack 回调",
+      discord: "Discord 回调",
     },
     receiverFormatPlaceholders: {
       generic: "https://example.com/webhook",
@@ -4415,8 +4800,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     releaseStopBtn: "Release Latching Stop",
     subAccountLabel: "Sub-Account",
     autonomyLabel: "Paper AI Autonomy",
-    autonomyDraftOnly: "DRAFT_ONLY (Human Review)",
-    autonomyEnabled: "PAPER_AUTONOMOUS (AI Full Control)",
+    autonomyDraftOnly: "Draft Review (Human Approval)",
+    autonomyEnabled: "Paper Autonomous (AI Control)",
     autonomyEnableBtn: "Enable AI Autonomy",
     autonomyDisableBtn: "Switch to Draft-Only",
     autonomyLiveLocked: "Locked (Human Gate Only)",
@@ -4448,7 +4833,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     compliantPnlLabel: "Compliant PnL",
     violationPnlLabel: "Violation PnL",
     emptyJournal: "No closed trade journal entries yet.",
-    draftStaleTitle: "Market price drifted from draft reference (DRAFT_STALE)",
+    draftStaleTitle: "Market price drifted from draft reference",
     draftStaleAckBtn: "Acknowledge Drift & Approve",
     scanTab: "Historical Scan",
     backtestTab: "Full-Cost Backtest",
@@ -4489,7 +4874,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     },
     ticket: {
       tabLabel: "Sizing Ticket",
-      title: "r_unit Position Sizer Ticket",
+      title: "Risk-Unit Position Sizer Ticket",
       previewBtn: "Preview Sizing",
       riskPctLabel: "Risk per Trade (%)",
       entryLabel: "Entry Price",
@@ -4590,7 +4975,7 @@ const EN_MESSAGES: WorkbenchMessages = {
       manualStepFallback: (actionLabel) => `Manual step (${actionLabel})`,
       errApiUnavailable: "Agent replay API unavailable",
       errInvalidDate: "Invalid start/end date (expected YYYY-MM-DD)",
-      errDateOrder: "endTs must be >= startTs",
+      errDateOrder: "End date must be on or after start date",
       residualShort: "Res=",
       defaultPluginOption: "Default / Bar Close",
       autoPlaceholder: "auto",
@@ -4606,66 +4991,66 @@ const EN_MESSAGES: WorkbenchMessages = {
         htf: "HTF",
       },
       driverModeShort: {
-        built_in_stochastic: "built_in_stochastic",
-        external_mcp: "external_mcp",
-        llm_endpoint: "llm_endpoint",
+        built_in_stochastic: "Stochastic",
+        external_mcp: "External MCP",
+        llm_endpoint: "LLM Endpoint",
       },
       sessionStatuses: {
-        queued: "queued",
-        running: "running",
-        awaiting_decision: "awaiting_decision",
-        completed: "completed",
-        cancelled: "cancelled",
-        failed: "failed",
+        queued: "Queued",
+        running: "Running",
+        awaiting_decision: "Awaiting Decision",
+        completed: "Completed",
+        cancelled: "Cancelled",
+        failed: "Failed",
       },
       entryTypes: {
-        MARKET: "MARKET",
-        LIMIT: "LIMIT",
-        POST_ONLY: "POST_ONLY",
+        MARKET: "Market",
+        LIMIT: "Limit",
+        POST_ONLY: "Post Only",
       },
       actionTypes: {
-        HOLD: "HOLD",
-        OPEN_PLAN: "OPEN_PLAN",
-        TIGHTEN_STOP: "TIGHTEN_STOP",
-        MOVE_TO_BREAKEVEN: "MOVE_TO_BREAKEVEN",
-        REDUCE_POSITION: "REDUCE_POSITION",
-        CLOSE_POSITION: "CLOSE_POSITION",
+        HOLD: "Hold",
+        OPEN_PLAN: "Open Plan",
+        TIGHTEN_STOP: "Tighten Stop",
+        MOVE_TO_BREAKEVEN: "Move to Breakeven",
+        REDUCE_POSITION: "Reduce Position",
+        CLOSE_POSITION: "Close Position",
       },
       directions: {
-        long: "LONG",
-        short: "SHORT",
+        long: "Long",
+        short: "Short",
       },
       outcomes: {
-        APPLIED: "APPLIED",
-        HOLD: "HOLD",
-        RISK_DENIED: "RISK_DENIED",
-        NO_ACTIVE_POSITION: "NO_ACTIVE_POSITION",
-        INVALID_STOP: "INVALID_STOP",
-        RESIZED: "RESIZED",
+        APPLIED: "Applied",
+        HOLD: "Hold",
+        RISK_DENIED: "Risk Denied",
+        NO_ACTIVE_POSITION: "No Active Position",
+        INVALID_STOP: "Invalid Stop",
+        RESIZED: "Resized",
       },
       regimeLabels: {
-        TREND_EXPANSION: "TREND_EXPANSION",
-        TREND_MODERATE: "TREND_MODERATE",
-        WIDE_RANGE: "WIDE_RANGE",
-        COMPRESSION: "COMPRESSION",
-        WHIPSAW_CHOP: "WHIPSAW_CHOP",
+        TREND_EXPANSION: "Trend Expansion",
+        TREND_MODERATE: "Moderate Trend",
+        WIDE_RANGE: "Wide Range",
+        COMPRESSION: "Compression",
+        WHIPSAW_CHOP: "Whipsaw Chop",
       },
       keyLevelRoles: {
-        resistance: "resistance",
-        support: "support",
-        pivot: "pivot",
+        resistance: "Resistance",
+        support: "Support",
+        pivot: "Pivot",
       },
       exitReasons: {
-        ENTRY: "ENTRY",
-        ADD_ON: "ADD_ON",
-        HARD_STOP: "HARD_STOP",
-        TAKE_PROFIT: "TAKE_PROFIT",
-        TRAILING_STOP: "TRAILING_STOP",
-        TIME_STOP: "TIME_STOP",
-        INTERVENTION_REDUCE: "INTERVENTION_REDUCE",
-        INTERVENTION_CLOSE: "INTERVENTION_CLOSE",
-        LIQUIDATION: "LIQUIDATION",
-        END_OF_BACKTEST: "END_OF_BACKTEST",
+        ENTRY: "Entry",
+        ADD_ON: "Add-on",
+        HARD_STOP: "Hard Stop",
+        TAKE_PROFIT: "Take Profit",
+        TRAILING_STOP: "Trailing Stop",
+        TIME_STOP: "Time Stop",
+        INTERVENTION_REDUCE: "Intervention Reduce",
+        INTERVENTION_CLOSE: "Intervention Close",
+        LIQUIDATION: "Liquidation",
+        END_OF_BACKTEST: "End of Backtest",
       },
       runOptionLabel: (runNumber, seed, retPct) =>
         `Run #${runNumber} (seed=${seed}, ret=${retPct}%)`,
@@ -4734,10 +5119,10 @@ const EN_MESSAGES: WorkbenchMessages = {
       exportMdOutcome: "Outcome",
       exportMdRationale: "Rationale",
       triggerReasonLabels: {
-        barClose: "bar_close",
-        barCloseStride: (stride) => `BAR_CLOSE (stride=${stride})`,
-        positionCheckpointStride: (stride) => `POSITION_CHECKPOINT (stride=${stride})`,
-        signalPrefix: (directionLabel, detail) => `SIGNAL:${directionLabel}${detail}`,
+        barClose: "Bar Close",
+        barCloseStride: (stride) => `Bar Close (stride ${stride})`,
+        positionCheckpointStride: (stride) => `Position Checkpoint (stride ${stride})`,
+        signalPrefix: (directionLabel, detail) => `Signal: ${directionLabel}${detail}`,
       },
     },
     audit: {
@@ -4749,13 +5134,13 @@ const EN_MESSAGES: WorkbenchMessages = {
       filterAll: "All",
       filterViolation: "Violations Only",
       filterCompliant: "Compliant Only",
-      filterDenyOnly: "DENY Only",
-      filterAllowOnly: "ALLOW Only",
+      filterDenyOnly: "Denied Only",
+      filterAllowOnly: "Allowed Only",
       principalAll: "All Principals",
-      ledgerSectionTitle: "execution_ledger.sqlite Two-Phase Ledger Transfers",
+      ledgerSectionTitle: "Two-Phase Double-Entry Ledger Transfers",
       journalSectionTitle: "Trade Journal: Compliant vs Violation R-Leakage",
-      auditSectionTitle: "PermissionGateway Security Audit Log",
-      conclusionsSectionTitle: "gateway.sqlite Immutable Analysis Conclusions Archive",
+      auditSectionTitle: "Permission Gateway Security Audit Log",
+      conclusionsSectionTitle: "Immutable Analysis Conclusions Archive",
       conclusionsCountLabel: (shown, total) => `${shown} of ${total} loaded`,
       conclusionsSearchPlaceholder: "Search symbol, title, summary, or rationale...",
       conclusionsModeAll: "All Modes",
@@ -4784,77 +5169,80 @@ const EN_MESSAGES: WorkbenchMessages = {
         short: "SHORT",
       },
       complianceStatuses: {
-        COMPLIANT: "COMPLIANT",
-        VIOLATION_WIDENED_STOP: "VIOLATION_WIDENED_STOP",
-        VIOLATION_PREMATURE_EXIT: "VIOLATION_PREMATURE_EXIT",
-        VIOLATION_OVER_RISK: "VIOLATION_OVER_RISK",
-        VIOLATION_MANUAL_OVERRIDE: "VIOLATION_MANUAL_OVERRIDE",
+        COMPLIANT: "Compliant",
+        VIOLATION_WIDENED_STOP: "Widened Stop Violation",
+        VIOLATION_PREMATURE_EXIT: "Premature Exit Violation",
+        VIOLATION_OVER_RISK: "Over-Risk Violation",
+        VIOLATION_MANUAL_OVERRIDE: "Manual Override Violation",
       },
       ledgerStatuses: {
-        pending: "PENDING",
-        posted: "POSTED",
-        void: "VOID",
-        expired: "EXPIRED",
+        pending: "Pending",
+        posted: "Posted",
+        void: "Void",
+        expired: "Expired",
       },
       ledgerPurposes: {
-        INITIAL_DEPOSIT: "INITIAL_DEPOSIT",
-        DEPOSIT: "DEPOSIT",
-        WITHDRAWAL: "WITHDRAWAL",
-        ENTRY_RESERVE: "ENTRY_RESERVE",
-        ADD_ON_RESERVE: "ADD_ON_RESERVE",
-        RELEASE_RESERVE: "RELEASE_RESERVE",
-        MARGIN_LOCK: "MARGIN_LOCK",
-        MARGIN_UNLOCK: "MARGIN_UNLOCK",
-        REALIZED_PNL: "REALIZED_PNL",
-        TRADING_FEE: "TRADING_FEE",
-        FEE_REBATE: "FEE_REBATE",
-        FUNDING: "FUNDING",
-        LIQUIDATION_PENALTY: "LIQUIDATION_PENALTY",
-        SETTLEMENT: "SETTLEMENT",
-        ENTRY: "ENTRY",
-        ADD_ON: "ADD_ON",
-        HARD_STOP: "HARD_STOP",
-        TAKE_PROFIT: "TAKE_PROFIT",
-        TRAILING_STOP: "TRAILING_STOP",
-        TIME_STOP: "TIME_STOP",
-        INTERVENTION_REDUCE: "INTERVENTION_REDUCE",
-        INTERVENTION_CLOSE: "INTERVENTION_CLOSE",
-        LIQUIDATION: "LIQUIDATION",
+        INITIAL_DEPOSIT: "Initial Deposit",
+        DEPOSIT: "Deposit",
+        WITHDRAWAL: "Withdrawal",
+        ENTRY_RESERVE: "Entry Reserve",
+        ADD_ON_RESERVE: "Add-on Reserve",
+        RELEASE_RESERVE: "Release Reserve",
+        MARGIN_LOCK: "Margin Lock",
+        MARGIN_UNLOCK: "Margin Unlock",
+        REALIZED_PNL: "Realized PnL",
+        TRADING_FEE: "Trading Fee",
+        FEE_REBATE: "Fee Rebate",
+        FUNDING: "Funding",
+        LIQUIDATION_PENALTY: "Liquidation Penalty",
+        SETTLEMENT: "Settlement",
+        ENTRY: "Entry",
+        ADD_ON: "Add-on",
+        HARD_STOP: "Hard Stop",
+        TAKE_PROFIT: "Take Profit",
+        TRAILING_STOP: "Trailing Stop",
+        TIME_STOP: "Time Stop",
+        INTERVENTION_REDUCE: "Intervention Reduce",
+        INTERVENTION_CLOSE: "Intervention Close",
+        LIQUIDATION: "Liquidation",
+        POSITION_CLOSE: "Position Close",
+        FUNDING_SETTLEMENT: "Funding Settlement",
+        PARTIAL_ENTRY_SLICE: "Partial Entry Fill",
       },
       ledgerAccountCodes: {
-        EQUITY_CAPITAL: "EQUITY_CAPITAL",
-        ASSET_AVAILABLE: "ASSET_AVAILABLE",
-        ASSET_PENDING_RESERVE: "ASSET_PENDING_RESERVE",
-        ASSET_MARGIN_LOCKED: "ASSET_MARGIN_LOCKED",
-        PNL_REALIZED: "PNL_REALIZED",
-        EXPENSE_TRADING_FEE: "EXPENSE_TRADING_FEE",
-        REBATE_TRADING_FEE: "REBATE_TRADING_FEE",
-        INCOME_FUNDING: "INCOME_FUNDING",
-        EXPENSE_FUNDING: "EXPENSE_FUNDING",
-        EXPENSE_LIQUIDATION_PENALTY: "EXPENSE_LIQUIDATION_PENALTY",
+        EQUITY_CAPITAL: "Equity Capital",
+        ASSET_AVAILABLE: "Available Balance",
+        ASSET_PENDING_RESERVE: "Pending Reserve",
+        ASSET_MARGIN_LOCKED: "Locked Margin",
+        PNL_REALIZED: "Realized PnL",
+        EXPENSE_TRADING_FEE: "Trading Fee Expense",
+        REBATE_TRADING_FEE: "Trading Fee Rebate",
+        INCOME_FUNDING: "Funding Income",
+        EXPENSE_FUNDING: "Funding Expense",
+        EXPENSE_LIQUIDATION_PENALTY: "Liquidation Penalty",
       },
       reconcileStatuses: {
-        MATCHED: "MATCHED",
-        REPAIRED: "REPAIRED",
-        DISCREPANCY_LATCHED: "DISCREPANCY_LATCHED",
-        FAILED_CLOSED: "FAILED_CLOSED",
+        MATCHED: "Matched",
+        REPAIRED: "Repaired",
+        DISCREPANCY_LATCHED: "Discrepancy Latched",
+        FAILED_CLOSED: "Failed Closed",
       },
       reconcileTriggers: {
-        startup: "startup",
-        periodic: "periodic",
-        reconnect: "reconnect",
-        manual: "manual",
+        startup: "Startup",
+        periodic: "Periodic",
+        reconnect: "Reconnect",
+        manual: "Manual",
       },
       discrepancyKinds: {
-        UNKNOWN_VENUE_POSITION: "UNKNOWN_VENUE_POSITION",
-        POSITION_QTY_MISMATCH: "POSITION_QTY_MISMATCH",
-        POSITION_SIDE_MISMATCH: "POSITION_SIDE_MISMATCH",
-        MISSING_PROTECTIVE_STOP: "MISSING_PROTECTIVE_STOP",
-        STALE_LOCAL_PENDING_ORDER: "STALE_LOCAL_PENDING_ORDER",
-        ORPHAN_VENUE_ORDER: "ORPHAN_VENUE_ORDER",
-        UNKNOWN_OUTBOX_RESOLVED: "UNKNOWN_OUTBOX_RESOLVED",
-        BALANCE_DRIFT: "BALANCE_DRIFT",
-        VENUE_UNAVAILABLE: "VENUE_UNAVAILABLE",
+        UNKNOWN_VENUE_POSITION: "Unknown Venue Position",
+        POSITION_QTY_MISMATCH: "Position Qty Mismatch",
+        POSITION_SIDE_MISMATCH: "Position Side Mismatch",
+        MISSING_PROTECTIVE_STOP: "Missing Protective Stop",
+        STALE_LOCAL_PENDING_ORDER: "Stale Local Pending Order",
+        ORPHAN_VENUE_ORDER: "Orphan Venue Order",
+        UNKNOWN_OUTBOX_RESOLVED: "Unknown Outbox Resolved",
+        BALANCE_DRIFT: "Balance Drift",
+        VENUE_UNAVAILABLE: "Venue Unavailable",
       },
       conclusionScopeKinds: {
         single_instrument: "Single Instrument",
@@ -4914,7 +5302,7 @@ const EN_MESSAGES: WorkbenchMessages = {
       },
       reconcileCols: {
         timestamp: "Timestamp",
-        subAccount: "SubAccount",
+        subAccount: "Sub-account",
         venueTrigger: "Venue / Trigger",
         status: "Status",
         modeRec: "Mode Rec",
@@ -5087,7 +5475,7 @@ const EN_MESSAGES: WorkbenchMessages = {
       openInAuditBtn: "Open in Audit ↗",
       legacyNotice: "Legacy conclusion without structured decision trace; showing title, summary, and snapshot link only.",
       noOpsNotice: "No tool operation summary recorded.",
-      noJsonNotice: "No structured decisionTrace payload.",
+      noJsonNotice: "No structured decision trace payload.",
       keyFindingsLabel: "Key Findings",
       zeroCotNote: "Structured gates and outcomes only; raw CoT is never stored or displayed.",
       opsLabels: {
@@ -5145,6 +5533,193 @@ const EN_MESSAGES: WorkbenchMessages = {
     pinnedSectionTitle: (count, max) => `Pinned Collectors (${count}/${max})`,
     pinnedEmpty: "No active pinned perpetual collectors.",
   },
+  fundingRateShortLabel: "FR",
+  priceTickLabel: "Tick",
+  workspaceModesAria: "Workspace modes",
+  fundingIntervalLabel: (hours) => ` · ${hours}h`,
+  apiUnavailableError: (name) => (name ? `${name} API not configured` : "API not configured"),
+  invalidStopPriceError: (raw) => `Invalid stop price: ${raw}`,
+  snapshotReplayContextCount: (count) => `Snapshot Plugin Context (${count})`,
+  snapshotReplayWarningsFallback: (count) => `${count} warning(s)`,
+  passLabel: "PASS",
+  failLabel: "FAIL",
+  booleanLabels: {
+    yes: "Yes",
+    no: "No",
+  },
+  tradeDirections: {
+    long: "Long",
+    short: "Short",
+  },
+  marginModes: {
+    isolated: "Isolated",
+    cross: "Cross",
+  },
+  sizingModes: {
+    r_unit: "Risk Unit",
+    fixed_qty: "Fixed Qty",
+    fixed_notional: "Fixed Notional",
+    percent_equity: "% Equity",
+  },
+  positionRoundStatuses: {
+    PENDING_ENTRY: "Pending Entry",
+    OPEN: "Open",
+    PARTIALLY_CLOSED: "Partially Closed",
+    CLOSED: "Closed",
+    CANCELLED: "Cancelled",
+    LIQUIDATED: "Liquidated",
+  },
+  webhookDeliveryStatuses: {
+    DELIVERED: "Delivered",
+    FAILED: "Failed",
+    QUEUED: "Queued",
+    PENDING: "Pending",
+  },
+  externalAiModes: {
+    live: "Live",
+    demo: "Demo",
+  },
+  externalAgentFallbackLabel: "External Agent",
+  bridgeUnavailableError: "Bridge unavailable",
+  waterfallStepLabels: ["Gross", "Latency", "Slip", "Fees", "Fund", "Liq", "Net"],
+  executionDock: {
+    accountTooltip: (equity, avail, locked, lev) =>
+      `Equity=${equity} Avail=${avail} Locked=${locked} Lev=${lev}x`,
+    pnlFeeTooltip: (unrealized, fees) => `Unrealized=${unrealized} Fees=${fees}`,
+    feeLabel: "Fee",
+    positionsCols: {
+      instrument: "Instrument",
+      sideMargin: "Side / Margin",
+      qtyPeak: "Qty (Peak)",
+      entry: "Entry",
+      hardSl: "Hard SL",
+      pnlFees: "PnL / Fees",
+      compliance: "Compliance",
+      actions: "Inline Intervention",
+    },
+    ordersCols: {
+      instrument: "Instrument",
+      custody: "Custody",
+      type: "Type",
+      triggerPrice: "Trigger / Price",
+      qtyRatio: "Qty / Ratio",
+      round: "Round",
+    },
+    draftsCols: {
+      title: "Title",
+      instrument: "Instrument",
+      plan: "Plan",
+      sizing: "Sizing",
+      action: "Action",
+    },
+    historyCols: {
+      instrument: "Instrument",
+      sideStatus: "Side / Status",
+      entry: "Entry",
+      finalSl: "Final SL",
+      realizedPnl: "Realized PnL",
+      feesFunding: "Fees / Funding",
+      compliance: "Compliance",
+      closed: "Closed",
+    },
+    custodyAlgoPlusCore: "Exchange Algo + Core",
+    custodyCoreDual: "Core Dual Guard",
+    custodyCoreTarget: (index) => `Core Target #${index}`,
+    orderTypeHardStop: "Hard Stop (Stop Market)",
+    orderTypeTakeProfit: "Take Profit",
+    reduceOnlySuffix: " (reduce-only)",
+  },
+  executionRoundUi: {
+    qtyLabel: "Qty",
+    peakLabel: "Peak",
+    entryLabel: "Entry",
+    slLabel: "SL",
+    realizedLabel: "Realized",
+    unrealizedLabel: "Unrealized",
+    feesLabel: "Fees",
+    fundingLabel: "Funding",
+    postingsCount: (count) => `${count} postings`,
+    plannedLabel: "Planned",
+    actualLabel: "Actual",
+    leakageLabel: "Leakage",
+    netLabel: "Net",
+    ticketDraftTitle: (dirLabel, instrumentId, rUnit) =>
+      `${dirLabel} ${instrumentId} (${rUnit}% R)`,
+    ticketDraftRationale: "Created from Execution Sizing Ticket",
+  },
+  tradePlanPreview: {
+    marketPrice: "Market",
+    slLabel: "SL",
+    tpLabel: "TP",
+    noTp: "No TP",
+    sizingLabel: "Sizing",
+  },
+  strategyLabUi: {
+    errApiUnavailable: "Backtest API unavailable",
+    errInvalidDate: "Invalid start/end date (expected YYYY-MM-DD)",
+    errDateOrder: "End date must be on or after start date",
+    equityPnlLabel: "Equity / PnL",
+    winRateMaxDdLabel: "Win Rate / MaxDD",
+    winLossShort: (wins, losses) => `${wins}W/${losses}L`,
+    ddShortLabel: "DD",
+    expRPfLabel: "ExpR / PF",
+    pfShortLabel: "PF",
+    residualShortLabel: "Res",
+    defaultPluginOption: "Default / Condition Plan",
+    waterfallBreakdown: {
+      gross: "Gross",
+      latency: "Latency",
+      slippage: "Slippage",
+      fees: "Fees",
+      funding: "Funding",
+      liq: "Liq",
+      net: "Net",
+      residual: "Residual",
+    },
+    tradesCols: {
+      round: "Round",
+      side: "Side",
+      qty: "Qty",
+      entryExit: "Entry → Exit",
+      reason: "Reason",
+      mfeMae: "MFE / MAE",
+      feesSlip: "Fees / Slip",
+      netPnlR: "Net PnL (R)",
+      chart: "Chart",
+    },
+    splitsCols: {
+      split: "Split",
+      window: "Window",
+      returnPct: "Return %",
+      sharpe: "Sharpe",
+      rounds: "Rounds",
+    },
+    splitNames: {
+      train: "Train",
+      validation: "Validation",
+      oos: "OOS",
+      holdout: "Holdout",
+    },
+    sensitivityCols: {
+      neighbor: "Neighbor",
+      perturbPct: "Perturb %",
+      netReturnPct: "Net Return %",
+      sharpe: "Sharpe",
+    },
+    flatnessBadge: (score) => `Flatness: ${score}`,
+  },
+  researchBacktestMetrics: {
+    cagr: "CAGR",
+    maxDd: "MaxDD",
+    sharpe: "Sharpe",
+    sortino: "Sortino",
+    calmar: "Calmar",
+    pf: "PF",
+    expR: "ExpR",
+    win: "Win",
+    flatness: "Flatness",
+    lookAhead: "LookAhead",
+  },
 };
 
 const TIMEFRAME_TOOLTIPS_ZH: Readonly<Record<Timeframe, string>> = {
@@ -5183,7 +5758,7 @@ const TIMEFRAME_TOOLTIPS_EN: Readonly<Record<Timeframe, string>> = {
   "1M": "1 month (1M)",
 };
 
-const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
+export const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "indicator.orderflow-cvd": "CVD 主动买卖量与累计成交量差",
   "indicator.perp-derivatives": "永续衍生品异动信号 (OI / 费率)",
   "market-data.oi": "OI 持仓量 (USDT)",
@@ -5195,14 +5770,14 @@ const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "structure.fvg": "FVG 公允价值缺口",
   "structure.liquidation-clusters": "预估爆仓清算密集区",
   "signal.structure-touch": "结构触及与突破信号",
-  "signal.bos-pullback": "BOS Pullback 回踩信号",
+  "signal.bos-pullback": "BOS 回踩信号",
   "structure.nison-zones": "长实体支撑阻力与窗口 (Nison)",
   "signal.candlestick-patterns": "蜡烛反转形态 (Nison)",
   "signal.record-sessions": "迭创新高/新低 (酒田骨架)",
   "indicator.three-line-break": "三线反向突破状态",
   "indicator.renko-state": "砖形图状态 (Renko)",
   "indicator.kagi-state": "钥匙图状态 (Kagi)",
-  "indicator.market-regime": "市场状态与突破延续率 (Regime/BFTR)",
+  "indicator.market-regime": "市场状态与突破延续率（BFTR）",
   "classic.bar-overlap-efficiency": "K 线重叠度与推进效率",
   "structure.trading-range": "二次测试箱体与中线",
   "signal.liquidity-sweep": "流动性扫损回收 (2B / 假突破)",
@@ -5330,9 +5905,16 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   enableExtensions: "启用斐波那契延伸目标",
   goldenPocketMode: "黄金口袋区间模式",
   touchToleranceBps: "触及容差 (bps)",
+  resetWindowBars: "重置窗口 K 线数",
+  oiSurgePct: "持仓量激增阈值 (%)",
+  fundingExtremeBps: "资金费率极端阈值 (bps)",
 };
 
 const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "indicator.orderflow-cvd": {
+    delta: "净主动成交差 (Delta)",
+    cvd: "累计成交量差 (CVD)",
+  },
   "indicator.perp-derivatives": {
     openInterestUsd: "持仓量 (USDT)",
     basisBps: "基差 (bps)",
@@ -5372,7 +5954,7 @@ const PLUGIN_SERIES_LABEL_ZH: Readonly<Record<string, Readonly<Record<string, st
     regimeCode: "市场状态编码 (+2 强趋势 ~ -2 锯齿)",
     bftr: "突破延续率 (BFTR 0..1)",
     cleanScore: "盘面流畅度综合分 (0..1)",
-    volRatio: "短/长波动率比 (ATR Ratio)",
+    volRatio: "短/长波动率比（ATR）",
   },
 };
 
@@ -5429,8 +6011,8 @@ export function getWorkbenchMessages(locale: WorkbenchLocale): WorkbenchMessages
   return locale === "zh-CN" ? ZH_CN_MESSAGES : EN_MESSAGES;
 }
 
-const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
-  "indicator.orderflow-cvd": "Taker Volume & CVD",
+export const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
+  "indicator.orderflow-cvd": "Orderflow Delta & CVD",
   "indicator.perp-derivatives": "Perp Derivatives Signals (OI / Funding)",
   "market-data.oi": "Open Interest (USDT)",
   "market-data.rates": "Basis / Funding (bps)",
@@ -5456,6 +6038,44 @@ const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "structure.auto-fibonacci": "Auto Fibonacci Retracement & Extensions",
 };
 
+function kebabToCamel(value: string): string {
+  return value.replace(/-([a-z0-9])/g, (_, ch: string) => ch.toUpperCase());
+}
+
+let cachedVelaTitleToId: Map<string, string> | null = null;
+function getVelaTitleToIndicatorId(): Map<string, string> {
+  if (cachedVelaTitleToId) return cachedVelaTitleToId;
+  const map = new Map<string, string>();
+  const enMsgs = enVelaLocale.messages as Readonly<Record<string, string>>;
+  for (const [key, val] of Object.entries(enMsgs)) {
+    const m = /^indicator\.([A-Za-z0-9]+)\.title$/.exec(key);
+    if (m && typeof val === "string") {
+      map.set(val, m[1]!);
+      map.set(val.toLowerCase(), m[1]!);
+    }
+  }
+  cachedVelaTitleToId = map;
+  return map;
+}
+
+function resolveVelaIndicatorId(
+  pluginId: string | undefined,
+  fallbackDisplayName?: string,
+): string | null {
+  const enMsgs = enVelaLocale.messages as Readonly<Record<string, string>>;
+  if (pluginId && pluginId.startsWith("classic.")) {
+    const camel = kebabToCamel(pluginId.slice("classic.".length));
+    if (`indicator.${camel}.title` in enMsgs) {
+      return camel;
+    }
+  }
+  if (fallbackDisplayName) {
+    const byTitle = getVelaTitleToIndicatorId();
+    return byTitle.get(fallbackDisplayName) ?? byTitle.get(fallbackDisplayName.toLowerCase()) ?? null;
+  }
+  return null;
+}
+
 export function localizePluginDisplayName(
   locale: WorkbenchLocale,
   pluginId: string,
@@ -5471,7 +6091,17 @@ export function localizePluginDisplayName(
     }
     return fallbackDisplayName;
   }
-  return PLUGIN_NAME_ZH[pluginId] ?? fallbackDisplayName;
+  const explicit = PLUGIN_NAME_ZH[pluginId];
+  if (explicit) return explicit;
+  if (pluginId.startsWith("classic.")) {
+    const velaId = resolveVelaIndicatorId(pluginId, fallbackDisplayName);
+    if (velaId) {
+      const zhMsgs = zhHansVelaLocale.messages as Readonly<Record<string, string>>;
+      const translated = zhMsgs[`indicator.${velaId}.title`];
+      if (translated) return translated;
+    }
+  }
+  return fallbackDisplayName;
 }
 
 const PLUGIN_SIGNAL_LABEL_ZH: Readonly<Record<string, string>> = {
@@ -5487,6 +6117,92 @@ const PLUGIN_SIGNAL_LABEL_ZH: Readonly<Record<string, string>> = {
   fib_level_bounce_bearish: "斐波那契回撤阻力回落",
   fib_extension_reached_bullish: "达成多头斐波那契延伸目标",
   fib_extension_reached_bearish: "达成空头斐波那契延伸目标",
+  kagi_yang_buy: "卡吉转阳买入",
+  kagi_yin_sell: "卡吉转阴卖出",
+  kagi_multi_level_breakout_bullish: "卡吉多级向上突破买入",
+  kagi_multi_level_breakout_bearish: "卡吉多级向下跌破卖出",
+  kagi_midpoint_hold_buy: "卡吉中点承接买入",
+  kagi_midpoint_hold_sell: "卡吉中点受阻卖出",
+  kagi_double_window_bottom_bullish: "卡吉双窗口看涨底部",
+  kagi_double_window_top_bearish: "卡吉双窗口看跌顶部",
+  kagi_extreme_shoulders_overbought: "卡吉连续抬高肩超买警示",
+  kagi_extreme_waists_oversold: "卡吉连续下沉腰超卖警示",
+  regime_trend_expansion: "市场状态切换为趋势扩张 (+2)",
+  regime_trend_moderate: "市场状态切换为温和趋势 (+1)",
+  regime_wide_range: "市场状态切换为宽幅震荡 (0)",
+  regime_whipsaw_chop: "市场状态切换为双向扫盘 (-2)",
+  regime_compression: "市场状态切换为波动率收敛 (-1)",
+  regime_bftr_low: "突破延续率跌破 0.38",
+  regime_bftr_healthy: "突破延续率回升至 0.45 以上",
+  oi_breakout_long: "持仓量激增看多突破",
+  oi_breakout_short: "持仓量激增看空突破",
+  crowded_funding_warning: "资金费率拥挤警示",
+  renko_white_brick_buy: "砖形图转阳买入",
+  renko_black_brick_sell: "砖形图转阴卖出",
+  tlb_turn_bullish: "三线反转看涨转白",
+  tlb_turn_bearish: "三线反转看跌转黑",
+  tlb_black_shoe_white_suit_neck_buy: "黑鞋白衣过颈买入",
+  tlb_neck_black_suit_black_shoe_sell: "破颈黑衣黑鞋卖出",
+  tlb_extreme_overbought: "三线反转连续阳柱极值超买",
+  tlb_extreme_oversold: "三线反转连续阴柱极值超卖",
+  bos_pullback_bullish: "看涨结构突破回踩",
+  bos_pullback_bearish: "看跌结构突破回踩",
+  spinning_top_accumulation: "纺锤线吸筹",
+  spinning_top_distribution: "纺锤线派发",
+  hammer_bullish: "锤子线",
+  hanging_man_candidate: "上吊线（待确认）",
+  hanging_man_confirmed_bearish: "上吊线（已确认）",
+  shooting_star_bearish: "流星线",
+  gravestone_doji_bearish: "墓碑十字星",
+  high_wave_caution: "风高浪大 / 长腿十字星",
+  doji_caution: "十字星警示（待确认）",
+  dark_cloud_cover_bearish: "乌云盖顶",
+  piercing_bullish: "刺透形态",
+  bullish_engulfing: "看涨吞没",
+  bearish_engulfing: "看跌吞没",
+  last_engulfing_bottom_candidate: "末位吞没底（待确认）",
+  last_engulfing_bottom_confirmed_bullish: "末位吞没底（已确认）",
+  last_engulfing_top_candidate: "末位吞没顶（待确认）",
+  last_engulfing_top_confirmed_bearish: "末位吞没顶（已确认）",
+  harami_bullish_candidate: "看涨孕线（待确认）",
+  harami_bearish_candidate: "看跌孕线（待确认）",
+  morning_star_bullish: "启明之星",
+  morning_doji_star_bullish: "十字启明星",
+  abandoned_baby_bullish: "看涨弃婴",
+  evening_star_bearish: "黄昏之星",
+  evening_doji_star_bearish: "十字黄昏星",
+  collapsing_doji_star_bearish: "坍塌十字星",
+  opening_vs_prev_mid_bullish: "开盘高于前阴中点",
+  opening_vs_prev_mid_bearish: "开盘低于前阳中点",
+  two_black_gapping_bearish: "双黑跳空",
+  gapping_doji_candidate: "跳空十字星（待确认）",
+  gapping_doji_confirmed_bullish: "向上跳空十字星（已确认）",
+  gapping_doji_confirmed_bearish: "向下跳空十字星（已确认）",
+  sweep_reclaim: "流动性扫损收回（唤醒）",
+  sweep_choch_bullish: "看涨扫损并结构反转",
+  sweep_choch_bearish: "看跌扫损并结构反转",
+  record_highs_extreme: "连创新高极值 (8-10)",
+  record_lows_extreme: "连创新低极值 (8-10)",
+  structure_break_up: "结构向上突破",
+  structure_touch_resistance: "触及阻力结构",
+  structure_break_down: "结构向下跌破",
+  structure_touch_support: "触及支撑结构",
+  fvg_break_bearish: "FVG 向下跌破",
+  fvg_touch_bullish: "回踩看涨 FVG",
+  fvg_break_bullish: "FVG 向上突破",
+  fvg_touch_bearish: "反抽看跌 FVG",
+  bos_bullish: "看涨 BOS",
+  bos_bearish: "看跌 BOS",
+  choch_bullish: "看涨 CHoCH",
+  choch_bearish: "看跌 CHoCH",
+  long_body_zone_broken_bearish: "长阳实体区间被跌破",
+  long_body_zone_broken_bullish: "长阴实体区间被突破",
+  window_confirmed_3bar_bullish: "向上跳空窗口 3 根确认",
+  window_confirmed_3bar_bearish: "向下跳空窗口 3 根确认",
+  three_windows_overbought: "三升窗口超买",
+  three_windows_oversold: "三降窗口超卖",
+  window_closed_reversal_bullish: "下降窗口回补转多",
+  window_closed_reversal_bearish: "上升窗口回补转空",
 };
 
 const PLUGIN_SIGNAL_LABEL_EN: Readonly<Record<string, string>> = {
@@ -5502,6 +6218,92 @@ const PLUGIN_SIGNAL_LABEL_EN: Readonly<Record<string, string>> = {
   fib_level_bounce_bearish: "Bearish Fib Retracement Rejection",
   fib_extension_reached_bullish: "Bullish Fib Extension Reached",
   fib_extension_reached_bearish: "Bearish Fib Extension Reached",
+  kagi_yang_buy: "Kagi Turn Yang (Buy)",
+  kagi_yin_sell: "Kagi Turn Yin (Sell)",
+  kagi_multi_level_breakout_bullish: "Kagi Multi-Level Breakout Buy",
+  kagi_multi_level_breakout_bearish: "Kagi Multi-Level Breakout Sell",
+  kagi_midpoint_hold_buy: "Kagi Midpoint Hold Buy",
+  kagi_midpoint_hold_sell: "Kagi Midpoint Hold Sell",
+  kagi_double_window_bottom_bullish: "Kagi Double Window Bottom",
+  kagi_double_window_top_bearish: "Kagi Double Window Top",
+  kagi_extreme_shoulders_overbought: "Kagi Rising Shoulders Extreme",
+  kagi_extreme_waists_oversold: "Kagi Falling Waists Extreme",
+  regime_trend_expansion: "Regime -> Trend Expansion (+2)",
+  regime_trend_moderate: "Regime -> Moderate Trend (+1)",
+  regime_wide_range: "Regime -> Wide Range (0)",
+  regime_whipsaw_chop: "Regime -> Whipsaw Chop (-2)",
+  regime_compression: "Regime -> Volatility Compression (-1)",
+  regime_bftr_low: "BFTR Dropped Below 0.38",
+  regime_bftr_healthy: "BFTR Recovered >= 0.45",
+  oi_breakout_long: "OI Surge Bullish Breakout",
+  oi_breakout_short: "OI Surge Bearish Breakout",
+  crowded_funding_warning: "Crowded Funding Warning",
+  renko_white_brick_buy: "Renko White Brick Flip (Buy)",
+  renko_black_brick_sell: "Renko Black Brick Flip (Sell)",
+  tlb_turn_bullish: "TLB Turn Bullish (White)",
+  tlb_turn_bearish: "TLB Turn Bearish (Black)",
+  tlb_black_shoe_white_suit_neck_buy: "Black Shoe + White Suit + Neck",
+  tlb_neck_black_suit_black_shoe_sell: "Neck + Black Suit + Black Shoe",
+  tlb_extreme_overbought: "TLB Extreme White Streak",
+  tlb_extreme_oversold: "TLB Extreme Black Streak",
+  bos_pullback_bullish: "Bullish BOS Pullback",
+  bos_pullback_bearish: "Bearish BOS Pullback",
+  spinning_top_accumulation: "Spinning Top Accumulation",
+  spinning_top_distribution: "Spinning Top Distribution",
+  hammer_bullish: "Hammer",
+  hanging_man_candidate: "Hanging Man (Candidate)",
+  hanging_man_confirmed_bearish: "Hanging Man (Confirmed)",
+  shooting_star_bearish: "Shooting Star",
+  gravestone_doji_bearish: "Gravestone Doji",
+  high_wave_caution: "High Wave / Long-Legged Doji",
+  doji_caution: "Doji Caution (Candidate)",
+  dark_cloud_cover_bearish: "Dark Cloud Cover",
+  piercing_bullish: "Piercing Pattern",
+  bullish_engulfing: "Bullish Engulfing",
+  bearish_engulfing: "Bearish Engulfing",
+  last_engulfing_bottom_candidate: "Last Engulfing Bottom (Candidate)",
+  last_engulfing_bottom_confirmed_bullish: "Last Engulfing Bottom (Confirmed)",
+  last_engulfing_top_candidate: "Last Engulfing Top (Candidate)",
+  last_engulfing_top_confirmed_bearish: "Last Engulfing Top (Confirmed)",
+  harami_bullish_candidate: "Bullish Harami (Candidate)",
+  harami_bearish_candidate: "Bearish Harami (Candidate)",
+  morning_star_bullish: "Morning Star",
+  morning_doji_star_bullish: "Morning Doji Star",
+  abandoned_baby_bullish: "Bullish Abandoned Baby",
+  evening_star_bearish: "Evening Star",
+  evening_doji_star_bearish: "Evening Doji Star",
+  collapsing_doji_star_bearish: "Collapsing Doji Star",
+  opening_vs_prev_mid_bullish: "Open Above Prior Black Midpoint",
+  opening_vs_prev_mid_bearish: "Open Below Prior White Midpoint",
+  two_black_gapping_bearish: "Two Black Gapping",
+  gapping_doji_candidate: "Gapping Doji (Candidate)",
+  gapping_doji_confirmed_bullish: "Upward Gapping Doji (Confirmed)",
+  gapping_doji_confirmed_bearish: "Downward Gapping Doji (Confirmed)",
+  sweep_reclaim: "Sweep Reclaim (Wake-up)",
+  sweep_choch_bullish: "Bullish Sweep + CHoCH",
+  sweep_choch_bearish: "Bearish Sweep + CHoCH",
+  record_highs_extreme: "Record Highs Extreme (8-10)",
+  record_lows_extreme: "Record Lows Extreme (8-10)",
+  structure_break_up: "Structure Break Up",
+  structure_touch_resistance: "Structure Touch Resistance",
+  structure_break_down: "Structure Break Down",
+  structure_touch_support: "Structure Touch Support",
+  fvg_break_bearish: "FVG Break Bearish",
+  fvg_touch_bullish: "FVG Touch Bullish",
+  fvg_break_bullish: "FVG Break Bullish",
+  fvg_touch_bearish: "FVG Touch Bearish",
+  bos_bullish: "Bullish BOS",
+  bos_bearish: "Bearish BOS",
+  choch_bullish: "Bullish CHoCH",
+  choch_bearish: "Bearish CHoCH",
+  long_body_zone_broken_bearish: "Long White Zone Broken",
+  long_body_zone_broken_bullish: "Long Black Zone Broken",
+  window_confirmed_3bar_bullish: "Rising Window 3-Bar Confirmed",
+  window_confirmed_3bar_bearish: "Falling Window 3-Bar Confirmed",
+  three_windows_overbought: "Three Rising Windows Overbought",
+  three_windows_oversold: "Three Falling Windows Oversold",
+  window_closed_reversal_bullish: "Falling Window Closed Bullish",
+  window_closed_reversal_bearish: "Rising Window Closed Bearish",
 };
 
 export function localizePluginSignalLabel(
@@ -5513,8 +6315,14 @@ export function localizePluginSignalLabel(
   return table[signalName] ?? fallbackLabel ?? signalName;
 }
 
+const PLUGIN_KIND_EN: Readonly<Record<string, string>> = {
+  indicator: "Indicator",
+  structure: "Structure",
+  signal: "Signal",
+};
+
 export function localizePluginKind(locale: WorkbenchLocale, kind: string): string {
-  if (locale === "en") return kind;
+  if (locale === "en") return PLUGIN_KIND_EN[kind] ?? kind;
   return PLUGIN_KIND_ZH[kind] ?? kind;
 }
 
@@ -5522,9 +6330,75 @@ export function localizePluginParamLabel(
   locale: WorkbenchLocale,
   paramKey: string,
   fallbackLabel?: string,
+  pluginId?: string,
 ): string {
   if (locale === "en") return fallbackLabel ?? paramKey;
-  return PLUGIN_PARAM_LABEL_ZH[paramKey] ?? fallbackLabel ?? paramKey;
+  const explicit = PLUGIN_PARAM_LABEL_ZH[paramKey];
+  if (explicit) return explicit;
+  const zhMsgs = zhHansVelaLocale.messages as Readonly<Record<string, string>>;
+  if (pluginId && pluginId.startsWith("classic.")) {
+    const velaId = resolveVelaIndicatorId(pluginId);
+    if (velaId) {
+      const candidate = zhMsgs[`indicator.${velaId}.${paramKey}`];
+      if (candidate) return candidate;
+    }
+  }
+  const commonCandidate =
+    zhMsgs[`indicator.common.${paramKey}`] ?? zhMsgs[`indicator.option.${paramKey}`];
+  if (commonCandidate) return commonCandidate;
+  return fallbackLabel ?? paramKey;
+}
+
+const PLUGIN_PARAM_OPTION_ZH: Readonly<Record<string, string>> = {
+  close: "收盘价",
+  open: "开盘价",
+  high: "最高价",
+  low: "最低价",
+  hl2: "高低中价 (HL2)",
+  hlc3: "典型价 (HLC3)",
+  ohlc4: "均价 (OHLC4)",
+  volume: "成交量",
+  bullish: "看涨",
+  bearish: "看跌",
+  both: "双向",
+  all: "全部",
+  auto: "自动",
+  fixed: "固定值",
+  percent: "百分比",
+  atr: "ATR 倍数",
+  ticks: "跳动点",
+  points: "点数",
+  linear: "线性",
+  log: "对数",
+  perp: "永续",
+  spot: "现货",
+  session: "交易时段",
+  daily: "每日",
+  weekly: "每周",
+  monthly: "每月",
+  none: "无",
+  off: "关",
+  on: "开",
+  true: "是",
+  false: "否",
+  oi: "持仓量",
+  rates: "费率与基差",
+  ratio: "多空比",
+};
+
+export function localizePluginParamOption(
+  locale: WorkbenchLocale,
+  value: string,
+): string {
+  if (locale !== "zh-CN") return value;
+  const direct = PLUGIN_PARAM_OPTION_ZH[value];
+  if (direct) return direct;
+  const lower = PLUGIN_PARAM_OPTION_ZH[value.toLowerCase()];
+  if (lower) return lower;
+  const zhMsgs = zhHansVelaLocale.messages as Readonly<Record<string, string>>;
+  const velaOpt = zhMsgs[`indicator.option.${value}`] ?? zhMsgs[`indicator.option.${value.toLowerCase()}`];
+  if (velaOpt) return velaOpt;
+  return value;
 }
 
 export function localizePluginSeriesLabel(
@@ -5534,7 +6408,17 @@ export function localizePluginSeriesLabel(
   fallbackLabel?: string,
 ): string {
   if (locale === "en") return fallbackLabel ?? field;
-  return PLUGIN_SERIES_LABEL_ZH[pluginId]?.[field] ?? fallbackLabel ?? field;
+  const explicit = PLUGIN_SERIES_LABEL_ZH[pluginId]?.[field];
+  if (explicit) return explicit;
+  if (pluginId.startsWith("classic.")) {
+    const velaId = resolveVelaIndicatorId(pluginId);
+    if (velaId) {
+      const zhMsgs = zhHansVelaLocale.messages as Readonly<Record<string, string>>;
+      const candidate = zhMsgs[`indicator.${velaId}.plot.${field}`];
+      if (candidate) return candidate;
+    }
+  }
+  return fallbackLabel ?? field;
 }
 
 export function localizePluginSubpaneTitle(
@@ -5567,7 +6451,7 @@ export function formatLocalizedDraftPayloadSummary(
     if (payload.kind === "key_level" && typeof payload.price === "string") {
       return locale === "zh-CN"
         ? `几何图元：${kindLabel} @ ${payload.price}`
-        : `Geometry: key_level @ ${payload.price}`;
+        : `Geometry: ${kindLabel} @ ${payload.price}`;
     }
     if (
       (payload.kind === "zone" || payload.kind === "confluence_band") &&
@@ -5576,9 +6460,32 @@ export function formatLocalizedDraftPayloadSummary(
     ) {
       return locale === "zh-CN"
         ? `几何图元：${kindLabel} [${payload.lowerPrice} – ${payload.upperPrice}]`
-        : `Geometry: ${payload.kind} [${payload.lowerPrice} – ${payload.upperPrice}]`;
+        : `Geometry: ${kindLabel} [${payload.lowerPrice} – ${payload.upperPrice}]`;
     }
-    return locale === "zh-CN" ? `几何图元：${kindLabel}` : `Geometry: ${payload.kind}`;
+    return locale === "zh-CN" ? `几何图元：${kindLabel}` : `Geometry: ${kindLabel}`;
+  }
+
+  if (draft.kind === "trade_plan") {
+    const direction =
+      payload.direction === "long"
+        ? t.tradeDirections.long
+        : payload.direction === "short"
+          ? t.tradeDirections.short
+          : String(payload.direction ?? "");
+    const entryType =
+      typeof payload.entryType === "string"
+        ? (t.benchmarkUi.agentReplay.entryTypes as Readonly<Record<string, string>>)[
+            payload.entryType
+          ] ?? payload.entryType
+        : "";
+    const entryPrice =
+      typeof payload.entryPrice === "string"
+        ? payload.entryPrice
+        : t.tradePlanPreview.marketPrice;
+    const stopLoss = typeof payload.stopLossPrice === "string" ? payload.stopLossPrice : "—";
+    return locale === "zh-CN"
+      ? `${direction} ${entryType} @ ${entryPrice} · ${t.tradePlanPreview.slLabel} ${stopLoss}`
+      : `${direction} ${entryType} @ ${entryPrice} · ${t.tradePlanPreview.slLabel} ${stopLoss}`;
   }
 
   if (draft.kind === "market_brief" && typeof payload.summary === "string") {
@@ -5620,7 +6527,12 @@ export function formatIndicatorOperandSummary(
   );
   const paramText =
     paramPairs.length > 0
-      ? `(${paramPairs.map(([k, v]) => `${k}=${String(v)}`).join(", ")})`
+      ? `(${paramPairs
+          .map(
+            ([k, v]) =>
+              `${localizePluginParamLabel(locale, k, k, operand.pluginId)}=${String(v)}`,
+          )
+          .join(", ")})`
       : "";
   const seriesMeta = plugin?.manifest.seriesSchema?.[operand.seriesKey];
   const seriesKeysCount = Object.keys(plugin?.manifest.seriesSchema ?? {}).length;

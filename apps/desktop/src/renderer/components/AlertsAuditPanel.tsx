@@ -30,9 +30,14 @@ import {
 } from "../lib/gateway-client.js";
 import {
   formatIndicatorConditionSummary,
+  localizeAlertTriggerMessage,
+  localizeAuditAction,
+  localizeAuditReason,
   localizePluginDisplayName,
   localizePluginParamLabel,
+  localizePluginParamOption,
   localizePluginSeriesLabel,
+  localizePluginSignalLabel,
   type WorkbenchLocale,
   type WorkbenchMessages,
 } from "../lib/i18n.js";
@@ -361,7 +366,7 @@ function IndicatorOperandFields({
                         >
                           {spec.options.map((opt) => (
                             <option key={opt} value={opt}>
-                              {opt}
+                              {localizePluginParamOption(locale, opt)}
                             </option>
                           ))}
                         </select>
@@ -498,15 +503,20 @@ function formatSignalLabel(
   signalName: string,
   plugin: PluginDescriptor | undefined,
   t: WorkbenchMessages,
+  locale: WorkbenchLocale,
 ): string {
   if (signalName === "*") {
     return t.alertSignalAllOption;
   }
   const spec = plugin?.manifest.signalsSchema?.[signalName];
+  const localized = localizePluginSignalLabel(locale, signalName, spec?.label);
   if (!spec) {
-    return signalName;
+    return localized;
   }
-  return `${spec.label} (${signalName} · ${t.signalDirections[spec.direction]})`;
+  if (locale === "zh-CN" && localized !== signalName) {
+    return `${localized}（${t.signalDirections[spec.direction]}）`;
+  }
+  return `${localized} (${signalName} · ${t.signalDirections[spec.direction]})`;
 }
 
 function formatTriggerSignalSummary(
@@ -514,6 +524,7 @@ function formatTriggerSignalSummary(
   plugin: PluginDescriptor | undefined,
   alerts: readonly AlertRule[],
   t: WorkbenchMessages,
+  locale: WorkbenchLocale,
 ): string | null {
   const emittedMatch = trig.message.match(
     /^Plugin\s+\S+\s+emitted\s+([A-Za-z0-9_.-]+)(?:\s+\((bullish|bearish|neutral)\))?/,
@@ -522,16 +533,17 @@ function formatTriggerSignalSummary(
     const signalName = emittedMatch[1]!;
     const direction = emittedMatch[2] as PluginSignalDirection | undefined;
     if (plugin?.manifest.signalsSchema?.[signalName]) {
-      return formatSignalLabel(signalName, plugin, t);
+      return formatSignalLabel(signalName, plugin, t, locale);
     }
+    const localized = localizePluginSignalLabel(locale, signalName);
     return direction
-      ? `${signalName} (${t.signalDirections[direction]})`
-      : signalName;
+      ? `${localized} (${t.signalDirections[direction]})`
+      : localized;
   }
 
   const matchedRule = alerts.find((a) => a.alertId === trig.alertId);
   if (matchedRule && matchedRule.condition.kind === "plugin_signal") {
-    return formatSignalLabel(matchedRule.condition.signalName, plugin, t);
+    return formatSignalLabel(matchedRule.condition.signalName, plugin, t, locale);
   }
   return null;
 }
@@ -864,7 +876,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                   <option value="*">{t.alertSignalAllOption}</option>
                   {signalSchemaEntries.map(([signalName]) => (
                     <option key={signalName} value={signalName}>
-                      {formatSignalLabel(signalName, selectedSignalPlugin ?? undefined, t)}
+                      {formatSignalLabel(signalName, selectedSignalPlugin ?? undefined, t, locale)}
                     </option>
                   ))}
                 </select>
@@ -1004,7 +1016,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                   )
                 : null;
               const localizedSignalLabel = pluginRuleCondition
-                ? formatSignalLabel(pluginRuleCondition.signalName, referencedPlugin, t)
+                ? formatSignalLabel(pluginRuleCondition.signalName, referencedPlugin, t, locale)
                 : null;
               const indicatorConditionSummary = indicatorRuleCondition
                 ? formatIndicatorConditionSummary(indicatorRuleCondition, pluginById, locale, t)
@@ -1173,8 +1185,15 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                   )
                 : null;
               const signalSummary = trig.pluginId
-                ? formatTriggerSignalSummary(trig, triggerPlugin, alerts, t)
+                ? formatTriggerSignalSummary(trig, triggerPlugin, alerts, t, locale)
                 : null;
+              const triggerDisplayMessage = localizeAlertTriggerMessage(trig.message, locale, {
+                localizePluginName: (pluginId) => {
+                  const p = pluginById.get(pluginId);
+                  return localizePluginDisplayName(locale, pluginId, p?.manifest.displayName ?? pluginId);
+                },
+                localizeSignalLabel: (signalName) => localizePluginSignalLabel(locale, signalName),
+              });
 
               return (
                 <div
@@ -1183,7 +1202,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                   data-testid={`trigger-card-${trig.triggerId}`}
                 >
                   <div className="item-row">
-                    <span className="item-title wrap-anywhere">{trig.message}</span>
+                    <span className="item-title wrap-anywhere">{triggerDisplayMessage}</span>
                     <span className="mono-small trigger-price-label">@ {trig.triggerPrice}</span>
                   </div>
                   {trig.pluginId && (
@@ -1207,7 +1226,7 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                         void inspectSnapshot(trig.snapshotId, {
                           triggerTs: trig.triggerBar?.tsEvent ?? trig.tsTriggered,
                           triggerPrice: trig.triggerPrice,
-                          triggerLabel: trig.message,
+                          triggerLabel: triggerDisplayMessage,
                         })
                       }
                     >
@@ -1389,8 +1408,12 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                   {t.auditDecisions[rec.decision]}
                 </span>
                 <span className="mono-small">{t.localizeAuditPrincipal(rec.principal)}</span>
-                <span className="mono-small">{rec.action}</span>
-                <span className="audit-reason wrap-anywhere">{rec.reason}</span>
+                <span className="mono-small" title={rec.action}>
+                  {localizeAuditAction(rec.action, locale)}
+                </span>
+                <span className="audit-reason wrap-anywhere">
+                  {localizeAuditReason(rec.reason, locale)}
+                </span>
               </div>
             ))}
           </div>

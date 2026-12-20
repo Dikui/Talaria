@@ -836,7 +836,7 @@ describe("Defect 09: Sub-account switching race & ExecutionAccountPanel defensiv
     expect(screen.getByTestId("header-market-ticker").textContent).not.toContain("11111");
 
     const execPanel = within(container).getByTestId("panel-execution");
-    expect(within(execPanel).getByTestId("execution-current-mode").textContent).toBe("ACTIVE");
+    expect(within(execPanel).getByTestId("execution-current-mode").textContent).toBe("Active");
     expect(within(execPanel).getByTestId("execution-account-summary").textContent).toContain("22222");
     expect(within(execPanel).getByTestId("execution-account-summary").textContent).not.toContain("11111");
     expect(within(execPanel).getByTestId("execution-round-card-round-B")).toBeTruthy();
@@ -923,7 +923,7 @@ describe("Defect 09: Sub-account switching race & ExecutionAccountPanel defensiv
 
     expect(within(execPanel).getByTestId("execution-account-summary").textContent).toContain("22222");
     expect(within(execPanel).getByTestId("execution-account-summary").textContent).not.toContain("11111");
-    expect(within(execPanel).getByTestId("execution-current-mode").textContent).toBe("ACTIVE");
+    expect(within(execPanel).getByTestId("execution-current-mode").textContent).toBe("Active");
     fireEvent.click(within(execPanel).getByTestId("execution-tab-positions"));
     expect(within(execPanel).getByTestId("execution-round-card-round-B")).toBeTruthy();
     expect(within(execPanel).queryByTestId("execution-round-card-round-A")).toBeNull();

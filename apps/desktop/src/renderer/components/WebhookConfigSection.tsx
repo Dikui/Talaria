@@ -103,7 +103,7 @@ export function WebhookConfigSection({
           ? await gatewayClient.setWebhookConfig(payload)
           : null;
       if (!updated) {
-        throw new Error("Webhook configuration API unavailable");
+        throw new Error(getWorkbenchMessages(locale).apiUnavailableError("Webhook configuration"));
       }
       setLocalState(updated);
       setEnabled(updated.config.enabled);
@@ -205,7 +205,9 @@ export function WebhookConfigSection({
                 key={item.deliveryId}
                 className={`webhook-delivery-row is-${item.status.toLowerCase()}`}
               >
-                <span className="webhook-delivery-status">{item.status}</span>
+                <span className="webhook-delivery-status">
+                  {getWorkbenchMessages(locale).webhookDeliveryStatuses[item.status] ?? item.status}
+                </span>
                 <span className="webhook-delivery-url">{item.targetUrl}</span>
                 <span className="webhook-delivery-meta">
                   {item.statusCode ? `HTTP ${item.statusCode}` : item.error ?? ""} ·{" "}

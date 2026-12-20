@@ -142,7 +142,9 @@ import {
   type WsConnectionStatus,
 } from "./lib/gateway-client.js";
 import {
+  formatSubAccountOptionLabel,
   getWorkbenchMessages,
+  localizeHealthAnomalyMessage,
   persistLocalePreference,
   resolveInitialLocale,
   syncDocumentLocale,
@@ -228,6 +230,7 @@ function buildReplayState(
   previousInstrumentId: string,
   previousTimeframe: Timeframe,
   triggerMeta?: SnapshotReplayTriggerMeta,
+  locale: WorkbenchLocale = "zh-CN",
 ): ReplayRuntimeState {
   const sortedBars = [...payload.bars].sort((a, b) => a.tsEvent - b.tsEvent);
   const latestDerivatives: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
@@ -240,6 +243,8 @@ function buildReplayState(
   const markerBar = resolveReplayMarkerBar(sortedBars, triggerMeta?.triggerTs);
   const markerTs = markerBar?.tsEvent ?? null;
   const markerPrice = triggerMeta?.triggerPrice ?? markerBar?.close ?? null;
+  const fallbackTriggerLabel =
+    locale === "zh-CN" ? `触发价 @ ${markerPrice}` : `Trigger @ ${markerPrice}`;
   const triggerOverlay: ChartOverlay | null =
     markerTs !== null && markerPrice !== null
       ? {
@@ -248,11 +253,11 @@ function buildReplayState(
           timeframe: payload.snapshot.timeframe,
           kind: "annotation",
           source: "SCRIPT",
-          title: triggerMeta?.triggerLabel ?? `Trigger @ ${markerPrice}`,
+          title: triggerMeta?.triggerLabel ?? fallbackTriggerLabel,
           geometry: {
             kind: "annotation",
             anchor: { ts: markerTs, price: markerPrice },
-            text: `Trigger @ ${markerPrice}`,
+            text: fallbackTriggerLabel,
           },
           lineage: [],
           snapshotId: payload.snapshot.snapshotId,
@@ -2579,6 +2584,7 @@ export function App({
             market.instrumentId,
             market.timeframe,
             triggerMeta,
+            localeRef.current,
           );
           setInspectedSnapshot(payload.snapshot);
           focusedReplayRef.current = replayState;
@@ -2869,7 +2875,7 @@ export function App({
   const enqueueDownloadJob = useCallback(
     async (input: CreateDownloadJobInput): Promise<DownloadJob> => {
       if (!gatewayClient.enqueueDownloadJob) {
-        throw new Error("Download API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Download"));
       }
       const created = await gatewayClient.enqueueDownloadJob(input);
       knownDownloadJobIdsRef.current.add(created.jobId);
@@ -2910,7 +2916,7 @@ export function App({
   const syncLocalDatasets = useCallback(
     async (targetInstrumentId?: string): Promise<IncrementalSyncResult> => {
       if (!gatewayClient.syncLocalDatasets) {
-        throw new Error("Download sync API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Download sync"));
       }
       const result = await gatewayClient.syncLocalDatasets(
         targetInstrumentId ? { instrumentId: targetInstrumentId } : {},
@@ -2941,7 +2947,7 @@ export function App({
   const clearViewingCache = useCallback(
     async (targetInstrumentId?: string): Promise<ClearViewingCacheResult> => {
       if (!gatewayClient.clearViewingCache) {
-        throw new Error("Viewing cache API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Viewing cache"));
       }
       const res = await gatewayClient.clearViewingCache(targetInstrumentId);
       setViewingCacheStats(res.remainingStats);
@@ -2954,7 +2960,7 @@ export function App({
   const deleteArchivedDataset = useCallback(
     async (targetInstrumentId: string): Promise<DeleteArchivedDatasetResult> => {
       if (!gatewayClient.deleteArchivedDataset) {
-        throw new Error("Archive deletion API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Archive deletion"));
       }
       const res = await gatewayClient.deleteArchivedDataset(targetInstrumentId);
       await refreshLocalDatasets();
@@ -3193,7 +3199,7 @@ export function App({
   const submitResearchJob = useCallback(
     async (request: ResearchScanJobRequest): Promise<ResearchScanJobRecord> => {
       if (!gatewayClient.submitResearchJob) {
-        throw new Error("Research job submission API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Research job submission"));
       }
       const job = await gatewayClient.submitResearchJob(request);
       void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
@@ -3215,7 +3221,7 @@ export function App({
   const getResearchJob = useCallback(
     async (jobId: string): Promise<ResearchScanJobRecord> => {
       if (!gatewayClient.getResearchJob) {
-        throw new Error("Research job query API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Research job query"));
       }
       return gatewayClient.getResearchJob(jobId);
     },
@@ -3225,7 +3231,7 @@ export function App({
   const cancelResearchJob = useCallback(
     async (jobId: string): Promise<ResearchScanJobRecord> => {
       if (!gatewayClient.cancelResearchJob) {
-        throw new Error("Research job cancel API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Research job cancel"));
       }
       const job = await gatewayClient.cancelResearchJob(jobId);
       void gatewayClient.listAuditRecords(20).then(setAudits).catch(() => {});
@@ -3337,7 +3343,7 @@ export function App({
   const submitBacktestJobAction = useCallback(
     async (request: BacktestRequest): Promise<BacktestJobRecord> => {
       if (!gatewayClient.submitBacktestJob) {
-        throw new Error("Backtest submission API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Backtest submission"));
       }
       const job = await gatewayClient.submitBacktestJob(request);
       void fetchMergedAudits().then(setAudits).catch(() => {});
@@ -3357,7 +3363,7 @@ export function App({
   const getBacktestJobAction = useCallback(
     async (jobId: string): Promise<BacktestJobRecord> => {
       if (!gatewayClient.getBacktestJob) {
-        throw new Error("Backtest query API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Backtest query"));
       }
       return gatewayClient.getBacktestJob(jobId);
     },
@@ -3367,7 +3373,7 @@ export function App({
   const cancelBacktestJobAction = useCallback(
     async (jobId: string): Promise<BacktestJobRecord> => {
       if (!gatewayClient.cancelBacktestJob) {
-        throw new Error("Backtest cancel API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Backtest cancel"));
       }
       return gatewayClient.cancelBacktestJob(jobId);
     },
@@ -3377,7 +3383,7 @@ export function App({
   const createAgentReplaySessionAction = useCallback(
     async (request: AgentReplayRequest): Promise<AgentReplaySessionRecord> => {
       if (!gatewayClient.createAgentReplaySession) {
-        throw new Error("Agent replay creation API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Agent replay creation"));
       }
       const session = await gatewayClient.createAgentReplaySession(request);
       void fetchMergedAudits().then(setAudits).catch(() => {});
@@ -3397,7 +3403,7 @@ export function App({
   const getAgentReplaySessionAction = useCallback(
     async (sessionId: string): Promise<AgentReplaySessionRecord> => {
       if (!gatewayClient.getAgentReplaySession) {
-        throw new Error("Agent replay query API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Agent replay query"));
       }
       return gatewayClient.getAgentReplaySession(sessionId);
     },
@@ -3410,7 +3416,7 @@ export function App({
       decision: AgentReplayDecisionInput,
     ): Promise<AgentReplaySessionRecord> => {
       if (!gatewayClient.submitAgentReplayDecision) {
-        throw new Error("Agent replay decision API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Agent replay decision"));
       }
       const session = await gatewayClient.submitAgentReplayDecision(sessionId, decision);
       void fetchMergedAudits().then(setAudits).catch(() => {});
@@ -3422,7 +3428,7 @@ export function App({
   const cancelAgentReplaySessionAction = useCallback(
     async (sessionId: string): Promise<AgentReplaySessionRecord> => {
       if (!gatewayClient.cancelAgentReplaySession) {
-        throw new Error("Agent replay cancel API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Agent replay cancel"));
       }
       return gatewayClient.cancelAgentReplaySession(sessionId);
     },
@@ -3785,7 +3791,7 @@ export function App({
   const triggerWakeup = useCallback(
     async (input: TriggerWakeupInput): Promise<TriggerWakeupResult> => {
       if (!gatewayClient.triggerWakeup) {
-        throw new Error("Wakeup trigger API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Wakeup trigger"));
       }
       const res = await gatewayClient.triggerWakeup(input);
       setRecentWakeups((prev) => {
@@ -3828,7 +3834,7 @@ export function App({
   const updateWakeupStatus = useCallback(
     async (wakeupId: string, input: UpdateWakeupStatusInput): Promise<WakeupEvent> => {
       if (!gatewayClient.updateWakeupStatus) {
-        throw new Error("Wakeup update API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Wakeup update"));
       }
       const updated = await gatewayClient.updateWakeupStatus(wakeupId, input);
       setRecentWakeups((prev) => {
@@ -3852,7 +3858,7 @@ export function App({
   const setWebhookConfig = useCallback(
     async (input: SetWebhookConfigInput): Promise<WebhookState> => {
       if (!gatewayClient.setWebhookConfig) {
-        throw new Error("Webhook configuration API not configured");
+        throw new Error(getWorkbenchMessages(localeRef.current).apiUnavailableError("Webhook configuration"));
       }
       const next = await gatewayClient.setWebhookConfig(input);
       setWebhookState(next);
@@ -4079,8 +4085,9 @@ export function App({
         activeInstrumentId: focusedEffectiveInstrumentId,
         activeTimeframe: focusedEffectiveTimeframe,
         wsStatus,
+        feedStatusLabels: messages.feedStatus,
       }),
-    [feedStatuses, focusedEffectiveInstrumentId, focusedEffectiveTimeframe, wsStatus],
+    [feedStatuses, focusedEffectiveInstrumentId, focusedEffectiveTimeframe, messages.feedStatus, wsStatus],
   );
   const statusbarHealth = useMemo(
     () =>
@@ -4233,7 +4240,7 @@ export function App({
               className="workspace-mode-tabs"
               data-testid="workspace-mode-tabs"
               role="tablist"
-              aria-label="Workspace modes"
+              aria-label={messages.workspaceModesAria}
             >
               <button
                 type="button"
@@ -4282,7 +4289,9 @@ export function App({
               </span>
             )}
             {latestFundingValue && (
-              <span className="ticker-meta">FR {formatFundingPct(latestFundingValue)}</span>
+              <span className="ticker-meta" title={messages.derivFunding}>
+                {messages.fundingRateShortLabel} {formatFundingPct(latestFundingValue)}
+              </span>
             )}
             {accountSummary && accountSummary.config.subAccountId === activeSubAccountId && (
               <span className="ticker-meta" title={accountSummary.equity}>
@@ -4304,7 +4313,7 @@ export function App({
               >
                 {subAccounts.map((sa) => (
                   <option key={sa.subAccountId} value={sa.subAccountId}>
-                    {sa.displayName} ({sa.mode})
+                    {formatSubAccountOptionLabel(sa, locale)}
                   </option>
                 ))}
               </select>
@@ -4317,7 +4326,7 @@ export function App({
               onClick={() =>
                 systemMode === "LATCHED_STOP"
                   ? void releaseLatchingStop()
-                  : void triggerLatchingStop("Header manual latching stop")
+                  : void triggerLatchingStop(messages.manualStopReason)
               }
             >
               {messages.systemMode[systemMode]}
@@ -4623,7 +4632,7 @@ export function App({
                   ? ` (${upstreamHealth.maxReconnectAttempt})`
                   : ""}
                 {upstreamHealth.isAlert && upstreamHealth.reason
-                  ? ` · ${upstreamHealth.reason}`
+                  ? ` · ${localizeHealthAnomalyMessage("", upstreamHealth.reason, locale)}`
                   : ""}
               </button>
             </div>
@@ -4698,7 +4707,7 @@ export function App({
             <span className="statusbar-meta mono-small">{focusedEffectiveInstrumentId}</span>
             {activeInstrument && (
               <span className="statusbar-meta mono-small">
-                tick {activeInstrument.priceTick}
+                {messages.priceTickLabel} {activeInstrument.priceTick}
               </span>
             )}
             <span className="statusbar-meta">

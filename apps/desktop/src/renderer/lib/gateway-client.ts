@@ -227,10 +227,19 @@ export function coercePluginParamDraft(
       }
       const parsed = Number(text);
       if (!Number.isSafeInteger(parsed)) {
+        const isZh = (() => {
+          try {
+            return globalThis.window?.localStorage?.getItem("talaria.locale") !== "en";
+          } catch {
+            return false;
+          }
+        })();
         throw new TypeError(
           options?.formatIntegerError
             ? options.formatIntegerError(key, spec)
-            : `${spec.label ?? key} must be an integer`,
+            : isZh
+              ? `${spec.label ?? key} 必须为整数`
+              : `${spec.label ?? key} must be an integer`,
         );
       }
       out[key] = parsed;
@@ -700,7 +709,15 @@ export class HttpGatewayClient implements TalariaGatewayClient {
       throw new GatewayHttpError(
         401,
         "MISSING_AUTH_TOKEN",
-        "Gateway bearer token is not initialized",
+        (() => {
+          try {
+            return globalThis.window?.localStorage?.getItem("talaria.locale") !== "en"
+              ? "网关访问令牌尚未初始化"
+              : "Gateway bearer token is not initialized";
+          } catch {
+            return "Gateway bearer token is not initialized";
+          }
+        })(),
       );
     }
     const headers = new Headers(init.headers);
@@ -975,7 +992,15 @@ export class HttpGatewayClient implements TalariaGatewayClient {
       throw new GatewayHttpError(
         401,
         "MISSING_AUTH_TOKEN",
-        "Gateway bearer token is not initialized",
+        (() => {
+          try {
+            return globalThis.window?.localStorage?.getItem("talaria.locale") !== "en"
+              ? "网关访问令牌尚未初始化"
+              : "Gateway bearer token is not initialized";
+          } catch {
+            return "Gateway bearer token is not initialized";
+          }
+        })(),
       );
     }
     const params = this.buildConclusionsQueryParams(filter);

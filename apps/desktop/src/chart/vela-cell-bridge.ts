@@ -38,6 +38,11 @@ import {
   type WakeupAnchor,
 } from "@talaria/types";
 import {
+  getWorkbenchMessages,
+  localizePluginOverlayTitle,
+  type WorkbenchLocale,
+} from "../renderer/lib/i18n.js";
+import {
   OVERLAY_KIND_GROUP_MAP,
   type OverlayKindFilterGroup,
 } from "../renderer/context/WorkbenchContext.js";
@@ -531,6 +536,7 @@ export interface VelaCellBridgeCoordinatorOptions {
   readonly instruments?: readonly Instrument[];
   readonly plugins?: readonly PluginDescriptor[];
   readonly defaultTimeframe?: Timeframe;
+  readonly locale?: WorkbenchLocale;
   readonly enabledMarketSubpanes?: readonly MarketDataSubpaneKey[];
   readonly initialOverlayFilter?: OverlayFilterCriteria;
   readonly autoRegisterDrawingAction?: boolean;
@@ -626,6 +632,7 @@ export class VelaCellBridgeCoordinator {
   private wakeupPickMode: WakeupPickMode = "off";
   private rangePickAnchorTs: number | null = null;
   private rangePickAnchorCellId: string | null = null;
+  private locale: WorkbenchLocale = "en";
   private destroyed = false;
 
   constructor(
@@ -638,6 +645,10 @@ export class VelaCellBridgeCoordinator {
     this.instruments = [...(options.instruments ?? [])];
     this.plugins = [...(options.plugins ?? [])];
     this.defaultTimeframe = options.defaultTimeframe ?? "1h";
+    if (options.locale) {
+      this.locale = options.locale;
+      this.projectionController.setLocale(options.locale);
+    }
     this.defaultMarketSubpanes = [...(options.enabledMarketSubpanes ?? [])];
     this.overlayFilter = {
       sources: options.initialOverlayFilter?.sources ?? [...ALL_OUTPUT_SOURCES],
@@ -668,6 +679,14 @@ export class VelaCellBridgeCoordinator {
     }
     if (options.autoSubscribeGatewayEvents !== false) {
       this.subscribeGatewayEvents();
+    }
+  }
+
+  setLocale(locale: WorkbenchLocale): void {
+    this.locale = locale;
+    this.projectionController.setLocale(locale);
+    for (const record of this.cellBindings.values()) {
+      record.drawingBridge.setLocale(locale);
     }
   }
 
@@ -1234,12 +1253,19 @@ export class VelaCellBridgeCoordinator {
       triggerInfo.triggerLabel,
     );
 
+    const isZh = this.locale === "zh-CN";
     const contextBadge =
       payload.parameterSource === "SNAPSHOT_CONTEXT"
-        ? `Snapshot Plugin Context (${(payload.snapshot.pluginContext ?? []).length})`
-        : "Current Config Fallback";
+        ? getWorkbenchMessages(this.locale).snapshotReplayContextCount(
+            (payload.snapshot.pluginContext ?? []).length,
+          )
+        : isZh
+          ? "当前配置回退（无快照插件上下文）"
+          : "Current Config Fallback";
     this.ws.toast?.(
-      `Snapshot Replay [READ-ONLY]: ${payload.snapshot.snapshotId} · ${contextBadge}`,
+      isZh
+        ? `只读快照回放：${payload.snapshot.snapshotId} · ${contextBadge}`
+        : `Snapshot Replay [READ-ONLY]: ${payload.snapshot.snapshotId} · ${contextBadge}`,
       "info",
     );
 
@@ -1611,7 +1637,16 @@ export class VelaCellBridgeCoordinator {
       onRestoreOverlay: (overlay) => this.handleRestoreOverlay(record, overlay),
       onProtectedDeleteBlocked: (overlay) => {
         this.onProtectedDeleteBlocked?.(overlay);
-        this.ws.toast?.(`Protected Core structure cannot be deleted: ${overlay.title}`, "info");
+        const title =
+          overlay.source === "SCRIPT"
+            ? localizePluginOverlayTitle(overlay.title, this.locale)
+            : overlay.title;
+        this.ws.toast?.(
+          this.locale === "zh-CN"
+            ? `受保护的系统核心结构不可删除：${title}`
+            : `Protected Core structure cannot be deleted: ${title}`,
+          "info",
+        );
       },
       onSelectionChanged: (overlayIds) => {
         this.onSelectionChanged?.(cell.id, overlayIds);
@@ -1920,7 +1955,9 @@ export class VelaCellBridgeCoordinator {
       ...(attemptedTimeframe !== undefined ? { attemptedTimeframe } : {}),
     });
     this.ws.toast?.(
-      "Snapshot Replay is read-only: exit Snapshot Replay before switching symbol or timeframe.",
+      this.locale === "zh-CN"
+        ? "快照回放为只读模式：请先退出快照回放再切换标的或周期。"
+        : "Snapshot Replay is read-only: exit Snapshot Replay before switching symbol or timeframe.",
       "info",
     );
   }
@@ -1928,7 +1965,9 @@ export class VelaCellBridgeCoordinator {
   private notifyWorkspaceReplayBlocked(): void {
     this.onWorkspaceReplayBlocked?.(this.snapshotReplayState);
     this.ws.toast?.(
-      "Bar Replay is blocked while Snapshot Chart Replay is active.",
+      this.locale === "zh-CN"
+        ? "只读快照回放激活期间禁止启动 K 线回放。"
+        : "Bar Replay is blocked while Snapshot Chart Replay is active.",
       "info",
     );
   }
@@ -2262,7 +2301,8 @@ export class VelaCellBridgeCoordinator {
   ): void {
     if (triggerBarTs === null || !chart.marks) return;
     try {
-      chart.marks.defineGroup({ id: "snapshot-trigger", label: "Snapshot Trigger" });
+      const snapTriggerLabel = this.locale === "zh-CN" ? "快照触发" : "Snapshot Trigger";
+      chart.marks.defineGroup({ id: "snapshot-trigger", label: snapTriggerLabel });
       chart.marks.add({
         id: `snapshot-trigger:${snapshotId}`,
         group: "snapshot-trigger",
@@ -2272,7 +2312,7 @@ export class VelaCellBridgeCoordinator {
           color: "#f59e0b",
           letter: "!",
         },
-        title: triggerLabel ?? "Snapshot Trigger",
+        title: triggerLabel ?? snapTriggerLabel,
       });
     } catch {
       // Ignore if marks are unsupported on a test mock
@@ -2417,12 +2457,22 @@ export class VelaCellBridgeCoordinator {
           includeDerivatives: false,
           reason: "MANUAL_VIEW",
         });
+        const isZh = this.locale === "zh-CN";
+        const dirLabel = isZh
+          ? candidate.direction === "long"
+            ? "做多"
+            : "做空"
+          : candidate.direction.toUpperCase();
         await this.gatewayClient.submitDraft({
           instrumentId: binding.instrumentId,
           snapshotId: snap.snapshotId,
           kind: "trade_plan",
-          title: `PositionTool ${candidate.direction.toUpperCase()} ${binding.instrumentId}`,
-          rationale: `Chart PositionTool SL=${candidate.planPayload.stopLossPrice}`,
+          title: isZh
+            ? `仓位工具 ${dirLabel} ${binding.instrumentId}`
+            : `PositionTool ${dirLabel} ${binding.instrumentId}`,
+          rationale: isZh
+            ? `图表仓位工具 止损=${candidate.planPayload.stopLossPrice}`
+            : `Chart PositionTool SL=${candidate.planPayload.stopLossPrice}`,
           evidenceRefs: [`${snap.snapshotId}#bar`],
           payload: { ...candidate.planPayload, snapshotId: snap.snapshotId },
           source: "HUMAN",
@@ -2737,10 +2787,16 @@ export class VelaCellBridgeCoordinator {
         startTs: normalizedStart,
         endTs: normalizedEnd,
         ...(price !== undefined ? { price } : {}),
-        label:
-          price !== undefined
-            ? `[${overlay.source}] ${overlay.title} @ ${price}`
-            : `[${overlay.source}] ${overlay.title}`,
+        label: (() => {
+          const sourceLabel = getWorkbenchMessages(this.locale).outputSources[overlay.source];
+          const displayTitle =
+            overlay.source === "SCRIPT"
+              ? localizePluginOverlayTitle(overlay.title, this.locale)
+              : overlay.title;
+          return price !== undefined
+            ? `[${sourceLabel}] ${displayTitle} @ ${price}`
+            : `[${sourceLabel}] ${displayTitle}`;
+        })(),
       },
     };
     this.updateWakeupSelection(selection);
@@ -3230,10 +3286,15 @@ export class VelaCellBridgeCoordinator {
       velaTimeframeToTalaria(ctx.timeframe) ?? binding.timeframe ?? this.defaultTimeframe;
     const instrumentId = binding.instrumentId;
     const nowTs = Date.now();
+    const isZh = this.locale === "zh-CN";
     const title =
-      knownOverlay?.title ??
+      (knownOverlay
+        ? knownOverlay.source === "SCRIPT"
+          ? localizePluginOverlayTitle(knownOverlay.title, this.locale)
+          : knownOverlay.title
+        : undefined) ??
       drawing.text?.value?.trim() ??
-      `${drawing.type.toUpperCase()} Alert`;
+      (isZh ? `${drawing.type.toUpperCase()} 预警` : `${drawing.type.toUpperCase()} Alert`);
 
     let condition: AlertRule["condition"];
     if (overlayId && !overlayId.startsWith("draft:")) {
@@ -3252,7 +3313,7 @@ export class VelaCellBridgeCoordinator {
       alertId: `alert-${nowTs}-${Math.random().toString(36).slice(2, 8)}`,
       instrumentId,
       timeframe,
-      name: `Structure: ${title}`.slice(0, 80),
+      name: (isZh ? `结构：${title}` : `Structure: ${title}`).slice(0, 80),
       condition,
       source: "HUMAN",
       status: "active",
@@ -3267,12 +3328,17 @@ export class VelaCellBridgeCoordinator {
         ? ((await this.onCreateAlertRule(rule, ctx, drawing)) ?? rule)
         : await this.gatewayClient.upsertAlertRule(rule);
       this.onAlertCreated?.(saved);
-      ctx.toast?.(`Created structure alert: ${saved.name}`, "success");
+      ctx.toast?.(
+        isZh ? `已创建结构预警：${saved.name}` : `Created structure alert: ${saved.name}`,
+        "success",
+      );
       return saved;
     } catch (error) {
       this.reportError(error);
       ctx.toast?.(
-        `Failed to create alert: ${error instanceof Error ? error.message : String(error)}`,
+        isZh
+          ? `创建预警失败：${error instanceof Error ? error.message : String(error)}`
+          : `Failed to create alert: ${error instanceof Error ? error.message : String(error)}`,
         "error",
       );
       return null;
@@ -3399,6 +3465,7 @@ export interface AttachVelaCoreBridgeDeps {
   readonly instruments?: readonly Instrument[];
   readonly plugins?: readonly PluginDescriptor[];
   readonly defaultTimeframe?: Timeframe;
+  readonly locale?: WorkbenchLocale;
   readonly enabledMarketSubpanes?: readonly MarketDataSubpaneKey[];
   readonly initialOverlayFilter?: OverlayFilterCriteria;
   readonly autoRegisterNativeIndicators?: boolean;
@@ -3470,6 +3537,7 @@ export interface VelaCoreBridgeHandle {
   setOverlayFilter(filter: OverlayFilterCriteria): void;
   getOverlayFilter(): OverlayFilterCriteria;
   setInstruments(instruments: readonly Instrument[]): void;
+  setLocale?(locale: WorkbenchLocale): void;
   setPlugins(plugins: readonly PluginDescriptor[]): void;
   setDrafts(drafts: readonly ProposalDraft[]): void;
   setEnabledMarketSubpanes(cellId: string, keys: readonly MarketDataSubpaneKey[]): void;
@@ -3522,6 +3590,7 @@ export function attachVelaCoreBridge(
     instruments: deps.instruments,
     plugins: deps.plugins,
     defaultTimeframe: deps.defaultTimeframe,
+    locale: deps.locale,
     enabledMarketSubpanes: deps.enabledMarketSubpanes,
     initialOverlayFilter: deps.initialOverlayFilter,
     autoRegisterDrawingAction: deps.autoRegisterDrawingAction,
@@ -3567,6 +3636,7 @@ export function attachVelaCoreBridge(
     setOverlayFilter: (filter) => cellBridge.setOverlayFilter(filter),
     getOverlayFilter: () => cellBridge.getOverlayFilter(),
     setInstruments: (instruments) => cellBridge.setInstruments(instruments),
+    setLocale: (locale) => cellBridge.setLocale(locale),
     setPlugins: (plugins) => cellBridge.setPlugins(plugins),
     setDrafts: (drafts) => cellBridge.setDrafts(drafts),
     setEnabledMarketSubpanes: (cellId, keys) =>

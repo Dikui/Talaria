@@ -531,7 +531,7 @@ describe("Ticket 06 — Dual statusbar indicators & live WS updates", () => {
       const tooltip = healthTrigger.getAttribute("data-tooltip") ?? "";
       expect(tooltip).toContain("BINANCE:BTC-USDT-PERP");
       expect(tooltip).toContain("BINANCE:ETH-USDT-PERP");
-      expect(tooltip).toContain("BINANCE:ETH-USDT-PERP:1m (STALE)");
+      expect(tooltip).toContain("BINANCE:ETH-USDT-PERP:1m (Stale)");
     });
   });
 });

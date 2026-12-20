@@ -33,8 +33,12 @@ import {
   type PluginParamField,
 } from "../renderer/lib/gateway-client.js";
 import {
+  PLUGIN_NAME_EN,
+  PLUGIN_NAME_ZH,
+  getWorkbenchMessages,
   localizePluginDisplayName,
   localizePluginParamLabel,
+  localizePluginParamOption,
   type WorkbenchLocale,
 } from "../renderer/lib/i18n.js";
 import {
@@ -345,6 +349,49 @@ const MSG_ACTION_LEGEND_CREATE_ALERT = msg(
   "Create Indicator Alert",
 );
 
+const CORE_LOCALE_EXTRA_EN: Readonly<Record<string, string>> = {
+  "talaria.drawing.create-structure-alert": "Create Structure Alert",
+  "talaria.drawing.wake-ai": "Wake AI",
+  "talaria.drawing.create-trade-plan": "Create Trade Plan Draft",
+  "talaria.market.oi": "Open Interest (USDT)",
+  "talaria.market.oi.short": "OI",
+  "talaria.market.rates": "Basis & Funding (bps)",
+  "talaria.market.rates.short": "Rates",
+  "talaria.market.ratio": "Top Trader L/S Ratio",
+  "talaria.market.ratio.short": "L/S",
+  "talaria.core.snapshot-replay": "Snapshot Replay Context",
+  "talaria.backtest.trades": "Execution & Backtest Markers",
+  "talaria.core.agent-trajectory": "AI Trajectory Bands & Lines",
+};
+
+const CORE_LOCALE_EXTRA_ZH: Readonly<Record<string, string>> = {
+  "talaria.drawing.create-structure-alert": "创建结构预警",
+  "talaria.drawing.wake-ai": "唤醒 AI",
+  "talaria.drawing.create-trade-plan": "生成交易计划草稿",
+  "talaria.market.oi": "持仓量 (USDT)",
+  "talaria.market.oi.short": "持仓量",
+  "talaria.market.rates": "基差与资金费率 (bps)",
+  "talaria.market.rates.short": "费率",
+  "talaria.market.ratio": "大户多空比",
+  "talaria.market.ratio.short": "多空比",
+  "talaria.core.snapshot-replay": "快照回放上下文",
+  "talaria.backtest.trades": "执行与回测标记",
+  "talaria.core.agent-trajectory": "AI 轨迹区间与连线",
+};
+
+function buildCorePluginLocaleMessages(
+  source: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [pluginId, label] of Object.entries(source)) {
+    if (pluginId.startsWith("market-data.")) continue;
+    const key = `talaria.core.${pluginId}`;
+    out[key] = label;
+    out[`${key}.short`] = label;
+  }
+  return out;
+}
+
 const TALARIA_LOCALE_EN: LocalePack = {
   locale: "en",
   messages: {
@@ -362,6 +409,8 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.action.createPriceAlert": "Create Price Alert",
     "talaria.action.wakeAiBar": "Select Bar for Wake AI",
     "talaria.action.legendCreateAlert": "Create Indicator Alert",
+    ...CORE_LOCALE_EXTRA_EN,
+    ...buildCorePluginLocaleMessages(PLUGIN_NAME_EN),
   },
 };
 
@@ -382,6 +431,8 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.action.createPriceAlert": "快捷创建价格预警",
     "talaria.action.wakeAiBar": "选中 K 线用于唤醒 AI",
     "talaria.action.legendCreateAlert": "设为指标预警",
+    ...CORE_LOCALE_EXTRA_ZH,
+    ...buildCorePluginLocaleMessages(PLUGIN_NAME_ZH),
   },
 };
 
@@ -727,7 +778,7 @@ function getOriginBadgeText(origin: PluginOrigin, locale: WorkbenchLocale): stri
     case "BUILTIN":
       return isZh ? "内置" : "Built-in";
     case "HUMAN":
-      return isZh ? "人工" : "HUMAN";
+      return isZh ? "人工" : "Human";
     case "AI":
       return "AI";
   }
@@ -749,7 +800,7 @@ function getSubpaneLabel(key: MarketDataSubpaneKey, locale: WorkbenchLocale): st
   const isZh = locale === "zh-CN";
   switch (key) {
     case "oi":
-      return isZh ? "持仓量 OI (USDT)" : "Open Interest (USDT)";
+      return isZh ? "持仓量 (USDT)" : "Open Interest (USDT)";
     case "rates":
       return isZh ? "资金费率 / 基差 (bps)" : "Funding / Basis (bps)";
     case "ratio":
@@ -838,11 +889,11 @@ function syncWatchButton(state: ChromeHostState): void {
   setTopbarActionLabel(btn, label);
   btn.title = watched
     ? isZh
-      ? `已将 ${instrumentId} 加入 HUMAN 观察清单（点击移出）`
-      : `${instrumentId} is in HUMAN Watchlist (click to remove)`
+      ? `已将 ${instrumentId} 加入人工观察清单（点击移出）`
+      : `${instrumentId} is in Human Watchlist (click to remove)`
     : isZh
-      ? `将 ${instrumentId} 加入 HUMAN 观察清单并同步常驻采集`
-      : `Add ${instrumentId} to HUMAN Watchlist (and auto-pin perpetual collector)`;
+      ? `将 ${instrumentId} 加入人工观察清单并同步常驻采集`
+      : `Add ${instrumentId} to Human Watchlist (and auto-pin perpetual collector)`;
 }
 
 function syncExternalAiConnectButton(state: ChromeHostState): void {
@@ -898,10 +949,10 @@ function syncLatchingStopButton(state: ChromeHostState): void {
   setTopbarActionLabel(btn, label);
   btn.title = latched
     ? isZh
-      ? "当前处于 Latching Stop 锁定态，点击解除"
-      : "System is in LATCHED_STOP; click to release"
+      ? "当前处于紧急停机锁定态，点击解除"
+      : "System is in Latched Stop; click to release"
     : isZh
-      ? "触发紧急停机 (Latching Stop)"
+      ? "触发紧急停机锁定"
       : "Trigger Latching Stop";
 }
 
@@ -1158,7 +1209,7 @@ function openQuickPriceAlertDialog(
         try {
           const dec = assertDecimalStr(raw);
           const kind = kindSelect.value as "price_cross_above" | "price_cross_below";
-          const sym = ctx.symbol || state.snapshot.instrumentId || "Market";
+          const sym = ctx.symbol || state.snapshot.instrumentId || (isZh ? "当前市场" : "Market");
           const name = `${sym} ${kind === "price_cross_above" ? ">=" : "<="} ${dec}`;
           void submitQuickPriceAlert(state, ctx, { name, kind, value: dec }).then((ok) => {
             if (ok) dialog.hide();
@@ -1209,7 +1260,7 @@ function handleQuickPriceAlertAction(state: ChromeHostState, ctx: WidgetContext)
     const latest = getEffectiveLatestPrice(state, ctx);
     const kind: "price_cross_above" | "price_cross_below" =
       latest !== null && pointerPrice < latest ? "price_cross_below" : "price_cross_above";
-    const sym = ctx.symbol || state.snapshot.instrumentId || "Market";
+    const sym = ctx.symbol || state.snapshot.instrumentId || (state.snapshot.locale === "zh-CN" ? "当前市场" : "Market");
     const name = `${sym} ${kind === "price_cross_above" ? ">=" : "<="} ${formatted}`;
     void submitQuickPriceAlert(state, ctx, { name, kind, value: formatted });
     return;
@@ -2149,8 +2200,8 @@ function createIndicatorsDialogController(
         const fieldLabel = doc.createElement("label");
         fieldLabel.className = "talaria-core-param-row";
         const labelText = doc.createElement("span");
-        labelText.textContent = localizePluginParamLabel(locale, key, spec.label);
-        const inputEl = createParamInputElement(doc, key, spec, currentParams[key], draft[key], (val) => {
+        labelText.textContent = localizePluginParamLabel(locale, key, spec.label, id);
+        const inputEl = createParamInputElement(doc, key, spec, currentParams[key], draft[key], locale, (val) => {
           const nextDraft = { ...(controller.paramDrafts.get(id) ?? {}), [key]: val };
           controller.paramDrafts.set(id, nextDraft);
         });
@@ -2209,9 +2260,11 @@ function createParamInputElement(
   spec: PluginParamField,
   liveValue: unknown,
   draftValue: string | undefined,
+  locale: WorkbenchLocale,
   onChange: (value: string) => void,
 ): HTMLElement {
   const initial = draftValue ?? (liveValue !== undefined ? String(liveValue) : spec.defaultValue !== undefined ? String(spec.defaultValue) : "");
+  const msgs = getWorkbenchMessages(locale);
   if (spec.type === "enum") {
     const select = doc.createElement("select");
     select.className = "talaria-vela-input";
@@ -2219,7 +2272,7 @@ function createParamInputElement(
     for (const optVal of spec.options) {
       const opt = doc.createElement("option");
       opt.value = optVal;
-      opt.textContent = optVal;
+      opt.textContent = localizePluginParamOption(locale, optVal);
       select.appendChild(opt);
     }
     select.value = initial;
@@ -2233,7 +2286,7 @@ function createParamInputElement(
     for (const optVal of ["true", "false"]) {
       const opt = doc.createElement("option");
       opt.value = optVal;
-      opt.textContent = optVal;
+      opt.textContent = optVal === "true" ? msgs.booleanLabels.yes : msgs.booleanLabels.no;
       select.appendChild(opt);
     }
     select.value = initial === "true" || initial === "false" ? initial : "false";

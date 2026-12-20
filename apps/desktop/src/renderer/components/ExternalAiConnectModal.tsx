@@ -351,7 +351,9 @@ export function ExternalAiConnectModal({
                 data-testid="external-ai-daemon-status"
               >
                 {t.daemonStatusLabel}: {daemonLabel}
-                {connectInfo ? ` · ${connectInfo.mode.toUpperCase()} · ${connectInfo.host}:${connectInfo.port}` : ""}
+                {connectInfo
+                  ? ` · ${getWorkbenchMessages(locale).externalAiModes[connectInfo.mode.toLowerCase()] ?? connectInfo.mode.toUpperCase()} · ${connectInfo.host}:${connectInfo.port}`
+                  : ""}
               </span>
             </div>
 
@@ -372,7 +374,7 @@ export function ExternalAiConnectModal({
                 <span className="external-ai-metric-label">{t.latestActivityLabel}</span>
                 <span className="external-ai-metric-value" data-testid="external-ai-latest-activity">
                   {effectiveActivity?.latestActiveTs != null
-                    ? `${effectiveActivity.latestActor ?? "external_agent"} · ${formatUtcTimestamp(effectiveActivity.latestActiveTs, locale)}`
+                    ? `${effectiveActivity.latestActor ?? getWorkbenchMessages(locale).externalAgentFallbackLabel} · ${formatUtcTimestamp(effectiveActivity.latestActiveTs, locale)}`
                     : t.noActivityYet}
                 </span>
               </div>

@@ -27,7 +27,14 @@ import {
 } from "@talaria/types";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
 import { formatLocalTimestamp } from "../lib/format.js";
-import { getWorkbenchMessages, type WorkbenchLocale, type WorkbenchMessages } from "../lib/i18n.js";
+import {
+  getWorkbenchMessages,
+  localizeHealthAnomalyMessage,
+  localizeHealthResolutionReason,
+  localizeHealthSummaryNotice,
+  type WorkbenchLocale,
+  type WorkbenchMessages,
+} from "../lib/i18n.js";
 import type { DesktopNotificationResult } from "../../shared/bridge.js";
 
 export interface StatusbarHealthIndicator {
@@ -124,11 +131,18 @@ export function computeStatusbarHealthIndicator(input: {
   }
   const affectedInstruments = Array.from(instrumentSet);
 
-  const affectedFeeds = unhealthyFeeds.map((f) => `${f.streamKey} (${f.mode})`);
+  const affectedFeeds = unhealthyFeeds.map(
+    (f) => `${f.streamKey} (${input.messages.feedStatus[f.mode] ?? f.mode})`,
+  );
 
   const lines: string[] = [];
   if (input.systemHealth.summaryNotice) {
-    lines.push(input.systemHealth.summaryNotice);
+    lines.push(
+      localizeHealthSummaryNotice(
+        input.systemHealth.summaryNotice,
+        input.messages.localeButtonText.startsWith("中文") ? "zh-CN" : "en",
+      ),
+    );
   } else if (state === "healthy" && activeAnomalyCount === 0 && unhealthyFeeds.length === 0) {
     lines.push(input.messages.systemHealthUi.tooltipHealthy);
   }
@@ -617,7 +631,9 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
             data-testid="system-health-summary-notice"
           >
             <ShieldAlert size={14} aria-hidden="true" />
-            <span className="health-wrap-text">{systemHealth.summaryNotice}</span>
+            <span className="health-wrap-text">
+              {localizeHealthSummaryNotice(systemHealth.summaryNotice, locale)}
+            </span>
           </div>
         )}
 
@@ -846,7 +862,7 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
                               </div>
 
                               <p className="health-anomaly-message health-wrap-text">
-                                {anomaly.message}
+                                {localizeHealthAnomalyMessage(anomaly.code, anomaly.message, locale)}
                               </p>
 
                               <div className="health-anomaly-timestamps mono-small">
@@ -863,7 +879,8 @@ export function SystemHealthPanel(props: SystemHealthPanelProps) {
                                 )}
                                 {anomaly.resolutionReason && (
                                   <span>
-                                    {t.reasonLabel}: {anomaly.resolutionReason}
+                                    {t.reasonLabel}:{" "}
+                                    {localizeHealthResolutionReason(anomaly.resolutionReason, locale)}
                                   </span>
                                 )}
                               </div>

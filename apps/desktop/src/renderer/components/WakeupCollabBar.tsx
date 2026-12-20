@@ -18,9 +18,17 @@ import { copyTextToClipboard } from "../lib/clipboard.js";
 import { formatLocalDateTimeMinute } from "../lib/format.js";
 import type {
   ExternalAgentActivitySummary,
+  PluginDescriptor,
   TalariaGatewayClient,
 } from "../lib/gateway-client.js";
-import { getWorkbenchMessages, type WorkbenchLocale } from "../lib/i18n.js";
+import {
+  getWorkbenchMessages,
+  localizeAnalysisMode,
+  localizePluginDisplayName,
+  localizePluginSignalLabel,
+  localizeWakeupMessage,
+  type WorkbenchLocale,
+} from "../lib/i18n.js";
 import { WebhookConfigSection } from "./WebhookConfigSection.js";
 
 export interface WakeupCollabBarProps {
@@ -50,6 +58,7 @@ export interface WakeupCollabBarProps {
   readonly onSetWebhookConfig?: (input: SetWebhookConfigInput) => Promise<WebhookState>;
   readonly onOpenConnectModal?: () => void;
   readonly onInspectSnapshot?: (snapshotId: string) => Promise<void>;
+  readonly plugins?: readonly PluginDescriptor[];
 }
 
 function formatUtcTimestamp(ts: number): string {
@@ -62,21 +71,45 @@ function formatUtcTimestamp(ts: number): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${min} UTC`;
 }
 
+const ANCHOR_KIND_ZH: Readonly<Record<string, string>> = {
+  single_bar: "单根 K 线",
+  bar_range: "K 线区间",
+  overlay: "图表标记",
+};
+
 export function buildWakeupClipboardPacket(
   wakeup: WakeupEvent,
   locale: WorkbenchLocale,
 ): string {
+  const isZh = locale === "zh-CN";
   const modeText =
     wakeup.analysisMode === "BACKTEST"
-      ? locale === "zh-CN"
+      ? isZh
         ? `回测（严格防前视截断 <= ${formatUtcTimestamp(wakeup.cutoffTs)}）`
         : `BACKTEST (strict cutoff <= ${formatUtcTimestamp(wakeup.cutoffTs)})`
-      : locale === "zh-CN"
+      : isZh
         ? `实盘（全量可见至 ${formatUtcTimestamp(wakeup.cutoffTs)}）`
         : `LIVE (full market view up to ${formatUtcTimestamp(wakeup.cutoffTs)})`;
 
+  const localizedLabel = localizeWakeupMessage(wakeup.anchor.label, locale);
+  const localizedNote = wakeup.note ? localizeWakeupMessage(wakeup.note, locale) : undefined;
+  if (isZh) {
+    const kindZh = ANCHOR_KIND_ZH[wakeup.anchor.kind] ?? wakeup.anchor.kind;
+    const lines = [
+      "[Talaria 协同唤醒锚点]",
+      `唤醒编号: ${wakeup.wakeupId}`,
+      `市场: ${wakeup.instrumentId} · ${wakeup.timeframe}`,
+      `模式: ${modeText}`,
+      `锚点: ${kindZh} · ${localizedLabel}`,
+      `快照: ${wakeup.snapshotId}`,
+      `截断时间: ${new Date(wakeup.cutoffTs).toISOString()}`,
+      ...(localizedNote ? [`备注: ${localizedNote}`] : []),
+    ];
+    return lines.join("\n");
+  }
+
   const lines = [
-    locale === "zh-CN" ? "[Talaria 协同唤醒锚点]" : "[Talaria Wake AI Anchor]",
+    "[Talaria Wake AI Anchor]",
     `Wakeup: ${wakeup.wakeupId}`,
     `Market: ${wakeup.instrumentId} · ${wakeup.timeframe}`,
     `Mode: ${modeText}`,
@@ -123,8 +156,16 @@ export function WakeupCollabBar({
   onSetWebhookConfig,
   onOpenConnectModal,
   onInspectSnapshot,
+  plugins,
 }: WakeupCollabBarProps) {
   const t = getWorkbenchMessages(locale).wakeup;
+  const pluginHelpers = {
+    localizePluginName: (pluginId: string) => {
+      const matched = plugins?.find((p) => p.manifest.id === pluginId);
+      return localizePluginDisplayName(locale, pluginId, matched?.manifest.displayName ?? pluginId);
+    },
+    localizeSignalLabel: (signalName: string) => localizePluginSignalLabel(locale, signalName),
+  };
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>("LIVE");
   const [note, setNote] = useState<string>("");
   const [submitting, setSubmitting] = useState<boolean>(false);
@@ -414,8 +455,12 @@ export function WakeupCollabBar({
                 <span className="wakeup-lifecycle-tag">
                   {t.statusLabels[activeWakeup.status]}
                 </span>
-                <span className="wakeup-mode-tag">{activeWakeup.analysisMode}</span>
-                <span className="wakeup-focus-anchor">{activeWakeup.anchor.label}</span>
+                <span className="wakeup-mode-tag">
+                  {localizeAnalysisMode(activeWakeup.analysisMode, locale)}
+                </span>
+                <span className="wakeup-focus-anchor">
+                  {localizeWakeupMessage(activeWakeup.anchor.label, locale, pluginHelpers)}
+                </span>
               </>
             ) : (
               <span className="wakeup-focus-idle">{t.focusIdle}</span>
@@ -453,9 +498,11 @@ export function WakeupCollabBar({
         </div>
       </div>
 
-      {activeWakeup?.note && (
+      {activeWakeup?.note && activeWakeup.note !== activeWakeup.anchor.label && (
         <div className="wakeup-focus-note-line" data-testid="wakeup-focus-note">
-          <span className="wakeup-long-text">{activeWakeup.note}</span>
+          <span className="wakeup-long-text">
+            {localizeWakeupMessage(activeWakeup.note, locale, pluginHelpers)}
+          </span>
           {activeWakeup.analysisMode === "BACKTEST" && (
             <span className="wakeup-cutoff-chip">
               {t.cutoffLabel}: {formatLocalDateTimeMinute(activeWakeup.cutoffTs)}
@@ -548,7 +595,9 @@ export function WakeupCollabBar({
                       {t.sourceLabels[item.source]}
                     </span>
                     <span className="wakeup-lifecycle-tag">{t.statusLabels[item.status]}</span>
-                    <span className="wakeup-mode-tag">{item.analysisMode}</span>
+                    <span className="wakeup-mode-tag">
+                      {localizeAnalysisMode(item.analysisMode, locale)}
+                    </span>
                     <span className="mono-small">{item.instrumentId}</span>
                     <span className="mono-small">{item.timeframe}</span>
                     <span className="wakeup-history-ts">
@@ -556,9 +605,13 @@ export function WakeupCollabBar({
                     </span>
                   </div>
                   <div className="wakeup-history-item-body">
-                    <span className="wakeup-long-text">{item.anchor.label}</span>
+                    <span className="wakeup-long-text">
+                      {localizeWakeupMessage(item.anchor.label, locale, pluginHelpers)}
+                    </span>
                     {item.note && item.note !== item.anchor.label && (
-                      <p className="wakeup-history-note wakeup-long-text">{item.note}</p>
+                      <p className="wakeup-history-note wakeup-long-text">
+                        {localizeWakeupMessage(item.note, locale, pluginHelpers)}
+                      </p>
                     )}
                     {item.resultSummary && (
                       <div

@@ -725,7 +725,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
       {},
       { timeout: 10_000 },
     );
-    expect(trigMeta.textContent).toContain("fvg_break_bearish");
+    expect(trigMeta.textContent).toContain("FVG 向下跌破（看空）");
 
     // -----------------------------------------------------------------------
     // 4. Click snapshotId in trigger record -> enter read-only Vela Snapshot Chart Replay
@@ -738,7 +738,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
       signalTrigger!.snapshotId,
     );
     expect(within(banner).getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
-      "Snapshot Plugin Context",
+      "快照插件上下文",
     );
     expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(true);
 

@@ -74,7 +74,9 @@ export function PerpMicrostructurePanel({
             <span className="depth-metric-label">{t.derivFunding}</span>
             <span className="depth-metric-val">
               {formatFundingPct(fundingRec?.value)}
-              {fundingRec?.fundingIntervalHours ? ` · ${fundingRec.fundingIntervalHours}h` : ""}
+              {fundingRec?.fundingIntervalHours
+                ? t.fundingIntervalLabel(fundingRec.fundingIntervalHours)
+                : ""}
             </span>
           </div>
           <div className="depth-metric-cell">

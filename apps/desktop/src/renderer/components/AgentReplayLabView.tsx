@@ -26,6 +26,8 @@ import {
   timeframeToMs,
 } from "../lib/format.js";
 import {
+  localizeAgentReplayOutcomeDetail,
+  localizeAgentReplayRationale,
   localizePluginDisplayName,
   localizeReplayExitReason,
   localizeReplayTriggerReason,
@@ -212,6 +214,13 @@ export function AgentReplayLabView() {
   const [stepReduceRatio, setStepReduceRatio] = useState<string>("50");
   const [stepLatency, setStepLatency] = useState<string>("5000");
   const [stepRationale, setStepRationale] = useState<string>(ar.defaultStepRationale);
+  const [stepRationaleTouched, setStepRationaleTouched] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!stepRationaleTouched) {
+      setStepRationale(ar.defaultStepRationale);
+    }
+  }, [ar.defaultStepRationale, stepRationaleTouched]);
 
   const signalPlugins = useMemo(
     () => plugins.filter((p) => p.manifest.kind === "signal"),
@@ -600,21 +609,21 @@ export function AgentReplayLabView() {
                 className="btn-secondary btn-xs"
                 onClick={() => applyDatePreset(7)}
               >
-                7D
+                {rp.preset7d}
               </button>
               <button
                 type="button"
                 className="btn-secondary btn-xs"
                 onClick={() => applyDatePreset(30)}
               >
-                30D
+                {rp.preset30d}
               </button>
               <button
                 type="button"
                 className="btn-secondary btn-xs"
                 onClick={() => applyDatePreset(90)}
               >
-                90D
+                {rp.preset90d}
               </button>
               <button
                 type="button"
@@ -1077,7 +1086,10 @@ export function AgentReplayLabView() {
                     className="compact-input"
                     data-testid="agent-step-rationale-input"
                     value={stepRationale}
-                    onChange={(e) => setStepRationale(e.target.value)}
+                    onChange={(e) => {
+                    setStepRationaleTouched(true);
+                    setStepRationale(e.target.value);
+                  }}
                   />
                 </label>
 
@@ -1196,6 +1208,7 @@ export function AgentReplayLabView() {
                         waterfall={selectedRun.report.waterfall}
                         title={ep.waterfallTitle}
                         residualLabel={ep.residualZeroLabel}
+                        stepLabels={t.waterfallStepLabels}
                         width={440}
                         height={180}
                         testIdPrefix="agent"
@@ -1470,7 +1483,9 @@ export function AgentReplayLabView() {
                               {ar.outcomes[tr.executionOutcome]}
                             </span>
                           </td>
-                          <td title={tr.outcomeDetail}>{tr.decision.rationale}</td>
+                          <td title={localizeAgentReplayOutcomeDetail(tr.outcomeDetail, locale)}>
+                            {localizeAgentReplayRationale(tr.decision.rationale, locale)}
+                          </td>
                           <td>
                             <button
                               type="button"

@@ -1555,7 +1555,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       "结构触及与突破信号",
     );
     expect(localizePluginDisplayName("zh-CN", "signal.bos-pullback", "BOS Pullback")).toBe(
-      "BOS Pullback 回踩信号",
+      "BOS 回踩信号",
     );
 
     expect(await screen.findByRole("button", { name: "确认并升格" })).toBeTruthy();
@@ -1998,7 +1998,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
 
     fireEvent.click(screen.getByTestId("vela-alerts-dock-sec-triggers"));
     const trigMeta = await within(panel).findByTestId("trigger-plugin-meta-trig-sig-1");
-    expect(trigMeta.textContent).toContain("Structure Break Up");
+    expect(trigMeta.textContent).toContain("结构向上突破（看多）");
   });
 
   it("handles read-only Snapshot Chart Replay, integrity errors, legacy parameter fallback, and manual freeze snapshot", async () => {
@@ -2354,7 +2354,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     await waitFor(() => {
       expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
       expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
-      expect(overlaysPanel.querySelector(".source-badge.source-script")?.textContent).toBe("SCRIPT");
+      expect(overlaysPanel.querySelector(".source-badge.source-script")?.textContent).toBe("Script");
     });
 
     // One-click AI cleanup clears AI overlays & AI briefings while keeping HUMAN and SCRIPT intact
@@ -2569,7 +2569,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     await waitFor(() => {
       expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
       expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
-      expect(within(panel).getByTestId("alert-source-badge-alert-script-1").textContent).toBe("SCRIPT");
+      expect(within(panel).getByTestId("alert-source-badge-alert-script-1").textContent).toBe("Script");
       expect(within(panel).getByTestId("alert-status-badge-alert-ai-1").textContent).toBe("Paused");
     });
 
@@ -2913,8 +2913,8 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       const card = within(panel).getByTestId(`alert-card-${createdDual.alertId}`);
       expect(within(card).getByTestId(`alert-eval-mode-${createdDual.alertId}`).textContent).toBe("收盘确认");
       expect(within(card).queryByTestId(`alert-plugin-disabled-${createdDual.alertId}`)).toBeNull();
-      expect(card.textContent).toContain("length=20");
-      expect(card.textContent).toContain("length=50");
+      expect(card.textContent).toContain("长度=20");
+      expect(card.textContent).toContain("长度=50");
       expect(card.textContent).toContain("上穿");
     });
 

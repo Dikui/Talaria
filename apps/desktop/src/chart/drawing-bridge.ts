@@ -113,6 +113,11 @@ export class DrawingBridge {
   private isSyncingFromCore = false;
   private readOnly = false;
   private desiredSelectedOverlayIds: string[] = [];
+  private locale: "zh-CN" | "en" = "en";
+
+  setLocale(locale: "zh-CN" | "en"): void {
+    this.locale = locale;
+  }
   private lastAppliedDrawingSelection: string[] = [];
 
   constructor(
@@ -790,7 +795,7 @@ export class DrawingBridge {
     const title =
       rawTitle && rawTitle.length > 0
         ? rawTitle.slice(0, 48)
-        : buildDefaultOverlayTitle(geometry);
+        : buildDefaultOverlayTitle(geometry, this.locale);
     const nowTs = Date.now();
     const optimisticOverlay: ChartOverlay = {
       overlayId,
@@ -879,7 +884,8 @@ export class DrawingBridge {
       return;
     }
 
-    const effectiveTitle = nextTitle ?? prevMeta?.title ?? buildDefaultOverlayTitle(nextGeometry);
+    const effectiveTitle =
+      nextTitle ?? prevMeta?.title ?? buildDefaultOverlayTitle(nextGeometry, this.locale);
     const known = this.knownOverlayByDrawingId.get(drawingId);
     if (known) {
       this.knownOverlayByDrawingId.set(drawingId, {

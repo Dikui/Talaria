@@ -17,9 +17,14 @@ function formatShortSymbol(inst: Instrument | undefined, instrumentId: string): 
   return colonIdx >= 0 ? instrumentId.slice(colonIdx + 1) : instrumentId;
 }
 
-function formatContractLabel(inst: Instrument | undefined, instrumentId: string): "PERP" | "SPOT" | "" {
-  if (inst?.contractType === "perpetual" || instrumentId.endsWith("-PERP")) return "PERP";
-  if (inst?.contractType === "spot" || instrumentId.endsWith("-SPOT")) return "SPOT";
+function formatContractLabel(
+  inst: Instrument | undefined,
+  instrumentId: string,
+  contractTypes: Readonly<Record<string, string>>,
+): string {
+  if (inst?.contractType) return contractTypes[inst.contractType] ?? inst.contractType;
+  if (instrumentId.endsWith("-PERP")) return contractTypes.perpetual ?? "PERP";
+  if (instrumentId.endsWith("-SPOT")) return contractTypes.spot ?? "SPOT";
   return "";
 }
 
@@ -239,7 +244,7 @@ export function WatchlistPanel({
                   setSelectedListId("");
                 }}
               >
-                {src === "ALL" ? wt.sourceFilterAll : src}
+                {src === "ALL" ? wt.sourceFilterAll : t.outputSources[src]}
               </button>
             ))}
           </div>
@@ -288,14 +293,14 @@ export function WatchlistPanel({
               >
                 {visibleLists.map((wl) => (
                   <option key={wl.watchlistId} value={wl.watchlistId}>
-                    {wl.name} ({wl.instrumentIds.length}) · {wl.source}
+                    {wl.name} ({wl.instrumentIds.length}) · {t.outputSources[wl.source]}
                   </option>
                 ))}
               </select>
             ) : (
               <div className="watchlist-active-meta">
                 <strong>{activeWatchlist.name}</strong>
-                <span className="badge">{activeWatchlist.source}</span>
+                <span className="badge">{t.outputSources[activeWatchlist.source]}</span>
                 {activeWatchlist.source !== "HUMAN" && (
                   <span className="badge badge-warn">{wt.sourceReadOnlyBadge}</span>
                 )}
@@ -340,7 +345,7 @@ export function WatchlistPanel({
                   >
                     <span className="mono-small">{inst.instrumentId}</span>
                     <span className="badge">
-                      {formatContractLabel(inst, inst.instrumentId)}
+                      {formatContractLabel(inst, inst.instrumentId, t.contractTypes)}
                     </span>
                   </button>
                 ))}
@@ -358,7 +363,7 @@ export function WatchlistPanel({
             {displayedInstrumentIds.map((id) => {
               const inst = instrumentById.get(id);
               const isPerp = isPerpetualInstrument(inst, id);
-              const contractTag = formatContractLabel(inst, id);
+              const contractTag = formatContractLabel(inst, id, t.contractTypes);
               const isPinned = pinnedCollectors.includes(id);
               const isActive = instrumentId === id;
               const hasOpenPosition = openRoundInstruments.has(id);

@@ -1339,7 +1339,7 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
       // Trace Markdown export respects zh-CN locale
       fireEvent.click(screen.getByTestId("agent-export-traces-md"));
       expect(capturedBlobs).toHaveLength(1);
-      expect(capturedBlobs[0]).toContain("# Agent 回放决策轨迹：ar-zh-1");
+      expect(capturedBlobs[0]).toContain("# 智能体回放决策轨迹：ar-zh-1");
       expect(capturedBlobs[0]).toContain("风控拒绝");
       expect(capturedBlobs[0]).not.toContain("RISK_DENIED");
       expect(capturedBlobs[0]).not.toContain("built_in_stochastic");

@@ -733,7 +733,7 @@ describe("3-domain desktop notification routing", () => {
       target: { value: "https://api.telegram.org/botabc/sendMessage" },
     });
     fireEvent.click(screen.getByTestId("receiver-form-save"));
-    expect(screen.getByTestId("notification-receiver-form").textContent).toContain("Chat ID");
+    expect(screen.getByTestId("notification-receiver-form").textContent).toContain("会话 ID");
 
     fireEvent.change(screen.getByTestId("receiver-form-chat-id"), { target: { value: "-10042" } });
     fireEvent.click(screen.getByTestId("receiver-domain-system_health"));
@@ -745,7 +745,7 @@ describe("3-domain desktop notification routing", () => {
       chatId: "-10042",
       notifyOnResolved: true,
     })));
-    expect(screen.getByTestId("notification-receiver-card-nrx-1").textContent).toContain("Telegram Bot");
+    expect(screen.getByTestId("notification-receiver-card-nrx-1").textContent).toContain("Telegram 机器人");
     expect(screen.getByTestId("notification-receiver-card-nrx-1").textContent).toContain("恢复通知");
 
     // Escape closes NotificationSettingsModal ONLY, NOT underlying SystemHealthPanel!

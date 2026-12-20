@@ -79,7 +79,16 @@ export async function resolveConnectionConfig(
     }
   }
 
+  let isZh = true;
+  try {
+    const stored = globalThis.window?.localStorage?.getItem("talaria.locale");
+    if (stored === "en") isZh = false;
+  } catch {
+    // Ignore storage access restrictions
+  }
   throw new Error(
-    "Unable to resolve Talaria gateway connection config from bridge, query params, or /__talaria/connection.json",
+    isZh
+      ? "无法从桌面端桥接、查询参数或 /__talaria/connection.json 解析 Talaria 网关连接配置"
+      : "Unable to resolve Talaria gateway connection config from bridge, query params, or /__talaria/connection.json",
   );
 }

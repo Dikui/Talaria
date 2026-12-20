@@ -208,11 +208,12 @@ const EMPTY_SNAPSHOT_REPLAY_STATE: SnapshotReplayState = {
 let localesRegistered = false;
 
 function ensureVelaLocalesRegistered(): void {
+  if (!localesRegistered) {
+    registerLocale(enLocale);
+    registerLocale(zhHansLocale);
+    localesRegistered = true;
+  }
   ensureTalariaWorkspaceChromeRegistered();
-  if (localesRegistered) return;
-  registerLocale(enLocale);
-  registerLocale(zhHansLocale);
-  localesRegistered = true;
 }
 
 export function toVelaLocale(locale: HostLocale): "zh-Hans" | "en" {
@@ -452,7 +453,7 @@ export function VelaWorkbenchHost({
   const copy = useMemo(
     () => ({
       badge: isZh ? "Vela 工作台" : "Vela Workspace",
-      gatewayOnly: isZh ? "经由 Permission Gateway" : "Via Permission Gateway",
+      gatewayOnly: isZh ? "经由权限网关" : "Via Permission Gateway",
       loading: isZh ? "正在加载历史 K 线…" : "Loading historical bars…",
       emptyInstrumentsTitle: isZh ? "暂无可用交易标的" : "No active instruments available",
       emptyInstrumentsBody: isZh
@@ -483,7 +484,7 @@ export function VelaWorkbenchHost({
         : "Current Config Fallback",
       snapshotReplayExit: isZh ? "退出回放" : "Exit Replay",
       fallbackTitle: isZh
-        ? "当前运行环境不支持画布渲染（Headless / 无 Canvas），已保留网关 Provider 与工作台配置"
+        ? "当前运行环境不支持画布渲染（无头模式），已保留权限网关数据源与工作台配置"
         : "Canvas rendering is unavailable in this environment; Permission Gateway providers remain wired",
       attributionPrefix: isZh ? "图表引擎：" : "Charts powered by",
     }),
@@ -1228,6 +1229,7 @@ export function VelaWorkbenchHost({
       instruments: boot.instruments,
       plugins: boot.plugins,
       defaultTimeframe: boot.initialTimeframe,
+      locale: boot.locale,
       enabledMarketSubpanes: boot.marketDataSubpanes,
       initialOverlayFilter: boot.overlayFilter,
       onSnapshotReplayChange: (nextState) => {
@@ -1504,10 +1506,14 @@ export function VelaWorkbenchHost({
     workspaceRef.current?.setTheme(theme);
   }, [theme]);
 
-  // Sync locale live without rebuilding the workspace.
+    // Sync locale live without rebuilding the workspace.
   useEffect(() => {
     ensureVelaLocalesRegistered();
     workspaceRef.current?.setLocale(toVelaLocale(locale));
+    bridgeRef.current?.setLocale?.(locale);
+    for (const provider of providersRef.current.values()) {
+      provider.setLocale?.(locale);
+    }
   }, [locale]);
 
   // Propagate asynchronously loaded venues/instruments into registered providers.
@@ -2307,6 +2313,7 @@ export function VelaWorkbenchHost({
           onSetWebhookConfig={workbenchCtx?.setWebhookConfig}
           onOpenConnectModal={() => setExternalAiConnectOpen(true)}
           onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+          plugins={effectivePlugins}
         />
       )}
 
@@ -2346,7 +2353,12 @@ export function VelaWorkbenchHost({
             >
               {snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
                 ? copy.snapshotReplayFallback
-                : `Snapshot Plugin Context (${snapshotReplayState.pluginContext.length})`}
+                : (workbenchCtx?.messages.snapshotReplayContextCount(
+                    snapshotReplayState.pluginContext.length,
+                  ) ??
+                  (isZh
+                    ? `快照插件上下文 (${snapshotReplayState.pluginContext.length})`
+                    : `Snapshot Plugin Context (${snapshotReplayState.pluginContext.length})`))}
             </span>
             {snapshotReplayState.triggerBarTs !== null && (
               <span
@@ -2373,7 +2385,10 @@ export function VelaWorkbenchHost({
               >
                 {workbenchCtx?.messages.snapshotReplayPluginWarnings(
                   snapshotReplayState.pluginWarnings.length,
-                ) ?? `${snapshotReplayState.pluginWarnings.length} warnings`}
+                ) ??
+                  (isZh
+                    ? `${snapshotReplayState.pluginWarnings.length} 条警告`
+                    : `${snapshotReplayState.pluginWarnings.length} warnings`)}
               </span>
             )}
           </div>
@@ -2527,7 +2542,9 @@ export function VelaWorkbenchHost({
             <div>{copy.fallbackTitle}</div>
             {mountError && <code>{mountError}</code>}
             <div data-testid="vela-fallback-providers">
-              Providers: {registeredVenueList.join(", ") || "none"}
+              {isZh
+                ? `数据源：${registeredVenueList.join("、") || "无"}`
+                : `Providers: ${registeredVenueList.join(", ") || "none"}`}
             </div>
           </div>
         )}
@@ -2563,7 +2580,10 @@ export function VelaWorkbenchHost({
           </a>{" "}
           (Apache-2.0)
         </span>
-        <span>{registeredVenueList.map((v) => v.toUpperCase()).join(" · ") || "GATEWAY"}</span>
+        <span>
+          {registeredVenueList.map((v) => v.toUpperCase()).join(" · ") ||
+            (isZh ? "权限网关" : "Gateway")}
+        </span>
       </footer>
 
       {workbenchCtx &&

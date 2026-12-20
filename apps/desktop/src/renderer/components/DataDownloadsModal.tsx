@@ -10,7 +10,7 @@ import {
   type VenueDerivativeKindCapability,
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
-import type { WorkbenchMessages } from "../lib/i18n.js";
+import { localizeDownloadStep, type WorkbenchMessages } from "../lib/i18n.js";
 
 export interface DataDownloadsModalProps {
   readonly open: boolean;
@@ -86,6 +86,7 @@ export function DataDownloadsModal({
   preselectedInstrument,
 }: DataDownloadsModalProps) {
   const {
+    locale,
     messages: t,
     venues,
     venueCapabilities,
@@ -1104,7 +1105,9 @@ export function DataDownloadsModal({
                       </div>
 
                       <div className="download-job-meta">
-                        {job.currentStep && <span>{job.currentStep}</span>}
+                        {job.currentStep && (
+                          <span>{localizeDownloadStep(job.currentStep, locale)}</span>
+                        )}
                         <span>
                           {t.downloadStatsSummary(
                             job.barsDownloaded,
