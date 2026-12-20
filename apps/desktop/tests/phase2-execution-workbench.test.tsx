@@ -114,8 +114,8 @@ function makeBaseContext(overrides: Partial<WorkbenchContextValue> = {}): Workbe
     disableAlertRule: noop,
     inspectSnapshot: noop,
     clearInspectedSnapshot: () => {},
-    triggerLatchingStop: noop,
-    releaseLatchingStop: noop,
+    triggerLatchingStop: async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }),
+    releaseLatchingStop: async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }),
     openDownloadsModal: () => {},
     enqueueDownloadJob: async () => ({}) as never,
     controlDownloadJob: noop,
@@ -396,7 +396,10 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
       ledgerSeq: 5,
     }));
     const reconcileMock = vi.fn(async () => {});
-    const setModeMock = vi.fn(async () => {});
+    const setModeMock = vi.fn(async (mode: "ACTIVE" | "ANALYSIS_ONLY" | "REDUCING" | "LATCHED_STOP") => ({
+      ok: true as const,
+      mode,
+    }));
     const enterReplayMock = vi.fn();
 
     const summary: SubAccountSummary = {
@@ -1103,6 +1106,9 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     );
 
     const dock = within(container).getByTestId("execution-terminal-dock");
+    expect(dock.getAttribute("data-collapsed")).toBe("true");
+    fireEvent.click(within(dock).getByTestId("dock-tab-positions"));
+    expect(dock.getAttribute("data-collapsed")).toBe("false");
     expect(within(dock).getByTestId("dock-positions-table").textContent).toContain("49000");
     fireEvent.click(within(dock).getByTestId("dock-be-all-btn"));
     await waitFor(() => expect(interveneMock).toHaveBeenCalledTimes(1));
@@ -1525,5 +1531,67 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     );
     expect(within(panel).getByTestId("execution-autonomy-badge").textContent).toContain("Human Gate Only");
     expect(within(panel).queryByTestId("execution-autonomy-toggle-btn")).toBeNull();
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1
+  it("validates gateway mode response and requires confirmation to unlock in ExecutionAccountPanel", async () => {
+    const setTradingMode = vi.fn(async () => ({
+      ok: false as const,
+      mode: "ANALYSIS_ONLY" as const,
+      error: "mode rejected by gateway",
+    }));
+    const releaseLatchingStop = vi.fn(async () => ({
+      ok: true as const,
+      mode: "ANALYSIS_ONLY" as const,
+    }));
+
+    const { container, rerender } = render(
+      <WorkbenchContext.Provider
+        value={makeBaseContext({
+          systemMode: "ANALYSIS_ONLY",
+          setTradingMode,
+          releaseLatchingStop,
+        })}
+      >
+        <ExecutionAccountPanel compactHeader />
+      </WorkbenchContext.Provider>,
+    );
+
+    const panel = within(container).getByTestId("panel-execution");
+    fireEvent.click(within(panel).getByTestId("execution-mode-btn-ACTIVE"));
+    await waitFor(() => {
+      expect(setTradingMode).toHaveBeenCalledTimes(1);
+      expect(within(panel).getByTestId("execution-mode-error").textContent).toContain(
+        "mode rejected by gateway",
+      );
+    });
+
+    // When locked, clicking release stop requires confirmation (standalone inline confirm fallback)
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeBaseContext({
+          systemMode: "LATCHED_STOP",
+          setTradingMode,
+          releaseLatchingStop,
+        })}
+      >
+        <ExecutionAccountPanel compactHeader />
+      </WorkbenchContext.Provider>,
+    );
+
+    fireEvent.click(within(panel).getByTestId("execution-release-stop-btn"));
+    expect(releaseLatchingStop).not.toHaveBeenCalled();
+    expect(within(panel).getByTestId("execution-unlock-confirm").textContent).toMatch(
+      /will not automatically resume trading/i,
+    );
+
+    fireEvent.click(within(panel).getByTestId("execution-unlock-cancel-btn"));
+    expect(releaseLatchingStop).not.toHaveBeenCalled();
+
+    fireEvent.click(within(panel).getByTestId("execution-release-stop-btn"));
+    fireEvent.click(within(panel).getByTestId("execution-unlock-confirm-btn"));
+    await waitFor(() => {
+      expect(releaseLatchingStop).toHaveBeenCalledTimes(1);
+    });
   });
 });

@@ -8,6 +8,7 @@ import zhHansLocale from "@talaria/vela/locales/zh-Hans";
 import type {
   AlertRule,
   AnalysisConclusion,
+  AnalysisMode,
   BarRecord,
   ChartOverlay,
   EvidenceSnapshot,
@@ -18,6 +19,9 @@ import type {
   Timeframe,
   VenueDataCapability,
   VenueDescriptor,
+  WakeupEvent,
+  WakeupFocusState,
+  WebhookState,
 } from "@talaria/types";
 import {
   AGENT_TRAJECTORY_PARENT_GROUP_ID,
@@ -63,20 +67,31 @@ import type { DesktopNotificationPanel } from "../../shared/bridge.js";
 import {
   bindTalariaWorkspaceChrome,
   ensureTalariaWorkspaceChromeRegistered,
+  getTalariaTopbarActionAnchor,
+  getTalariaWidgetContext,
   notifyTalariaAlertTrigger,
   openTalariaSidePanel,
   setTalariaAlertsDockOpen,
+  setTalariaChartFullscreen,
   setTalariaIntradayRangeActive,
   updateTalariaWorkspaceChrome,
+  TALARIA_ACTION_IDS,
   TALARIA_SIDE_PANEL_IDS,
   type TalariaAlertsDockState,
   type TalariaChromeCallbacks,
   type TalariaChromePortals,
   type TalariaChromeSnapshot,
   type TalariaIntradayRangePreset,
+  type TalariaTopbarMenuId,
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
-import { formatLocalTimestamp, formatSignedReadableDecimal, timeframeToMs } from "../lib/format.js";
+import {
+  formatFundingPct,
+  formatLocalMinuteLabel,
+  formatLocalTimestamp,
+  formatSignedReadableDecimal,
+  timeframeToMs,
+} from "../lib/format.js";
 import {
   isPluginDescriptorEnabled,
   type ExternalAgentActivitySummary,
@@ -94,15 +109,31 @@ import {
   AgentTrajectoryModeBandLabels,
   AgentTrajectoryOverlayBadges,
 } from "./AgentTrajectoryInspector.js";
+import { AnnotationLabelOverlay } from "./AnnotationLabelOverlay.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
 import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
 import { ExecutionTerminalDock } from "./ExecutionTerminalDock.js";
 import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
+import { CollabSidePanel, type CollabPanelTab } from "./CollabSidePanel.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "./ResearchPanel.js";
-import { WakeupCollabBar } from "./WakeupCollabBar.js";
+import { TaskBannerStack, type TaskBannerItem, type TaskBannerKind } from "./TaskBannerStack.js";
+import {
+  LayersPopover,
+  ManageAiOutputsDialog,
+  MoreMenuPopover,
+  ReplayMenuPopover,
+  WakeupSummaryPopover,
+} from "./ToolbarPopovers.js";
+import {
+  ActiveWakeupBanner,
+  WakeupComposerPopover,
+  WakeupPickBanner,
+  type WakeupFeedback,
+} from "./WakeupComposer.js";
 import { WatchlistPanel } from "./WatchlistPanel.js";
+import { ChevronDown } from "lucide-react";
 
 export type HostLocale = "zh-CN" | "en";
 export type HostTheme = "dark" | "light";
@@ -121,6 +152,8 @@ export interface VelaWorkspaceLike {
   applyState?: VelaWorkspace["applyState"];
   toast?: VelaWorkspace["toast"];
   setActiveCell?: VelaWorkspace["setActiveCell"];
+  downloadScreenshot?: VelaWorkspace["downloadScreenshot"];
+  setTimezone?: VelaWorkspace["setTimezone"];
   destroy: VelaWorkspace["destroy"];
 }
 
@@ -167,6 +200,10 @@ export interface VelaWorkbenchHostProps {
     panelNavigator: (panel: DesktopNotificationPanel) => void,
   ) => () => void;
   readonly onRegisterChartReloader?: (reloader: () => Promise<void>) => () => void;
+  readonly onRegisterFullscreenExit?: (exitFn: () => void) => () => void;
+  readonly onRegisterWakeupOpener?: (openFn: () => void) => () => void;
+  readonly onChartFullscreenChange?: (isFullscreen: boolean) => void;
+  readonly isNarrowViewport?: boolean;
   readonly onAlertsUnreadCountChange?: (count: number) => void;
   readonly onActiveBarsLoaded?: (info: {
     readonly instrumentId: string;
@@ -312,6 +349,10 @@ export function VelaWorkbenchHost({
   onRegisterNavigator,
   onRegisterPanelNavigator,
   onRegisterChartReloader,
+  onRegisterFullscreenExit,
+  onRegisterWakeupOpener,
+  onChartFullscreenChange,
+  isNarrowViewport = false,
   onAlertsUnreadCountChange,
   onActiveBarsLoaded,
   onWorkspaceLifecycle,
@@ -342,6 +383,12 @@ export function VelaWorkbenchHost({
   onRegisterPanelNavigatorRef.current = onRegisterPanelNavigator;
   const onRegisterChartReloaderRef = useRef(onRegisterChartReloader);
   onRegisterChartReloaderRef.current = onRegisterChartReloader;
+  const onRegisterFullscreenExitRef = useRef(onRegisterFullscreenExit);
+  onRegisterFullscreenExitRef.current = onRegisterFullscreenExit;
+  const onRegisterWakeupOpenerRef = useRef(onRegisterWakeupOpener);
+  onRegisterWakeupOpenerRef.current = onRegisterWakeupOpener;
+  const onChartFullscreenChangeRef = useRef(onChartFullscreenChange);
+  onChartFullscreenChangeRef.current = onChartFullscreenChange;
   const onAlertsUnreadCountChangeRef = useRef(onAlertsUnreadCountChange);
   onAlertsUnreadCountChangeRef.current = onAlertsUnreadCountChange;
   const onActiveBarsLoadedRef = useRef(onActiveBarsLoaded);
@@ -382,6 +429,7 @@ export function VelaWorkbenchHost({
   const activeBacktestReplay = workbenchCtx?.activeBacktestReplay ?? null;
 
   const [activeCellId, setActiveCellId] = useState<string>("c1");
+  const [, setCellTopologyVersion] = useState(0);
   const [enabledSubpanesByCell, setEnabledSubpanesByCell] = useState<
     Readonly<Record<string, readonly MarketDataSubpaneKey[]>>
   >({});
@@ -399,8 +447,20 @@ export function VelaWorkbenchHost({
     research: null,
     microstructure: null,
     execution: null,
+    collab: null,
     alertsDockBody: null,
+    trajectorySlot: null,
+    wakeupSlot: null,
+    topbarMenuHost: null,
   });
+  const [openTopbarMenu, setOpenTopbarMenu] = useState<TalariaTopbarMenuId | null>(null);
+  const [manageAiOpen, setManageAiOpen] = useState<boolean>(false);
+  const [isChartFullscreen, setIsChartFullscreen] = useState<boolean>(false);
+  const [activeTaskBannerKind, setActiveTaskBannerKind] = useState<TaskBannerKind | null>(null);
+  const [canvasInsets, setCanvasInsets] = useState<{
+    readonly top: number;
+    readonly left: number;
+  }>({ top: 46, left: 52 });
   const [alertsDockState, setAlertsDockState] = useState<TalariaAlertsDockState>({
     open: false,
     section: "all",
@@ -408,15 +468,57 @@ export function VelaWorkbenchHost({
     unreadCount: 0,
     covered: false,
   });
+  const [terminalDockExpanded, setTerminalDockExpanded] = useState(false);
+  const prevAlertsDockOpenRef = useRef(false);
+  const handleTerminalDockExpandedChange = useCallback((nextExpanded: boolean) => {
+    setTerminalDockExpanded(nextExpanded);
+    if (nextExpanded && workspaceRef.current) {
+      setTalariaAlertsDockOpen(workspaceRef.current.root, false);
+    }
+  }, []);
 
   const [mountError, setMountError] = useState<string | null>(null);
   const [mountedMode, setMountedMode] = useState<"vela" | "fallback">("vela");
-  const [externalAiConnectOpen, setExternalAiConnectOpen] = useState<boolean>(false);
-  const [externalAgentActivity, setExternalAgentActivity] =
+  const [localExternalAiConnectOpen, setLocalExternalAiConnectOpen] = useState<boolean>(false);
+  const [localExternalAgentActivity, setLocalExternalAgentActivity] =
     useState<ExternalAgentActivitySummary | null>(null);
+  const [fundingOverlayOffset, setFundingOverlayOffset] = useState<{
+    readonly left: number;
+    readonly top: number;
+  }>({ left: 52, top: 100 });
+  const hasHostExternalAiModal = workbenchCtx?.openExternalAiConnect !== undefined;
+  const externalAgentActivity =
+    workbenchCtx?.externalAgentActivity !== undefined
+      ? workbenchCtx.externalAgentActivity
+      : localExternalAgentActivity;
   const [wakeupSelection, setWakeupSelection] = useState<ChartWakeupSelection | null>(null);
   const [wakeupPickMode, setWakeupPickMode] = useState<WakeupPickMode>("off");
+  const [wakeupComposerOpen, setWakeupComposerOpen] = useState<boolean>(false);
+  const [wakeupPickBannerOpen, setWakeupPickBannerOpen] = useState<boolean>(false);
+  const [wakeupPickKind, setWakeupPickKind] = useState<"single" | "range">("single");
+  const [wakeupAnalysisMode, setWakeupAnalysisMode] = useState<AnalysisMode>("LIVE");
+  const [wakeupNote, setWakeupNote] = useState<string>("");
+  const [wakeupFeedback, setWakeupFeedback] = useState<WakeupFeedback | null>(null);
+  const [wakeupAckMismatchKey, setWakeupAckMismatchKey] = useState<string | null>(null);
+  const [localWakeupFocus, setLocalWakeupFocus] = useState<WakeupFocusState>({
+    status: "IDLE",
+    activeWakeup: null,
+    waitingCount: 0,
+  });
+  const [localRecentWakeups, setLocalRecentWakeups] = useState<readonly WakeupEvent[]>([]);
+  const [localWebhookState, setLocalWebhookState] = useState<WebhookState | null>(null);
+  const [collabTab, setCollabTab] = useState<CollabPanelTab>("wakeups");
+  const wakeupTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wakeupSummaryBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wakeupSelectionRef = useRef<ChartWakeupSelection | null>(null);
+  wakeupSelectionRef.current = wakeupSelection;
+  const wakeupPickPrevSelectionRef = useRef<ChartWakeupSelection | null>(null);
+  const wakeupPickBannerOpenRef = useRef<boolean>(false);
+  wakeupPickBannerOpenRef.current = wakeupPickBannerOpen;
+  const effectiveSnapshotIdRef = useRef<string | null>(null);
+  effectiveSnapshotIdRef.current = effectiveSnapshotId;
   const [bridgeVersion, setBridgeVersion] = useState<number>(0);
+  const [focusedMarketVersion, setFocusedMarketVersion] = useState<number>(0);
   const [trajectoryPrefs, setTrajectoryPrefs] = useState<AgentTrajectoryPrefs>(() =>
     loadAgentTrajectoryPrefs(),
   );
@@ -450,11 +552,10 @@ export function VelaWorkbenchHost({
   });
 
   const isZh = locale === "zh-CN";
-  const connectT = useMemo(() => getWorkbenchMessages(locale).externalAiConnect, [locale]);
+  const hostMessages = useMemo(() => getWorkbenchMessages(locale), [locale]);
+  const wakeupT = hostMessages.wakeup;
   const copy = useMemo(
     () => ({
-      badge: isZh ? "Vela 工作台" : "Vela Workspace",
-      gatewayOnly: isZh ? "经由权限网关" : "Via Permission Gateway",
       loading: isZh ? "正在加载历史 K 线…" : "Loading historical bars…",
       emptyInstrumentsTitle: isZh ? "暂无可用交易标的" : "No active instruments available",
       emptyInstrumentsBody: isZh
@@ -465,16 +566,16 @@ export function VelaWorkbenchHost({
         ? "本地缓存与网关暂无该周期的 K 线数据，可打开下载管理补全历史。"
         : "No bars returned from Permission Gateway for this timeframe. Use Data Downloads to fetch history.",
       openDownloads: isZh ? "历史数据下载" : "Data Downloads",
-      replayStart: isZh ? "多图回放" : "Bar Replay",
-      replayStop: isZh ? "退出回放" : "Exit Replay",
+      replayStart: isZh ? "K 线推演" : "Bar Replay",
+      replayStop: isZh ? "退出推演" : "Exit Replay",
       replayPlay: isZh ? "播放" : "Play",
       replayPause: isZh ? "暂停" : "Pause",
       replayStep: isZh ? "步进" : "Step",
       replayBlockedTooltip: isZh
-        ? "只读快照回放激活时禁止盘感回放"
+        ? "只读快照回放激活时禁止 K 线推演"
         : "Bar Replay is blocked while Snapshot Chart Replay is active",
       replayBlockedByBacktestTooltip: isZh
-        ? "回测复盘激活时禁止多图回放，请先退出回测复盘"
+        ? "回测复盘激活时禁止 K 线推演，请先退出回测复盘"
         : "Bar Replay is blocked while Backtest Replay is active; exit Backtest Replay first",
       snapshotReplayBadge: isZh ? "只读快照回放" : "READ-ONLY REPLAY",
       snapshotReplayLocked: isZh
@@ -496,7 +597,6 @@ export function VelaWorkbenchHost({
       fallbackTitle: isZh
         ? "当前运行环境不支持画布渲染（无头模式），已保留权限网关数据源与工作台配置"
         : "Canvas rendering is unavailable in this environment; Permission Gateway providers remain wired",
-      attributionPrefix: isZh ? "图表引擎：" : "Charts powered by",
     }),
     [isZh],
   );
@@ -571,6 +671,21 @@ export function VelaWorkbenchHost({
       (r) =>
         r.status !== "CLOSED" && r.status !== "CANCELLED" && r.status !== "LIQUIDATED",
     ).length;
+    const wakeupList = workbenchCtx?.recentWakeups ?? localRecentWakeups;
+    const wakeupFocusState = workbenchCtx?.wakeupFocus ?? localWakeupFocus;
+    const nonCompletedIds = new Set<string>();
+    for (const item of wakeupList) {
+      if (item.status !== "COMPLETED") {
+        nonCompletedIds.add(item.wakeupId);
+      }
+    }
+    if (
+      wakeupFocusState.activeWakeup &&
+      wakeupFocusState.activeWakeup.status !== "COMPLETED"
+    ) {
+      nonCompletedIds.add(wakeupFocusState.activeWakeup.wakeupId);
+    }
+    const pendingWakeupCount = Math.max(nonCompletedIds.size, wakeupFocusState.waitingCount);
     const currentInstrumentId = workbenchCtx?.instrumentId ?? initialSymbol ?? "";
 
     return {
@@ -592,20 +707,27 @@ export function VelaWorkbenchHost({
       inSnapshotReplay: snapshotReplayState.active || Boolean(effectiveSnapshotId),
       freezingSnapshot: Boolean(workbenchCtx?.freezingSnapshot),
       activeRoundCount,
+      pendingWakeupCount,
       watchedInstrumentIds: watchedHumanInstrumentIds,
       isCurrentInstrumentWatched:
         currentInstrumentId.length > 0 &&
         watchedHumanInstrumentIds.includes(currentInstrumentId),
-      externalAgentActivity,
+      activeSourceCount: (workbenchCtx?.activeSources ?? ALL_OUTPUT_SOURCES).length,
+      totalSourceCount: ALL_OUTPUT_SOURCES.length,
+      inBarReplay: replayState.active,
+      openTopbarMenu,
     };
   }, [
     activeMarketSubpanes,
     effectiveDrafts,
     effectivePlugins,
     effectiveSnapshotId,
-    externalAgentActivity,
     initialSymbol,
+    localRecentWakeups,
+    localWakeupFocus,
     locale,
+    openTopbarMenu,
+    replayState.active,
     snapshotReplayState.active,
     theme,
     watchedHumanInstrumentIds,
@@ -631,9 +753,6 @@ export function VelaWorkbenchHost({
       const ctx = workbenchCtxRef.current;
       ctx?.openDownloadsModal(ctx.activeInstrument ?? undefined);
     },
-    onOpenExternalAiConnect: () => {
-      setExternalAiConnectOpen(true);
-    },
     onToggleWatchCurrent: async () => {
       const targetId =
         chromeSnapshotRef.current.instrumentId ||
@@ -649,12 +768,6 @@ export function VelaWorkbenchHost({
         return ctx.freezeCurrentSnapshot();
       }
       return null;
-    },
-    onTriggerLatchingStop: async (reason) => {
-      await workbenchCtxRef.current?.triggerLatchingStop(reason);
-    },
-    onReleaseLatchingStop: async () => {
-      await workbenchCtxRef.current?.releaseLatchingStop();
     },
     onTogglePlugin: async (pluginId, enabled, params) => {
       await workbenchCtxRef.current?.togglePlugin(pluginId, enabled, params);
@@ -763,15 +876,49 @@ export function VelaWorkbenchHost({
       setPortals(nextPortals);
     },
     onAlertsDockStateChange: (nextDockState) => {
+      const wasOpen = prevAlertsDockOpenRef.current;
+      prevAlertsDockOpenRef.current = nextDockState.open;
       setAlertsDockState(nextDockState);
+      if (!wasOpen && nextDockState.open) {
+        setTerminalDockExpanded(false);
+      }
       onAlertsUnreadCountChangeRef.current?.(nextDockState.unreadCount);
     },
     onSelectWakeupBar: (ts: number) => {
-      bridgeRef.current?.selectBar(ts);
+      if (snapshotReplayStateRef.current.active || effectiveSnapshotIdRef.current) {
+        return;
+      }
+      const selected = bridgeRef.current?.selectBar(ts);
+      if (selected) {
+        setOpenTopbarMenu(null);
+        setWakeupPickBannerOpen(false);
+        bridgeRef.current?.setWakeupPickMode("off");
+        setWakeupComposerOpen(true);
+      }
+    },
+    onToggleTopbarMenu: (menu: TalariaTopbarMenuId) => {
+      setWakeupComposerOpen(false);
+      setOpenTopbarMenu((prev) => (prev === menu ? null : menu));
+    },
+    onExportPng: () => {
+      workspaceRef.current?.downloadScreenshot?.();
+    },
+    onOpenManageAiDialog: () => {
+      if (snapshotReplayStateRef.current.active || effectiveSnapshotIdRef.current) {
+        return;
+      }
+      setOpenTopbarMenu(null);
+      setWakeupComposerOpen(false);
+      setManageAiOpen(true);
+    },
+    onFullscreenChange: (on: boolean) => {
+      setIsChartFullscreen(on);
+      onChartFullscreenChangeRef.current?.(on);
     },
   };
 
   useEffect(() => {
+    if (workbenchCtx?.externalAgentActivity !== undefined) return;
     if (!gatewayClient.getExternalAgentActivity) return;
     let active = true;
     const poll = () => {
@@ -779,7 +926,7 @@ export function VelaWorkbenchHost({
         .getExternalAgentActivity!()
         .then((summary) => {
           if (active) {
-            setExternalAgentActivity(summary);
+            setLocalExternalAgentActivity(summary);
           }
         })
         .catch(() => {});
@@ -790,7 +937,7 @@ export function VelaWorkbenchHost({
       active = false;
       clearInterval(timer);
     };
-  }, [gatewayClient]);
+  }, [gatewayClient, workbenchCtx?.externalAgentActivity]);
 
   const notifyActiveBarsFromProvider = useCallback(
     (venueName: string, instrumentId: string, timeframe: Timeframe) => {
@@ -1202,15 +1349,10 @@ export function VelaWorkbenchHost({
 
     const stableChromeCallbacks: TalariaChromeCallbacks = {
       onOpenDownloads: () => chromeCallbacksRef.current.onOpenDownloads?.(),
-      onOpenExternalAiConnect: () => chromeCallbacksRef.current.onOpenExternalAiConnect?.(),
       onToggleWatchCurrent: () =>
         chromeCallbacksRef.current.onToggleWatchCurrent?.() ?? Promise.resolve(),
       onFreezeSnapshot: () =>
         chromeCallbacksRef.current.onFreezeSnapshot?.() ?? Promise.resolve(null),
-      onTriggerLatchingStop: (reason) =>
-        chromeCallbacksRef.current.onTriggerLatchingStop?.(reason) ?? Promise.resolve(),
-      onReleaseLatchingStop: () =>
-        chromeCallbacksRef.current.onReleaseLatchingStop?.() ?? Promise.resolve(),
       onTogglePlugin: (pluginId, enabled, params) =>
         chromeCallbacksRef.current.onTogglePlugin?.(pluginId, enabled, params) ??
         Promise.resolve(),
@@ -1233,6 +1375,10 @@ export function VelaWorkbenchHost({
       onAlertsDockStateChange: (nextDockState) =>
         chromeCallbacksRef.current.onAlertsDockStateChange?.(nextDockState),
       onSelectWakeupBar: (ts) => chromeCallbacksRef.current.onSelectWakeupBar?.(ts),
+      onToggleTopbarMenu: (menu) => chromeCallbacksRef.current.onToggleTopbarMenu?.(menu),
+      onExportPng: () => chromeCallbacksRef.current.onExportPng?.(),
+      onOpenManageAiDialog: () => chromeCallbacksRef.current.onOpenManageAiDialog?.(),
+      onFullscreenChange: (on) => chromeCallbacksRef.current.onFullscreenChange?.(on),
     };
     const unbindChrome = bindTalariaWorkspaceChrome(
       ws.root,
@@ -1247,6 +1393,7 @@ export function VelaWorkbenchHost({
       locale: boot.locale,
       enabledMarketSubpanes: boot.marketDataSubpanes,
       initialOverlayFilter: boot.overlayFilter,
+      suppressInlineKeyLevelLabels: true,
       onSnapshotReplayChange: (nextState) => {
         snapshotReplayStateRef.current = nextState;
         setSnapshotReplayState(nextState);
@@ -1275,6 +1422,14 @@ export function VelaWorkbenchHost({
       },
       onProtectedDeleteBlocked: (overlay) => {
         onProtectedDeleteBlockedRef.current?.(overlay);
+      },
+      onWakeAiDrawingRequest: () => {
+        if (snapshotReplayStateRef.current.active || effectiveSnapshotIdRef.current) {
+          return;
+        }
+        setWakeupPickBannerOpen(false);
+        bridgeRef.current?.setWakeupPickMode("off");
+        setWakeupComposerOpen(true);
       },
       onError: (err) => {
         ws?.toast?.(err.message, "error");
@@ -1345,6 +1500,16 @@ export function VelaWorkbenchHost({
       );
       await bridgeRef.current?.refreshAll().catch(() => {});
     });
+    const fullscreenExitCleanup = onRegisterFullscreenExitRef.current?.(() => {
+      setTalariaChartFullscreen(ws.root, false);
+    });
+    const wakeupOpenerCleanup = onRegisterWakeupOpenerRef.current?.(() => {
+      if (snapshotReplayStateRef.current.active || effectiveSnapshotIdRef.current) {
+        return;
+      }
+      setOpenTopbarMenu(null);
+      setWakeupComposerOpen((prev) => !prev);
+    });
     const cellMarketUnsubs = new Map<string, () => void>();
     const bindCellEvents = (cellId: string) => {
       const cell = ws?.cells().find((c) => c.id === cellId);
@@ -1358,6 +1523,7 @@ export function VelaWorkbenchHost({
         }
         syncFocusedStreams();
         syncActiveMarketToContext();
+        setFocusedMarketVersion((v) => v + 1);
         refreshReplaySnapshot();
       });
       const offLoaded = cell.chart.on("data:loaded", () => {
@@ -1376,13 +1542,17 @@ export function VelaWorkbenchHost({
     const unsubs: Array<() => void> = [
       ...(panelNavigatorCleanup ? [panelNavigatorCleanup] : []),
       ...(chartReloaderCleanup ? [chartReloaderCleanup] : []),
+      ...(fullscreenExitCleanup ? [fullscreenExitCleanup] : []),
+      ...(wakeupOpenerCleanup ? [wakeupOpenerCleanup] : []),
       ws.on("cell:created", ({ id }) => {
         bindCellEvents(id);
+        setCellTopologyVersion((v) => v + 1);
         syncFocusedStreams();
       }),
       ws.on("cell:destroyed", ({ id }) => {
         cellMarketUnsubs.get(id)?.();
         cellMarketUnsubs.delete(id);
+        setCellTopologyVersion((v) => v + 1);
         syncFocusedStreams();
       }),
       ws.on("cell:active", () => {
@@ -1396,6 +1566,7 @@ export function VelaWorkbenchHost({
         }
         syncFocusedStreams();
         syncActiveMarketToContext();
+        setFocusedMarketVersion((v) => v + 1);
         refreshReplaySnapshot();
       }),
       ws.replay.on("replay:start", refreshReplaySnapshot),
@@ -1444,8 +1615,12 @@ export function VelaWorkbenchHost({
       bridgeRef.current = null;
       setWakeupSelection(null);
       setWakeupPickMode("off");
+      setWakeupPickBannerOpen(false);
+      setWakeupComposerOpen(false);
       snapshotReplayStateRef.current = EMPTY_SNAPSHOT_REPLAY_STATE;
       setSnapshotReplayState(EMPTY_SNAPSHOT_REPLAY_STATE);
+      setIsChartFullscreen(false);
+      onChartFullscreenChangeRef.current?.(false);
       unbindChrome();
       intradayRangeByCellRef.current.clear();
       applyingIntradayCellRef.current.clear();
@@ -1455,7 +1630,11 @@ export function VelaWorkbenchHost({
         research: null,
         microstructure: null,
         execution: null,
+        collab: null,
         alertsDockBody: null,
+        trajectorySlot: null,
+        wakeupSlot: null,
+        topbarMenuHost: null,
       });
       ws?.destroy();
       workspaceRef.current = null;
@@ -2095,12 +2274,654 @@ export function VelaWorkbenchHost({
     ]),
   );
 
+  const isSnapshotReplayActive = snapshotReplayState.active || Boolean(effectiveSnapshotId);
+
+  useEffect(() => {
+    if (!isSnapshotReplayActive) return;
+    setWakeupComposerOpen(false);
+    setWakeupPickBannerOpen(false);
+    setOpenTopbarMenu(null);
+    setManageAiOpen(false);
+    bridgeRef.current?.setWakeupPickMode("off");
+  }, [isSnapshotReplayActive]);
+
+  const useFloatingWakeupComposer = isChartFullscreen || isNarrowViewport;
+
+  const handleCloseWakeupComposer = useCallback(
+    (restoreFocus: boolean) => {
+      setWakeupComposerOpen(false);
+      if (restoreFocus) {
+        if (useFloatingWakeupComposer) {
+          document.querySelector<HTMLButtonElement>('[data-testid="floating-mini-wakeup-btn"]')?.focus();
+        } else {
+          wakeupTriggerBtnRef.current?.focus();
+        }
+      }
+    },
+    [useFloatingWakeupComposer],
+  );
+
+  const handleStartWakeupPick = useCallback(() => {
+    if (isSnapshotReplayActive) return;
+    wakeupPickPrevSelectionRef.current = wakeupSelectionRef.current;
+    setWakeupComposerOpen(false);
+    setWakeupPickBannerOpen(true);
+    bridgeRef.current?.setWakeupPickMode(wakeupPickKind);
+  }, [isSnapshotReplayActive, wakeupPickKind]);
+
+  const handleWakeupPickKindChange = useCallback((kind: "single" | "range") => {
+    setWakeupPickKind(kind);
+    bridgeRef.current?.setWakeupPickMode(kind);
+  }, []);
+
+  const handleWakeupPickDone = useCallback(() => {
+    wakeupPickPrevSelectionRef.current = null;
+    setWakeupPickBannerOpen(false);
+    bridgeRef.current?.setWakeupPickMode("off");
+    setWakeupComposerOpen(true);
+  }, []);
+
+  const handleWakeupPickCancel = useCallback(() => {
+    const prev = wakeupPickPrevSelectionRef.current;
+    wakeupPickPrevSelectionRef.current = null;
+    setWakeupPickBannerOpen(false);
+    bridgeRef.current?.setWakeupPickMode("off");
+    bridgeRef.current?.setChartWakeupSelection(prev);
+    wakeupTriggerBtnRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!wakeupPickBannerOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (!wakeupPickBannerOpenRef.current) return;
+      event.preventDefault();
+      handleWakeupPickCancel();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [wakeupPickBannerOpen, handleWakeupPickCancel]);
+
+  const effectiveWakeupFocus = workbenchCtx?.wakeupFocus ?? localWakeupFocus;
+  const effectiveRecentWakeups = workbenchCtx?.recentWakeups ?? localRecentWakeups;
+  const effectiveWebhookState =
+    workbenchCtx?.webhookState !== undefined
+      ? workbenchCtx.webhookState
+      : localWebhookState;
+  const activeWakeup = effectiveWakeupFocus.activeWakeup;
+  const hasInProgressWakeup = Boolean(activeWakeup && activeWakeup.status !== "COMPLETED");
+
+  const activeAccountMode = useMemo(() => {
+    const matched = workbenchCtx?.subAccounts?.find(
+      (sa) => sa.subAccountId === workbenchCtx.activeSubAccountId,
+    );
+    return matched?.mode ?? workbenchCtx?.accountSummary?.config.mode ?? null;
+  }, [
+    workbenchCtx?.subAccounts,
+    workbenchCtx?.activeSubAccountId,
+    workbenchCtx?.accountSummary,
+  ]);
+
+  const activeWsCell = workspaceRef.current?.active;
+  const currentWakeupInstrumentId = (() => {
+    void bridgeVersion;
+    void focusedMarketVersion;
+    const activeSym = activeWsCell?.symbol;
+    if (activeSym) {
+      const resolved = resolveInstrumentForSymbol(activeSym, instruments);
+      return resolved?.instrumentId ?? activeSym;
+    }
+    return (
+      workbenchCtx?.instrumentId ??
+      initialSymbol ??
+      instruments[0]?.instrumentId ??
+      ""
+    );
+  })();
+  const currentWakeupTimeframe: Timeframe = (() => {
+    void bridgeVersion;
+    void focusedMarketVersion;
+    const activeTf = activeWsCell?.timeframe;
+    if (activeTf) {
+      const mapped = velaTimeframeToTalaria(activeTf);
+      if (mapped) return mapped;
+    }
+    return workbenchCtx?.timeframe ?? initialTimeframe;
+  })();
+  const latestBarTs = workbenchCtx?.bars?.length
+    ? workbenchCtx.bars[workbenchCtx.bars.length - 1]!.tsEvent
+    : null;
+
+  const handleClearWakeupFocus = useCallback(async () => {
+    if (workbenchCtx?.clearActiveWakeupFocus) {
+      await workbenchCtx.clearActiveWakeupFocus();
+      return;
+    }
+    if (gatewayClient.clearActiveWakeupFocus) {
+      const next = await gatewayClient.clearActiveWakeupFocus();
+      setLocalWakeupFocus(next);
+    }
+  }, [gatewayClient, workbenchCtx]);
+
+  const handleMarkWakeupCompleted = useCallback(
+    async (wakeupId: string) => {
+      const payload = {
+        status: "COMPLETED" as const,
+        closeWithoutConclusion: true,
+      };
+      if (workbenchCtx?.updateWakeupStatus) {
+        await workbenchCtx.updateWakeupStatus(wakeupId, payload);
+        return;
+      }
+      if (!gatewayClient.updateWakeupStatus) return;
+      const updated = await gatewayClient.updateWakeupStatus(wakeupId, payload);
+      setLocalRecentWakeups((prev) => {
+        const next = prev.map((item) => (item.wakeupId === updated.wakeupId ? updated : item));
+        setLocalWakeupFocus((cur) => {
+          const nextActive =
+            cur.activeWakeup?.wakeupId === updated.wakeupId ? updated : cur.activeWakeup;
+          return {
+            status: nextActive ? nextActive.status : cur.status,
+            activeWakeup: nextActive,
+            waitingCount: next.filter((item) => item.status === "WAITING_AGENT").length,
+          };
+        });
+        return next;
+      });
+    },
+    [gatewayClient, workbenchCtx],
+  );
+
+  const openCollabPanel = useCallback((tab?: CollabPanelTab) => {
+    if (tab) {
+      setCollabTab(tab);
+    }
+    if (workspaceRef.current) {
+      openTalariaSidePanel(workspaceRef.current.root, TALARIA_SIDE_PANEL_IDS.collab, true);
+    }
+  }, []);
+
   const isDark = theme === "dark";
   const borderColor = isDark ? "rgba(148, 163, 184, 0.2)" : "rgba(15, 23, 42, 0.14)";
   const barBg = isDark ? "#0f172a" : "#f8fafc";
   const textColor = isDark ? "#e2e8f0" : "#0f172a";
   const mutedColor = isDark ? "#94a3b8" : "#475569";
   const surfaceBg = isDark ? "#0b1120" : "#ffffff";
+
+  const latestFundingRecord = workbenchCtx?.latestDerivatives?.funding_rate;
+  const openConnectModal = useCallback(() => {
+    if (workbenchCtxRef.current?.openExternalAiConnect) {
+      workbenchCtxRef.current.openExternalAiConnect();
+      return;
+    }
+    setLocalExternalAiConnectOpen(true);
+  }, []);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || mountedMode !== "vela") return;
+    const measure = () => {
+      const hostRect = container.getBoundingClientRect();
+      const topbarEl = container.querySelector<HTMLElement>(".vela-widget-topbar");
+      const toolbarEl = container.querySelector<HTMLElement>(".vela-ws-toolbar");
+      if (hostRect.width > 0) {
+        const topbarRect = topbarEl?.getBoundingClientRect();
+        const toolbarRect = toolbarEl?.getBoundingClientRect();
+        const nextCanvasTop =
+          topbarRect && topbarRect.height > 0
+            ? Math.max(8, Math.round(topbarRect.bottom - hostRect.top + 6))
+            : 8;
+        const nextCanvasLeft =
+          toolbarRect && toolbarRect.width > 0
+            ? Math.max(8, Math.round(toolbarRect.right - hostRect.left + 8))
+            : 12;
+        setCanvasInsets((prev) =>
+          prev.top === nextCanvasTop && prev.left === nextCanvasLeft
+            ? prev
+            : { top: nextCanvasTop, left: nextCanvasLeft },
+        );
+      }
+      const legendEl = container.querySelector<HTMLElement>(".vela-legend, [data-vela-legend]");
+      if (!legendEl || hostRect.width <= 0) {
+        setFundingOverlayOffset((prev) =>
+          prev.left === 52 && prev.top === 100 ? prev : { left: 52, top: 100 },
+        );
+        return;
+      }
+      const legendRect = legendEl.getBoundingClientRect();
+      if (legendRect.height <= 0) {
+        setFundingOverlayOffset((prev) =>
+          prev.left === 52 && prev.top === 100 ? prev : { left: 52, top: 100 },
+        );
+        return;
+      }
+      const nextLeft = Math.max(48, Math.round(legendRect.left - hostRect.left));
+      const nextTop = Math.max(36, Math.round(legendRect.bottom - hostRect.top + 4));
+      setFundingOverlayOffset((prev) =>
+        prev.left === nextLeft && prev.top === nextTop ? prev : { left: nextLeft, top: nextTop },
+      );
+    };
+    let rafId: number | null = null;
+    const scheduleMeasure = () => {
+      if (typeof requestAnimationFrame === "undefined") {
+        measure();
+        return;
+      }
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+      }
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        measure();
+      });
+    };
+    measure();
+    scheduleMeasure();
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        if (rafId !== null && typeof cancelAnimationFrame !== "undefined") {
+          cancelAnimationFrame(rafId);
+        }
+      };
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    const initialTopbar = container.querySelector<HTMLElement>(".vela-widget-topbar");
+    const initialLegend = container.querySelector<HTMLElement>(".vela-legend, [data-vela-legend]");
+    if (initialTopbar) observer.observe(initialTopbar);
+    if (initialLegend) observer.observe(initialLegend);
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame !== "undefined") {
+        cancelAnimationFrame(rafId);
+      }
+      observer.disconnect();
+    };
+  }, [mountedMode, latestFundingRecord?.value, locale, activeTaskBannerKind]);
+
+  const handleCloseTopbarMenu = useCallback(
+    (menu: TalariaTopbarMenuId, restoreFocus: boolean) => {
+      setOpenTopbarMenu((prev) => (prev === menu ? null : prev));
+      if (!restoreFocus) return;
+      if (menu === "wakeup-summary") {
+        wakeupSummaryBtnRef.current?.focus();
+        return;
+      }
+      const wsRoot = workspaceRef.current?.root;
+      if (!wsRoot) return;
+      const actionId =
+        menu === "layers"
+          ? TALARIA_ACTION_IDS.layers
+          : menu === "replay"
+            ? TALARIA_ACTION_IDS.replay
+            : TALARIA_ACTION_IDS.more;
+      getTalariaTopbarActionAnchor(wsRoot, actionId)?.focus();
+    },
+    [],
+  );
+
+  const handleCloseManageAiDialog = useCallback((restoreFocus: boolean) => {
+    setManageAiOpen(false);
+    if (!restoreFocus) return;
+    const wsRoot = workspaceRef.current?.root;
+    if (wsRoot) {
+      getTalariaTopbarActionAnchor(wsRoot, TALARIA_ACTION_IDS.more)?.focus();
+    }
+  }, []);
+
+  const replayBlockedTooltip =
+    snapshotReplayState.active || effectiveSnapshotId
+      ? copy.replayBlockedTooltip
+      : activeBacktestReplay
+        ? copy.replayBlockedByBacktestTooltip
+        : undefined;
+  const canStartBarReplay =
+    replayState.hasBounds &&
+    !snapshotReplayState.active &&
+    !effectiveSnapshotId &&
+    !activeBacktestReplay;
+
+  const isSnapshotLoading =
+    isSnapshotReplayActive && !(snapshotReplayState.active && snapshotReplayState.snapshot);
+
+  const taskBannerItems: TaskBannerItem[] = [];
+  if (snapshotReplayState.active && snapshotReplayState.snapshot) {
+    const snapshot = snapshotReplayState.snapshot;
+    taskBannerItems.push({
+      kind: "snapshot",
+      badge: copy.snapshotReplayBadge,
+      summary: snapshot.snapshotId,
+      render: () => (
+        <div
+          className={`task-banner is-snapshot vela-snapshot-replay-banner snapshot-replay-banner${
+            snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK" ? " is-fallback" : ""
+          }`}
+          data-testid="vela-snapshot-replay-banner"
+          role="status"
+        >
+          <div className="task-banner-info snapshot-replay-info">
+            <span
+              className="task-banner-badge is-snapshot snapshot-replay-badge"
+              data-testid="vela-snapshot-replay-badge"
+            >
+              {copy.snapshotReplayBadge}
+            </span>
+            <span
+              className="mono-small task-banner-meta-primary snapshot-replay-id"
+              data-testid="vela-snapshot-replay-id"
+              title={snapshot.snapshotId}
+            >
+              {snapshot.snapshotId}
+            </span>
+            <span
+              className="task-banner-meta snapshot-replay-meta"
+              title={`${copy.snapshotReplayCutoff}: ${formatLocalTimestamp(snapshot.cutoffTs)}`}
+            >
+              {copy.snapshotReplayCutoff}: {formatLocalTimestamp(snapshot.cutoffTs)}
+            </span>
+            <span
+              className="task-banner-meta snapshot-replay-meta"
+              title={`${copy.snapshotReplayReason}: ${
+                workbenchCtx?.messages.localizeSnapshotReason(snapshot.reason) ?? snapshot.reason
+              }`}
+            >
+              {copy.snapshotReplayReason}:{" "}
+              {workbenchCtx?.messages.localizeSnapshotReason(snapshot.reason) ?? snapshot.reason}
+            </span>
+            <span
+              className={`task-banner-chip snapshot-replay-param-badge ${
+                snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
+                  ? "is-fallback"
+                  : "is-recorded"
+              }`}
+              data-testid="vela-snapshot-replay-param-source"
+              data-parameter-source={snapshotReplayState.parameterSource ?? "SNAPSHOT_CONTEXT"}
+            >
+              {snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
+                ? copy.snapshotReplayFallback
+                : (workbenchCtx?.messages.snapshotReplayContextCount(
+                    snapshotReplayState.pluginContext.length,
+                  ) ??
+                  (isZh
+                    ? `快照插件上下文 (${snapshotReplayState.pluginContext.length})`
+                    : `Snapshot Plugin Context (${snapshotReplayState.pluginContext.length})`))}
+            </span>
+            {snapshotReplayState.triggerBarTs !== null && (
+              <span
+                className="task-banner-chip vela-snapshot-trigger-badge"
+                data-testid="vela-snapshot-replay-trigger"
+                title={`${copy.snapshotReplayTriggerBar}: ${formatLocalTimestamp(
+                  snapshotReplayState.triggerBarTs,
+                )}${snapshotReplayState.triggerLabel ? ` · ${snapshotReplayState.triggerLabel}` : ""}`}
+              >
+                {copy.snapshotReplayTriggerBar}:{" "}
+                {formatLocalTimestamp(snapshotReplayState.triggerBarTs)}
+                {snapshotReplayState.triggerLabel ? ` · ${snapshotReplayState.triggerLabel}` : ""}
+              </span>
+            )}
+            {snapshotReplayState.pluginWarnings.length > 0 && (
+              <span
+                className="task-banner-chip is-warn snapshot-replay-warn-badge"
+                data-testid="vela-snapshot-replay-warnings"
+                data-tooltip={snapshotReplayState.pluginWarnings.join("\n")}
+                data-tooltip-placement="bottom"
+              >
+                {workbenchCtx?.messages.snapshotReplayPluginWarnings(
+                  snapshotReplayState.pluginWarnings.length,
+                ) ??
+                  (isZh
+                    ? `${snapshotReplayState.pluginWarnings.length} 条警告`
+                    : `${snapshotReplayState.pluginWarnings.length} warnings`)}
+              </span>
+            )}
+            <span
+              className="task-banner-meta snapshot-replay-meta"
+              data-testid="vela-snapshot-replay-lock-status"
+              title={copy.snapshotReplayLocked}
+            >
+              {copy.snapshotReplayLocked}
+            </span>
+          </div>
+          <div className="task-banner-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn snapshot-replay-exit-btn"
+              data-testid="vela-snapshot-replay-exit-btn"
+              onClick={() => void handleExitSnapshotReplay()}
+            >
+              {copy.snapshotReplayExit}
+            </button>
+          </div>
+        </div>
+      ),
+    });
+  }
+  if (activeBacktestReplay) {
+    taskBannerItems.push({
+      kind: "backtest",
+      badge: copy.backtestReplayBadge,
+      summary: `${activeBacktestReplay.instrumentId} · ${activeBacktestReplay.timeframe}`,
+      render: () => (
+        <div
+          className="task-banner is-backtest vela-backtest-replay-banner backtest-replay-banner"
+          data-testid="vela-backtest-replay-banner"
+          role="status"
+        >
+          <div className="task-banner-info backtest-replay-info">
+            <span
+              className="task-banner-badge is-backtest backtest-replay-badge"
+              data-testid="vela-backtest-replay-badge"
+            >
+              {copy.backtestReplayBadge}
+            </span>
+            <span
+              className="mono-small task-banner-meta-primary backtest-replay-market"
+              data-testid="vela-backtest-replay-market"
+            >
+              {activeBacktestReplay.instrumentId} · {activeBacktestReplay.timeframe}
+            </span>
+            <span
+              className="task-banner-meta backtest-replay-meta"
+              data-testid="vela-backtest-replay-trades"
+            >
+              {copy.backtestReplayTradesCount(activeBacktestReplay.trades.length)}
+            </span>
+            <span
+              className={`mono-small task-banner-meta backtest-replay-return ${
+                Number(activeBacktestReplay.metrics.netReturnPct) >= 0 ? "is-up" : "is-down"
+              }`}
+              data-testid="vela-backtest-replay-return"
+            >
+              {copy.backtestReplayNetReturn(
+                formatSignedReadableDecimal(activeBacktestReplay.metrics.netReturnPct, 2),
+              )}
+            </span>
+            <span
+              className="mono-small task-banner-meta backtest-replay-run-id"
+              data-testid="vela-backtest-replay-run-id"
+            >
+              {activeBacktestReplay.runId}
+            </span>
+          </div>
+          <div className="task-banner-actions backtest-replay-actions">
+            {workbenchCtx?.setActiveWorkspaceMode && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs task-banner-btn"
+                data-testid="vela-backtest-replay-open-lab-btn"
+                onClick={() => workbenchCtx.setActiveWorkspaceMode?.("lab")}
+              >
+                {copy.backtestReplayOpenLab}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn backtest-replay-exit-btn"
+              data-testid="vela-backtest-replay-exit-btn"
+              onClick={() => {
+                bridgeRef.current?.exitBacktestTradeReplay();
+                workbenchCtx?.exitBacktestTradeReplay?.();
+              }}
+            >
+              {copy.backtestReplayExit}
+            </button>
+          </div>
+        </div>
+      ),
+    });
+  }
+  if (!isSnapshotLoading && replayState.active) {
+    taskBannerItems.push({
+      kind: "bar-replay",
+      badge: hostMessages.toolbarMenus.replayBarBannerBadge,
+      summary:
+        replayState.cursorTime !== null
+          ? `${formatLocalTimestamp(replayState.cursorTime)} (${replayState.remaining})`
+          : hostMessages.toolbarMenus.replayBarBannerBadge,
+      render: () => (
+        <div
+          className="task-banner is-bar-replay vela-bar-replay-banner"
+          data-testid="vela-bar-replay-banner"
+          role="status"
+        >
+          <div className="task-banner-info vela-bar-replay-info">
+            <span className="task-banner-badge is-bar-replay vela-bar-replay-badge">
+              {hostMessages.toolbarMenus.replayBarBannerBadge}
+            </span>
+            {replayState.cursorTime !== null && (
+              <span data-testid="vela-replay-cursor" className="mono-small task-banner-meta">
+                {formatLocalTimestamp(replayState.cursorTime)} ({replayState.remaining})
+              </span>
+            )}
+          </div>
+          <div className="task-banner-actions vela-bar-replay-actions">
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn"
+              data-testid="vela-replay-play"
+              onClick={handleToggleReplayPlay}
+            >
+              {replayState.playing ? copy.replayPause : copy.replayPlay}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn"
+              data-testid="vela-replay-step"
+              onClick={handleStepReplay}
+            >
+              {copy.replayStep}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xs task-banner-btn"
+              data-testid="vela-bar-replay-exit"
+              onClick={() => void handleToggleReplay()}
+            >
+              {copy.replayStop}
+            </button>
+          </div>
+        </div>
+      ),
+    });
+  }
+  if (!isSnapshotLoading && wakeupPickBannerOpen) {
+    taskBannerItems.push({
+      kind: "pick",
+      badge: wakeupT.pickBannerBadge,
+      summary: wakeupSelection?.anchor.label ?? wakeupT.pickBannerEmpty,
+      render: () => (
+        <WakeupPickBanner
+          locale={locale}
+          pickKind={wakeupPickKind}
+          pickMode={wakeupPickMode}
+          selection={wakeupSelection}
+          onPickKindChange={handleWakeupPickKindChange}
+          onClearSelection={() => {
+            setWakeupAckMismatchKey(null);
+            bridgeRef.current?.clearWakeupSelection();
+          }}
+          onDone={handleWakeupPickDone}
+          onCancel={handleWakeupPickCancel}
+        />
+      ),
+    });
+  }
+  if (!isSnapshotLoading && hasInProgressWakeup && activeWakeup) {
+    taskBannerItems.push({
+      kind: "wakeup",
+      badge: wakeupT.activeBannerBadge,
+      summary: activeWakeup.anchor.label,
+      render: () => (
+        <ActiveWakeupBanner
+          locale={locale}
+          activeWakeup={activeWakeup}
+          onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+          onClearFocus={handleClearWakeupFocus}
+          plugins={effectivePlugins}
+        />
+      ),
+    });
+  }
+
+  const resolveTopbarMenuAnchor = (actionId: string): HTMLElement | null => {
+    const ws = workspaceRef.current;
+    if (!ws) return null;
+    const primary = getTalariaTopbarActionAnchor(ws.root, actionId);
+    if (primary && primary.getBoundingClientRect().width > 0) {
+      return primary;
+    }
+    return getTalariaTopbarActionAnchor(ws.root, TALARIA_ACTION_IDS.more) ?? primary;
+  };
+
+  const wakeupComposerPopoverEl = (
+    <WakeupComposerPopover
+      open={wakeupComposerOpen && !isSnapshotReplayActive}
+      floating={useFloatingWakeupComposer}
+      locale={locale}
+      theme={theme}
+      instrumentId={currentWakeupInstrumentId}
+      timeframe={currentWakeupTimeframe}
+      latestBarTs={latestBarTs}
+      accountMode={activeAccountMode}
+      selection={wakeupSelection}
+      analysisMode={wakeupAnalysisMode}
+      note={wakeupNote}
+      feedback={wakeupFeedback}
+      acknowledgedMismatchKey={wakeupAckMismatchKey}
+      disabled={isSnapshotReplayActive}
+      gatewayClient={gatewayClient}
+      externalAgentActivity={externalAgentActivity}
+      recentWakeups={effectiveRecentWakeups}
+      webhookState={effectiveWebhookState}
+      onAnalysisModeChange={setWakeupAnalysisMode}
+      onNoteChange={setWakeupNote}
+      onFeedbackChange={setWakeupFeedback}
+      onAcknowledgeMismatch={setWakeupAckMismatchKey}
+      onStartPick={handleStartWakeupPick}
+      onClearSelection={() => {
+        setWakeupAckMismatchKey(null);
+        bridgeRef.current?.clearWakeupSelection();
+      }}
+      onClose={handleCloseWakeupComposer}
+      onSentOnline={(_wakeup, message) => {
+        setWakeupComposerOpen(false);
+        workspaceRef.current?.toast?.(message, "success");
+      }}
+      onWakeupStateUpdated={(nextFocus, created) => {
+        setLocalWakeupFocus(nextFocus);
+        setLocalRecentWakeups((prev) => [
+          created,
+          ...prev.filter((w) => w.wakeupId !== created.wakeupId),
+        ]);
+      }}
+      onTriggerWakeup={workbenchCtx?.triggerWakeup}
+      onOpenConnectModal={openConnectModal}
+      onOpenCollabPanel={(tab) => {
+        setWakeupComposerOpen(false);
+        openCollabPanel(tab);
+      }}
+      plugins={effectivePlugins}
+    />
+  );
 
   return (
     <section
@@ -2122,366 +2943,11 @@ export function VelaWorkbenchHost({
         color: textColor,
       }}
     >
-      <div
-        className="vela-host-strip"
-        data-testid="vela-host-strip"
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          padding: "4px 10px",
-          borderBottom: `1px solid ${borderColor}`,
-          background: barBg,
-          fontSize: 12,
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <span
-            style={{
-              fontWeight: 600,
-              padding: "2px 6px",
-              borderRadius: 4,
-              border: `1px solid ${borderColor}`,
-            }}
-          >
-            {copy.badge}
-          </span>
-          <span style={{ color: mutedColor }}>{copy.gatewayOnly}</span>
-          {loadingCount > 0 && (
-            <span data-testid="vela-loading-state" style={{ color: "#38bdf8" }}>
-              {copy.loading}
-            </span>
-          )}
-        </div>
-
-        {workbenchCtx && (
-          <div className="vela-source-filter-bar" data-testid="vela-source-filter-bar">
-            {ALL_OUTPUT_SOURCES.map((source: OutputSource) => {
-              const active = workbenchCtx.activeSources.includes(source);
-              const count = workbenchCtx.overlays.filter(
-                (ov) => ov.active && ov.source === source,
-              ).length;
-              return (
-                <button
-                  key={source}
-                  type="button"
-                  className={`source-filter-chip source-chip-${source.toLowerCase()}${active ? " is-active" : ""}`}
-                  data-testid={`source-toggle-${source}`}
-                  aria-pressed={active}
-                  aria-label={workbenchCtx.messages.sourceToggleAria(
-                    workbenchCtx.messages.outputSources[source],
-                    active,
-                  )}
-                  onClick={() => workbenchCtx.toggleSourceFilter(source)}
-                >
-                  <span className={`source-dot source-dot-${source.toLowerCase()}`} aria-hidden="true" />
-                  <span>{workbenchCtx.messages.outputSources[source]}</span>
-                  <span className="source-chip-count">{count}</span>
-                </button>
-              );
-            })}
-            {workbenchCtx.clearAiOutputs && (
-              <button
-                type="button"
-                className="btn-danger-outline btn-xs source-clear-ai-btn"
-                data-testid="clear-ai-outputs-btn"
-                disabled={
-                  snapshotReplayState.active ||
-                  (workbenchCtx.overlays.every((ov) => !ov.active || ov.source !== "AI") &&
-                    (workbenchCtx.briefings ?? []).every((b) => !b.active || b.source !== "AI"))
-                }
-                onClick={() => void workbenchCtx.clearAiOutputs?.()}
-              >
-                {workbenchCtx.messages.clearAiOutputsBtn}
-              </button>
-            )}
-          </div>
-        )}
-
-        <div
-          data-testid="vela-replay-controls"
-          style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
-        >
-          <AgentTrajectoryControls
-            locale={locale}
-            prefs={trajectoryPrefs}
-            groupCounts={trajectoryGroupCounts}
-            visibleEventCount={visibleOrderedTrajectoryConclusions.length}
-            activeEventIndex={activeTrajectoryEventIndex}
-            onToggleMaster={handleToggleTrajectoryMaster}
-            onToggleGroup={handleToggleTrajectoryGroup}
-            onToggleSubLayer={handleToggleTrajectorySubLayer}
-            onStep={handleStepTrajectory}
-          />
-          <button
-            type="button"
-            className={`btn-secondary btn-xs external-ai-trigger-btn ${
-              externalAgentActivity?.status === "online" ? "is-online" : "is-idle"
-            }`}
-            data-testid="external-ai-connect-trigger"
-            data-agent-status={
-              workbenchCtx?.wsStatus === "disconnected"
-                ? "disconnected"
-                : externalAgentActivity?.status === "online"
-                  ? "online"
-                  : "idle"
-            }
-            onClick={() => setExternalAiConnectOpen(true)}
-          >
-            <span className="external-ai-trigger-dot" aria-hidden="true" />
-            <span>{connectT.triggerLabel}</span>
-            {externalAgentActivity && externalAgentActivity.activeClientCount > 0 && (
-              <span className="external-ai-trigger-count">
-                {externalAgentActivity.activeClientCount}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            className="btn-secondary btn-xs"
-            data-testid="vela-replay-toggle"
-            disabled={
-              (!replayState.active && !replayState.hasBounds) ||
-              snapshotReplayState.active ||
-              Boolean(effectiveSnapshotId) ||
-              Boolean(activeBacktestReplay)
-            }
-            data-tooltip={
-              snapshotReplayState.active || effectiveSnapshotId
-                ? copy.replayBlockedTooltip
-                : activeBacktestReplay
-                  ? copy.replayBlockedByBacktestTooltip
-                  : undefined
-            }
-            onClick={() => void handleToggleReplay()}
-          >
-            {replayState.active ? copy.replayStop : copy.replayStart}
-          </button>
-          {replayState.active && (
-            <>
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                data-testid="vela-replay-play"
-                onClick={handleToggleReplayPlay}
-              >
-                {replayState.playing ? copy.replayPause : copy.replayPlay}
-              </button>
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                data-testid="vela-replay-step"
-                onClick={handleStepReplay}
-              >
-                {copy.replayStep}
-              </button>
-              {replayState.cursorTime !== null && (
-                <span data-testid="vela-replay-cursor" style={{ color: mutedColor }}>
-                  {formatLocalTimestamp(replayState.cursorTime)} ({replayState.remaining})
-                </span>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-
-      {!snapshotReplayState.active && (
-        <WakeupCollabBar
-          locale={locale}
-          theme={theme}
-          instrumentId={
-            workbenchCtx?.instrumentId ??
-            workspaceRef.current?.active?.symbol ??
-            initialSymbol ??
-            instruments[0]?.instrumentId ??
-            ""
-          }
-          timeframe={
-            workbenchCtx?.timeframe ??
-            (workspaceRef.current?.active?.timeframe
-              ? velaTimeframeToTalaria(workspaceRef.current.active.timeframe)
-              : undefined) ??
-            initialTimeframe
-          }
-          latestBarTs={
-            workbenchCtx?.bars?.length
-              ? workbenchCtx.bars[workbenchCtx.bars.length - 1]!.tsEvent
-              : null
-          }
-          selection={wakeupSelection}
-          pickMode={wakeupPickMode}
-          onPickModeChange={(mode) => {
-            bridgeRef.current?.setWakeupPickMode(mode);
-          }}
-          onClearSelection={() => {
-            bridgeRef.current?.clearWakeupSelection();
-          }}
-          disabled={snapshotReplayState.active}
-          gatewayClient={gatewayClient}
-          externalAgentActivity={externalAgentActivity}
-          wakeupFocus={workbenchCtx?.wakeupFocus}
-          recentWakeups={workbenchCtx?.recentWakeups}
-          webhookState={workbenchCtx?.webhookState}
-          onTriggerWakeup={workbenchCtx?.triggerWakeup}
-          onClearFocus={workbenchCtx?.clearActiveWakeupFocus}
-          onUpdateWakeupStatus={workbenchCtx?.updateWakeupStatus}
-          onSetWebhookConfig={workbenchCtx?.setWebhookConfig}
-          onOpenConnectModal={() => setExternalAiConnectOpen(true)}
-          onInspectSnapshot={workbenchCtx?.inspectSnapshot}
-          plugins={effectivePlugins}
-        />
-      )}
-
-      {snapshotReplayState.active && snapshotReplayState.snapshot && (
-        <div
-          className={`vela-snapshot-replay-banner snapshot-replay-banner${
-            snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK" ? " is-fallback" : ""
-          }`}
-          data-testid="vela-snapshot-replay-banner"
-          role="status"
-        >
-          <div className="snapshot-replay-info">
-            <span className="snapshot-replay-badge" data-testid="vela-snapshot-replay-badge">
-              {copy.snapshotReplayBadge}
-            </span>
-            <span className="mono-small snapshot-replay-id" data-testid="vela-snapshot-replay-id">
-              {snapshotReplayState.snapshot.snapshotId}
-            </span>
-            <span className="snapshot-replay-meta">
-              {copy.snapshotReplayCutoff}:{" "}
-              {formatLocalTimestamp(snapshotReplayState.snapshot.cutoffTs)}
-            </span>
-            <span className="snapshot-replay-meta">
-              {copy.snapshotReplayReason}:{" "}
-              {workbenchCtx?.messages.localizeSnapshotReason(
-                snapshotReplayState.snapshot.reason,
-              ) ?? snapshotReplayState.snapshot.reason}
-            </span>
-            <span
-              className={`snapshot-replay-param-badge ${
-                snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
-                  ? "is-fallback"
-                  : "is-recorded"
-              }`}
-              data-testid="vela-snapshot-replay-param-source"
-              data-parameter-source={snapshotReplayState.parameterSource ?? "SNAPSHOT_CONTEXT"}
-            >
-              {snapshotReplayState.parameterSource === "CURRENT_CONFIG_FALLBACK"
-                ? copy.snapshotReplayFallback
-                : (workbenchCtx?.messages.snapshotReplayContextCount(
-                    snapshotReplayState.pluginContext.length,
-                  ) ??
-                  (isZh
-                    ? `快照插件上下文 (${snapshotReplayState.pluginContext.length})`
-                    : `Snapshot Plugin Context (${snapshotReplayState.pluginContext.length})`))}
-            </span>
-            {snapshotReplayState.triggerBarTs !== null && (
-              <span
-                className="vela-snapshot-trigger-badge"
-                data-testid="vela-snapshot-replay-trigger"
-              >
-                {copy.snapshotReplayTriggerBar}:{" "}
-                {formatLocalTimestamp(snapshotReplayState.triggerBarTs)}
-                {snapshotReplayState.triggerLabel ? ` · ${snapshotReplayState.triggerLabel}` : ""}
-              </span>
-            )}
-            <span
-              className="snapshot-replay-meta"
-              data-testid="vela-snapshot-replay-lock-status"
-            >
-              {copy.snapshotReplayLocked}
-            </span>
-            {snapshotReplayState.pluginWarnings.length > 0 && (
-              <span
-                className="snapshot-replay-warn-badge"
-                data-testid="vela-snapshot-replay-warnings"
-                data-tooltip={snapshotReplayState.pluginWarnings.join("\n")}
-                data-tooltip-placement="bottom"
-              >
-                {workbenchCtx?.messages.snapshotReplayPluginWarnings(
-                  snapshotReplayState.pluginWarnings.length,
-                ) ??
-                  (isZh
-                    ? `${snapshotReplayState.pluginWarnings.length} 条警告`
-                    : `${snapshotReplayState.pluginWarnings.length} warnings`)}
-              </span>
-            )}
-          </div>
-          <button
-            type="button"
-            className="btn-secondary btn-xs snapshot-replay-exit-btn"
-            data-testid="vela-snapshot-replay-exit-btn"
-            onClick={() => void handleExitSnapshotReplay()}
-          >
-            {copy.snapshotReplayExit}
-          </button>
-        </div>
-      )}
-
-      {!snapshotReplayState.active && activeBacktestReplay && (
-        <div
-          className="vela-backtest-replay-banner backtest-replay-banner"
-          data-testid="vela-backtest-replay-banner"
-          role="status"
-        >
-          <div className="backtest-replay-info">
-            <span className="backtest-replay-badge" data-testid="vela-backtest-replay-badge">
-              {copy.backtestReplayBadge}
-            </span>
-            <span
-              className="mono-small backtest-replay-market"
-              data-testid="vela-backtest-replay-market"
-            >
-              {activeBacktestReplay.instrumentId} · {activeBacktestReplay.timeframe}
-            </span>
-            <span className="backtest-replay-meta" data-testid="vela-backtest-replay-trades">
-              {copy.backtestReplayTradesCount(activeBacktestReplay.trades.length)}
-            </span>
-            <span
-              className={`mono-small backtest-replay-return ${
-                Number(activeBacktestReplay.metrics.netReturnPct) >= 0 ? "is-up" : "is-down"
-              }`}
-              data-testid="vela-backtest-replay-return"
-            >
-              {copy.backtestReplayNetReturn(
-                formatSignedReadableDecimal(activeBacktestReplay.metrics.netReturnPct, 2),
-              )}
-            </span>
-            <span
-              className="mono-small backtest-replay-run-id"
-              data-testid="vela-backtest-replay-run-id"
-            >
-              {activeBacktestReplay.runId}
-            </span>
-          </div>
-          <div className="backtest-replay-actions">
-            {workbenchCtx?.setActiveWorkspaceMode && (
-              <button
-                type="button"
-                className="btn-secondary btn-xs"
-                data-testid="vela-backtest-replay-open-lab-btn"
-                onClick={() => workbenchCtx.setActiveWorkspaceMode?.("lab")}
-              >
-                {copy.backtestReplayOpenLab}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn-danger-outline btn-xs backtest-replay-exit-btn"
-              data-testid="vela-backtest-replay-exit-btn"
-              onClick={() => {
-                bridgeRef.current?.exitBacktestTradeReplay();
-                workbenchCtx?.exitBacktestTradeReplay?.();
-              }}
-            >
-              {copy.backtestReplayExit}
-            </button>
-          </div>
-        </div>
-      )}
+      <TaskBannerStack
+        locale={locale}
+        items={taskBannerItems}
+        onActiveKindChange={setActiveTaskBannerKind}
+      />
 
       {instruments.length === 0 && (
         <div
@@ -2549,19 +3015,72 @@ export function VelaWorkbenchHost({
         )}
 
       <div
-        style={{
-          position: "relative",
-          flex: "1 1 auto",
-          minWidth: 0,
-          minHeight: 0,
-          width: "100%",
-        }}
+        style={
+          {
+            position: "relative",
+            flex: "1 1 auto",
+            minWidth: 0,
+            minHeight: 0,
+            width: "100%",
+            "--talaria-canvas-top": `${canvasInsets.top}px`,
+            "--talaria-canvas-left": `${canvasInsets.left}px`,
+          } as React.CSSProperties
+        }
       >
         <div
           ref={containerRef}
           data-testid="vela-workspace-container"
           style={{ width: "100%", height: "100%", minWidth: 0, minHeight: 0 }}
         />
+
+        {latestFundingRecord?.value && (
+          <div
+            className="chart-funding-overlay mono-small"
+            data-testid="chart-funding-overlay"
+            aria-label={hostMessages.fundingOverlayAria}
+            title={`${hostMessages.derivFunding}${
+              latestFundingRecord.fundingIntervalHours
+                ? hostMessages.fundingIntervalLabel(latestFundingRecord.fundingIntervalHours)
+                : ""
+            }`}
+            style={{
+              left: fundingOverlayOffset.left,
+              top: fundingOverlayOffset.top,
+            }}
+          >
+            <span>
+              {hostMessages.fundingRateShortLabel} {formatFundingPct(latestFundingRecord.value)}
+            </span>
+            {latestFundingRecord.nextFundingTs !== undefined && (
+              <span className="chart-funding-settle">
+                · {hostMessages.nextFundingShortLabel}{" "}
+                {formatLocalMinuteLabel(latestFundingRecord.nextFundingTs)}
+              </span>
+            )}
+          </div>
+        )}
+
+        {loadingCount > 0 && (
+          <div
+            className="vela-loading-pill"
+            data-testid="vela-loading-state"
+            role="status"
+            aria-live="polite"
+          >
+            {copy.loading}
+          </div>
+        )}
+
+        {mountedMode === "vela" &&
+          bridgeRef.current &&
+          workspaceRef.current?.cells().map((cell) => (
+            <AnnotationLabelOverlay
+              key={cell.id}
+              bridge={bridgeRef.current}
+              cell={cell}
+              locale={locale}
+            />
+          ))}
 
         {trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.modeBands && (
           <AgentTrajectoryModeBandLabels bands={projectedModeBands} locale={locale} />
@@ -2630,41 +3149,12 @@ export function VelaWorkbenchHost({
         )}
       </div>
 
-      {workbenchCtx && <ExecutionTerminalDock />}
-
-      <footer
-        data-testid="vela-attribution"
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          padding: "3px 10px",
-          borderTop: `1px solid ${borderColor}`,
-          background: barBg,
-          color: mutedColor,
-          fontSize: 11,
-          flexShrink: 0,
-        }}
-      >
-        <span>
-          {copy.attributionPrefix}{" "}
-          <a
-            href="https://velacharts.dev"
-            target="_blank"
-            rel="noreferrer"
-            style={{ color: textColor, textDecoration: "underline" }}
-          >
-            Vela
-          </a>{" "}
-          (Apache-2.0)
-        </span>
-        <span>
-          {registeredVenueList.map((v) => v.toUpperCase()).join(" · ") ||
-            (isZh ? "权限网关" : "Gateway")}
-        </span>
-      </footer>
+      {workbenchCtx && (
+        <ExecutionTerminalDock
+          expanded={terminalDockExpanded}
+          onExpandedChange={handleTerminalDockExpandedChange}
+        />
+      )}
 
       {workbenchCtx &&
         portals.watchlist &&
@@ -2684,19 +3174,266 @@ export function VelaWorkbenchHost({
       {workbenchCtx &&
         portals.execution &&
         createPortal(<ExecutionAccountPanel compactHeader />, portals.execution)}
+      {portals.collab &&
+        createPortal(
+          <CollabSidePanel
+            locale={locale}
+            activeTab={collabTab}
+            onTabChange={setCollabTab}
+            gatewayClient={gatewayClient}
+            wakeups={effectiveRecentWakeups}
+            activeWakeup={activeWakeup}
+            conclusions={effectiveConclusions}
+            plugins={effectivePlugins}
+            externalAgentActivity={externalAgentActivity}
+            webhookState={effectiveWebhookState}
+            onClearFocus={handleClearWakeupFocus}
+            onMarkCompleted={handleMarkWakeupCompleted}
+            onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+            onViewConclusion={handleOpenConclusionInAudit}
+            onWebhookStateChange={setLocalWebhookState}
+            onSaveWebhookConfig={workbenchCtx?.setWebhookConfig}
+            onOpenConnectModal={openConnectModal}
+          />,
+          portals.collab,
+        )}
       {workbenchCtx &&
         portals.alertsDockBody &&
         createPortal(<AlertsAuditPanel section={alertsDockState.section} />, portals.alertsDockBody)}
-      <ExternalAiConnectModal
-        open={externalAiConnectOpen}
-        onClose={() => setExternalAiConnectOpen(false)}
-        locale={locale}
-        theme={theme}
-        gatewayClient={gatewayClient}
-        wsStatus={workbenchCtx?.wsStatus}
-        activity={externalAgentActivity}
-        onActivityUpdated={setExternalAgentActivity}
-      />
+      {portals.trajectorySlot &&
+        createPortal(
+          <AgentTrajectoryControls
+            locale={locale}
+            prefs={trajectoryPrefs}
+            groupCounts={trajectoryGroupCounts}
+            visibleEventCount={visibleOrderedTrajectoryConclusions.length}
+            activeEventIndex={activeTrajectoryEventIndex}
+            onToggleMaster={handleToggleTrajectoryMaster}
+            onToggleGroup={handleToggleTrajectoryGroup}
+            onToggleSubLayer={handleToggleTrajectorySubLayer}
+            onStep={handleStepTrajectory}
+          />,
+          portals.trajectorySlot,
+        )}
+      {portals.wakeupSlot &&
+        createPortal(
+          <div className="wakeup-trigger-anchor">
+            <div
+              className={`wakeup-split-btn${
+                wakeupComposerOpen || wakeupPickBannerOpen ? " is-active" : ""
+              }${hasInProgressWakeup ? " has-active-wakeup" : ""}${
+                isSnapshotReplayActive ? " is-disabled" : ""
+              }`}
+              role="group"
+              aria-label={wakeupT.triggerBtn}
+            >
+              <button
+                ref={wakeupTriggerBtnRef}
+                type="button"
+                className="wakeup-trigger-entry-btn"
+                data-testid="wakeup-composer-trigger"
+                aria-haspopup="dialog"
+                aria-expanded={wakeupComposerOpen}
+                aria-label={wakeupT.triggerAria}
+                disabled={isSnapshotReplayActive}
+                title={isSnapshotReplayActive ? wakeupT.triggerDisabledTooltip : undefined}
+                data-tooltip={isSnapshotReplayActive ? wakeupT.triggerDisabledTooltip : undefined}
+                onClick={() => {
+                  setOpenTopbarMenu(null);
+                  setWakeupComposerOpen((prev) => !prev);
+                }}
+              >
+                <span className="wakeup-sparkle-glyph" aria-hidden="true">✦</span>
+                <span className="wakeup-trigger-label">{wakeupT.triggerBtn}</span>
+                {hasInProgressWakeup && (
+                  <span
+                    className="wakeup-trigger-dot"
+                    data-testid="wakeup-trigger-active-dot"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+              <button
+                ref={wakeupSummaryBtnRef}
+                type="button"
+                className="wakeup-split-caret"
+                data-testid="wakeup-summary-toggle"
+                aria-haspopup="menu"
+                aria-expanded={openTopbarMenu === "wakeup-summary"}
+                aria-label={hostMessages.toolbarMenus.wakeupSummaryCaretAria}
+                onClick={() => {
+                  setWakeupComposerOpen(false);
+                  setOpenTopbarMenu((prev) =>
+                    prev === "wakeup-summary" ? null : "wakeup-summary",
+                  );
+                }}
+              >
+                <ChevronDown size={12} aria-hidden="true" />
+              </button>
+            </div>
+            {!useFloatingWakeupComposer && wakeupComposerPopoverEl}
+          </div>,
+          portals.wakeupSlot,
+        )}
+      {portals.topbarMenuHost &&
+        createPortal(
+          <>
+            {useFloatingWakeupComposer && wakeupComposerPopoverEl}
+            {workbenchCtx && (
+              <LayersPopover
+                open={openTopbarMenu === "layers"}
+                locale={locale}
+                theme={theme}
+                anchorEl={resolveTopbarMenuAnchor(TALARIA_ACTION_IDS.layers)}
+                hostEl={workspaceRef.current?.root ?? null}
+                activeSources={workbenchCtx.activeSources}
+                overlays={workbenchCtx.overlays}
+                onToggleSource={(source) => workbenchCtx.toggleSourceFilter(source)}
+                onClose={(restore) => handleCloseTopbarMenu("layers", restore)}
+              />
+            )}
+            <ReplayMenuPopover
+              open={openTopbarMenu === "replay"}
+              locale={locale}
+              theme={theme}
+              anchorEl={resolveTopbarMenuAnchor(TALARIA_ACTION_IDS.replay)}
+              hostEl={workspaceRef.current?.root ?? null}
+              inBarReplay={replayState.active}
+              canStartReplay={canStartBarReplay}
+              replayBlockedTooltip={replayBlockedTooltip}
+              snapshotCount={workbenchCtx?.snapshots?.length ?? 0}
+              onToggleBarReplay={() => void handleToggleReplay()}
+              onOpenSnapshots={() => {
+                if (workspaceRef.current) {
+                  setTalariaAlertsDockOpen(workspaceRef.current.root, true, "snapshots");
+                }
+              }}
+              onClose={(restore) => handleCloseTopbarMenu("replay", restore)}
+            />
+            <WakeupSummaryPopover
+              open={openTopbarMenu === "wakeup-summary"}
+              locale={locale}
+              theme={theme}
+              anchorEl={wakeupSummaryBtnRef.current}
+              hostEl={workspaceRef.current?.root ?? null}
+              recentWakeups={effectiveRecentWakeups}
+              webhookState={effectiveWebhookState}
+              disabled={isSnapshotReplayActive}
+              plugins={effectivePlugins}
+              onOpenComposer={() => {
+                if (!isSnapshotReplayActive) {
+                  setWakeupComposerOpen(true);
+                }
+              }}
+              onOpenCollabPanel={(tab) => openCollabPanel(tab)}
+              onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+              onClose={(restore) => handleCloseTopbarMenu("wakeup-summary", restore)}
+            />
+            <MoreMenuPopover
+              open={openTopbarMenu === "more"}
+              locale={locale}
+              theme={theme}
+              anchorEl={
+                workspaceRef.current
+                  ? getTalariaTopbarActionAnchor(
+                      workspaceRef.current.root,
+                      TALARIA_ACTION_IDS.more,
+                    )
+                  : null
+              }
+              hostEl={workspaceRef.current?.root ?? null}
+              inSnapshotReplay={isSnapshotReplayActive}
+              hasTimezoneTrigger={Boolean(
+                workspaceRef.current?.root.querySelector(".vela-bb-tz"),
+              )}
+              canExportPng={Boolean(workspaceRef.current?.downloadScreenshot)}
+              canManageAi={Boolean(workbenchCtx?.clearAiOutputs)}
+              isFullscreen={isChartFullscreen}
+              isCurrentInstrumentWatched={Boolean(chromeSnapshot.isCurrentInstrumentWatched)}
+              activeSourceCount={chromeSnapshot.activeSourceCount ?? 3}
+              totalSourceCount={chromeSnapshot.totalSourceCount ?? 3}
+              inBarReplay={replayState.active}
+              onOpenObjectTree={() => {
+                if (workspaceRef.current) {
+                  getTalariaWidgetContext(workspaceRef.current.root)?.togglePanel("objects");
+                }
+              }}
+              onOpenDataWindow={() => {
+                if (workspaceRef.current) {
+                  getTalariaWidgetContext(workspaceRef.current.root)?.togglePanel("dataWindow");
+                }
+              }}
+              onOpenChartSettings={() => {
+                const ws = workspaceRef.current;
+                const chartLike = ws?.active?.chart as
+                  | { renderer?: { openSettings?: () => void } }
+                  | undefined;
+                chartLike?.renderer?.openSettings?.();
+              }}
+              onOpenTimezone={() => {
+                workspaceRef.current?.root.querySelector<HTMLButtonElement>(".vela-bb-tz")?.click();
+              }}
+              onExportPng={() => {
+                workspaceRef.current?.downloadScreenshot?.();
+              }}
+              onOpenManageAi={() => {
+                if (!isSnapshotReplayActive) {
+                  setManageAiOpen(true);
+                }
+              }}
+              onOpenDownloads={() => {
+                chromeCallbacksRef.current.onOpenDownloads?.();
+              }}
+              onToggleFullscreen={() => {
+                if (workspaceRef.current) {
+                  setTalariaChartFullscreen(workspaceRef.current.root, !isChartFullscreen);
+                }
+              }}
+              onOpenLayers={() => {
+                setWakeupComposerOpen(false);
+                setOpenTopbarMenu("layers");
+              }}
+              onOpenReplay={() => {
+                setWakeupComposerOpen(false);
+                setOpenTopbarMenu("replay");
+              }}
+              onToggleWatch={() => {
+                void chromeCallbacksRef.current.onToggleWatchCurrent?.();
+              }}
+              onFreezeSnapshot={() => {
+                if (!isSnapshotReplayActive) {
+                  void chromeCallbacksRef.current.onFreezeSnapshot?.();
+                }
+              }}
+              onClose={(restore) => handleCloseTopbarMenu("more", restore)}
+            />
+            {workbenchCtx?.clearAiOutputs && (
+              <ManageAiOutputsDialog
+                open={manageAiOpen}
+                locale={locale}
+                theme={theme}
+                instrumentId={activeInstrumentId}
+                inSnapshotReplay={isSnapshotReplayActive}
+                gatewayClient={gatewayClient}
+                onConfirmClear={() => workbenchCtx.clearAiOutputs!()}
+                onClose={handleCloseManageAiDialog}
+              />
+            )}
+          </>,
+          portals.topbarMenuHost,
+        )}
+      {!hasHostExternalAiModal && (
+        <ExternalAiConnectModal
+          open={localExternalAiConnectOpen}
+          onClose={() => setLocalExternalAiConnectOpen(false)}
+          locale={locale}
+          theme={theme}
+          gatewayClient={gatewayClient}
+          wsStatus={workbenchCtx?.wsStatus}
+          activity={externalAgentActivity}
+          onActivityUpdated={setLocalExternalAgentActivity}
+        />
+      )}
     </section>
   );
 }

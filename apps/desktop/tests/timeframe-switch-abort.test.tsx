@@ -793,7 +793,7 @@ describe("Ticket 03: Timeframe switch AbortController, deduplication, and catchu
       expect(ws.getRenderedBars().length).toBe(lagged15mBars.length + catchup15mBars.length);
       expect(screen.queryByTestId("statusbar-lag-indicator")).toBeNull();
       expect(screen.queryByTestId("statusbar-refresh-btn")).toBeNull();
-      expect(screen.getByTestId("statusbar-upstream-feed").getAttribute("data-upstream-state")).toBe(
+      expect(screen.getByTestId("statusbar-health-trigger").getAttribute("data-upstream-state")).toBe(
         "LIVE",
       );
     });

@@ -19,6 +19,7 @@ import type {
     DataWindowGroup,
     DataWindowReadout,
     RendererRootAttributes,
+    PricePaneViewportMetrics,
 } from '../../core/ports/IChartRenderer';
 import type { VelaTheme } from '../../core/options';
 import type { Translator } from '../../core/i18n/types';
@@ -79,12 +80,13 @@ import { createProjector } from './drawings/Projector';
 import type { Projector, SnapMode } from '../../core/drawings';
 import type { IDrawingsRendererPort } from '../../core/drawings';
 import { formatPriceLabel } from './chrome/ticks';
+import { countdownText } from './chrome/countdown';
 import { tickDecimals } from '../../core/format/numbers';
 import { displayZone, zonedDate } from './chrome/tz';
 import { computePaneScale, expandScaleByPixels, overlaySeriesRange } from './core/autoscale';
 import { mergeTradeMarkersState, tradesPriceHints, type TradeMarkerHints } from '../shared/trade-markers';
 import { markGroupOwnVisible, markGroupVisible, mergeMarksState } from '../shared/marks-state';
-import { effectiveMarkGroups } from './chrome/marks/layout';
+import { effectiveMarkGroups, MARK_LANE_H } from './chrome/marks/layout';
 import { MarkPopover } from './chrome/marks/MarkPopover';
 import { MARK_PULSE_MS } from './chrome/marks/paint';
 import type { MarkClickEvent, MarkGroup, TimelineMark } from '../../core/marks/types';
@@ -264,6 +266,7 @@ export class NativeRenderer implements IChartRenderer {
     private labelTooltip: LabelTooltip | null = null;
     /** The timeline-mark popup (a kit Popover anchored on a lane glyph); null before mount. */
     private markPopover: MarkPopover | null = null;
+    private reservedMarkLaneH = 0;
     /** How the fanned mark stack was opened: a hover folds when the pointer leaves, a tap only on a tap elsewhere. */
     private marksExpandedBy: 'hover' | 'tap' = 'hover';
     /** The rAF loop keeping the chrome repainting while a lane glyph pulses (hover) or flashes (click); null when idle. */
@@ -600,6 +603,7 @@ export class NativeRenderer implements IChartRenderer {
                 // `false`/`true` toggles the lane; `{ visible?, groups? }` merges partially (groups additive).
                 this.scene.marks = mergeMarksState(this.scene.marks, value);
                 this.markPopover?.close(); // the open cluster may just have been hidden
+                this.syncMarkLaneReserve();
                 break;
             case 'crosshairOverride':
                 // Runtime-only (never in getConfig): a pick interaction restyles the cursor
@@ -1044,6 +1048,7 @@ export class NativeRenderer implements IChartRenderer {
         this.scene.timezone = next.timeScale.timezone;
         // timeline marks (lane toggle + per-group visibility)
         this.scene.marks = { visible: next.marks.visible, groups: { ...next.marks.groups } };
+        this.syncMarkLaneReserve();
         // candles
         this.candleUp = next.candles.upColor;
         this.candleDown = next.candles.downColor;
@@ -1692,7 +1697,7 @@ export class NativeRenderer implements IChartRenderer {
         // The hit-rects are collected by the slice prepainter (drawings paint there now).
         this.labelTooltip = new LabelTooltip(this.plot, {
             theme: () => this.chromeTheme(),
-            lookup: (x, y) => this.indicatorSlices.labelTooltipAt(x, y) ?? this.chrome.markTooltipAt(x, y, this.markGroupsInUse(), this.i18n),
+            lookup: (x, y) => this.indicatorSlices.labelTooltipAt(x, y) ?? this.chrome.markTooltipAt(x, y, this.markGroupsInUse(), this.i18n) ?? this.chrome.tradeTooltipAt(x, y),
         });
         // Timeline-mark popup, plus the chrome repaint a lane icon asks for once it has rasterized.
         this.markPopover = new MarkPopover({
@@ -2671,7 +2676,82 @@ export class NativeRenderer implements IChartRenderer {
         this.scene.markGroups = groups;
         this.scene.marksExpandedStack = null;
         this.markPopover?.close(); // the open cluster may no longer exist (a market switch replaced the set)
-        this.scheduler?.invalidate(InvalidateLevel.Chrome);
+        if (!this.syncMarkLaneReserve()) {
+            this.scheduler?.invalidate(InvalidateLevel.Chrome);
+        }
+    }
+
+    private desiredMarkLaneH(): number {
+        if (!this.scene.marks.visible || this.scene.timelineMarks.length === 0) return 0;
+        const anyVisible = this.scene.timelineMarks.some(
+            (m) => m.group === undefined || markGroupVisible(this.scene.marks, m.group, this.scene.markGroups),
+        );
+        return anyVisible ? MARK_LANE_H : 0;
+    }
+
+    private syncMarkLaneReserve(): boolean {
+        const next = this.desiredMarkLaneH();
+        if (next === this.reservedMarkLaneH) return false;
+        this.reservedMarkLaneH = next;
+        this.layoutPanes();
+        this.scheduler?.invalidate(InvalidateLevel.Full);
+        return true;
+    }
+
+    getPricePaneMetrics(): PricePaneViewportMetrics | null {
+        const pricePane = this.scene.panes.get(PRICE_PANE_ID);
+        if (!pricePane || pricePane.collapsed || pricePane.bounds.height <= 0 || this.coords.width <= 0) {
+            return null;
+        }
+        const n = this.scene.bars.length;
+        const last = n > 0 ? this.scene.bars[n - 1]! : null;
+        const lastPrice = last ? last.close : null;
+        const lastPriceY = last ? this.coords.priceToY(last.close, pricePane.scale, pricePane.bounds) : null;
+        let lastPriceChipTop: number | null = null;
+        let lastPriceChipBottom: number | null = null;
+        if (last && lastPriceY !== null && !this.scene.candlesHidden) {
+            const hasCountdown =
+                this.scene.showCountdown &&
+                !this.scene.variableDuration &&
+                countdownText(last.time, this.coords.barInterval, clockCorrection.now(), this.scene.format) !== null;
+            if (this.scene.showPriceLabel && hasCountdown) {
+                lastPriceChipTop = lastPriceY - 8;
+                lastPriceChipBottom = lastPriceY + 24;
+            } else if (this.scene.showPriceLabel || hasCountdown) {
+                lastPriceChipTop = lastPriceY - 8;
+                lastPriceChipBottom = lastPriceY + 8;
+            }
+        }
+        const volumePane = this.nativeLayerPane('volume') ?? pricePane;
+        const volumeHeight =
+            this.volumeActive && !this.volumeHidden && !volumePane.collapsed && volumePane === pricePane && this.scene.volumeLayer
+                ? pricePane.bounds.height * this.scene.volumeLayer.heightFrac
+                : 0;
+        const lastBarX = n > 0 ? this.coords.logicalToX(n - 1) : null;
+        const scale = pricePane.scale;
+        const bounds = pricePane.bounds;
+        return {
+            width: this.coords.width,
+            height: this.coords.height,
+            toolbarGutter: this.toolbarGutter,
+            rightAxisWidth: this.rightAxisW,
+            pricePaneTop: bounds.top,
+            pricePaneHeight: bounds.height,
+            volumeHeight,
+            lastPrice,
+            lastPriceY,
+            lastPriceChipTop,
+            lastPriceChipBottom,
+            lastBarX,
+            logScale: Boolean(scale.log),
+            priceMin: scale.min,
+            priceMax: scale.max,
+            priceToY: (price: number) => {
+                if (!Number.isFinite(price)) return null;
+                const y = this.coords.priceToY(price, scale, bounds);
+                return Number.isFinite(y) ? y : null;
+            },
+        };
     }
 
     onMarkClick(cb: (e: MarkClickEvent) => void): Unsubscribe {
@@ -4412,7 +4492,7 @@ export class NativeRenderer implements IChartRenderer {
 
     private layoutPanes(): void {
         const panes = this.scene.orderedPanes();
-        const dataHeight = this.coords.height;
+        const dataHeight = Math.max(0, this.coords.height - this.reservedMarkLaneH);
         // Tell the legend which panes are collapsed (→ show only the master row) before repositioning.
         this.inputsUI?.setCollapsedPanes(this.collapsedMasterMap());
         // Maximized: the chosen pane fills the plot; the rest collapse to zero-height (hidden but retained).

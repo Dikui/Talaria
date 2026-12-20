@@ -49,6 +49,11 @@ import {
   SNAPSHOT_REPLAY_NATIVE_TYPE,
   unregisterTalariaNativeIndicators,
 } from "../src/chart/vela-core-projections.js";
+import {
+  TALARIA_ACTION_IDS,
+  ensureTalariaWorkspaceChromeRegistered,
+} from "../src/chart/vela-workspace-chrome.js";
+import { mountFakeVelaTopbar } from "./helpers/fake-vela-topbar.js";
 import { App } from "../src/renderer/App.js";
 import {
   VelaWorkbenchHost,
@@ -353,6 +358,8 @@ function createSpyWorkspace() {
           },
         },
       ];
+      ensureTalariaWorkspaceChromeRegistered();
+      const cleanupTopbar = mountFakeVelaTopbar(root, cells[0]!.chart);
 
       return {
         root,
@@ -369,7 +376,10 @@ function createSpyWorkspace() {
         getState,
         applyState,
         on: vi.fn(() => () => {}),
-        destroy,
+        destroy: vi.fn(() => {
+          cleanupTopbar();
+          destroy();
+        }),
       };
     },
   );
@@ -479,10 +489,8 @@ describe("VelaWorkbenchHost", () => {
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("light");
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("zh-Hans");
 
-    // Visible Apache-2.0 Vela attribution
-    const attribution = screen.getByTestId("vela-attribution");
-    expect(attribution.textContent).toContain("Vela");
-    expect(attribution.textContent).toContain("Apache-2.0");
+    // Vela attribution moved to App statusbar right (no standalone footer row inside VelaWorkbenchHost)
+    expect(screen.queryByTestId("vela-attribution")).toBeNull();
     expect(spy.registerProvider).not.toHaveBeenCalled();
   });
 
@@ -567,9 +575,13 @@ describe("VelaWorkbenchHost", () => {
     );
 
     await act(async () => {
+      fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
+    });
+    await act(async () => {
       fireEvent.click(screen.getByTestId("vela-replay-toggle"));
     });
     expect(spy.replay.start).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("vela-bar-replay-banner")).toBeTruthy();
     expect(screen.getByTestId("vela-replay-play")).toBeTruthy();
     expect(screen.getByTestId("vela-replay-step")).toBeTruthy();
 
@@ -580,7 +592,7 @@ describe("VelaWorkbenchHost", () => {
     expect(spy.replay.step).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("vela-replay-toggle"));
+      fireEvent.click(screen.getByTestId("vela-bar-replay-exit"));
     });
     expect(spy.replay.stop).toHaveBeenCalledTimes(1);
   });
@@ -604,7 +616,7 @@ describe("VelaWorkbenchHost", () => {
     expect(screen.getByTestId("vela-empty-instruments")).toBeTruthy();
     expect(screen.getByTestId("vela-workspace-fallback")).toBeTruthy();
     expect(screen.getByTestId("vela-fallback-providers").textContent).toContain("数据源：binance、okx");
-    expect(screen.getByTestId("vela-attribution").textContent).toContain("Apache-2.0");
+    expect(screen.queryByTestId("vela-attribution")).toBeNull();
 
     fireEvent.click(screen.getByText("历史数据下载"));
     expect(onOpenDownloads).toHaveBeenCalledTimes(1);
@@ -628,14 +640,16 @@ describe("VelaWorkbenchHost", () => {
     });
     expect(screen.queryByTestId("vela-workspace-toggle")).toBeNull();
     expect(screen.queryByTestId("instrument-picker-trigger")).toBeNull();
-    expect(screen.getByTestId("vela-attribution")).toBeTruthy();
+    expect(screen.queryByTestId("vela-attribution")).toBeNull();
+    expect(screen.getByTestId("statusbar-attribution").textContent).toContain("Apache-2.0");
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("en");
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("dark");
 
-    // Locale and theme toggles sync live into VelaWorkbenchHost
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    // Locale and theme toggles inside settings popover sync live into VelaWorkbenchHost
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("zh-Hans");
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("light");
   });
 
@@ -907,6 +921,8 @@ function createFullBridgeSpyWorkspace(initialCells: FullCellHarness[]) {
       const root = document.createElement("div");
       root.className = "vela-workspace";
       container.appendChild(root);
+      ensureTalariaWorkspaceChromeRegistered();
+      mountFakeVelaTopbar(root, Array.from(cells.values())[0]?.cell.chart);
 
       const wsProxy: VelaWorkspaceLike = {
         root,
@@ -1037,8 +1053,8 @@ function makeWorkbenchContextForHost(
     inspectSnapshot: vi.fn(async () => {}),
     exitSnapshotReplay: vi.fn(),
     clearInspectedSnapshot: vi.fn(),
-    triggerLatchingStop: vi.fn(async () => {}),
-    releaseLatchingStop: vi.fn(async () => {}),
+    triggerLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "LATCHED_STOP" as const })),
+    releaseLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const })),
     openDownloadsModal: vi.fn(),
     enqueueDownloadJob: vi.fn(),
     controlDownloadJob: vi.fn(async () => {}),
@@ -1402,7 +1418,8 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
       />,
     );
 
-    // 1. Start Vela Bar Replay first
+    // 1. Start Vela Bar Replay first via Replay menu
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     await act(async () => {
       fireEvent.click(screen.getByTestId("vela-replay-toggle"));
     });
@@ -1435,9 +1452,11 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     });
 
     expect(wsHarness.replayStopSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     expect(
       (screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled,
     ).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.getByTestId("vela-snapshot-replay-id").textContent).toBe("snap-replay-001");
     expect(screen.getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
       "Snapshot Plugin Context (1)",
@@ -1486,6 +1505,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     await waitFor(() => {
       expect(screen.queryByTestId("vela-snapshot-replay-banner")).toBeNull();
     });
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     expect(
       (screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled,
     ).toBe(false);
@@ -2088,9 +2108,11 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     expect(screen.getByTestId("vela-backtest-replay-open-lab-btn").textContent).toBe("返回回测报告");
     expect(screen.getByTestId("vela-backtest-replay-exit-btn").textContent).toBe("退出回测复盘");
 
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     const replayToggle = screen.getByTestId("vela-replay-toggle") as HTMLButtonElement;
     expect(replayToggle.disabled).toBe(true);
     expect(replayToggle.getAttribute("data-tooltip")).toContain("回测复盘");
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(
       c1.cell.chart.indicators().some((h) => h.nativeType === BACKTEST_TRADES_NATIVE_TYPE),
     ).toBe(true);
@@ -2131,7 +2153,130 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     await waitFor(() => {
       expect(screen.queryByTestId("vela-backtest-replay-banner")).toBeNull();
     });
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(false);
+
+    unmount();
+    c1.cell.chart.destroy();
+  });
+
+  // [medium][spec] Source: .scratch/trade-layout-v2/issues/05-banners.md §1 & 验收
+  it("shows snapshot replay above an existing active wakeup with overflow switcher while keeping wakeup disabled", async () => {
+    const sampleBars = makeSampleBars();
+    const ohlcv = sampleBars.map((b) => ({
+      time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+    }));
+    const c1 = createHeadlessVelaCell("c1", "BINANCE:BTC-USDT-PERP", "60", ohlcv);
+    await c1.cell.chart.ready();
+    const wsHarness = createFullBridgeSpyWorkspace([c1]);
+
+    const snapshotPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-overlap-001",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: sampleBars[2]!.tsEvent,
+        reason: "ALERT_TRIGGER",
+        sha256: "b".repeat(64),
+        createdTs: sampleBars[2]!.tsEvent,
+        barCount: sampleBars.length,
+        derivativeCount: 0,
+        pluginContext: [],
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      pluginWarnings: ["Missing plugin context"],
+      bars: sampleBars,
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    };
+    const { client } = makeFakeGatewayClient();
+    (client as unknown as Record<string, unknown>).replaySnapshot = vi.fn(
+      async () => snapshotPayload,
+    );
+
+    const activeWakeup = {
+      wakeupId: "wk-overlap-1",
+      source: "HUMAN" as const,
+      status: "WAITING_AGENT" as const,
+      analysisMode: "LIVE" as const,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h" as const,
+      cutoffTs: sampleBars[2]!.tsEvent,
+      snapshotId: "snap-wk-1",
+      anchor: {
+        kind: "single_bar" as const,
+        startTs: sampleBars[2]!.tsEvent,
+        endTs: sampleBars[2]!.tsEvent,
+        label: "Bar 3 focus",
+      },
+      note: "Check breakout",
+      createdTs: sampleBars[2]!.tsEvent,
+      updatedTs: sampleBars[2]!.tsEvent,
+    };
+
+    const ctxValue = makeWorkbenchContextForHost({
+      locale: "zh-CN",
+      messages: getWorkbenchMessages("zh-CN"),
+      wakeupFocus: { status: "WAITING_AGENT", activeWakeup, waitingCount: 1 },
+      recentWakeups: [activeWakeup],
+    });
+
+    const { rerender, unmount } = render(
+      <WorkbenchContext.Provider value={ctxValue}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          snapshotReplay={{ snapshotId: "snap-overlap-001" }}
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("vela-snapshot-replay-banner")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("wakeup-active-banner")).toBeNull();
+    expect(screen.getByTestId("task-banner-more-btn").textContent).toBe("另有 1 项");
+    expect((screen.getByTestId("wakeup-composer-trigger") as HTMLButtonElement).disabled).toBe(true);
+
+    // Switching to peek at the background wakeup banner must NOT re-enable wakeup trigger.
+    fireEvent.click(screen.getByTestId("task-banner-more-btn"));
+    fireEvent.click(screen.getByTestId("task-banner-switch-wakeup"));
+    expect(screen.getByTestId("wakeup-active-banner")).toBeTruthy();
+    expect((screen.getByTestId("wakeup-composer-trigger") as HTMLButtonElement).disabled).toBe(true);
+
+    // Exiting snapshot replay reveals wakeup banner alone and re-enables wakeup trigger.
+    rerender(
+      <WorkbenchContext.Provider value={ctxValue}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          snapshotReplay={null}
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("wakeup-active-banner")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("task-banner-more-btn")).toBeNull();
+    expect((screen.getByTestId("wakeup-composer-trigger") as HTMLButtonElement).disabled).toBe(false);
 
     unmount();
     c1.cell.chart.destroy();

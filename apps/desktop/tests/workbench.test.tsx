@@ -1211,6 +1211,7 @@ function createWorkbenchTestWorkspace(initialOhlcv?: OHLCV[]) {
       const panelsHost = document.createElement("div");
       const stripsHost = document.createElement("div");
       const actionsHost = document.createElement("div");
+      actionsHost.className = "vela-widget-topbar";
       root.append(actionsHost, panelsHost, stripsHost);
       container.appendChild(root);
 
@@ -1388,10 +1389,12 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     // Visible Vela Apache-2.0 attribution
     const velaLink = document.querySelector('a[href="https://velacharts.dev"]');
     expect(velaLink).not.toBeNull();
-    expect(screen.getByTestId("vela-attribution").textContent).toContain("Apache-2.0");
+    expect(screen.getByTestId("statusbar-attribution").textContent).toContain("Apache-2.0");
 
-    // Theme toggle switches dark <-> light
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
+    // Theme toggle inside settings popover switches dark <-> light
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
     await waitFor(() => {
       expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
       expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("light");
@@ -1489,7 +1492,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /unlock system/i })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /unlock to analysis only/i })).toBeTruthy();
     });
 
     const draftPanel = await screen.findByTestId("panel-draft-inbox");
@@ -1507,10 +1510,242 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(within(screen.getByTestId("draft-snapshot-inspector")).getByText(/a{12}/i)).toBeTruthy();
     });
 
-    // Unlock System releases LATCHED_STOP
-    fireEvent.click(screen.getByRole("button", { name: /unlock system/i }));
+    // Unlock System opens confirmation dialog explaining Analysis Only won't auto-resume trading
+    fireEvent.click(screen.getByTestId("unlock-stop-btn"));
+    const dialog = await screen.findByTestId("unlock-stop-dialog");
+    expect(dialog.textContent).toMatch(/analysis only/i);
+    expect(dialog.textContent).toMatch(/will not automatically resume trading/i);
+    expect(calls.releaseLatchingStop).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("unlock-stop-confirm-btn"));
     await waitFor(() => {
       expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1
+  it("dispatches emergency stop in one click with pending lock, separates read-only mode label, and hides statusbar badge", async () => {
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "ACTIVE",
+      drafts: [],
+      alerts: [],
+    });
+    let resolveStop!: (value: { readonly mode: SystemTradingMode }) => void;
+    client.triggerLatchingStop = async (reason) => {
+      calls.triggerLatchingStop(reason);
+      return new Promise((resolve) => {
+        resolveStop = resolve;
+      });
+    };
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const modeLabel = await screen.findByTestId("header-system-mode-label");
+    const stopBtn = screen.getByTestId("header-stop-btn") as HTMLButtonElement;
+    expect(screen.queryByTestId("system-mode-badge")).toBeNull();
+    expect(modeLabel.textContent).toContain("运行中");
+    expect(stopBtn.textContent).toContain("紧急停机");
+    expect(stopBtn.disabled).toBe(false);
+
+    // One click fires immediately without confirmation dialog
+    fireEvent.click(stopBtn);
+    expect(screen.queryByTestId("unlock-stop-dialog")).toBeNull();
+    await waitFor(() => {
+      expect(calls.triggerLatchingStop).toHaveBeenCalledTimes(1);
+      expect(stopBtn.disabled).toBe(true);
+      expect(stopBtn.textContent).toContain("停机中");
+      expect(modeLabel.textContent).toContain("停机请求中");
+    });
+
+    // Duplicate click while pending must not send a second request
+    fireEvent.click(stopBtn);
+    expect(calls.triggerLatchingStop).toHaveBeenCalledTimes(1);
+
+    resolveStop({ mode: "LATCHED_STOP" });
+
+    await waitFor(() => {
+      expect(modeLabel.textContent).toContain("已锁定");
+      expect(stopBtn.textContent).toContain("已锁定");
+      expect(stopBtn.disabled).toBe(true);
+      expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+    });
+
+    // Locked topbar button cannot unlock in place
+    fireEvent.click(stopBtn);
+    expect(calls.releaseLatchingStop).not.toHaveBeenCalled();
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1-6 (regression)
+  it("shows unconfirmed state instead of locked when gateway rejects or returns non-latched mode", async () => {
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "ACTIVE",
+      drafts: [],
+      alerts: [],
+    });
+    let attempt = 0;
+    client.triggerLatchingStop = async (reason) => {
+      calls.triggerLatchingStop(reason);
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error("gateway offline");
+      }
+      return { mode: "ACTIVE" };
+    };
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const modeLabel = await screen.findByTestId("header-system-mode-label");
+    const stopBtn = screen.getByTestId("header-stop-btn") as HTMLButtonElement;
+    expect(modeLabel.textContent).toContain("运行中");
+
+    // Attempt 1: gateway rejection
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(modeLabel.textContent).toContain("停机未确认");
+      expect(stopBtn.textContent).toContain("停机未确认 · 重试");
+      expect(stopBtn.disabled).toBe(false);
+    });
+    expect(screen.queryByTestId("latching-stop-banner")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("gateway offline");
+
+    // Attempt 2: gateway returns non-LATCHED_STOP mode
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(calls.triggerLatchingStop).toHaveBeenCalledTimes(2);
+      expect(modeLabel.textContent).toContain("停机未确认");
+      expect(stopBtn.textContent).toContain("停机未确认 · 重试");
+    });
+    expect(screen.queryByTestId("latching-stop-banner")).toBeNull();
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1-6 (regression)
+  it("keeps locked state when triggerLatchingStop succeeds even if audit refresh fails", async () => {
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "ACTIVE",
+      drafts: [],
+      alerts: [],
+    });
+    let failAudits = false;
+    const origListAudits = client.listAuditRecords;
+    client.listAuditRecords = async (...args) => {
+      if (failAudits) throw new Error("audit query timeout");
+      return origListAudits(...args);
+    };
+    const origTrigger = client.triggerLatchingStop;
+    client.triggerLatchingStop = async (reason) => {
+      failAudits = true;
+      return origTrigger(reason);
+    };
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const modeLabel = await screen.findByTestId("header-system-mode-label");
+    const stopBtn = screen.getByTestId("header-stop-btn") as HTMLButtonElement;
+    expect(modeLabel.textContent).toContain("运行中");
+
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(calls.triggerLatchingStop).toHaveBeenCalledTimes(1);
+      expect(modeLabel.textContent).toContain("已锁定");
+      expect(stopBtn.textContent).toContain("已锁定");
+      expect(stopBtn.disabled).toBe(true);
+      expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+      expect(screen.getByRole("status").textContent).toContain("audit query timeout");
+    });
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1-4 (regression)
+  it("requires confirmation to unlock from banner and stays locked if cancel or gateway release fails", async () => {
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "LATCHED_STOP",
+      drafts: [],
+      alerts: [],
+    });
+    let releaseAttempt = 0;
+    client.releaseLatchingStop = async () => {
+      calls.releaseLatchingStop();
+      releaseAttempt += 1;
+      if (releaseAttempt === 1) {
+        throw new Error("release denied");
+      }
+      if (releaseAttempt === 2) {
+        return { mode: "LATCHED_STOP" };
+      }
+      return { mode: "ANALYSIS_ONLY" };
+    };
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const unlockBtn = await screen.findByTestId("unlock-stop-btn");
+    fireEvent.click(unlockBtn);
+    const dialog = await screen.findByTestId("unlock-stop-dialog");
+    expect(dialog.textContent).toContain("仅分析");
+    expect(dialog.textContent).toContain("不会自动恢复交易");
+
+    // Cancel does not call release
+    fireEvent.click(screen.getByTestId("unlock-stop-cancel-btn"));
+    expect(screen.queryByTestId("unlock-stop-dialog")).toBeNull();
+    expect(calls.releaseLatchingStop).not.toHaveBeenCalled();
+
+    // Confirm failure keeps dialog open and locked
+    fireEvent.click(screen.getByTestId("unlock-stop-btn"));
+    fireEvent.click(await screen.findByTestId("unlock-stop-confirm-btn"));
+    await waitFor(() => {
+      expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("unlock-stop-dialog").textContent).toContain("release denied");
+      expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+    });
+
+    // Confirm returning LATCHED_STOP keeps locked
+    fireEvent.click(screen.getByTestId("unlock-stop-confirm-btn"));
+    await waitFor(() => {
+      expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+    });
+
+    // Confirm returning ANALYSIS_ONLY unlocks and closes dialog
+    fireEvent.click(screen.getByTestId("unlock-stop-confirm-btn"));
+    await waitFor(() => {
+      expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(3);
+      expect(screen.queryByTestId("unlock-stop-dialog")).toBeNull();
+      expect(screen.queryByTestId("latching-stop-banner")).toBeNull();
+      expect(screen.getByTestId("header-system-mode-label").textContent).toContain("仅分析模式");
     });
   });
 
@@ -1535,7 +1770,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(document.querySelector('[data-workbench-locale="zh-CN"]')).not.toBeNull();
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("zh-Hans");
-    expect(screen.getByTestId("vela-attribution").textContent).toContain("图表引擎：");
+    expect(screen.getByTestId("statusbar-attribution").textContent).toContain("图表引擎：");
     expect(screen.getByTestId("vela-alerts-dock").textContent).toContain("预警与审计");
 
     // Chinese plugin display names
@@ -1560,15 +1795,16 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
 
     expect(await screen.findByRole("button", { name: "确认并升格" })).toBeTruthy();
 
-    // Switch live to English and verify persistence
-    const localeToggle = screen.getByTestId("locale-toggle");
-    expect(localeToggle.textContent).toBe("中文 → EN");
+    // Switch live to English and verify persistence via settings popover
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    const localeToggle = screen.getByTestId("settings-locale-btn");
+    expect(localeToggle.textContent).toContain("中文 → EN");
     fireEvent.click(localeToggle);
 
     await waitFor(() => {
       expect(document.documentElement.lang).toBe("en");
       expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("en");
-      expect(screen.getByTestId("vela-attribution").textContent).toContain("Charts powered by");
+      expect(screen.getByTestId("statusbar-attribution").textContent).toContain("Charts powered by");
     });
     expect(window.localStorage.getItem("talaria.locale")).toBe("en");
 
@@ -2063,7 +2299,11 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     expect(within(banner).getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
       "Current Config Fallback",
     );
-    expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
+    await waitFor(() => {
+      expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(true);
+    });
+    fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => {
       expect(
         Array.from(ws.getMountedModels().values()).some(
@@ -2076,6 +2316,9 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     fireEvent.click(screen.getByTestId("vela-snapshot-replay-exit-btn"));
     await waitFor(() => {
       expect(screen.queryByTestId("vela-snapshot-replay-banner")).toBeNull();
+    });
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
+    await waitFor(() => {
       expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(false);
     });
 
@@ -2251,7 +2494,10 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       });
     });
 
-    expect(screen.getByTestId("workbench-statusbar").textContent).toContain("BINANCE:BTC-USDT-PERP");
+    expect(screen.getByTestId("statusbar-venues").textContent).toContain("BINANCE");
+    expect(screen.getByTestId("statusbar-health-trigger").getAttribute("data-health-state")).toBe(
+      "healthy",
+    );
   });
 
   it("renders HUMAN/SCRIPT/AI badges, per-source visibility toggles, briefings, one-click AI cleanup, long titles, empty states, themes, locales, and 1440/390 viewports", async () => {
@@ -2329,6 +2575,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     expect(longTitleEl.className).toContain("wrap-anywhere");
 
     // Per-source visibility toggle hides AI overlays & briefings
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.layers}`));
     const aiToggle = screen.getByTestId("source-toggle-AI");
     expect(aiToggle.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(aiToggle);
@@ -2347,8 +2594,9 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // Switch to light theme, English locale, and 390px viewport
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     setViewportWidth(390);
 
     await waitFor(() => {
@@ -2357,8 +2605,16 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(overlaysPanel.querySelector(".source-badge.source-script")?.textContent).toBe("Script");
     });
 
-    // One-click AI cleanup clears AI overlays & AI briefings while keeping HUMAN and SCRIPT intact
-    fireEvent.click(screen.getByTestId("clear-ai-outputs-btn"));
+    // Manage AI Outputs via More menu requires explicit confirmation and preserves HUMAN & SCRIPT
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.more}`));
+    fireEvent.click(await screen.findByTestId("more-manage-ai-outputs-btn"));
+    const manageDialog = await screen.findByTestId("manage-ai-outputs-dialog");
+    await waitFor(() => {
+      expect(
+        (within(manageDialog).getByTestId("manage-ai-confirm-btn") as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+    fireEvent.click(within(manageDialog).getByTestId("manage-ai-confirm-btn"));
     await waitFor(() => {
       expect(briefingsPanel.querySelectorAll(".briefing-card")).toHaveLength(1);
       expect(overlaysPanel.querySelectorAll(".overlay-card")).toHaveLength(2);
@@ -2367,6 +2623,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // Toggle off HUMAN and SCRIPT to verify empty states render cleanly
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.layers}`));
     fireEvent.click(screen.getByTestId("source-toggle-HUMAN"));
     fireEvent.click(screen.getByTestId("source-toggle-SCRIPT"));
     await waitFor(() => {
@@ -2562,8 +2819,9 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // Switch to light theme, English locale, and 390px viewport
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     setViewportWidth(390);
 
     await waitFor(() => {
@@ -2669,13 +2927,14 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     );
 
     const localBadge = await screen.findByTestId("statusbar-local-conn");
-    const upstreamBadge = await screen.findByTestId("statusbar-upstream-feed");
+    const upstreamBadge = await screen.findByTestId("statusbar-health-trigger");
 
     await waitFor(() => {
       expect(localBadge.textContent).toBe("本地连接");
       expect(upstreamBadge.getAttribute("data-upstream-state")).toBe("RECONNECTING");
       expect(upstreamBadge.className).toContain("is-alert");
-      expect(upstreamBadge.textContent).toContain("⚠ 上游重连中 (480)");
+      expect(upstreamBadge.textContent).toContain("⚠ 降级");
+      expect(upstreamBadge.textContent).toContain("上游重连中 (480)");
       expect(upstreamBadge.textContent).toContain("read ECONNRESET");
       expect(screen.getByTestId("statusbar-gap-indicator").textContent).toContain(
         "⚠ 断层 1 处 · 缺 12 根",
@@ -2775,7 +3034,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(setMarketSpy).toHaveBeenCalledWith({ force: true });
       expect(screen.queryByTestId("statusbar-refresh-btn")).toBeNull();
       expect(screen.queryByTestId("statusbar-gap-indicator")).toBeNull();
-      expect(screen.getByTestId("statusbar-upstream-feed").getAttribute("data-upstream-state")).toBe(
+      expect(screen.getByTestId("statusbar-health-trigger").getAttribute("data-upstream-state")).toBe(
         "LIVE",
       );
     });
@@ -2919,7 +3178,8 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // 3. Switch to English & 390px mobile viewport and create RSI(14) > 70 constant alert
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     setViewportWidth(390);
     await waitFor(() => {
       expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();
@@ -3057,8 +3317,8 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       disableAlertRule: async () => {},
       inspectSnapshot: async () => {},
       clearInspectedSnapshot: () => {},
-      triggerLatchingStop: async () => {},
-      releaseLatchingStop: async () => {},
+      triggerLatchingStop: async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }),
+      releaseLatchingStop: async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }),
       openDownloadsModal: () => {},
       enqueueDownloadJob: async () => {
         throw new Error("unused");

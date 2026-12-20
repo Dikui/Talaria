@@ -136,6 +136,7 @@ export type {
     DataWindowGroup,
     DataWindowRow,
     DataWindowOHLC,
+    PricePaneViewportMetrics,
 } from './core/ports/IChartRenderer';
 export type {
     ScriptingEngine,

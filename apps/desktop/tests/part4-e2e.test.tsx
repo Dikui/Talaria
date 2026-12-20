@@ -51,6 +51,7 @@ import {
   widgetAttachments,
   type WidgetContext,
 } from "@talaria/vela/plugin";
+import { attachTopbarActionButtons } from "./helpers/fake-vela-topbar.js";
 import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import { buildDefaultDemoFixtures, startTalariaDaemon } from "@talaria/daemon";
 import {
@@ -574,7 +575,14 @@ function createPart4VelaHarness(initialBars: OHLCV[]) {
       builtInRange.className = "vela-bb-range";
       builtInRange.textContent = "1D";
       bottombar.appendChild(builtInRange);
-      root.append(panelsHost, stripsHost, bottombar);
+      const topbar = document.createElement("div");
+      topbar.className = "vela-widget-topbar";
+      const leftHost = document.createElement("span");
+      leftHost.className = "vela-widget-actions-left";
+      const rightHost = document.createElement("span");
+      rightHost.className = "vela-widget-actions";
+      topbar.append(leftHost, rightHost);
+      root.append(topbar, panelsHost, stripsHost, bottombar);
       container.appendChild(root);
 
       const ctx: WidgetContext = {
@@ -617,6 +625,7 @@ function createPart4VelaHarness(initialBars: OHLCV[]) {
       latestCtx = ctx;
 
       const disposers: Array<() => void> = [];
+      attachTopbarActionButtons(topbar, ctx);
       for (const panel of sidePanels()) {
         if (!panel.id.startsWith("talaria.")) continue;
         const body = document.createElement("div");
@@ -963,8 +972,10 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     await waitFor(
       () => {
         expect(screen.getByTestId("vela-workbench-host")).toBeTruthy();
-        expect(screen.getByTestId("wakeup-collab-bar")).toBeTruthy();
-        expect(screen.getByTestId("external-ai-connect-trigger")).toBeTruthy();
+        expect(screen.getByTestId("wakeup-composer-trigger")).toBeTruthy();
+        expect(screen.queryByTestId("wakeup-collab-bar")).toBeNull();
+        expect(screen.getByTestId("header-external-ai-btn")).toBeTruthy();
+        expect(screen.queryByTestId("external-ai-connect-trigger")).toBeNull();
       },
       { timeout: 10_000 },
     );
@@ -1006,7 +1017,7 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     );
 
     // Open External AI Connect modal in UI -> verify Antigravity snippet & rotate credential
-    fireEvent.click(screen.getByTestId("external-ai-connect-trigger"));
+    fireEvent.click(screen.getByTestId("header-external-ai-btn"));
     const connectDialog = await screen.findByTestId("external-ai-connect-dialog");
     await waitFor(() => {
       expect(within(connectDialog).getByTestId("external-ai-mcp-url").textContent).toBe(
@@ -1053,8 +1064,10 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     // -----------------------------------------------------------------------
     // 2. Chart selection -> WakeupEvent (BACKTEST vs LIVE cutoff) + SCRIPT alert -> WS + Webhook
     // -----------------------------------------------------------------------
-    // Configure Webhook via UI in WakeupCollabBar
+    // Configure Webhook via UI inside Collaboration side panel (opened from composer link)
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
     fireEvent.click(screen.getByTestId("wakeup-webhook-btn"));
+    expect(screen.getByTestId("collab-tab-webhook").getAttribute("aria-selected")).toBe("true");
     const webhookToggle = screen.getByTestId("webhook-enabled-toggle") as HTMLInputElement;
     if (!webhookToggle.checked) {
       fireEvent.click(webhookToggle);
@@ -1065,10 +1078,13 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     });
     await waitFor(
       () => {
-        expect(screen.getByTestId("wakeup-webhook-status").textContent).toBe("ON");
+        expect(screen.getByTestId("webhook-saved-notice")).toBeTruthy();
+        expect(screen.getByTestId("webhook-config-badge").textContent).toBe("ON");
       },
       { timeout: 10_000 },
     );
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
+    expect(screen.getByTestId("wakeup-webhook-status").textContent).toBe("ON");
 
     // Ingest a "future" bar AFTER anchor cutoff to prove BACKTEST blocks lookahead while LIVE sees it
     const anchorBar = initialView.bars[initialView.bars.length - 10]!;
@@ -1099,14 +1115,16 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
       },
       { timeout: 10_000 },
     );
-    fireEvent.click(screen.getByTestId("wakeup-single-mode-btn"));
+    fireEvent.click(screen.getByTestId("wakeup-pick-start-btn"));
     act(() => {
       harness.emitBarClick(anchorBar.tsEvent);
     });
     await waitFor(() => {
+      expect(screen.getByTestId("wakeup-pick-banner")).toBeTruthy();
       expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Single Bar");
-      expect(screen.getByTestId("wakeup-pick-off-btn").getAttribute("aria-pressed")).toBe("true");
     });
+    fireEvent.click(screen.getByTestId("wakeup-pick-done-btn"));
+    expect(screen.getByTestId("wakeup-composer-popover")).toBeTruthy();
     fireEvent.click(screen.getByTestId("wakeup-mode-backtest"));
     fireEvent.change(screen.getByTestId("wakeup-note-input"), {
       target: { value: "Audit pullback strictly without lookahead" },
@@ -1472,22 +1490,24 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     // Verify UI shows source filter toggles & AI alert/overlay
     await waitFor(
       () => {
-        expect(screen.getByTestId("source-toggle-HUMAN")).toBeTruthy();
-        expect(screen.getByTestId("source-toggle-SCRIPT")).toBeTruthy();
-        expect(screen.getByTestId("source-toggle-AI")).toBeTruthy();
+        expect(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.layers}`)).toBeTruthy();
         expect(
-          harness.getSyncedDrawings().some((d) => d.text?.value?.includes("AI Direct Resistance")),
+          harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 51400),
         ).toBe(true);
       },
       { timeout: 10_000 },
     );
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.layers}`));
+    expect(screen.getByTestId("source-toggle-HUMAN")).toBeTruthy();
+    expect(screen.getByTestId("source-toggle-SCRIPT")).toBeTruthy();
+    expect(screen.getByTestId("source-toggle-AI")).toBeTruthy();
 
     // Toggling AI source filter hides AI drawings while preserving HUMAN drawings
     fireEvent.click(screen.getByTestId("source-toggle-AI"));
     await waitFor(
       () => {
         expect(
-          harness.getSyncedDrawings().some((d) => d.text?.value?.includes("AI Direct Resistance")),
+          harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 51400),
         ).toBe(false);
         expect(
           harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 50020),

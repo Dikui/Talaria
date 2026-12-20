@@ -15,6 +15,8 @@ import {
   type VenueDescriptor,
 } from "@talaria/types";
 import type { MarkClickEvent, MarkGroup, SerializedDrawing, TimelineMark } from "@talaria/vela";
+import { ensureTalariaWorkspaceChromeRegistered } from "../src/chart/vela-workspace-chrome.js";
+import { mountFakeVelaTopbar } from "./helpers/fake-vela-topbar.js";
 import {
   AGENT_TRAJECTORY_PARENT_GROUP_ID,
   AGENT_TRAJECTORY_PREFS_STORAGE_KEY,
@@ -438,8 +440,13 @@ function createFakeChartAndWorkspace() {
     setTimeframe: vi.fn(),
   };
 
+  const wsRoot = document.createElement("div");
+  wsRoot.className = "vela-workspace";
+  ensureTalariaWorkspaceChromeRegistered();
+  const cleanupTopbar = mountFakeVelaTopbar(wsRoot, chart);
+
   const ws: VelaWorkspaceLike = {
-    root: document.createElement("div"),
+    root: wsRoot,
     replay: {
       state: { active: false, playing: false, cursorTime: null, remaining: 0 },
       bounds: { first: BASE_TS, last: BASE_TS + HOUR_MS * 10 },
@@ -468,7 +475,9 @@ function createFakeChartAndWorkspace() {
       };
     }) as unknown as VelaWorkspaceLike["on"],
     toast: vi.fn(),
-    destroy: vi.fn(),
+    destroy: vi.fn(() => {
+      cleanupTopbar();
+    }),
   };
 
   return {
@@ -613,8 +622,8 @@ function makeWorkbenchContextValue(
     disableAlertRule: vi.fn(async () => {}),
     inspectSnapshot: vi.fn(async () => {}),
     clearInspectedSnapshot: vi.fn(),
-    triggerLatchingStop: vi.fn(async () => {}),
-    releaseLatchingStop: vi.fn(async () => {}),
+    triggerLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "LATCHED_STOP" as const })),
+    releaseLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const })),
     openDownloadsModal: vi.fn(),
     enqueueDownloadJob: vi.fn(async () => {
       throw new Error("unused");
@@ -847,7 +856,10 @@ describe("VelaWorkbenchHost trajectory controls, cluster picker, and floating in
           theme="dark"
           locale="zh-CN"
           canMountWorkspace={() => true}
-          createWorkspace={() => fake.ws}
+          createWorkspace={(container) => {
+            container.appendChild(fake.ws.root);
+            return fake.ws;
+          }}
         />
       </WorkbenchContext.Provider>,
     );
@@ -883,7 +895,10 @@ describe("VelaWorkbenchHost trajectory controls, cluster picker, and floating in
           theme="dark"
           locale="zh-CN"
           canMountWorkspace={() => true}
-          createWorkspace={() => fake2.ws}
+          createWorkspace={(container) => {
+            container.appendChild(fake2.ws.root);
+            return fake2.ws;
+          }}
         />
       </WorkbenchContext.Provider>,
     );
@@ -910,7 +925,10 @@ describe("VelaWorkbenchHost trajectory controls, cluster picker, and floating in
           theme="dark"
           locale="zh-CN"
           canMountWorkspace={() => true}
-          createWorkspace={() => fake.ws}
+          createWorkspace={(container) => {
+            container.appendChild(fake.ws.root);
+            return fake.ws;
+          }}
         />
       </WorkbenchContext.Provider>,
     );

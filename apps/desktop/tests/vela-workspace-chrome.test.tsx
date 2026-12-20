@@ -290,8 +290,8 @@ function makeWorkbenchContextValue(
     freezeCurrentSnapshot: vi.fn(async () => null),
     inspectSnapshot: vi.fn(async () => {}),
     clearInspectedSnapshot: vi.fn(),
-    triggerLatchingStop: vi.fn(async () => {}),
-    releaseLatchingStop: vi.fn(async () => {}),
+    triggerLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "LATCHED_STOP" as const })),
+    releaseLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const })),
     openDownloadsModal: vi.fn(),
     enqueueDownloadJob: vi.fn(),
     controlDownloadJob: vi.fn(async () => {}),
@@ -491,10 +491,11 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       TALARIA_SIDE_PANEL_IDS.research,
       TALARIA_SIDE_PANEL_IDS.microstructure,
       TALARIA_SIDE_PANEL_IDS.execution,
+      TALARIA_SIDE_PANEL_IDS.collab,
     ]);
     for (const panel of registeredPanels) {
       expect(panel.resizable).toBe(true);
-      expect(panel.overlay).toBe(true);
+      expect(panel.overlay).toBe(panel.id !== TALARIA_SIDE_PANEL_IDS.collab);
       expect(panel.maximizable).toBe(true);
     }
 
@@ -650,8 +651,8 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       sha256: "abc",
       createdTs: Date.now(),
     }));
-    const triggerLatchingStop = vi.fn(async () => {});
-    const releaseLatchingStop = vi.fn(async () => {});
+    const triggerLatchingStop = vi.fn(async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }));
+    const releaseLatchingStop = vi.fn(async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }));
     const createAlertRule = vi.fn(async () => {});
 
     const client = makeFakeGatewayClient();
@@ -698,42 +699,8 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     });
     expect(freezeCurrentSnapshot).toHaveBeenCalledTimes(1);
 
-    // 3. Latching Stop toggle (trigger -> release)
-    const stopAct = topbarList.find((a) => a.id === TALARIA_ACTION_IDS.latchingStop)!;
-    expect(stopAct).toBeDefined();
-    await act(async () => {
-      stopAct.run(ctx);
-    });
-    expect(triggerLatchingStop).toHaveBeenCalledTimes(1);
-
-    systemMode = "LATCHED_STOP";
-    rerender(
-      <WorkbenchContext.Provider
-        value={makeWorkbenchContextValue({
-          systemMode,
-          freezeCurrentSnapshot: freezeCurrentSnapshot as WorkbenchContextValue["freezeCurrentSnapshot"],
-          triggerLatchingStop,
-          releaseLatchingStop,
-          createAlertRule,
-        })}
-      >
-        <VelaWorkbenchHost
-          gatewayClient={client}
-          venues={VENUES}
-          instruments={INSTRUMENTS}
-          theme="dark"
-          locale="en"
-          onOpenDownloads={onOpenDownloads}
-          canMountWorkspace={() => true}
-          createWorkspace={spy.createWorkspace}
-        />
-      </WorkbenchContext.Provider>,
-    );
-
-    await act(async () => {
-      stopAct.run(ctx);
-    });
-    expect(releaseLatchingStop).toHaveBeenCalledTimes(1);
+    // 3. Latching Stop action removed from Vela topbar (single emergency stop lives in App header)
+    expect(topbarList.find((a) => a.id === "talaria.latching-stop")).toBeUndefined();
 
     // 4. Right-click context:body quick price alert (pointer has price)
     const bodyCtx: WidgetContext = {
@@ -1438,23 +1405,8 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
 
     const ctx = spy.getContext();
     const topbarList = widgetActions("topbar", ctx);
-    const connectAct = topbarList.find((a) => a.id === TALARIA_ACTION_IDS.externalAiConnect);
-    expect(connectAct).toBeDefined();
-
-    const trigger = screen.getByTestId("external-ai-connect-trigger");
-    await waitFor(() => {
-      expect(trigger.getAttribute("data-agent-status")).toBe("online");
-    });
-
-    await act(async () => {
-      connectAct!.run(ctx);
-    });
-    await waitFor(() => {
-      expect(screen.getByTestId("external-ai-connect-dialog")).toBeTruthy();
-      expect(screen.getByTestId("external-ai-mcp-url").textContent).toBe(
-        "http://127.0.0.1:47821/mcp",
-      );
-    });
+    expect(topbarList.find((a) => a.id === "talaria.external-ai-connect")).toBeUndefined();
+    expect(screen.queryByTestId("external-ai-connect-trigger")).toBeNull();
   });
 
   it("preserves dialog DOM nodes across live tick updates and disables a plugin on single click with pending feedback", async () => {
@@ -2239,7 +2191,6 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       "talaria-downloads",
       "talaria-connect",
       "talaria-snapshot",
-      "talaria-stop",
       "talaria-bell",
     ];
     for (const id of iconIds) {
@@ -2320,5 +2271,150 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       fireEvent.click(within(dialog).getByTestId("talaria-toggle-core-structure.swing-key-level"));
     });
     expect(togglePlugin).toHaveBeenCalledWith("structure.swing-key-level", true, {});
+  });
+
+  // [medium][spec] Source: .scratch/trade-layout-v2/issues/06-bottom-dock.md §1, §2, §4
+  it("mounts Alerts & Audit toggle inside bottombar, hides closed strip, distinguishes Chart Events, and enforces mutual exclusion with terminal dock", () => {
+    const spy = createChromeIntegratedWorkspace();
+    const origCreate = spy.createWorkspace.getMockImplementation()!;
+    spy.createWorkspace.mockImplementation((container, options) => {
+      const ws = origCreate(container, options);
+      const topbar = document.createElement("div");
+      topbar.className = "vela-widget-topbar";
+      const chartAlertsBtn = document.createElement("button");
+      chartAlertsBtn.type = "button";
+      chartAlertsBtn.className = "vela-widget-tool vela-widget-alerts";
+      chartAlertsBtn.setAttribute("aria-label", "Alerts");
+      topbar.appendChild(chartAlertsBtn);
+      ws.root.prepend(topbar);
+
+      const bottombar = ws.root.querySelector<HTMLElement>(".vela-widget-bottombar")!;
+      const tzBtn = document.createElement("button");
+      tzBtn.type = "button";
+      tzBtn.className = "vela-bb-tz";
+      tzBtn.textContent = "UTC";
+      const settingsBtn = document.createElement("button");
+      settingsBtn.type = "button";
+      settingsBtn.className = "vela-bb-settings";
+      bottombar.append(tzBtn, settingsBtn);
+      return ws;
+    });
+
+    const client = makeFakeGatewayClient();
+    const initialCtx = makeWorkbenchContextValue({
+      locale: "zh-CN",
+      alerts: [
+        {
+          alertId: "a-1",
+          name: "Above 70k",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          condition: { kind: "price_cross_above", threshold: assertDecimalStr("70000") },
+          enabled: true,
+          cooldownMs: 60_000,
+          source: "HUMAN",
+          createdTs: 1_700_000_000_000,
+          updatedTs: 1_700_000_000_000,
+        },
+      ],
+      triggers: [],
+      snapshots: [],
+      audits: [],
+    });
+
+    const { rerender } = render(
+      <WorkbenchContext.Provider value={initialCtx}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const bottombar = document.querySelector<HTMLElement>(".vela-widget-bottombar")!;
+    const toggleBtn = screen.getByTestId("vela-alerts-dock-toggle");
+    expect(bottombar.contains(toggleBtn)).toBe(true);
+
+    // Closed dock strip must be completely hidden (0px height) when toggle lives in bottombar
+    const dockEl = screen.getByTestId("vela-alerts-dock");
+    expect(dockEl.hidden).toBe(true);
+    expect(dockEl.getAttribute("data-open")).toBe("false");
+
+    // Distinct radar icon (not bell) and distinct role/label from Vela topbar Chart Events bell
+    const chartEventsBtn = document.querySelector<HTMLButtonElement>(".vela-widget-alerts")!;
+    expect(chartEventsBtn.dataset.talariaRole).toBe("chart-events");
+    expect(chartEventsBtn.getAttribute("aria-label")).toContain("图内事件");
+    expect(toggleBtn.querySelector(".talaria-alerts-dock-icon svg")).not.toBeNull();
+    expect(toggleBtn.getAttribute("title")).toContain("预警与审计");
+    expect(toggleBtn.getAttribute("title")).toContain("图内事件");
+
+    // Cumulative count shown separately from new trigger badge
+    const countsEl = screen.getByTestId("vela-alerts-dock-counts");
+    expect(countsEl.hidden).toBe(false);
+    expect(countsEl.textContent).toContain("1");
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").hidden).toBe(true);
+
+    // Incoming trigger increments new-trigger badge separately without auto-expanding
+    const newTrigger: AlertTriggerEvent = {
+      triggerId: "trig-bb-1",
+      alertId: "a-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsTriggered: 1_700_003_600_000,
+      triggerPrice: assertDecimalStr("70100"),
+      message: "Crossed 70000",
+      snapshotId: "snap-bb-1",
+    };
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          ...initialCtx,
+          triggers: [newTrigger],
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+    expect(dockEl.hidden).toBe(true);
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").hidden).toBe(false);
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").textContent).toContain("新 1");
+    expect(countsEl.textContent).toContain("累计 2");
+
+    // Mutual exclusion: expand terminal dock -> alerts stays closed
+    const terminalDock = screen.getByTestId("execution-terminal-dock");
+    fireEvent.click(screen.getByTestId("dock-tab-positions"));
+    expect(terminalDock.getAttribute("data-collapsed")).toBe("false");
+    expect(dockEl.getAttribute("data-open")).toBe("false");
+
+    // Open alerts -> clears unread count AND automatically collapses terminal dock
+    fireEvent.click(toggleBtn);
+    expect(dockEl.hidden).toBe(false);
+    expect(dockEl.getAttribute("data-open")).toBe("true");
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").hidden).toBe(true);
+    expect(terminalDock.getAttribute("data-collapsed")).toBe("true");
+
+    // Clicking a terminal tab collapses alerts AND expands terminal dock
+    fireEvent.click(screen.getByTestId("dock-tab-drafts"));
+    expect(terminalDock.getAttribute("data-collapsed")).toBe("false");
+    expect(dockEl.hidden).toBe(true);
+    expect(dockEl.getAttribute("data-open")).toBe("false");
+
+    // Manual collapse keeps both closed
+    fireEvent.click(screen.getByTestId("dock-toggle-btn"));
+    expect(terminalDock.getAttribute("data-collapsed")).toBe("true");
+    expect(dockEl.hidden).toBe(true);
   });
 });

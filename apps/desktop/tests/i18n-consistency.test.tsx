@@ -21,7 +21,7 @@ import { ExecutionTerminalDock } from "../src/renderer/components/ExecutionTermi
 import { ProposalDraftInboxPanel } from "../src/renderer/components/ProposalDraftInboxPanel.js";
 import { StrategyLabWorkspace } from "../src/renderer/components/StrategyLabWorkspace.js";
 import { SystemHealthPanel } from "../src/renderer/components/SystemHealthPanel.js";
-import { WakeupCollabBar } from "../src/renderer/components/WakeupCollabBar.js";
+import { ActiveWakeupBanner } from "../src/renderer/components/WakeupComposer.js";
 import { WatchlistPanel } from "../src/renderer/components/WatchlistPanel.js";
 import {
   WorkbenchContext,
@@ -438,13 +438,13 @@ describe("i18n consistency regressions", () => {
     ).toContain("切换至");
   });
 
-  it("renders WakeupCollabBar in zh-CN with 实盘, localized alert text, and deduplicated note row", () => {
+  it("renders ActiveWakeupBanner in zh-CN with 实盘, localized alert text, deduplicated note, and collapses on COMPLETED", () => {
     const screenshotMsg =
       "Indicator condition triggered: price.close gt 46483.2 (lhs=46525, rhs=46483.2)";
     const activeWakeup: WakeupEvent = {
       wakeupId: "wk-i18n-1",
       source: "SCRIPT",
-      status: "COMPLETED",
+      status: "WAITING_AGENT",
       analysisMode: "LIVE",
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1h",
@@ -460,25 +460,11 @@ describe("i18n consistency regressions", () => {
       createdTs: 1_700_000_000_000,
       updatedTs: 1_700_000_000_000,
     };
-    const focus: WakeupFocusState = {
-      status: "IDLE",
-      activeWakeup,
-      waitingCount: 0,
-    };
-    const { container } = render(
-      <WakeupCollabBar
+    const { container, rerender } = render(
+      <ActiveWakeupBanner
         locale="zh-CN"
-        theme="dark"
-        instrumentId="BINANCE:BTC-USDT-PERP"
-        timeframe="1h"
-        latestBarTs={1_700_000_000_000}
-        selection={null}
-        pickMode="off"
-        onPickModeChange={() => {}}
-        onClearSelection={() => {}}
-        gatewayClient={{} as TalariaGatewayClient}
-        wakeupFocus={focus}
-        recentWakeups={[activeWakeup]}
+        activeWakeup={activeWakeup}
+        onClearFocus={() => {}}
       />,
     );
 
@@ -488,6 +474,15 @@ describe("i18n consistency regressions", () => {
     expect(text).toContain("指标条件触发");
     expect(text).not.toContain("Indicator condition triggered");
     expect(container.querySelector(".wakeup-focus-note")).toBeNull();
+
+    rerender(
+      <ActiveWakeupBanner
+        locale="zh-CN"
+        activeWakeup={{ ...activeWakeup, status: "COMPLETED" }}
+        onClearFocus={() => {}}
+      />,
+    );
+    expect(container.firstChild).toBeNull();
   });
 
   it("localizes sub-account labels and Vela classic / core plugin names across both locales", () => {

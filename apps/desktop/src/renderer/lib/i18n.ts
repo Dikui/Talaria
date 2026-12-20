@@ -50,7 +50,9 @@ import enVelaLocale from "@talaria/vela/locales/en";
 import zhHansVelaLocale from "@talaria/vela/locales/zh-Hans";
 import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
 export {
+  formatSubAccountModeLabel,
   formatSubAccountOptionLabel,
+  localizeSubAccountDisplayName,
   localizeAgentReplayOutcomeDetail,
   localizeAgentReplayRationale,
   localizeAlertTriggerMessage,
@@ -319,10 +321,31 @@ export interface WorkbenchMessages {
   readonly localeButtonAria: string;
   readonly triggerLatchingStop: string;
   readonly manualStopReason: string;
+  readonly emergencyStopBtn: string;
+  readonly emergencyStopPendingBtn: string;
+  readonly emergencyStopUnconfirmedBtn: string;
+  readonly emergencyStopLockedBtn: string;
+  readonly emergencyStopTooltip: string;
+  readonly emergencyStopUnconfirmedTooltip: string;
+  readonly emergencyStopLockedTooltip: string;
+  readonly stopModePending: string;
+  readonly stopModeUnconfirmed: string;
+  readonly stopModeLocked: string;
   readonly latchedStopTitle: string;
   readonly latchedStopBody: string;
   readonly unlockSystem: string;
+  readonly unlockConfirmTitle: string;
+  readonly unlockConfirmBody: string;
+  readonly unlockConfirmAuditNote: string;
+  readonly unlockConfirmBtn: string;
+  readonly unlockConfirmPendingBtn: string;
+  stopUnconfirmedError(actualMode?: string): string;
+  readonly unlockStillLockedError: string;
+  readonly auditRefreshFailedPrefix: string;
+  readonly gatewayModeApiUnavailable: string;
+  modeSwitchMismatchError(expected: string, actual: string): string;
   readonly gatewayErrorPrefix: string;
+  readonly dismissErrorAria: string;
   readonly retry: string;
 
   readonly panelChart: string;
@@ -628,6 +651,17 @@ export interface WorkbenchMessages {
   readonly quickPluginsLabel: string;
   readonly quickSourcesLabel: string;
   readonly settingsBtnAria: string;
+  readonly settingsThemeLabel: string;
+  readonly settingsLocaleLabel: string;
+  readonly settingsNotificationsLabel: string;
+  readonly chartEngineAttributionPrefix: string;
+  readonly gatewayFallbackVenue: string;
+  readonly externalAiBtnAria: (status: "online" | "idle" | "disconnected", count: number) => string;
+  readonly statusbarHealthHealthyLabel: string;
+  readonly statusbarHealthDegradedLabel: string;
+  readonly statusbarHealthUnhealthyLabel: string;
+  readonly statusbarReconnectShort: (count: number) => string;
+  readonly daemonStatusBannerHint: (state: Exclude<DesktopDaemonState, "running">) => string;
   daemonStatusLabel(on: boolean): string;
   readonly backgroundModeOnBadge: string;
   readonly backgroundModeOffBadge: string;
@@ -695,6 +729,37 @@ export interface WorkbenchMessages {
   };
   readonly wakeup: {
     readonly barLabel: string;
+    readonly triggerBtn: string;
+    readonly triggerAria: string;
+    readonly triggerDisabledTooltip: string;
+    readonly composerTitle: string;
+    readonly targetLabel: string;
+    readonly targetCurrentChartHint: string;
+    readonly anchorLabel: string;
+    readonly scopeLabel: string;
+    readonly intentLabel: string;
+    readonly pickOnChartBtn: string;
+    readonly repickBtn: string;
+    readonly rightClickHint: string;
+    readonly sendBtn: string;
+    readonly cancelBtn: string;
+    readonly closeBtnAria: string;
+    readonly dismissFeedbackBtn: string;
+    readonly sendDisabledNoAnchor: string;
+    readonly sendDisabledMismatch: string;
+    readonly accountModeIndependent: (modeLabel: string) => string;
+    readonly accountModeLabels: Readonly<Record<"backtest" | "paper" | "live", string>>;
+    readonly mismatchBanner: (origin: string) => string;
+    readonly keepOriginalChartBtn: string;
+    readonly originalChartBoundNotice: (origin: string) => string;
+    readonly pickBannerBadge: string;
+    readonly pickBannerHintSingle: string;
+    readonly pickBannerHintRange: string;
+    readonly pickBannerEmpty: string;
+    readonly pickDoneBtn: string;
+    readonly activeBannerBadge: string;
+    readonly activeBannerNoConclusion: string;
+    readonly recentTitle: string;
     readonly selectHint: string;
     readonly selectHintSingle: string;
     readonly selectHintRange: string;
@@ -748,6 +813,8 @@ export interface WorkbenchMessages {
     readonly cutoffLabel: string;
     readonly batchWakeupBadge: (count: number) => string;
     readonly suppressedWakeupBadge: (count: number) => string;
+    readonly openCollabRecordsBtn: (count: number) => string;
+    readonly openCollabWebhookBtn: string;
   };
   readonly systemHealthUi: {
     readonly pillLabels: Readonly<Record<HealthState, string>>;
@@ -932,6 +999,9 @@ export interface WorkbenchMessages {
       readonly beAllBtn: string;
       readonly openAuditBtn: string;
       readonly zeroSumOk: string;
+      readonly unrealizedLabel: string;
+      readonly compliantLabel: string;
+      readonly complianceAlertLabel: (count: number) => string;
       readonly emptyPositions: string;
       readonly emptyOrders: string;
       readonly emptyDrafts: string;
@@ -1346,6 +1416,105 @@ export interface WorkbenchMessages {
     };
     readonly systemModes: Record<SystemTradingMode, string>;
   };
+  readonly annotationLabels: {
+    readonly clusterToggleTitle: (count: number) => string;
+    readonly clusterMenuTitle: (count: number) => string;
+    readonly closeLabel: string;
+    readonly clampedVolumeHint: string;
+    readonly sourceLabels: Readonly<Record<OutputSource, string>>;
+  };
+  readonly toolbarMenus: {
+    readonly layersLabel: string;
+    readonly layersTitle: string;
+    readonly layersDisplayOnlyNote: string;
+    readonly layersMenuAria: string;
+    readonly layersHiddenAria: (active: number, total: number) => string;
+    readonly indicatorsShortLabel: string;
+    readonly indicatorsTooltipCount: (enabled: number, total: number) => string;
+    readonly replayLabel: string;
+    readonly replayMenuTitle: string;
+    readonly replayMenuAria: string;
+    readonly replayStartLabel: string;
+    readonly replayStopLabel: string;
+    readonly replayBarBannerBadge: string;
+    readonly replaySnapshotsLabel: string;
+    readonly replaySnapshotsHint: (count: number) => string;
+    readonly wakeupSummaryCaretAria: string;
+    readonly wakeupSummaryTitle: string;
+    readonly wakeupSummaryEmpty: string;
+    readonly wakeupSummaryOpenComposer: string;
+    readonly wakeupSummaryWebhookLabel: string;
+    readonly wakeupSummaryWebhookOn: string;
+    readonly wakeupSummaryWebhookOff: string;
+    readonly wakeupSummaryCountHint: (count: number) => string;
+    readonly moreMenuAria: string;
+    readonly moreMenuTitle: string;
+    readonly moreObjectTree: string;
+    readonly moreDataWindow: string;
+    readonly moreChartSettings: string;
+    readonly moreTimezone: string;
+    readonly moreExportPng: string;
+    readonly moreExportPngShortcut: string;
+    readonly moreManageAiOutputs: string;
+    readonly moreManageAiDisabledTooltip: string;
+    readonly manageAiDialogTitle: string;
+    readonly manageAiScopeText: (instrumentId: string) => string;
+    readonly manageAiSoftDeactivateNote: string;
+    readonly manageAiLoadingCounts: string;
+    readonly manageAiCountsLabel: (overlays: number, briefings: number, capped: boolean) => string;
+    readonly manageAiCountsUnavailable: string;
+    readonly manageAiEmptyNote: string;
+    readonly manageAiReplayBlocked: string;
+    readonly manageAiConfirmBtn: string;
+    readonly manageAiConfirmingBtn: string;
+    readonly manageAiCancelBtn: string;
+    readonly manageAiCloseAria: string;
+    readonly freezeSnapshotLabel: string;
+    readonly freezeSnapshotDisabledTooltip: string;
+    readonly wakeupSummaryOpenCollab: (count: number) => string;
+    readonly moreDownloads: string;
+    readonly moreFullscreen: string;
+    readonly moreExitFullscreen: string;
+    readonly moreWatch: string;
+    readonly moreUnwatch: string;
+    readonly moreFreezeSnapshot: string;
+  };
+  readonly floatingMiniBar: {
+    readonly ariaLabel: string;
+    readonly wakeupBtn: string;
+    readonly wakeupAria: string;
+    readonly wakeupDisabledTooltip: string;
+    readonly alertsAria: (count: number) => string;
+    readonly exitFullscreenBtn: string;
+    readonly exitFullscreenAria: string;
+  };
+  readonly collabPanel: {
+    readonly panelTitle: string;
+    readonly tabsAria: string;
+    readonly tabWakeups: string;
+    readonly tabExternalAi: string;
+    readonly tabWebhook: string;
+    readonly viewConclusionBtn: string;
+    readonly inspectSnapshotBtn: string;
+    readonly archiveBtn: string;
+    readonly externalAiHeading: string;
+    readonly externalAiStatusOnline: string;
+    readonly externalAiStatusIdle: string;
+    readonly externalAiTotalLabel: string;
+    readonly externalAiMcpLabel: string;
+    readonly externalAiWsLabel: string;
+    readonly externalAiLatestActivity: string;
+    readonly externalAiNoActivity: string;
+    readonly externalAiOpenModalBtn: string;
+    readonly summaryFooterExternalAi: (total: number, mcp: number, ws: number) => string;
+    readonly summaryFooterWebhook: (status: string) => string;
+  };
+  readonly taskBanners: {
+    readonly moreCount: (count: number) => string;
+    readonly switcherAria: string;
+    readonly viewingLabel: string;
+    readonly returnToTop: (badge: string) => string;
+  };
   readonly trajectoryUi: {
     readonly splitLabel: string;
     readonly masterToggleOnTitle: string;
@@ -1509,6 +1678,8 @@ export interface WorkbenchMessages {
     readonly requiredError: string;
   };
   readonly fundingRateShortLabel: string;
+  readonly nextFundingShortLabel: string;
+  readonly fundingOverlayAria: string;
   readonly priceTickLabel: string;
   readonly workspaceModesAria: string;
   readonly fundingIntervalLabel: (hours: number) => string;
@@ -2044,10 +2215,36 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   localeButtonAria: "切换中英文 / Switch language",
   triggerLatchingStop: "触发单向停止",
   manualStopReason: "工作台人工触发单向停止",
-  latchedStopTitle: "单向停止保护态已激活",
-  latchedStopBody: " — 执行边界已锁死，仅经身份核实的人工操作员可手动解锁恢复。",
-  unlockSystem: "人工解锁恢复",
+  emergencyStopBtn: "紧急停机",
+  emergencyStopPendingBtn: "停机中…",
+  emergencyStopUnconfirmedBtn: "停机未确认 · 重试",
+  emergencyStopLockedBtn: "已锁定",
+  emergencyStopTooltip: "触发系统单向停止保护态（全局锁死执行边界，非当前账户平仓）",
+  emergencyStopUnconfirmedTooltip: "网关未确认系统停机已生效，点击重试",
+  emergencyStopLockedTooltip: "系统已锁定；解锁请使用下方横幅",
+  stopModePending: "停机请求中",
+  stopModeUnconfirmed: "停机未确认",
+  stopModeLocked: "已锁定",
+  latchedStopTitle: "系统已锁定停机",
+  latchedStopBody: " — 执行边界已锁死（非仅当前账户平仓），仅经人工确认后可解锁至仅分析模式。",
+  unlockSystem: "解锁至仅分析…",
+  unlockConfirmTitle: "确认解锁至「仅分析」",
+  unlockConfirmBody:
+    "解锁后系统将进入仅分析模式，可以看盘、唤醒 AI 与生成草稿，不会自动恢复交易。如需恢复交易，请在执行账户面板中手动切换。",
+  unlockConfirmAuditNote: "此操作将写入不可变审计记录。",
+  unlockConfirmBtn: "确认解锁至仅分析",
+  unlockConfirmPendingBtn: "解锁中…",
+  stopUnconfirmedError: (actualMode) =>
+    actualMode
+      ? `网关未确认停机已锁定（返回模式：${actualMode}），请重试。`
+      : "网关未确认停机已锁定，请检查连接后重试。",
+  unlockStillLockedError: "网关仍返回锁定状态，解锁未完成。",
+  auditRefreshFailedPrefix: "操作已生效，但审计记录刷新失败：",
+  gatewayModeApiUnavailable: "当前网关未提供交易模式切换接口。",
+  modeSwitchMismatchError: (expected, actual) =>
+    `请求切换为「${expected}」，但网关返回「${actual}」。`,
   gatewayErrorPrefix: "网关错误：",
+  dismissErrorAria: "关闭网关错误提示",
   retry: "重试",
 
   panelChart: "K 线看盘",
@@ -2437,6 +2634,25 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   quickPluginsLabel: "图层",
   quickSourcesLabel: "来源",
   settingsBtnAria: "工作台设置",
+  settingsThemeLabel: "外观主题",
+  settingsLocaleLabel: "界面语言",
+  settingsNotificationsLabel: "通知设置",
+  chartEngineAttributionPrefix: "图表引擎：",
+  gatewayFallbackVenue: "权限网关",
+  externalAiBtnAria: (status, count) =>
+    status === "disconnected"
+      ? "外部 AI 接入（本地网关已断开）"
+      : status === "online"
+        ? `外部 AI 接入（${count} 个活跃连接）`
+        : "外部 AI 接入（空闲，点击打开配置）",
+  statusbarHealthHealthyLabel: "健康",
+  statusbarHealthDegradedLabel: "降级",
+  statusbarHealthUnhealthyLabel: "异常",
+  statusbarReconnectShort: (count) => `重连 ${count}`,
+  daemonStatusBannerHint: (state) =>
+    state === "recovering"
+      ? "后台守护进程正在自动恢复，期间实时行情与操作可能短暂中断。"
+      : "后台守护进程已停止，行情采集与预警监控暂停，请手动重启。",
   daemonStatusLabel: (on) => (on ? "后台常驻: 开" : "后台常驻: 关"),
   backgroundModeOnBadge: "后台常驻",
   backgroundModeOffBadge: "关窗退出",
@@ -2562,6 +2778,41 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   wakeup: {
     barLabel: "协同唤醒",
+    triggerBtn: "唤醒 AI",
+    triggerAria: "打开唤醒 AI 编辑器",
+    triggerDisabledTooltip: "快照回放只读模式下不可唤醒 AI",
+    composerTitle: "唤醒 AI 分析",
+    targetLabel: "目标",
+    targetCurrentChartHint: "当前焦点图",
+    anchorLabel: "锚点",
+    scopeLabel: "数据口径",
+    intentLabel: "任务意图",
+    pickOnChartBtn: "在图上选择…",
+    repickBtn: "重选",
+    rightClickHint: "或右键 K 线「从这里唤醒」",
+    sendBtn: "发送唤醒",
+    cancelBtn: "取消",
+    closeBtnAria: "关闭唤醒编辑器",
+    dismissFeedbackBtn: "关闭提示",
+    sendDisabledNoAnchor: "请先选择锚点",
+    sendDisabledMismatch: "请先重选或确认绑定原图",
+    accountModeIndependent: (modeLabel) => `账户：${modeLabel}（与口径无关）`,
+    accountModeLabels: {
+      backtest: "回测",
+      paper: "模拟",
+      live: "实盘",
+    },
+    mismatchBanner: (origin) => `锚点属于原图：${origin}`,
+    keepOriginalChartBtn: "保持绑定原图",
+    originalChartBoundNotice: (origin) => `已绑定原图：${origin}`,
+    pickBannerBadge: "选锚点",
+    pickBannerHintSingle: "点击一根 K 线，或 Shift+拖拽 选 K 线区间（Esc 取消）",
+    pickBannerHintRange: "依次点两根 K 线，或 Shift+拖拽 选 K 线区间（Esc 取消）",
+    pickBannerEmpty: "未选择",
+    pickDoneBtn: "完成",
+    activeBannerBadge: "当前唤醒",
+    activeBannerNoConclusion: "无结论",
+    recentTitle: "最近唤醒",
     selectHint: "切至单线/区间、Shift+拖拽或选中画线",
     selectHintSingle: "点击一根 K 线选中（Esc 取消）",
     selectHintRange: "拖拽或依次点两根 K 线（Esc 取消）",
@@ -2626,6 +2877,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     cutoffLabel: "截断",
     batchWakeupBadge: (count) => `批量命中 ${count} 个标的`,
     suppressedWakeupBadge: (count) => `已抑制 ${count} 次`,
+    openCollabRecordsBtn: (count) => `全部 ${count} 条 → 协同面板`,
+    openCollabWebhookBtn: "Webhook 配置 → 协同面板",
   },
   systemHealthUi: {
     pillLabels: {
@@ -2880,8 +3133,11 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       collapseBtn: "折叠",
       expandBtn: "展开终端",
       beAllBtn: "全部保本 BE",
-      openAuditBtn: "账本明细",
+      openAuditBtn: "账本明细 →",
       zeroSumOk: "守恒",
+      unrealizedLabel: "未实现",
+      compliantLabel: "守规",
+      complianceAlertLabel: (count) => `违规 ${count}`,
       emptyPositions: "当前无活跃持仓回合。",
       emptyOrders: "当前无活跃保护止损/止盈单。",
       emptyDrafts: "当前无待审批交易计划草稿。",
@@ -3459,6 +3715,113 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       LATCHED_STOP: "单向停止已锁死",
     },
   },
+  annotationLabels: {
+    clusterToggleTitle: (count) => `展开该位置全部 ${count} 条标注`,
+    clusterMenuTitle: (count) => `此处共有 ${count} 条标注`,
+    closeLabel: "关闭标注列表",
+    clampedVolumeHint: "已上移避开成交量区",
+    sourceLabels: {
+      HUMAN: "人工",
+      SCRIPT: "脚本",
+      AI: "AI",
+    },
+  },
+  toolbarMenus: {
+    layersLabel: "图层",
+    layersTitle: "画线来源显示",
+    layersDisplayOnlyNote: "仅控制当前图上显示，不删除历史记录。管理 AI 输出请前往「⋯ 更多 → 管理 AI 输出…」。",
+    layersMenuAria: "展开图层来源筛选菜单",
+    layersHiddenAria: (active, total) => `图层（已显示 ${active}/${total} 个来源）`,
+    indicatorsShortLabel: "指标",
+    indicatorsTooltipCount: (enabled, total) => `指标与插件（已启用 ${enabled}/${total}）`,
+    replayLabel: "回放",
+    replayMenuTitle: "推演与证据快照",
+    replayMenuAria: "展开回放菜单",
+    replayStartLabel: "K 线推演",
+    replayStopLabel: "退出推演",
+    replayBarBannerBadge: "K 线推演",
+    replaySnapshotsLabel: "证据快照列表",
+    replaySnapshotsHint: (count) => `${count} 份快照`,
+    wakeupSummaryCaretAria: "展开最近唤醒与 Webhook 摘要",
+    wakeupSummaryTitle: "最近唤醒与 Webhook",
+    wakeupSummaryEmpty: "暂无唤醒记录。",
+    wakeupSummaryOpenComposer: "打开唤醒编辑器…",
+    wakeupSummaryWebhookLabel: "Webhook 推送",
+    wakeupSummaryWebhookOn: "已开启",
+    wakeupSummaryWebhookOff: "未开启",
+    wakeupSummaryCountHint: (count) => `共 ${count} 条`,
+    moreMenuAria: "更多图表工具",
+    moreMenuTitle: "更多工具",
+    moreObjectTree: "对象树",
+    moreDataWindow: "数据窗口",
+    moreChartSettings: "图表设置",
+    moreTimezone: "切换时区…",
+    moreExportPng: "导出 PNG",
+    moreExportPngShortcut: "⌘/Ctrl+Alt+S",
+    moreManageAiOutputs: "管理 AI 输出…",
+    moreManageAiDisabledTooltip: "快照回放只读模式下不可清理 AI 输出",
+    manageAiDialogTitle: "管理 AI 输出",
+    manageAiScopeText: (instrumentId) =>
+      `范围：${instrumentId || "当前品种"} 的所有周期（非仅当前可见周期）的 AI 标记与市场简报。`,
+    manageAiSoftDeactivateNote:
+      "操作将把这些 AI 标记与简报标记为软停用，不会影响人工或脚本内容，且全部变更可在审计日志中追溯。",
+    manageAiLoadingCounts: "正在统计该品种全部周期的 AI 输出数量…",
+    manageAiCountsLabel: (overlays, briefings, capped) =>
+      `当前有效：${overlays} 条 AI 标记 · ${briefings}${capped ? "+" : ""} 条 AI 简报（全部周期）`,
+    manageAiCountsUnavailable: "暂无法获取精确全周期数量；确认后仍将软停用该品种全部周期的 AI 标记与简报。",
+    manageAiEmptyNote: "该品种全部周期当前没有有效的 AI 标记或简报。",
+    manageAiReplayBlocked: "当前处于只读快照回放模式，无法执行 AI 输出停用操作。",
+    manageAiConfirmBtn: "确认软停用全部 AI 输出",
+    manageAiConfirmingBtn: "停用中…",
+    manageAiCancelBtn: "取消",
+    manageAiCloseAria: "关闭管理 AI 输出弹窗",
+    freezeSnapshotLabel: "冻结证据快照",
+    freezeSnapshotDisabledTooltip: "快照回放只读模式下不可冻结新快照",
+    wakeupSummaryOpenCollab: (count) => `全部 ${count} 条 / Webhook → 协同面板`,
+    moreDownloads: "历史数据下载",
+    moreFullscreen: "图表全屏",
+    moreExitFullscreen: "退出全屏",
+    moreWatch: "关注当前品种",
+    moreUnwatch: "取消关注",
+    moreFreezeSnapshot: "冻结证据快照",
+  },
+  floatingMiniBar: {
+    ariaLabel: "浮动快捷操作条",
+    wakeupBtn: "唤醒",
+    wakeupAria: "唤醒 AI 分析",
+    wakeupDisabledTooltip: "快照回放只读模式下不可唤醒 AI",
+    alertsAria: (count) =>
+      count > 0 ? `预警与审计（${count} 条未读）` : "打开预警与审计",
+    exitFullscreenBtn: "退出全屏",
+    exitFullscreenAria: "退出图表全屏",
+  },
+  collabPanel: {
+    panelTitle: "协同",
+    tabsAria: "协同面板分页",
+    tabWakeups: "唤醒记录",
+    tabExternalAi: "外部 AI",
+    tabWebhook: "Webhook",
+    viewConclusionBtn: "看结论",
+    inspectSnapshotBtn: "查快照",
+    archiveBtn: "归档",
+    externalAiHeading: "外部 AI 接入摘要",
+    externalAiStatusOnline: "在线",
+    externalAiStatusIdle: "空闲",
+    externalAiTotalLabel: "活跃连接",
+    externalAiMcpLabel: "MCP",
+    externalAiWsLabel: "WS",
+    externalAiLatestActivity: "最近活动",
+    externalAiNoActivity: "暂无外部 AI 活动",
+    externalAiOpenModalBtn: "打开外部 AI 接入配置…",
+    summaryFooterExternalAi: (total, mcp, ws) => `外部 AI：${total}（MCP ${mcp} · WS ${ws}）`,
+    summaryFooterWebhook: (status) => `Webhook ${status}`,
+  },
+  taskBanners: {
+    moreCount: (count) => `另有 ${count} 项`,
+    switcherAria: "切换当前显示的任务横幅",
+    viewingLabel: "查看中",
+    returnToTop: (badge) => `切回最高优先级（${badge}）`,
+  },
   trajectoryUi: {
     splitLabel: "AI 轨迹",
     masterToggleOnTitle: "隐藏全部 AI 轨迹图层（不影响画线来源筛选与后台智能体）",
@@ -3631,6 +3994,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     requiredError: "请填写规则名称与有效阈值。",
   },
   fundingRateShortLabel: "费率",
+  nextFundingShortLabel: "结算",
+  fundingOverlayAria: "资金费率与下次结算",
   priceTickLabel: "最小跳动",
   workspaceModesAria: "工作区模式",
   fundingIntervalLabel: (hours) => ` · 每 ${hours} 小时`,
@@ -4202,11 +4567,38 @@ const EN_MESSAGES: WorkbenchMessages = {
   localeButtonAria: "切换中英文 / Switch language",
   triggerLatchingStop: "Trigger Latching Stop",
   manualStopReason: "Manual workbench stop",
-  latchedStopTitle: "Latched Stop Active",
+  emergencyStopBtn: "Emergency Stop",
+  emergencyStopPendingBtn: "Stopping…",
+  emergencyStopUnconfirmedBtn: "Stop unconfirmed · Retry",
+  emergencyStopLockedBtn: "Locked",
+  emergencyStopTooltip:
+    "Trigger system latching stop (locks the execution seam globally, not just closing this account)",
+  emergencyStopUnconfirmedTooltip: "Gateway did not confirm latching stop; click to retry",
+  emergencyStopLockedTooltip: "System is locked; use the banner below to unlock",
+  stopModePending: "Stop Requested",
+  stopModeUnconfirmed: "Stop Unconfirmed",
+  stopModeLocked: "Locked",
+  latchedStopTitle: "System Locked (Latched Stop)",
   latchedStopBody:
-    " — System execution seam is locked. Only an authenticated human operator can release this stop.",
-  unlockSystem: "Unlock System",
+    " — System execution seam is locked (not just this account flattened). Manual confirmation is required to unlock to Analysis Only mode.",
+  unlockSystem: "Unlock to Analysis Only…",
+  unlockConfirmTitle: "Confirm Unlock to Analysis Only",
+  unlockConfirmBody:
+    "Unlocking puts the system into Analysis Only mode so you can inspect charts, wake AI, and draft proposals. It will not automatically resume trading. Switch trading mode manually in the Execution & Account panel if needed.",
+  unlockConfirmAuditNote: "This action will be recorded in the immutable audit log.",
+  unlockConfirmBtn: "Confirm Unlock to Analysis Only",
+  unlockConfirmPendingBtn: "Unlocking…",
+  stopUnconfirmedError: (actualMode) =>
+    actualMode
+      ? `Gateway did not confirm latched stop (returned mode: ${actualMode}). Please retry.`
+      : "Gateway did not confirm latched stop. Check connection and retry.",
+  unlockStillLockedError: "Gateway still reports locked mode; unlock did not complete.",
+  auditRefreshFailedPrefix: "Action succeeded, but refreshing audit records failed: ",
+  gatewayModeApiUnavailable: "Trading mode API is unavailable on this gateway.",
+  modeSwitchMismatchError: (expected, actual) =>
+    `Requested ${expected}, but gateway returned ${actual}.`,
   gatewayErrorPrefix: "Gateway error: ",
+  dismissErrorAria: "Dismiss gateway error",
   retry: "Retry",
 
   panelChart: "Chart Pane",
@@ -4597,6 +4989,25 @@ const EN_MESSAGES: WorkbenchMessages = {
   quickPluginsLabel: "Plugins",
   quickSourcesLabel: "Source",
   settingsBtnAria: "Workbench settings",
+  settingsThemeLabel: "Theme",
+  settingsLocaleLabel: "Language",
+  settingsNotificationsLabel: "Notifications",
+  chartEngineAttributionPrefix: "Charts powered by",
+  gatewayFallbackVenue: "Gateway",
+  externalAiBtnAria: (status, count) =>
+    status === "disconnected"
+      ? "External AI Connect (local gateway offline)"
+      : status === "online"
+        ? `External AI Connect (${count} active clients)`
+        : "External AI Connect (idle, click to configure)",
+  statusbarHealthHealthyLabel: "Healthy",
+  statusbarHealthDegradedLabel: "Degraded",
+  statusbarHealthUnhealthyLabel: "Unhealthy",
+  statusbarReconnectShort: (count) => `retry ${count}`,
+  daemonStatusBannerHint: (state) =>
+    state === "recovering"
+      ? "The background daemon is recovering; live feeds and actions may be briefly interrupted."
+      : "The background daemon has stopped; market feeds and alert monitoring are paused until restarted.",
   daemonStatusLabel: (on) => (on ? "Daemon: Keep" : "Daemon: Auto-exit"),
   backgroundModeOnBadge: "Background On",
   backgroundModeOffBadge: "Quit on Close",
@@ -4725,6 +5136,41 @@ const EN_MESSAGES: WorkbenchMessages = {
   },
   wakeup: {
     barLabel: "Wake AI",
+    triggerBtn: "Wake AI",
+    triggerAria: "Open Wake AI composer",
+    triggerDisabledTooltip: "Wake AI is disabled during read-only snapshot replay",
+    composerTitle: "Wake AI Analysis",
+    targetLabel: "Target",
+    targetCurrentChartHint: "focused chart",
+    anchorLabel: "Anchor",
+    scopeLabel: "Data Scope",
+    intentLabel: "Task Intent",
+    pickOnChartBtn: "Pick on chart…",
+    repickBtn: "Re-pick",
+    rightClickHint: "or right-click a bar to wake AI",
+    sendBtn: "Send Wakeup",
+    cancelBtn: "Cancel",
+    closeBtnAria: "Close Wake AI composer",
+    dismissFeedbackBtn: "Dismiss",
+    sendDisabledNoAnchor: "Select an anchor first",
+    sendDisabledMismatch: "Re-pick or confirm binding to the original chart",
+    accountModeIndependent: (modeLabel) => `Account: ${modeLabel} (independent of scope)`,
+    accountModeLabels: {
+      backtest: "Backtest",
+      paper: "Paper",
+      live: "Live",
+    },
+    mismatchBanner: (origin) => `Anchor belongs to original chart: ${origin}`,
+    keepOriginalChartBtn: "Keep original chart",
+    originalChartBoundNotice: (origin) => `Bound to original chart: ${origin}`,
+    pickBannerBadge: "Pick Anchor",
+    pickBannerHintSingle: "Click a bar, or Shift+drag to select a bar range (Esc to cancel)",
+    pickBannerHintRange: "Click 2 bars, or Shift+drag to select a bar range (Esc to cancel)",
+    pickBannerEmpty: "None selected",
+    pickDoneBtn: "Done",
+    activeBannerBadge: "Active Wakeup",
+    activeBannerNoConclusion: "No conclusion",
+    recentTitle: "Recent Wakeups",
     selectHint: "Switch to Bar/Range, Shift+drag, or select overlay",
     selectHintSingle: "Click a bar to select (Esc to cancel)",
     selectHintRange: "Drag or click 2 bars (Esc to cancel)",
@@ -4789,6 +5235,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     cutoffLabel: "Cutoff",
     batchWakeupBadge: (count) => `${count} symbols hit`,
     suppressedWakeupBadge: (count) => `${count} suppressed`,
+    openCollabRecordsBtn: (count) => `All ${count} → Collab Panel`,
+    openCollabWebhookBtn: "Webhook config → Collab Panel",
   },
   systemHealthUi: {
     pillLabels: {
@@ -5042,8 +5490,11 @@ const EN_MESSAGES: WorkbenchMessages = {
       collapseBtn: "Collapse",
       expandBtn: "Expand Dock",
       beAllBtn: "BE All",
-      openAuditBtn: "Audit Center",
+      openAuditBtn: "Audit Center →",
       zeroSumOk: "Zero-Sum",
+      unrealizedLabel: "uPnL",
+      compliantLabel: "Compliant",
+      complianceAlertLabel: (count) => `Violation ${count}`,
       emptyPositions: "No active position rounds.",
       emptyOrders: "No active stop-loss or take-profit barriers.",
       emptyDrafts: "No pending trade plan drafts.",
@@ -5629,6 +6080,113 @@ const EN_MESSAGES: WorkbenchMessages = {
       LATCHED_STOP: "Latched Stop",
     },
   },
+  annotationLabels: {
+    clusterToggleTitle: (count) => `Expand all ${count} annotations here`,
+    clusterMenuTitle: (count) => `${count} annotations in this cluster`,
+    closeLabel: "Close annotation list",
+    clampedVolumeHint: "Shifted above volume zone",
+    sourceLabels: {
+      HUMAN: "HUMAN",
+      SCRIPT: "SCRIPT",
+      AI: "AI",
+    },
+  },
+  toolbarMenus: {
+    layersLabel: "Layers",
+    layersTitle: "Overlay Source Visibility",
+    layersDisplayOnlyNote: "Controls visibility on the chart only; never deletes history. To manage AI outputs, open ⋯ More → Manage AI Outputs…",
+    layersMenuAria: "Open overlay source layers menu",
+    layersHiddenAria: (active, total) => `Layers (${active}/${total} sources visible)`,
+    indicatorsShortLabel: "Indicators",
+    indicatorsTooltipCount: (enabled, total) => `Indicators & Plugins (${enabled}/${total} enabled)`,
+    replayLabel: "Replay",
+    replayMenuTitle: "Replay & Evidence Snapshots",
+    replayMenuAria: "Open replay menu",
+    replayStartLabel: "Bar Replay",
+    replayStopLabel: "Exit Replay",
+    replayBarBannerBadge: "BAR REPLAY",
+    replaySnapshotsLabel: "Evidence Snapshots",
+    replaySnapshotsHint: (count) => `${count} snapshots`,
+    wakeupSummaryCaretAria: "Open recent wakeups and Webhook summary",
+    wakeupSummaryTitle: "Recent Wakeups & Webhook",
+    wakeupSummaryEmpty: "No wakeups yet.",
+    wakeupSummaryOpenComposer: "Open Wake AI Composer…",
+    wakeupSummaryWebhookLabel: "Webhook Push",
+    wakeupSummaryWebhookOn: "Enabled",
+    wakeupSummaryWebhookOff: "Disabled",
+    wakeupSummaryCountHint: (count) => `${count} total`,
+    moreMenuAria: "More chart tools",
+    moreMenuTitle: "More Tools",
+    moreObjectTree: "Object Tree",
+    moreDataWindow: "Data Window",
+    moreChartSettings: "Chart Settings",
+    moreTimezone: "Timezone…",
+    moreExportPng: "Export PNG",
+    moreExportPngShortcut: "⌘/Ctrl+Alt+S",
+    moreManageAiOutputs: "Manage AI Outputs…",
+    moreManageAiDisabledTooltip: "Cannot manage AI outputs during read-only snapshot replay",
+    manageAiDialogTitle: "Manage AI Outputs",
+    manageAiScopeText: (instrumentId) =>
+      `Scope: ALL timeframes (not just the currently visible timeframe) of AI overlays and market briefings for ${instrumentId || "this instrument"}.`,
+    manageAiSoftDeactivateNote:
+      "Items will be soft-deactivated. Human and Script outputs remain untouched, and every change is traceable in the Audit log.",
+    manageAiLoadingCounts: "Counting active AI outputs across all timeframes…",
+    manageAiCountsLabel: (overlays, briefings, capped) =>
+      `Active across all timeframes: ${overlays} AI overlays · ${briefings}${capped ? "+" : ""} AI briefings`,
+    manageAiCountsUnavailable: "Exact all-timeframe counts are unavailable; confirming will still soft-deactivate all AI overlays and briefings for this instrument.",
+    manageAiEmptyNote: "There are no active AI overlays or briefings across any timeframe for this instrument.",
+    manageAiReplayBlocked: "Read-only snapshot replay is active. AI output deactivation is disabled.",
+    manageAiConfirmBtn: "Soft-deactivate all AI outputs",
+    manageAiConfirmingBtn: "Deactivating…",
+    manageAiCancelBtn: "Cancel",
+    manageAiCloseAria: "Close Manage AI Outputs dialog",
+    freezeSnapshotLabel: "Freeze Evidence Snapshot",
+    freezeSnapshotDisabledTooltip: "Cannot freeze snapshot during read-only snapshot replay",
+    wakeupSummaryOpenCollab: (count) => `All ${count} / Webhook → Collab`,
+    moreDownloads: "Data Downloads",
+    moreFullscreen: "Full Screen",
+    moreExitFullscreen: "Exit Full Screen",
+    moreWatch: "Watch Instrument",
+    moreUnwatch: "Unwatch Instrument",
+    moreFreezeSnapshot: "Freeze Evidence Snapshot",
+  },
+  floatingMiniBar: {
+    ariaLabel: "Floating quick actions",
+    wakeupBtn: "Wake AI",
+    wakeupAria: "Wake AI analysis",
+    wakeupDisabledTooltip: "Cannot wake AI during read-only snapshot replay",
+    alertsAria: (count) =>
+      count > 0 ? `Alerts & Audit (${count} unread)` : "Open Alerts & Audit",
+    exitFullscreenBtn: "Exit Full Screen",
+    exitFullscreenAria: "Exit chart full screen",
+  },
+  collabPanel: {
+    panelTitle: "Collaboration",
+    tabsAria: "Collaboration panel tabs",
+    tabWakeups: "Wakeups",
+    tabExternalAi: "External AI",
+    tabWebhook: "Webhook",
+    viewConclusionBtn: "View Conclusion",
+    inspectSnapshotBtn: "Snapshot",
+    archiveBtn: "Archive",
+    externalAiHeading: "External AI Summary",
+    externalAiStatusOnline: "Online",
+    externalAiStatusIdle: "Idle",
+    externalAiTotalLabel: "Active Clients",
+    externalAiMcpLabel: "MCP",
+    externalAiWsLabel: "WS",
+    externalAiLatestActivity: "Latest Activity",
+    externalAiNoActivity: "No external AI activity yet",
+    externalAiOpenModalBtn: "Manage External AI Connection…",
+    summaryFooterExternalAi: (total, mcp, ws) => `External AI: ${total} (MCP ${mcp} · WS ${ws})`,
+    summaryFooterWebhook: (status) => `Webhook ${status}`,
+  },
+  taskBanners: {
+    moreCount: (count) => `+${count} more`,
+    switcherAria: "Switch displayed task banner",
+    viewingLabel: "Viewing",
+    returnToTop: (badge) => `Back to highest (${badge})`,
+  },
   trajectoryUi: {
     splitLabel: "AI Trajectory",
     masterToggleOnTitle: "Hide all AI trajectory layers (keeps overlay source filters & agent running)",
@@ -5801,6 +6359,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     requiredError: "Rule name and valid threshold are required.",
   },
   fundingRateShortLabel: "FR",
+  nextFundingShortLabel: "Settle",
+  fundingOverlayAria: "Funding rate & next settlement",
   priceTickLabel: "Tick",
   workspaceModesAria: "Workspace modes",
   fundingIntervalLabel: (hours) => ` · ${hours}h`,

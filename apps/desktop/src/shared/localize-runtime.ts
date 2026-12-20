@@ -52,24 +52,30 @@ export function localizeOverlayKind(kind: string, locale: DesktopLocale): string
   return locale === "zh-CN" ? entry.zh : entry.en;
 }
 
+export function formatSubAccountModeLabel(mode: string, locale: DesktopLocale): string {
+  const isZh = locale === "zh-CN";
+  const modeLower = mode.toLowerCase();
+  if (modeLower === "paper") return isZh ? "模拟" : "Paper";
+  if (modeLower === "live") return isZh ? "实盘" : "Live";
+  if (modeLower === "backtest") return isZh ? "回测" : "Backtest";
+  return mode;
+}
+
+export function localizeSubAccountDisplayName(
+  displayName: string,
+  locale: DesktopLocale,
+): string {
+  return locale === "zh-CN" && displayName === "Paper Default"
+    ? "默认模拟账户"
+    : displayName;
+}
+
 export function formatSubAccountOptionLabel(
   sa: { readonly displayName: string; readonly mode: string },
   locale: DesktopLocale,
 ): string {
-  const isZh = locale === "zh-CN";
-  const displayName =
-    isZh && sa.displayName === "Paper Default" ? "默认模拟账户" : sa.displayName;
-  const modeLower = sa.mode.toLowerCase();
-  const modeLabel =
-    modeLower === "paper"
-      ? isZh
-        ? "模拟"
-        : "Paper"
-      : modeLower === "live"
-        ? isZh
-          ? "实盘"
-          : "Live"
-        : sa.mode;
+  const displayName = localizeSubAccountDisplayName(sa.displayName, locale);
+  const modeLabel = formatSubAccountModeLabel(sa.mode, locale);
   return `${displayName} (${modeLabel})`;
 }
 
@@ -487,6 +493,7 @@ export function localizeAuditReason(reason: string, locale: DesktopLocale): stri
   if (locale !== "zh-CN") return reason;
   if (reason === "Human released latching stop") return "人工解除单向停机";
   if (reason === "Header manual latching stop") return "顶部栏人工触发单向停机";
+  if (reason === "Manual workbench stop") return "工作台人工触发单向停止";
   if (reason === "Missing or invalid bearer token") return "缺少或无效的访问令牌";
   if (reason === "Current system mode (no transition history)") {
     return "当前系统模式（无历史切换记录）";

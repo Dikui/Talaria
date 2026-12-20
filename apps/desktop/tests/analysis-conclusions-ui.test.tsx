@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * UI tests for Analysis Conclusions archive/export, WakeupCollabBar non-empty completion
+ * UI tests for Analysis Conclusions archive/export, WakeupHistoryList non-empty completion
  * & full list rendering, ProposalDraftInboxPanel archived briefing history + metadata,
  * and AgentReplayLabView FALLBACK badge + trace export.
  */
@@ -19,7 +19,7 @@ import {
 import { AgentReplayLabView } from "../src/renderer/components/AgentReplayLabView.js";
 import { LedgerJournalWorkspace } from "../src/renderer/components/LedgerJournalWorkspace.js";
 import { ProposalDraftInboxPanel } from "../src/renderer/components/ProposalDraftInboxPanel.js";
-import { WakeupCollabBar } from "../src/renderer/components/WakeupCollabBar.js";
+import { WakeupHistoryList } from "../src/renderer/components/WakeupComposer.js";
 import { WorkbenchContext, type WorkbenchContextValue } from "../src/renderer/context/WorkbenchContext.js";
 import {
   formatLocalMinuteLabel,
@@ -99,8 +99,8 @@ function makeBaseContext(overrides: Partial<WorkbenchContextValue> = {}): Workbe
     disableAlertRule: noop,
     inspectSnapshot: noop,
     clearInspectedSnapshot: () => {},
-    triggerLatchingStop: noop,
-    releaseLatchingStop: noop,
+    triggerLatchingStop: async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }),
+    releaseLatchingStop: async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }),
     openDownloadsModal: () => {},
     enqueueDownloadJob: async () => ({}) as never,
     controlDownloadJob: noop,
@@ -114,7 +114,8 @@ function makeBaseContext(overrides: Partial<WorkbenchContextValue> = {}): Workbe
 
 describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
   it("renders all >12 wakeup items with resultSummary / closedWithoutConclusion badge and passes closeWithoutConclusion on complete click", async () => {
-    const updateWakeupStatusMock = vi.fn(async (wakeupId: string) => ({
+    const updateWakeupStatusMock = vi.fn(
+      async (wakeupId: string, _input: { status: "COMPLETED"; closeWithoutConclusion?: boolean }) => ({
       wakeupId,
       source: "HUMAN" as const,
       instrumentId: "BINANCE:BTC-USDT-PERP",
@@ -151,23 +152,19 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
     }));
 
     render(
-      <WakeupCollabBar
+      <WakeupHistoryList
         locale="en"
-        theme="dark"
-        instrumentId="BINANCE:BTC-USDT-PERP"
-        timeframe="1h"
-        latestBarTs={1_700_000_000_000}
-        selection={null}
-        pickMode="off"
-        onPickModeChange={() => {}}
-        onClearSelection={() => {}}
-        gatewayClient={{} as unknown as TalariaGatewayClient}
-        recentWakeups={wakeups}
-        onUpdateWakeupStatus={updateWakeupStatusMock}
+        wakeups={wakeups}
+        activeWakeup={wakeups[0] ?? null}
+        onMarkCompleted={async (wakeupId) => {
+          await updateWakeupStatusMock(wakeupId, {
+            status: "COMPLETED",
+            closeWithoutConclusion: true,
+          });
+        }}
       />,
     );
 
-    fireEvent.click(screen.getByTestId("wakeup-history-toggle"));
     const historyPanel = screen.getByTestId("wakeup-history-panel");
     expect(within(historyPanel).getByTestId("wakeup-item-wk-15")).toBeTruthy();
     expect(within(historyPanel).getByTestId("wakeup-summary-wk-2").textContent).toContain(

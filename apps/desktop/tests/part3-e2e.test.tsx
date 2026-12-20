@@ -29,6 +29,8 @@ import {
   type TimelineMark,
 } from "@talaria/vela";
 import { sidePanels, widgetAttachments, type WidgetContext } from "@talaria/vela/plugin";
+import { TALARIA_ACTION_IDS } from "../src/chart/vela-workspace-chrome.js";
+import { attachTopbarActionButtons } from "./helpers/fake-vela-topbar.js";
 import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import { buildDefaultDemoFixtures, startTalariaDaemon } from "@talaria/daemon";
 import {
@@ -369,9 +371,16 @@ function createPart3VelaHarness(initialBars: OHLCV[]) {
     (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
       const root = document.createElement("div");
       root.className = "vela-workspace";
+      const topbar = document.createElement("div");
+      topbar.className = "vela-widget-topbar";
+      const leftHost = document.createElement("span");
+      leftHost.className = "vela-widget-actions-left";
+      const rightHost = document.createElement("span");
+      rightHost.className = "vela-widget-actions";
+      topbar.append(leftHost, rightHost);
       const panelsHost = document.createElement("div");
       const stripsHost = document.createElement("div");
-      root.append(panelsHost, stripsHost);
+      root.append(topbar, panelsHost, stripsHost);
       container.appendChild(root);
 
       const ctx: WidgetContext = {
@@ -409,6 +418,7 @@ function createPart3VelaHarness(initialBars: OHLCV[]) {
       };
 
       const disposers: Array<() => void> = [];
+      attachTopbarActionButtons(topbar, ctx);
       for (const panel of sidePanels()) {
         if (!panel.id.startsWith("talaria.")) continue;
         const body = document.createElement("div");
@@ -740,7 +750,9 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
     expect(within(banner).getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
       "快照插件上下文",
     );
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
 
     // Locked cell blocks symbol/timeframe changes while in snapshot replay
     expect(harness.cell.timeframe).toBe("1");
@@ -773,6 +785,12 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
         expect(harness.cell.timeframe).toBe("15");
         const models = Array.from(harness.getMountedModels().values());
         expect(models.some((m) => m.native?.type === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(false);
+      },
+      { timeout: 10_000 },
+    );
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
+    await waitFor(
+      () => {
         expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(false);
       },
       { timeout: 10_000 },

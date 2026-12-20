@@ -2,7 +2,9 @@ import { useState } from "react";
 import { ChevronDown, ChevronUp, ShieldCheck } from "lucide-react";
 import {
   TradePlanPayloadSchema,
+  addDec,
   assertDecimalStr,
+  cmpDec,
   type ExecutionIntervention,
   type PositionRound,
   type ProposalDraft,
@@ -36,11 +38,19 @@ function isClosedRound(round: PositionRound): boolean {
   );
 }
 
+export interface ExecutionTerminalDockProps {
+  readonly expanded?: boolean;
+  readonly onExpandedChange?: (expanded: boolean) => void;
+}
+
 /**
  * Full-width collapsible bottom trading terminal dock combining TradingView Account Manager,
  * Binance/OKX horizontal Positions table, and Tealstreet one-click inline risk actions.
  */
-export function ExecutionTerminalDock() {
+export function ExecutionTerminalDock({
+  expanded,
+  onExpandedChange,
+}: ExecutionTerminalDockProps = {}) {
   const {
     locale,
     messages: t,
@@ -56,7 +66,15 @@ export function ExecutionTerminalDock() {
 
   const bu = t.benchmarkUi;
   const ep = t.executionPanel;
-  const [collapsed, setCollapsed] = useState(false);
+  const [internalCollapsed, setInternalCollapsed] = useState(true);
+  const collapsed = expanded !== undefined ? !expanded : internalCollapsed;
+  const setCollapsed = (next: boolean | ((prev: boolean) => boolean)) => {
+    const nextCollapsed = typeof next === "function" ? next(collapsed) : next;
+    if (expanded === undefined) {
+      setInternalCollapsed(nextCollapsed);
+    }
+    onExpandedChange?.(!nextCollapsed);
+  };
   const [activeTab, setActiveTab] = useState<DockTab>("positions");
   const [stopInputs, setStopInputs] = useState<Record<string, string>>({});
   const [pendingWiden, setPendingWiden] = useState<{
@@ -76,6 +94,22 @@ export function ExecutionTerminalDock() {
     (sum, r) => sum + 1 + r.takeProfitTargets.length,
     0,
   );
+  const nonCompliantRounds = activeRounds.filter((r) => r.complianceStatus !== "COMPLIANT");
+  const hasComplianceAlert = nonCompliantRounds.length > 0;
+  const zeroDec = assertDecimalStr("0");
+  const totalUnrealizedPnl = activeRounds.reduce(
+    (sum, r) => addDec(sum, r.unrealizedPnl),
+    zeroDec,
+  );
+  const pnlSign = cmpDec(totalUnrealizedPnl, zeroDec);
+  const complianceTooltip = hasComplianceAlert
+    ? nonCompliantRounds
+        .map(
+          (r) =>
+            `${r.instrumentId}: ${bu.audit.complianceStatuses[r.complianceStatus] ?? r.complianceStatus}`,
+        )
+        .join("\n")
+    : bu.dock.compliantLabel;
   const ledgerSeq = accountSummary?.ledgerSeq ?? 0;
 
   const dispatchIntervention = async (
@@ -189,7 +223,10 @@ export function ExecutionTerminalDock() {
             role="tab"
             aria-selected={activeTab === "positions"}
             data-testid="dock-tab-positions"
-            className={activeTab === "positions" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+            data-highlighted={activeRounds.length > 0 ? "true" : undefined}
+            className={`${activeTab === "positions" ? "btn-primary" : "btn-secondary"} btn-xs${
+              activeRounds.length > 0 ? " has-count-highlight" : ""
+            }${hasComplianceAlert ? " has-compliance-alert" : ""}`}
             onClick={() => {
               setActiveTab("positions");
               setCollapsed(false);
@@ -202,7 +239,10 @@ export function ExecutionTerminalDock() {
             role="tab"
             aria-selected={activeTab === "orders"}
             data-testid="dock-tab-orders"
-            className={activeTab === "orders" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+            data-highlighted={protectiveOrderCount > 0 ? "true" : undefined}
+            className={`${activeTab === "orders" ? "btn-primary" : "btn-secondary"} btn-xs${
+              protectiveOrderCount > 0 ? " has-count-highlight" : ""
+            }`}
             onClick={() => {
               setActiveTab("orders");
               setCollapsed(false);
@@ -215,7 +255,10 @@ export function ExecutionTerminalDock() {
             role="tab"
             aria-selected={activeTab === "drafts"}
             data-testid="dock-tab-drafts"
-            className={activeTab === "drafts" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+            data-highlighted={pendingTradePlans.length > 0 ? "true" : undefined}
+            className={`${activeTab === "drafts" ? "btn-primary" : "btn-secondary"} btn-xs${
+              pendingTradePlans.length > 0 ? " has-count-highlight" : ""
+            }`}
             onClick={() => {
               setActiveTab("drafts");
               setCollapsed(false);
@@ -238,18 +281,39 @@ export function ExecutionTerminalDock() {
           </button>
         </div>
 
+        {activeRounds.length > 0 && (
+          <div className="dock-risk-summary mono-small" data-testid="dock-risk-summary">
+            <span
+              className="dock-upnl-wrap"
+              title={`${bu.dock.unrealizedLabel}: ${totalUnrealizedPnl}`}
+            >
+              <span className="dock-upnl-label">{bu.dock.unrealizedLabel}</span>{" "}
+              <strong
+                className={pnlSign > 0 ? "is-up" : pnlSign < 0 ? "is-down" : ""}
+              >
+                {formatSignedReadableDecimal(totalUnrealizedPnl, 2)}
+              </strong>
+            </span>
+            <span
+              className={`dock-compliance-badge${hasComplianceAlert ? " is-alert" : ""}`}
+              data-testid="dock-compliance-badge"
+              data-alert={hasComplianceAlert ? "true" : "false"}
+              title={complianceTooltip}
+            >
+              <span className="dock-compliance-dot" aria-hidden="true" />
+              {hasComplianceAlert
+                ? bu.dock.complianceAlertLabel(nonCompliantRounds.length)
+                : bu.dock.compliantLabel}
+            </span>
+          </div>
+        )}
+
         <div className="terminal-dock-meta mono-small">
           {accountSummary && (
             <span
               className="dock-account-pill"
-              title={t.executionDock.accountTooltip(
-                accountSummary.equity,
-                accountSummary.balances.ASSET_AVAILABLE ?? "0",
-                accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0",
-                accountSummary.compositeLeverage,
-              )}
+              title={`${ep.availableLabel}=${accountSummary.balances.ASSET_AVAILABLE ?? "0"} · ${ep.compositeLeverageLabel}=${accountSummary.compositeLeverage}x`}
             >
-              {ep.equityLabel}: <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong> ·{" "}
               {ep.availableLabel}:{" "}
               <strong>
                 {formatReadableDecimal(accountSummary.balances.ASSET_AVAILABLE ?? "0", 2)}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
+import { Bell, Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
   NOOP_HEALTH_READER,
@@ -100,6 +100,9 @@ import {
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { LedgerJournalWorkspace } from "./components/LedgerJournalWorkspace.js";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal.js";
+import { ExternalAiConnectModal } from "./components/ExternalAiConnectModal.js";
+import { FloatingMiniBar } from "./components/FloatingMiniBar.js";
+import { GlobalExceptionBannerStack } from "./components/GlobalExceptionBannerStack.js";
 import { StrategyLabWorkspace } from "./components/StrategyLabWorkspace.js";
 import {
   SystemHealthPanel,
@@ -119,6 +122,7 @@ import {
   type PluginConfigToggleUpdate,
   type SnapshotReplayTriggerMeta,
   type WatchlistAlertPrefill,
+  type SystemModeActionResult,
   type WorkbenchContextValue,
   type WorkbenchTheme,
   type StrategyLabMode,
@@ -133,14 +137,12 @@ import {
   upsertLiveDerivativeRecord,
 } from "./lib/chart-telemetry.js";
 import {
-  formatDisplayPrice,
-  formatFundingPct,
   formatLocalMinuteLabel,
   formatReadableDecimal,
 } from "./lib/format.js";
 import {
   GatewayHttpError,
-  isPluginDescriptorEnabled,
+  type ExternalAgentActivitySummary,
   type HumanOverlayEditInput,
   type PatchWatchlistPayload,
   type PluginDescriptor,
@@ -150,9 +152,11 @@ import {
   type WsConnectionStatus,
 } from "./lib/gateway-client.js";
 import {
+  formatSubAccountModeLabel,
   formatSubAccountOptionLabel,
   getWorkbenchMessages,
   localizeHealthAnomalyMessage,
+  localizeSubAccountDisplayName,
   persistLocalePreference,
   resolveInitialLocale,
   syncDocumentLocale,
@@ -697,12 +701,29 @@ export function App({
   const hasMacosTitleBarInset =
     typeof window !== "undefined" && Boolean(window.talariaBridge?.macosTitleBarInset);
   const [isWindowFullScreen, setIsWindowFullScreen] = useState<boolean>(false);
+  const [isChartFullscreen, setIsChartFullscreen] = useState<boolean>(false);
+  const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return false;
+    }
+    return window.matchMedia("(max-width: 639px)").matches;
+  });
+  const [alertsUnreadCount, setAlertsUnreadCount] = useState<number>(0);
   const [locale, setLocaleState] = useState<WorkbenchLocale>(() =>
     resolveInitialLocale(initialLocale),
   );
   const messages = useMemo(() => getWorkbenchMessages(locale), [locale]);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("disconnected");
   const [systemMode, setSystemMode] = useState<SystemTradingMode>("ANALYSIS_ONLY");
+  const [stopRequestState, setStopRequestState] = useState<
+    "idle" | "pending" | "unconfirmed" | "locked"
+  >("idle");
+  const stopInFlightRef = useRef(false);
+  const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
+  const [unlockPending, setUnlockPending] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const unlockTriggerRef = useRef<HTMLElement | null>(null);
+  const unlockCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const [subAccounts, setSubAccounts] = useState<readonly SubAccountConfig[]>([]);
   const [activeSubAccountId, setActiveSubAccountId] = useState<string>("paper-default");
   const activeSubAccountIdRef = useRef<string>(activeSubAccountId);
@@ -725,6 +746,12 @@ export function App({
   const [systemAnomalies, setSystemAnomalies] = useState<readonly SystemAnomalyRecord[]>([]);
   const [systemHealthPanelOpen, setSystemHealthPanelOpen] = useState<boolean>(false);
   const [notificationSettingsOpen, setNotificationSettingsOpen] = useState<boolean>(false);
+  const [externalAiConnectOpen, setExternalAiConnectOpen] = useState<boolean>(false);
+  const [externalAgentActivity, setExternalAgentActivity] =
+    useState<ExternalAgentActivitySummary | null>(null);
+  const openExternalAiConnect = useCallback(() => {
+    setExternalAiConnectOpen(true);
+  }, []);
   const [keepDaemonOnClose, setKeepDaemonOnClose] = useState<boolean>(
     initialKeepDaemonOnClose,
   );
@@ -1002,6 +1029,8 @@ export function App({
   >(null);
   const panelNavigatorRef = useRef<((panel: DesktopNotificationPanel) => void) | null>(null);
   const chartReloaderRef = useRef<(() => Promise<void>) | null>(null);
+  const fullscreenExitRef = useRef<(() => void) | null>(null);
+  const wakeupOpenerRef = useRef<(() => void) | null>(null);
   const refreshAllRef = useRef<(() => Promise<void>) | null>(null);
   const prevDaemonStateRef = useRef<DesktopDaemonStatus["state"]>("running");
 
@@ -3218,24 +3247,147 @@ export function App({
     }
   }, [collectChartPluginInstances, gatewayClient]);
 
+  useEffect(() => {
+    if (systemMode === "LATCHED_STOP") {
+      setStopRequestState("locked");
+      return;
+    }
+    setStopRequestState((prev) => (prev === "locked" ? "idle" : prev));
+    setUnlockDialogOpen(false);
+    setUnlockError(null);
+  }, [systemMode]);
+
+  useEffect(() => {
+    if (!unlockDialogOpen || typeof document === "undefined") return;
+    unlockCancelBtnRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !unlockPending) {
+        setUnlockDialogOpen(false);
+        setUnlockError(null);
+        const trigger = unlockTriggerRef.current;
+        unlockTriggerRef.current = null;
+        if (trigger && trigger.isConnected) {
+          trigger.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [unlockDialogOpen, unlockPending]);
+
   const triggerLatchingStop = useCallback(
-    async (reason: string) => {
-      await runMutation(async () => {
+    async (reason: string): Promise<SystemModeActionResult> => {
+      if (stopInFlightRef.current) {
+        return { ok: false, error: messages.emergencyStopPendingBtn };
+      }
+      if (systemMode === "LATCHED_STOP") {
+        return { ok: true, mode: "LATCHED_STOP" };
+      }
+      stopInFlightRef.current = true;
+      setStopRequestState("pending");
+      setErrorBanner(null);
+      try {
         const res = await gatewayClient.triggerLatchingStop(reason);
-        setSystemMode(res.mode);
-        setAudits(await gatewayClient.listAuditRecords(20));
-      });
+        if (!res || res.mode !== "LATCHED_STOP") {
+          const returnedMode = res && typeof res.mode === "string" ? res.mode : undefined;
+          if (returnedMode) {
+            setSystemMode(returnedMode);
+          }
+          const msg = messages.stopUnconfirmedError(returnedMode);
+          setStopRequestState("unconfirmed");
+          setErrorBanner(msg);
+          return returnedMode
+            ? { ok: false, mode: returnedMode, error: msg }
+            : { ok: false, error: msg };
+        }
+        setSystemMode("LATCHED_STOP");
+        setStopRequestState("locked");
+        let auditError: string | undefined;
+        try {
+          setAudits(await gatewayClient.listAuditRecords(20));
+        } catch (error) {
+          auditError = error instanceof Error ? error.message : String(error);
+          setErrorBanner(`${messages.auditRefreshFailedPrefix}${auditError}`);
+        }
+        return auditError ? { ok: true, mode: res.mode, auditError } : { ok: true, mode: res.mode };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setStopRequestState("unconfirmed");
+        setErrorBanner(msg);
+        return { ok: false, error: msg };
+      } finally {
+        stopInFlightRef.current = false;
+      }
     },
-    [gatewayClient, runMutation],
+    [gatewayClient, messages, systemMode],
   );
 
-  const releaseLatchingStop = useCallback(async () => {
-    await runMutation(async () => {
+  const releaseLatchingStop = useCallback(async (): Promise<SystemModeActionResult> => {
+    setErrorBanner(null);
+    try {
       const res = await gatewayClient.releaseLatchingStop();
+      if (!res || typeof res.mode !== "string") {
+        setErrorBanner(messages.unlockStillLockedError);
+        return { ok: false, error: messages.unlockStillLockedError };
+      }
       setSystemMode(res.mode);
-      setAudits(await gatewayClient.listAuditRecords(20));
-    });
-  }, [gatewayClient, runMutation]);
+      if (res.mode === "LATCHED_STOP") {
+        setStopRequestState("locked");
+        setErrorBanner(messages.unlockStillLockedError);
+        return { ok: false, mode: res.mode, error: messages.unlockStillLockedError };
+      }
+      setStopRequestState("idle");
+      let auditError: string | undefined;
+      try {
+        setAudits(await gatewayClient.listAuditRecords(20));
+      } catch (error) {
+        auditError = error instanceof Error ? error.message : String(error);
+        setErrorBanner(`${messages.auditRefreshFailedPrefix}${auditError}`);
+      }
+      return auditError ? { ok: true, mode: res.mode, auditError } : { ok: true, mode: res.mode };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setErrorBanner(msg);
+      return { ok: false, error: msg };
+    }
+  }, [gatewayClient, messages]);
+
+  const requestUnlockConfirm = useCallback(() => {
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      unlockTriggerRef.current = document.activeElement;
+    }
+    setUnlockError(null);
+    setUnlockDialogOpen(true);
+  }, []);
+
+  const closeUnlockConfirm = useCallback(() => {
+    if (unlockPending) return;
+    setUnlockDialogOpen(false);
+    setUnlockError(null);
+    const trigger = unlockTriggerRef.current;
+    unlockTriggerRef.current = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+    }
+  }, [unlockPending]);
+
+  const confirmUnlockFromDialog = useCallback(async () => {
+    if (unlockPending) return;
+    setUnlockPending(true);
+    setUnlockError(null);
+    try {
+      const res = await releaseLatchingStop();
+      if (!res.ok) {
+        setUnlockError(res.error);
+        return;
+      }
+      setUnlockDialogOpen(false);
+      setUnlockError(null);
+      unlockTriggerRef.current = null;
+    } finally {
+      setUnlockPending(false);
+    }
+  }, [releaseLatchingStop, unlockPending]);
 
   const focusedEffectiveInstrumentId = focusedReplay
     ? focusedReplay.snapshot.instrumentId
@@ -3786,15 +3938,41 @@ export function App({
   );
 
   const setTradingModeAction = useCallback(
-    async (mode: SystemTradingMode, reason: string) => {
-      if (!gatewayClient.setTradingMode) return;
-      await runMutation(async () => {
-        const res = await gatewayClient.setTradingMode!(mode, reason);
+    async (mode: SystemTradingMode, reason: string): Promise<SystemModeActionResult> => {
+      if (!gatewayClient.setTradingMode) {
+        return { ok: false, error: messages.gatewayModeApiUnavailable };
+      }
+      setErrorBanner(null);
+      try {
+        const res = await gatewayClient.setTradingMode(mode, reason);
         setSystemMode(res.mode);
-        await refreshExecutionState();
-      });
+        setStopRequestState(res.mode === "LATCHED_STOP" ? "locked" : "idle");
+        let auditError: string | undefined;
+        try {
+          await refreshExecutionState();
+        } catch (refreshError) {
+          auditError = refreshError instanceof Error ? refreshError.message : String(refreshError);
+          setErrorBanner(`${messages.auditRefreshFailedPrefix}${auditError}`);
+        }
+        if (res.mode !== mode) {
+          const msg = messages.modeSwitchMismatchError(
+            messages.systemMode[mode],
+            messages.systemMode[res.mode],
+          );
+          setErrorBanner(msg);
+          return { ok: false, mode: res.mode, error: msg };
+        }
+        return auditError ? { ok: true, mode: res.mode, auditError } : { ok: true, mode: res.mode };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setErrorBanner(msg);
+        if (mode === "LATCHED_STOP") {
+          setStopRequestState("unconfirmed");
+        }
+        return { ok: false, error: msg };
+      }
     },
-    [gatewayClient, refreshExecutionState, runMutation],
+    [gatewayClient, messages, refreshExecutionState],
   );
 
   const upsertSubAccountAction = useCallback(
@@ -4103,9 +4281,55 @@ export function App({
   );
 
   const handleAlertsUnreadCountChange = useCallback((count: number) => {
+    setAlertsUnreadCount(count);
     if (typeof window !== "undefined") {
       void window.talariaBridge?.setUnreadAlertCount?.(count)?.catch(() => {});
     }
+  }, []);
+
+  const handleRegisterFullscreenExit = useCallback((exitFn: () => void) => {
+    fullscreenExitRef.current = exitFn;
+    return () => {
+      if (fullscreenExitRef.current === exitFn) {
+        fullscreenExitRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleRegisterWakeupOpener = useCallback((openFn: () => void) => {
+    wakeupOpenerRef.current = openFn;
+    return () => {
+      if (wakeupOpenerRef.current === openFn) {
+        wakeupOpenerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleMiniBarAlertsClick = useCallback(() => {
+    setActiveWorkspaceMode("trade");
+    fullscreenExitRef.current?.();
+    panelNavigatorRef.current?.("triggers");
+    setAlertsUnreadCount(0);
+    if (typeof window !== "undefined") {
+      void window.talariaBridge?.setUnreadAlertCount?.(0)?.catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia("(max-width: 639px)");
+    const onChange = (event: MediaQueryListEvent) => {
+      setIsNarrowViewport(event.matches);
+    };
+    setIsNarrowViewport(mql.matches);
+    if (typeof mql.addEventListener === "function") {
+      mql.addEventListener("change", onChange);
+      return () => mql.removeEventListener("change", onChange);
+    }
+    mql.addListener(onChange);
+    return () => mql.removeListener(onChange);
   }, []);
 
   const handleNotificationNavigation = useCallback(
@@ -4317,6 +4541,27 @@ export function App({
     setNotificationSettingsOpen((open) => !open);
   }, []);
 
+  useEffect(() => {
+    if (!gatewayClient.getExternalAgentActivity) return;
+    let active = true;
+    const poll = () => {
+      void gatewayClient
+        .getExternalAgentActivity!()
+        .then((summary) => {
+          if (active) {
+            setExternalAgentActivity(summary);
+          }
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, 10_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [gatewayClient]);
+
   const refreshWakeupState = useCallback(async () => {
     const [focusRes, listRes, webhookRes] = await Promise.all([
       gatewayClient.getActiveWakeupFocus
@@ -4463,6 +4708,8 @@ export function App({
     systemAnomalies,
     systemHealthPanelOpen,
     notificationSettingsOpen,
+    externalAgentActivity,
+    externalAiConnectOpen,
     aiUnreadCount,
     keepDaemonOnClose,
     daemonStatus,
@@ -4551,6 +4798,7 @@ export function App({
     clearInspectedSnapshot,
     triggerLatchingStop,
     releaseLatchingStop,
+    requestUnlockConfirm,
     openDownloadsModal,
     enqueueDownloadJob,
     controlDownloadJob,
@@ -4588,6 +4836,7 @@ export function App({
     toggleSystemHealthPanel,
     setNotificationSettingsOpen,
     toggleNotificationSettings,
+    openExternalAiConnect,
     refreshSystemHealth,
     clearAiUnreadCount,
     subAccounts,
@@ -4639,7 +4888,6 @@ export function App({
     return () => clearInterval(timer);
   }, []);
 
-  const enabledPluginCount = plugins.filter(isPluginDescriptorEnabled).length;
   const upstreamHealth = useMemo(
     () =>
       summarizeUpstreamFeedHealth({
@@ -4662,6 +4910,56 @@ export function App({
     [systemHealth, systemAnomalies, feedStatuses, messages],
   );
   const shortLocale: "zh" | "en" = locale === "zh-CN" ? "zh" : "en";
+  const isDaemonAbnormal = daemonStatus.state !== "running";
+  const effectiveStopState: "idle" | "pending" | "unconfirmed" | "locked" =
+    systemMode === "LATCHED_STOP"
+      ? "locked"
+      : stopRequestState === "pending"
+        ? "pending"
+        : stopRequestState === "unconfirmed"
+          ? "unconfirmed"
+          : "idle";
+  const headerModeLabel =
+    effectiveStopState === "pending"
+      ? messages.stopModePending
+      : effectiveStopState === "unconfirmed"
+        ? messages.stopModeUnconfirmed
+        : effectiveStopState === "locked"
+          ? messages.stopModeLocked
+          : isDaemonAbnormal
+            ? messages.daemonStateLabels[daemonStatus.state]
+            : messages.systemMode[systemMode];
+  const headerModeToneClass =
+    effectiveStopState === "locked"
+      ? "is-locked"
+      : effectiveStopState === "pending"
+        ? "is-pending"
+        : effectiveStopState === "unconfirmed"
+          ? "is-unconfirmed"
+          : daemonStatus.state === "stopped"
+            ? "is-locked"
+            : daemonStatus.state === "recovering"
+              ? "is-pending"
+              : systemMode === "ACTIVE"
+                ? "is-active"
+                : systemMode === "REDUCING"
+                  ? "is-reducing"
+                  : "is-analysis";
+  const headerStopBtnLabel =
+    effectiveStopState === "pending"
+      ? messages.emergencyStopPendingBtn
+      : effectiveStopState === "unconfirmed"
+        ? messages.emergencyStopUnconfirmedBtn
+        : effectiveStopState === "locked"
+          ? messages.emergencyStopLockedBtn
+          : messages.emergencyStopBtn;
+  const headerStopBtnTooltip =
+    effectiveStopState === "unconfirmed"
+      ? messages.emergencyStopUnconfirmedTooltip
+      : effectiveStopState === "locked"
+        ? messages.emergencyStopLockedTooltip
+        : messages.emergencyStopTooltip;
+
   const focusedBarGaps = useMemo(
     () =>
       detectOhlcvBarGaps(
@@ -4780,11 +5078,39 @@ export function App({
       r.status !== "LIQUIDATED",
   ).length;
   const pendingDraftBadgeCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
-  const latestTickerClose =
-    focusedEffectiveBars.length > 0
-      ? focusedEffectiveBars[focusedEffectiveBars.length - 1]!.close
-      : undefined;
-  const latestFundingValue = focusedEffectiveLatestDerivatives.funding_rate?.value;
+  const activeSubAccount =
+    subAccounts.find((sa) => sa.subAccountId === activeSubAccountId) ?? subAccounts[0] ?? null;
+  const activeAccountEquity =
+    accountSummary && accountSummary.config.subAccountId === activeSubAccountId
+      ? accountSummary
+      : null;
+  const externalAiStatus: "online" | "idle" | "disconnected" =
+    wsStatus === "disconnected"
+      ? "disconnected"
+      : externalAgentActivity?.status === "online"
+        ? "online"
+        : "idle";
+  const externalAiClientCount = externalAgentActivity?.activeClientCount ?? 0;
+  const registeredVenueList = useMemo(() => {
+    const activeVenues = venues.filter((v) => v.status === "ACTIVE").map((v) => v.venue.toUpperCase());
+    if (activeVenues.length > 0) return Array.from(new Set(activeVenues));
+    return Array.from(new Set(venues.map((v) => v.venue.toUpperCase())));
+  }, [venues]);
+  const isUpstreamRealAlert = upstreamHealth.isAlert && wsStatus !== "disconnected";
+  const isHealthQuiet =
+    statusbarHealth.state === "healthy" &&
+    !isUpstreamRealAlert &&
+    statusbarHealth.activeAnomalyCount === 0;
+  const mergedHealthState: "healthy" | "degraded" | "unhealthy" = statusbarHealth.state;
+  const mergedHealthPrimaryLabel =
+    mergedHealthState === "healthy"
+      ? messages.statusbarHealthHealthyLabel
+      : mergedHealthState === "degraded"
+        ? messages.statusbarHealthDegradedLabel
+        : messages.statusbarHealthUnhealthyLabel;
+  const mergedHealthTooltip = [statusbarHealth.tooltip, messages.upstreamTooltip(upstreamHealth)]
+    .filter(Boolean)
+    .join("\n");
 
   return (
     <WorkbenchContext.Provider value={contextValue}>
@@ -4841,107 +5167,132 @@ export function App({
                 )}
               </button>
             </nav>
-          </div>
-
-          <div className="header-market-ticker mono-small" data-testid="header-market-ticker">
-            <strong>{focusedEffectiveInstrumentId}</strong>
-            {latestTickerClose && (
-              <span className="ticker-price">
-                {formatDisplayPrice(latestTickerClose, activeInstrument?.priceScale)}
-              </span>
-            )}
-            {latestFundingValue && (
-              <span className="ticker-meta" title={messages.derivFunding}>
-                {messages.fundingRateShortLabel} {formatFundingPct(latestFundingValue)}
-              </span>
-            )}
-            {accountSummary && accountSummary.config.subAccountId === activeSubAccountId && (
-              <span className="ticker-meta" title={accountSummary.equity}>
-                {messages.executionPanel.equityLabel}{" "}
-                <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong>{" "}
-                {accountSummary.config.quoteAsset}
-              </span>
-            )}
+            <div className="workspace-mode-select-wrap">
+              <select
+                className="workspace-mode-select"
+                data-testid="workspace-mode-select"
+                aria-label={messages.workspaceModesAria}
+                value={activeWorkspaceMode}
+                onChange={(e) => setActiveWorkspaceMode(e.target.value as WorkbenchWorkspaceMode)}
+              >
+                <option value="trade">
+                  {messages.benchmarkUi.workspaces.trade}
+                  {activeOpenRoundCount > 0 ? ` (${activeOpenRoundCount})` : ""}
+                </option>
+                <option value="lab">{messages.benchmarkUi.workspaces.lab}</option>
+                <option value="audit">
+                  {messages.benchmarkUi.workspaces.audit}
+                  {pendingDraftBadgeCount > 0 ? ` (${pendingDraftBadgeCount})` : ""}
+                </option>
+              </select>
+              {(activeOpenRoundCount > 0 || pendingDraftBadgeCount > 0) && (
+                <span
+                  className="workspace-select-badge"
+                  data-testid="workspace-mode-select-badge"
+                  aria-hidden="true"
+                >
+                  {activeOpenRoundCount + pendingDraftBadgeCount}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="header-status">
-            {subAccounts.length > 0 && (
-              <select
-                className="compact-input header-subaccount-select"
-                data-testid="header-subaccount-select"
-                aria-label={messages.executionPanel.subAccountLabel}
-                value={activeSubAccountId}
-                onChange={(e) => selectSubAccount(e.target.value)}
+            {activeSubAccount && (
+              <div
+                className="header-account-chip"
+                data-testid="header-account-chip"
+                title={localizeSubAccountDisplayName(activeSubAccount.displayName, locale)}
               >
-                {subAccounts.map((sa) => (
-                  <option key={sa.subAccountId} value={sa.subAccountId}>
-                    {formatSubAccountOptionLabel(sa, locale)}
-                  </option>
-                ))}
-              </select>
+                <span
+                  className={`header-account-type-badge is-${activeSubAccount.mode.toLowerCase()}`}
+                  data-testid="header-account-type-badge"
+                >
+                  {formatSubAccountModeLabel(activeSubAccount.mode, locale)}
+                </span>
+                <span className="header-account-name" data-testid="header-account-name">
+                  {localizeSubAccountDisplayName(activeSubAccount.displayName, locale)}
+                </span>
+                {activeAccountEquity && (
+                  <span
+                    className="header-account-equity mono-small"
+                    data-testid="header-account-equity"
+                    title={activeAccountEquity.equity}
+                  >
+                    {formatReadableDecimal(activeAccountEquity.equity, 2)}{" "}
+                    {activeAccountEquity.config.quoteAsset}
+                  </span>
+                )}
+                <span className="header-account-caret" aria-hidden="true">
+                  ▾
+                </span>
+                <select
+                  className="header-subaccount-select-overlay"
+                  data-testid="header-subaccount-select"
+                  aria-label={messages.executionPanel.subAccountLabel}
+                  value={activeSubAccountId}
+                  onChange={(e) => selectSubAccount(e.target.value)}
+                >
+                  {subAccounts.map((sa) => (
+                    <option key={sa.subAccountId} value={sa.subAccountId}>
+                      {formatSubAccountOptionLabel(sa, locale)}
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
 
-            <button
-              type="button"
-              className={`btn-xs ${systemMode === "LATCHED_STOP" ? "btn-primary" : "btn-danger-outline"}`}
-              data-testid="header-stop-btn"
-              onClick={() =>
-                systemMode === "LATCHED_STOP"
-                  ? void releaseLatchingStop()
-                  : void triggerLatchingStop(messages.manualStopReason)
-              }
-            >
-              {messages.systemMode[systemMode]}
-            </button>
-            <button
-              type="button"
-              className={`background-mode-indicator ${
-                daemonStatus.state === "recovering"
-                  ? "is-recovering"
-                  : daemonStatus.state === "stopped"
-                    ? "is-stopped"
-                    : keepDaemonOnClose
-                      ? "is-on"
-                      : "is-off"
-              }`}
-              data-testid="background-mode-indicator"
-              data-background-mode={keepDaemonOnClose ? "on" : "off"}
-              data-daemon-state={daemonStatus.state}
-              aria-label={
-                daemonStatus.state !== "running"
-                  ? messages.daemonStateLabels[daemonStatus.state]
-                  : keepDaemonOnClose
-                    ? messages.backgroundModeOnBadge
-                    : messages.backgroundModeOffBadge
-              }
-              data-tooltip={messages.backgroundModeHint}
-              data-tooltip-placement="bottom"
-              onClick={() => setSettingsMenuOpen((v) => !v)}
-            >
-              <span className="background-mode-dot" aria-hidden="true" />
-              <span>
-                {daemonStatus.state !== "running"
-                  ? messages.daemonStateLabels[daemonStatus.state]
-                  : keepDaemonOnClose
-                    ? messages.backgroundModeOnBadge
-                    : messages.backgroundModeOffBadge}
+            <div className="header-stop-group">
+              <span
+                className={`header-mode-label ${headerModeToneClass}`}
+                data-testid="header-system-mode-label"
+                data-stop-state={effectiveStopState}
+                data-system-mode={systemMode}
+              >
+                <span className="header-mode-dot" aria-hidden="true" />
+                <span>{headerModeLabel}</span>
               </span>
-            </button>
+              <button
+                type="button"
+                className={`btn-xs header-stop-btn ${
+                  effectiveStopState === "locked"
+                    ? "is-locked"
+                    : effectiveStopState === "pending"
+                      ? "is-pending"
+                      : effectiveStopState === "unconfirmed"
+                        ? "is-unconfirmed"
+                        : ""
+                }`}
+                data-testid="header-stop-btn"
+                data-stop-state={effectiveStopState}
+                disabled={effectiveStopState === "pending" || effectiveStopState === "locked"}
+                aria-busy={effectiveStopState === "pending"}
+                data-tooltip={headerStopBtnTooltip}
+                data-tooltip-placement="bottom"
+                onClick={() => {
+                  if (effectiveStopState === "pending" || effectiveStopState === "locked") return;
+                  void triggerLatchingStop(messages.manualStopReason);
+                }}
+              >
+                {headerStopBtnLabel}
+              </button>
+            </div>
 
             <button
               type="button"
-              className="btn-icon header-theme-btn"
-              data-testid="header-theme-btn"
-              aria-label={theme === "dark" ? messages.lightMode : messages.darkMode}
-              data-tooltip={theme === "dark" ? messages.lightMode : messages.darkMode}
+              className={`btn-secondary btn-xs external-ai-trigger-btn header-external-ai-btn is-${externalAiStatus}`}
+              data-testid="header-external-ai-btn"
+              data-agent-status={externalAiStatus}
+              aria-label={messages.externalAiBtnAria(externalAiStatus, externalAiClientCount)}
+              data-tooltip={messages.externalAiBtnAria(externalAiStatus, externalAiClientCount)}
               data-tooltip-placement="bottom"
-              onClick={toggleTheme}
+              onClick={openExternalAiConnect}
             >
-              {theme === "dark" ? (
-                <Sun size={14} aria-hidden="true" />
-              ) : (
-                <Moon size={14} aria-hidden="true" />
-              )}
+              <span className="external-ai-trigger-dot" aria-hidden="true" />
+              <span className="header-external-ai-label">
+                {messages.externalAiConnect.triggerLabel}
+              </span>
+              <span className="external-ai-trigger-count mono-small">{externalAiClientCount}</span>
             </button>
 
             <div className="header-settings-wrap" ref={settingsRef}>
@@ -4991,52 +5342,78 @@ export function App({
                     <span>{messages.keepDaemon}</span>
                   </label>
                   <p className="settings-background-hint">{messages.backgroundModeHint}</p>
+                  <div className="settings-menu-divider" />
+                  <button
+                    type="button"
+                    className="settings-menu-action"
+                    data-testid="settings-theme-btn"
+                    onClick={toggleTheme}
+                  >
+                    <span className="settings-menu-action-label">
+                      {theme === "dark" ? (
+                        <Sun size={13} aria-hidden="true" />
+                      ) : (
+                        <Moon size={13} aria-hidden="true" />
+                      )}
+                      <span>{messages.settingsThemeLabel}</span>
+                    </span>
+                    <span className="settings-menu-action-value">
+                      {theme === "dark" ? messages.lightMode : messages.darkMode}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-menu-action"
+                    data-testid="settings-locale-btn"
+                    onClick={toggleLocale}
+                  >
+                    <span className="settings-menu-action-label">
+                      <Languages size={13} aria-hidden="true" />
+                      <span>{messages.settingsLocaleLabel}</span>
+                    </span>
+                    <span className="settings-menu-action-value">{messages.localeButtonText}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-menu-action"
+                    data-testid="settings-notifications-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      setNotificationSettingsOpen(true);
+                    }}
+                  >
+                    <span className="settings-menu-action-label">
+                      <Bell size={13} aria-hidden="true" />
+                      <span>{messages.settingsNotificationsLabel}</span>
+                    </span>
+                  </button>
+                  <div className="settings-menu-divider" />
+                  <div className="settings-about-row">
+                    {messages.chartEngineAttributionPrefix}{" "}
+                    <a href="https://velacharts.dev" target="_blank" rel="noreferrer">
+                      Vela
+                    </a>{" "}
+                    (Apache-2.0)
+                  </div>
                 </div>
               )}
             </div>
-
-            <button
-              type="button"
-              className="btn-secondary btn-xs header-locale-btn"
-              data-testid="locale-toggle"
-              aria-label={messages.localeButtonAria}
-              data-tooltip={messages.localeButtonAria}
-              data-tooltip-placement="bottom"
-              onClick={toggleLocale}
-            >
-              <Languages size={12} aria-hidden="true" />
-              <span>{messages.localeButtonText}</span>
-            </button>
           </div>
         </header>
 
-        {systemMode === "LATCHED_STOP" && (
-          <div className="latching-stop-banner" role="alert" data-testid="latching-stop-banner">
-            <div className="latching-stop-copy">
-              <strong>{messages.latchedStopTitle}</strong>
-              {messages.latchedStopBody}
-            </div>
-            <button
-              type="button"
-              className="btn-unlock-stop"
-              onClick={() => void releaseLatchingStop()}
-            >
-              {messages.unlockSystem}
-            </button>
-          </div>
-        )}
-
-        {errorBanner && (
-          <div className="error-banner" role="status">
-            <span>
-              {messages.gatewayErrorPrefix}
-              {errorBanner}
-            </span>
-            <button type="button" className="btn-secondary btn-xs" onClick={() => void refreshAll()}>
-              {messages.retry}
-            </button>
-          </div>
-        )}
+        <GlobalExceptionBannerStack
+          locale={locale}
+          systemMode={systemMode}
+          daemonStatus={daemonStatus}
+          errorBanner={errorBanner}
+          canRecoverDaemon={Boolean(
+            typeof window !== "undefined" && window.talariaBridge?.recoverDaemon,
+          )}
+          onUnlockRequest={requestUnlockConfirm}
+          onRecoverDaemon={recoverDaemon}
+          onRetryError={refreshAll}
+          onDismissError={() => setErrorBanner(null)}
+        />
 
         {drawingNotice && (
           <div className="drawing-notice-toast" role="alert" data-testid="drawing-notice-toast">
@@ -5124,6 +5501,10 @@ export function App({
               onRegisterNavigator={handleRegisterNavigator}
               onRegisterPanelNavigator={handleRegisterPanelNavigator}
               onRegisterChartReloader={handleRegisterChartReloader}
+              onRegisterFullscreenExit={handleRegisterFullscreenExit}
+              onRegisterWakeupOpener={handleRegisterWakeupOpener}
+              onChartFullscreenChange={setIsChartFullscreen}
+              isNarrowViewport={isNarrowViewport}
               onAlertsUnreadCountChange={handleAlertsUnreadCountChange}
               onActiveBarsLoaded={handleVelaActiveBarsLoaded}
               canMountWorkspace={canMountWorkspace}
@@ -5148,66 +5529,47 @@ export function App({
                   ? messages.localConnConnecting
                   : messages.localConnOffline}
             </span>
-            <div className="statusbar-health-cluster" data-testid="statusbar-health-cluster">
-              <button
-                type="button"
-                className={`health-trigger-pill is-${statusbarHealth.state}${
-                  systemHealthPanelOpen ? " is-open" : ""
-                }`}
-                data-testid="statusbar-health-trigger"
-                data-health-state={statusbarHealth.state}
-                data-active-anomalies={statusbarHealth.activeAnomalyCount}
-                aria-expanded={systemHealthPanelOpen}
-                aria-label={messages.systemHealthUi.pillAria(
-                  statusbarHealth.state,
-                  statusbarHealth.activeAnomalyCount,
-                )}
-                data-tooltip={statusbarHealth.tooltip}
-                data-tooltip-placement="top"
-                onClick={toggleSystemHealthPanel}
-              >
-                <span className="health-trigger-dot" aria-hidden="true" />
-                <span className="health-trigger-label">
-                  {messages.systemHealthUi.pillLabels[statusbarHealth.state]}
-                </span>
-                {statusbarHealth.activeAnomalyCount > 0 && (
-                  <span
-                    className="health-trigger-badge mono-small"
-                    data-testid="statusbar-health-badge"
-                  >
-                    {statusbarHealth.activeAnomalyCount}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                className={`upstream-pill upstream-${upstreamHealth.state.toLowerCase()}${upstreamHealth.isAlert ? " is-alert" : ""}`}
-                data-testid="statusbar-upstream-feed"
-                data-upstream-state={upstreamHealth.state}
-                data-tooltip={messages.upstreamTooltip(upstreamHealth)}
-                data-tooltip-placement="top"
-                onClick={toggleSystemHealthPanel}
-              >
-                {upstreamHealth.isAlert ? "⚠ " : ""}
+            <button
+              type="button"
+              className={`health-trigger-pill is-${mergedHealthState}${
+                isHealthQuiet ? " is-quiet" : ""
+              }${isUpstreamRealAlert ? " is-alert" : ""}${
+                systemHealthPanelOpen ? " is-open" : ""
+              }`}
+              data-testid="statusbar-health-trigger"
+              data-health-state={mergedHealthState}
+              data-active-anomalies={statusbarHealth.activeAnomalyCount}
+              data-upstream-state={upstreamHealth.state}
+              aria-expanded={systemHealthPanelOpen}
+              aria-label={messages.systemHealthUi.pillAria(
+                mergedHealthState,
+                statusbarHealth.activeAnomalyCount,
+              )}
+              data-tooltip={mergedHealthTooltip}
+              data-tooltip-placement="top"
+              onClick={toggleSystemHealthPanel}
+            >
+              <span className="health-trigger-dot" aria-hidden="true" />
+              <span className="health-trigger-label">
+                {isUpstreamRealAlert ? "⚠ " : ""}
+                {mergedHealthPrimaryLabel}
+                {" · "}
                 {messages.upstreamLabels[upstreamHealth.state]}
                 {upstreamHealth.maxReconnectAttempt > 0
                   ? ` (${upstreamHealth.maxReconnectAttempt})`
                   : ""}
-                {upstreamHealth.isAlert && upstreamHealth.reason
+                {isUpstreamRealAlert && upstreamHealth.reason
                   ? ` · ${localizeHealthAnomalyMessage("", upstreamHealth.reason, locale)}`
                   : ""}
-              </button>
-            </div>
-            <button
-              type="button"
-              className={`statusbar-notifications-trigger${notificationSettingsOpen ? " is-open" : ""}`}
-              data-testid="statusbar-notifications-trigger"
-              aria-expanded={notificationSettingsOpen}
-              data-tooltip={messages.notificationsUi.triggerTooltip}
-              data-tooltip-placement="top"
-              onClick={toggleNotificationSettings}
-            >
-              <span>{messages.notificationsUi.triggerLabel}</span>
+              </span>
+              {statusbarHealth.activeAnomalyCount > 0 && (
+                <span
+                  className="health-trigger-badge mono-small"
+                  data-testid="statusbar-health-badge"
+                >
+                  {statusbarHealth.activeAnomalyCount}
+                </span>
+              )}
             </button>
             {focusedBarGaps.length > 0 && (
               <span
@@ -5258,23 +5620,17 @@ export function App({
                 </span>
               </button>
             )}
-            <span
-              className={`mode-badge ${systemMode === "LATCHED_STOP" ? "mode-latched" : "mode-normal"}`}
-              data-testid="system-mode-badge"
-            >
-              {messages.systemMode[systemMode]}
-            </span>
           </div>
           <div className="statusbar-right">
-            <span className="statusbar-meta mono-small">{focusedEffectiveInstrumentId}</span>
-            {activeInstrument && (
-              <span className="statusbar-meta mono-small">
-                {messages.priceTickLabel} {activeInstrument.priceTick}
-              </span>
-            )}
-            <span className="statusbar-meta">
-              {enabledPluginCount}/{plugins.length} {messages.railPlugins} ·{" "}
-              {focusedEffectiveFilteredOverlays.length} {messages.railOverlays}
+            <span className="statusbar-meta mono-small" data-testid="statusbar-venues">
+              {registeredVenueList.join(" · ") || messages.gatewayFallbackVenue}
+            </span>
+            <span className="statusbar-meta statusbar-attribution" data-testid="statusbar-attribution">
+              {messages.chartEngineAttributionPrefix}{" "}
+              <a href="https://velacharts.dev" target="_blank" rel="noreferrer">
+                Vela
+              </a>{" "}
+              (Apache-2.0)
             </span>
           </div>
         </footer>
@@ -5287,11 +5643,100 @@ export function App({
           locale={locale}
           theme={theme}
         />
+        <ExternalAiConnectModal
+          open={externalAiConnectOpen}
+          onClose={() => setExternalAiConnectOpen(false)}
+          locale={locale}
+          theme={theme}
+          gatewayClient={gatewayClient}
+          wsStatus={wsStatus}
+          activity={externalAgentActivity}
+          onActivityUpdated={setExternalAgentActivity}
+        />
         <DataDownloadsModal
           open={downloadsOpen}
           onClose={() => setDownloadsOpen(false)}
           preselectedInstrument={downloadPreselectInstrument}
         />
+        {activeWorkspaceMode === "trade" && (isChartFullscreen || isNarrowViewport) && (
+          <FloatingMiniBar
+            locale={locale}
+            mode={isChartFullscreen ? "fullscreen" : "narrow"}
+            headerModeLabel={headerModeLabel}
+            headerModeToneClass={headerModeToneClass}
+            effectiveStopState={effectiveStopState}
+            stopBtnLabel={headerStopBtnLabel}
+            stopBtnTooltip={headerStopBtnTooltip}
+            onStopClick={() => {
+              void triggerLatchingStop(messages.manualStopReason);
+            }}
+            wakeupDisabled={Boolean(focusedReplay)}
+            wakeupActive={Boolean(
+              wakeupFocus.activeWakeup && wakeupFocus.activeWakeup.status !== "COMPLETED",
+            )}
+            onWakeupClick={() => {
+              wakeupOpenerRef.current?.();
+            }}
+            alertsUnreadCount={alertsUnreadCount}
+            onAlertsClick={handleMiniBarAlertsClick}
+            onExitFullscreen={
+              isChartFullscreen ? () => fullscreenExitRef.current?.() : undefined
+            }
+          />
+        )}
+        {unlockDialogOpen && (
+          <div
+            className="picker-backdrop unlock-stop-backdrop"
+            data-testid="unlock-stop-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                closeUnlockConfirm();
+              }
+            }}
+          >
+            <div
+              className="picker-dialog unlock-stop-dialog"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="unlock-stop-dialog-title"
+              data-testid="unlock-stop-dialog"
+            >
+              <div className="picker-dialog-header">
+                <h3 id="unlock-stop-dialog-title">{messages.unlockConfirmTitle}</h3>
+              </div>
+              <div className="unlock-stop-body">
+                <p>{messages.unlockConfirmBody}</p>
+                <p className="unlock-stop-note">{messages.unlockConfirmAuditNote}</p>
+                {unlockError && (
+                  <p className="unlock-stop-error" role="alert" data-testid="unlock-stop-error">
+                    {unlockError}
+                  </p>
+                )}
+              </div>
+              <div className="unlock-stop-actions">
+                <button
+                  ref={unlockCancelBtnRef}
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  data-testid="unlock-stop-cancel-btn"
+                  disabled={unlockPending}
+                  onClick={closeUnlockConfirm}
+                >
+                  {messages.cancelBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn-danger btn-xs"
+                  data-testid="unlock-stop-confirm-btn"
+                  disabled={unlockPending}
+                  onClick={() => void confirmUnlockFromDialog()}
+                >
+                  {unlockPending ? messages.unlockConfirmPendingBtn : messages.unlockConfirmBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         <WorkbenchTooltipLayer />
       </div>
     </WorkbenchContext.Provider>

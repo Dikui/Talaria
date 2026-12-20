@@ -543,4 +543,49 @@ describe("overlay-drawing-codec", () => {
     const aiDrawing = overlayToSerializedDrawing(aiTrendline)!;
     expect(aiDrawing.style.lineColor).toBe("#a855f7");
   });
+
+  it("suppresses inline hline/hray key-level text only when suppressInlineKeyLevelLabel is enabled", () => {
+    const aiLevel = makeOverlay({
+      overlayId: "ov-ai-hl",
+      kind: "key_level",
+      source: "AI",
+      title: "AI 4H Supply Zone",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("67800"),
+        startTs: 1_700_000_000_000,
+      },
+    });
+    const fibRay = makeOverlay({
+      overlayId: "ov-fib:ret:0.618:1",
+      kind: "key_level",
+      source: "SCRIPT",
+      pluginId: "structure.auto-fibonacci",
+      title: "Fib 0.618",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("66900"),
+        startTs: 1_700_000_000_000,
+      },
+    });
+
+    // Backward-compatible default retains inline text
+    expect(overlayToSerializedDrawing(aiLevel)?.text?.value).toBe("AI 4H Supply Zone");
+    expect(overlayToSerializedDrawing(fibRay)?.text?.value).toBe("Fib 0.618");
+
+    // Opt-in suppression omits inline text so the clustered React overlay is the sole label source
+    expect(
+      overlayToSerializedDrawing(aiLevel, { suppressInlineKeyLevelLabel: true })?.text,
+    ).toBeUndefined();
+    expect(
+      overlayToSerializedDrawing(fibRay, { suppressInlineKeyLevelLabel: true })?.text,
+    ).toBeUndefined();
+    // Explicit includeLabelText overrides suppression
+    expect(
+      overlayToSerializedDrawing(aiLevel, {
+        suppressInlineKeyLevelLabel: true,
+        includeLabelText: true,
+      })?.text?.value,
+    ).toBe("AI 4H Supply Zone");
+  });
 });

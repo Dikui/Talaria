@@ -10,9 +10,10 @@ import {
 } from "@talaria/types";
 import { AlertsAuditPanel } from "../src/renderer/components/AlertsAuditPanel.js";
 import {
-  WakeupCollabBar,
+  ActiveWakeupBanner,
+  WakeupHistoryList,
   buildWakeupClipboardPacket,
-} from "../src/renderer/components/WakeupCollabBar.js";
+} from "../src/renderer/components/WakeupComposer.js";
 import {
   WorkbenchContext,
   type WorkbenchContextValue,
@@ -162,8 +163,8 @@ function makeContext(overrides: Partial<WorkbenchContextValue> = {}): WorkbenchC
     disableAlertRule: vi.fn(async () => {}),
     inspectSnapshot: vi.fn(async () => {}),
     clearInspectedSnapshot: vi.fn(),
-    triggerLatchingStop: vi.fn(async () => {}),
-    releaseLatchingStop: vi.fn(async () => {}),
+    triggerLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "LATCHED_STOP" as const })),
+    releaseLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const })),
     openDownloadsModal: vi.fn(),
     enqueueDownloadJob: vi.fn(async () => ({}) as never),
     controlDownloadJob: vi.fn(async () => {}),
@@ -259,7 +260,7 @@ describe("Watchlist Alerts & Batch Wakeup UI", () => {
     );
   });
 
-  it("renders batch wakeup hits in WakeupCollabBar and includes them in clipboard packet", () => {
+  it("renders batch wakeup hits in ActiveWakeupBanner/WakeupHistoryList and includes them in clipboard packet", () => {
     const onInspectSnapshot = vi.fn(async () => {});
     const batchWakeup: WakeupEvent = {
       wakeupId: "wk-batch-1",
@@ -304,25 +305,24 @@ describe("Watchlist Alerts & Batch Wakeup UI", () => {
     };
 
     render(
-      <WakeupCollabBar
-        locale="zh-CN"
-        theme="dark"
-        instrumentId="BINANCE:BTC-USDT-PERP"
-        timeframe="15m"
-        latestBarTs={1_700_000_010_000}
-        selection={null}
-        pickMode="off"
-        onPickModeChange={() => {}}
-        onClearSelection={() => {}}
-        gatewayClient={{} as TalariaGatewayClient}
-        wakeupFocus={{ status: "WAITING_AGENT", activeWakeup: batchWakeup, waitingCount: 1 }}
-        recentWakeups={[batchWakeup]}
-        onInspectSnapshot={onInspectSnapshot}
-      />,
+      <>
+        <ActiveWakeupBanner
+          locale="zh-CN"
+          activeWakeup={batchWakeup}
+          onClearFocus={() => {}}
+          onInspectSnapshot={onInspectSnapshot}
+        />
+        <WakeupHistoryList
+          locale="zh-CN"
+          wakeups={[batchWakeup]}
+          activeWakeup={batchWakeup}
+          onClearFocus={() => {}}
+          onInspectSnapshot={onInspectSnapshot}
+        />
+      </>,
     );
 
     expect(screen.getByTestId("wakeup-focus-batch-badge").textContent).toContain("2");
-    fireEvent.click(screen.getByTestId("wakeup-history-toggle"));
     fireEvent.click(screen.getByTestId("wakeup-batch-hit-snap-sol-batch"));
     expect(onInspectSnapshot).toHaveBeenCalledWith("snap-sol-batch");
 
