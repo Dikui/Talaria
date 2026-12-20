@@ -140,6 +140,10 @@ _Avoid_: Debug log
 持久化于 `gateway.sqlite`（`analysis_conclusions`）的不可变只追加结构化结论记录，同一领域概念跨人工（`HUMAN`）、脚本（`SCRIPT`）与 AI（`AI`）统一以 `Output Source` 区分归属；用于留存单标的、跨标的、全市场、账户复盘、观望停手、唤醒总结及执行/干预的最终研判结果与可空 `snapshotIds`、`cutoffTs`、`analysisMode`、会话身份和关联产物 ID（`briefingId` / `wakeupId` / `draftId` / `roundId` / `replaySessionId`），与主图 AI 图元清除解耦且绝不采集模型内部思考链。
 _Avoid_: AI thought log, CoT dump, mutable briefing-only note
 
+**Decision Trace（决策轨迹）**:
+附着在 `Analysis Conclusion` 上的可选、厂商无关、零 CoT 结构化归因载荷，记录单轮研判的动作标签、六关门禁状态（`TRIGGER / SYSTEM_HEALTH / REGIME / STRUCTURE / SIZING / OUTPUT`）、评估后放弃的候选计划摘要与操作统计，用于驱动工作台轨迹呈现与规矩漏斗复盘。
+_Avoid_: CoT dump, raw prompt trace, agent thought log
+
 ## 运行健康与异常监控
 
 **System Health Monitor（系统健康监控）**:
