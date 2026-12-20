@@ -545,10 +545,7 @@ function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
   );
 }
 
-function decimalStepFromFilterOrPrecision(
-  rawFilterStep: unknown,
-  rawPrecision: unknown,
-): DecimalStr | null {
+function positiveDecimalStepFromFilter(rawFilterStep: unknown): DecimalStr | null {
   if (rawFilterStep !== undefined && rawFilterStep !== null && rawFilterStep !== "") {
     try {
       const normalized = normalizeExchangeDecimal(rawFilterStep as string | number);
@@ -556,16 +553,8 @@ function decimalStepFromFilterOrPrecision(
         return normalized;
       }
     } catch {
-      // Fall through to precision
+      return null;
     }
-  }
-  if (
-    typeof rawPrecision === "number" &&
-    Number.isInteger(rawPrecision) &&
-    rawPrecision >= 0 &&
-    rawPrecision <= 12
-  ) {
-    return assertDecimalStr(rawPrecision === 0 ? "1" : `0.${"0".repeat(rawPrecision - 1)}1`);
   }
   return null;
 }
@@ -4029,8 +4018,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           }
         }
 
-        const priceTick = decimalStepFromFilterOrPrecision(rawTickSize, s.pricePrecision);
-        const qtyStep = decimalStepFromFilterOrPrecision(rawStepSize, s.quantityPrecision);
+        const priceTick = positiveDecimalStepFromFilter(rawTickSize);
+        const qtyStep = positiveDecimalStepFromFilter(rawStepSize);
         if (priceTick === null || qtyStep === null) {
           continue;
         }

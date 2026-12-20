@@ -582,6 +582,12 @@ export class CoreStateStore {
       CREATE INDEX IF NOT EXISTS idx_watchlist_alert_batches_ts
         ON watchlist_alert_batches (window_ended_ts DESC, batch_id DESC);
 
+      CREATE TABLE IF NOT EXISTS watchlist_alert_suppressed_carry (
+        watchlist_alert_id TEXT PRIMARY KEY,
+        suppressed_count INTEGER NOT NULL CHECK (suppressed_count >= 0),
+        updated_ts INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS pinned_collectors (
         instrument_id TEXT PRIMARY KEY,
         created_ts INTEGER NOT NULL
@@ -2172,12 +2178,16 @@ export class CoreStateStore {
       }
       const resolvedStatus = resolveWatchlistAlertStatus(parsed);
       const resolvedEnabled = resolvedStatus === "active";
+      const nextUpdatedTs = existing
+        ? Math.max(parsed.updatedTs, existing.updatedTs + 1)
+        : parsed.updatedTs;
       const toWrite = WatchlistAlertRuleSchema.parse({
         ...parsed,
         source: resolvedSource,
         status: resolvedStatus,
         enabled: resolvedEnabled,
         createdTs: existing?.createdTs ?? parsed.createdTs,
+        updatedTs: nextUpdatedTs,
         ...(parsed.snapshotId !== undefined
           ? { snapshotId: parsed.snapshotId }
           : existing?.snapshotId !== undefined
@@ -2225,12 +2235,13 @@ export class CoreStateStore {
         }
         throw new WatchlistAlertRuleDeactivatedError(watchlistAlertId);
       }
+      const nextUpdatedTs = Math.max(updatedTs, existing.updatedTs + 1);
       const updated = WatchlistAlertRuleSchema.parse({
         ...existing,
         source: existingSource,
         status: nextStatus,
         enabled: nextStatus === "active",
-        updatedTs,
+        updatedTs: nextUpdatedTs,
       });
       this.writeWatchlistAlertRuleRow(updated, existingSource, nextStatus);
       return updated;
@@ -2313,6 +2324,50 @@ export class CoreStateStore {
             map.set(key, hit.tsTriggered);
           }
         }
+      }
+    }
+    return map;
+  }
+
+  setWatchlistAlertSuppressedCarry(
+    watchlistAlertId: string,
+    suppressedCount: number,
+    updatedTs: number,
+  ): void {
+    const normalizedCount = Math.max(0, Math.trunc(suppressedCount));
+    if (normalizedCount <= 0) {
+      this.db
+        .prepare("DELETE FROM watchlist_alert_suppressed_carry WHERE watchlist_alert_id = ?")
+        .run(watchlistAlertId);
+      return;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO watchlist_alert_suppressed_carry (
+           watchlist_alert_id, suppressed_count, updated_ts
+         ) VALUES (?, ?, ?)
+         ON CONFLICT(watchlist_alert_id) DO UPDATE SET
+           suppressed_count = excluded.suppressed_count,
+           updated_ts = excluded.updated_ts`,
+      )
+      .run(watchlistAlertId, normalizedCount, updatedTs);
+  }
+
+  getWatchlistAlertSuppressedCarry(): Map<string, number> {
+    const rows = this.db
+      .prepare(
+        "SELECT watchlist_alert_id, suppressed_count FROM watchlist_alert_suppressed_carry WHERE suppressed_count > 0",
+      )
+      .all() as Array<{ watchlist_alert_id: string; suppressed_count: number }>;
+    const map = new Map<string, number>();
+    for (const row of rows) {
+      if (
+        typeof row.watchlist_alert_id === "string" &&
+        typeof row.suppressed_count === "number" &&
+        Number.isFinite(row.suppressed_count) &&
+        row.suppressed_count > 0
+      ) {
+        map.set(row.watchlist_alert_id, Math.trunc(row.suppressed_count));
       }
     }
     return map;

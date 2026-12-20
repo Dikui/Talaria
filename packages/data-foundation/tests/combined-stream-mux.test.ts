@@ -38,10 +38,12 @@ class FakeMuxSocket implements WebSocketLike {
   readonly sent: Array<{ readonly ts: number; readonly payload: { method: string; params: string[]; id: number } }> = [];
   readyState = 0;
   closed = false;
+  private readonly autoAck: boolean;
   private listeners = new Map<string, Set<(event: unknown) => void>>();
 
-  constructor(url: string) {
+  constructor(url: string, options?: { readonly autoAck?: boolean }) {
     this.url = url;
+    this.autoAck = options?.autoAck ?? true;
   }
 
   addEventListener(type: "open" | "message" | "error" | "close", listener: (event: unknown) => void): void {
@@ -58,10 +60,23 @@ class FakeMuxSocket implements WebSocketLike {
   }
 
   send(data: string): void {
+    const payload = JSON.parse(data) as { method: string; params: string[]; id: number };
     this.sent.push({
       ts: Date.now(),
-      payload: JSON.parse(data) as { method: string; params: string[]; id: number },
+      payload,
     });
+    if (this.autoAck) {
+      const id = payload.id;
+      queueMicrotask(() => {
+        if (!this.closed && this.readyState === 1) {
+          this.ack(id);
+        }
+      });
+    }
+  }
+
+  ack(id: number): void {
+    this.emit("message", { data: JSON.stringify({ result: null, id }) });
   }
 
   open(): void {
@@ -171,8 +186,11 @@ describe("BinanceCombinedStreamMux", () => {
     // Wait for lifetime rotation to spawn socket[1]
     await new Promise((r) => setTimeout(r, 70));
     expect(sockets.length).toBeGreaterThanOrEqual(2);
-    // Open replacement socket -> old socket closes AFTER replacement resubscribes
+    // Open replacement socket -> old socket stays open until replacement SUBSCRIBE ACK arrives
     sockets[1]!.open();
+    expect(sockets[0]!.closed).toBe(false);
+    await Promise.resolve();
+    await Promise.resolve();
     expect(sockets[0]!.closed).toBe(true);
     expect(sockets[1]!.sent[0]!.payload.method).toBe("SUBSCRIBE");
     expect(sockets[1]!.sent[0]!.payload.params).toEqual(["btcusdt@kline_1m"]);
@@ -673,5 +691,286 @@ describe("warmupViewingHistory", () => {
     releaseWarm?.();
     await new Promise((r) => setTimeout(r, 20));
     expect(df.getLatestMarketTickers("binance")).toHaveLength(0);
+  });
+
+  it("gates single- and multi-chunk rotation on server ACK, retries on rejection or ACK timeout, and holds UNSUBSCRIBE capacity until ACK", async () => {
+    // 1. Single-chunk rotation stays on old socket until ACK; code=2 aborts & retries
+    const singleSockets: FakeMuxSocket[] = [];
+    const singleMux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 10,
+      maxStreamsPerControlFrame: 10,
+      controlPaceMs: 10,
+      maxConnectionLifetimeMs: 50,
+      reconnectBaseMs: 25,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url, { autoAck: false });
+        singleSockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => singleMux.close());
+    singleMux.subscribe("a@kline_1m", () => {});
+    const sOld = singleSockets[0]!;
+    sOld.open();
+    await new Promise((r) => setTimeout(r, 15));
+    sOld.ack(sOld.sent[0]!.payload.id);
+    await new Promise((r) => setTimeout(r, 80));
+    const sRot1 = singleSockets[1]!;
+    sRot1.open();
+    expect(sRot1.sent).toHaveLength(1);
+    expect(sOld.closed).toBe(false);
+    sRot1.emit("message", { data: JSON.stringify({ id: sRot1.sent[0]!.payload.id, code: 2, msg: "bad" }) });
+    expect(sRot1.closed).toBe(true);
+    expect(sOld.closed).toBe(false);
+    await new Promise((r) => setTimeout(r, 50));
+    const sRot2 = singleSockets[2]!;
+    sRot2.open();
+    expect(sOld.closed).toBe(false);
+    sRot2.ack(sRot2.sent[0]!.payload.id);
+    expect(sOld.closed).toBe(true);
+
+    // 2. Two-chunk rotation waits for BOTH ACKs before closing old socket; ACK timeout aborts & keeps old
+    const twoSockets: FakeMuxSocket[] = [];
+    const twoMux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 10,
+      maxStreamsPerControlFrame: 1,
+      controlPaceMs: 10,
+      controlAckTimeoutMs: 60,
+      maxConnectionLifetimeMs: 50,
+      reconnectBaseMs: 25,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url, { autoAck: false });
+        twoSockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => twoMux.close());
+    twoMux.subscribe("a@kline_1m", () => {});
+    twoMux.subscribe("b@kline_1m", () => {});
+    const tOld = twoSockets[0]!;
+    tOld.open();
+    await new Promise((r) => setTimeout(r, 80));
+    const tRot = twoSockets[1]!;
+    tRot.open();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(tRot.sent).toHaveLength(2);
+    expect(tOld.closed).toBe(false);
+    tRot.ack(tRot.sent[0]!.payload.id);
+    expect(tOld.closed).toBe(false);
+    tRot.ack(tRot.sent[1]!.payload.id);
+    expect(tOld.closed).toBe(true);
+
+    // Timeout on next rotation aborts and keeps current socket open
+    await new Promise((r) => setTimeout(r, 80));
+    const tRotTimeout = twoSockets[2]!;
+    tRotTimeout.open();
+    expect(tRot.closed).toBe(false);
+    await new Promise((r) => setTimeout(r, 90));
+    expect(tRotTimeout.closed).toBe(true);
+    expect(tRot.closed).toBe(false);
+
+    // 3. UNSUBSCRIBE capacity stays reserved in inFlightUnsub until ACK arrives
+    const capSockets: FakeMuxSocket[] = [];
+    const capMux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 2,
+      maxStreamsPerControlFrame: 1,
+      controlPaceMs: 10,
+      controlAckTimeoutMs: 500,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url, { autoAck: false });
+        capSockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => capMux.close());
+    const unsubA = capMux.subscribe("a@kline_1m", () => {});
+    capMux.subscribe("b@kline_1m", () => {});
+    const c0 = capSockets[0]!;
+    c0.open();
+    await new Promise((r) => setTimeout(r, 35));
+    c0.sent.forEach((m) => c0.ack(m.payload.id));
+    unsubA();
+    await new Promise((r) => setTimeout(r, 25));
+    const unsubFrame = c0.sent.find((m) => m.payload.method === "UNSUBSCRIBE")!;
+    expect(unsubFrame).toBeTruthy();
+    // Unacked UNSUBSCRIBE still occupies capacity -> C must open shard 2
+    capMux.subscribe("c@kline_1m", () => {});
+    expect(capSockets).toHaveLength(2);
+    // Once ACKed, capacity returns to shard 1 -> D reuses shard 1 (still 2 sockets)
+    c0.ack(unsubFrame.payload.id);
+    capMux.subscribe("d@kline_1m", () => {});
+    expect(capSockets).toHaveLength(2);
+  });
+
+  it("paces real multi-gap warmupViewingHistory, prevents watchdog backfill on pure-price watchlist streams, and avoids backwards 1M gap heal", async () => {
+    // 1. Multi-gap warmup pacing (2 distinct gaps separated by a covered middle bar)
+    const dirGap = makeTempDir();
+    const baseTs = Date.UTC(2026, 2, 10, 12, 0, 0);
+    const hMs = 3_600_000;
+    const fetchStarts: number[] = [];
+    const gapFeed = new FixtureMarketFeed({ bars: [] });
+    gapFeed.fetchHistoricalBars = async () => {
+      fetchStarts.push(Date.now());
+      return [];
+    };
+    const dfGap = new TalariaDataFoundation({
+      dataDir: dirGap,
+      feed: gapFeed,
+      warmupConcurrency: 2,
+      warmupPaceMs: 40,
+      now: () => baseTs,
+    });
+    cleanups.push(() => dfGap.close());
+    dfGap.registerInstrument({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    });
+    // Middle bar splits the 5-bar target window into 2 separate missing intervals
+    dfGap.ingestSynthesizedClosedBar({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: baseTs - 3 * hMs,
+      tsAvailable: baseTs - 2 * hMs,
+      open: assertDecimalStr("100"),
+      high: assertDecimalStr("101"),
+      low: assertDecimalStr("99"),
+      close: assertDecimalStr("100"),
+      volume: assertDecimalStr("1"),
+      isClosed: true,
+    });
+    await dfGap.warmupViewingHistory("BINANCE:BTC-USDT-PERP", "1h", 5);
+    expect(fetchStarts).toHaveLength(2);
+    expect(fetchStarts[1]! - fetchStarts[0]!).toBeGreaterThanOrEqual(30);
+
+    // 2. Watchdog timeout on archived pure-price watchlist stream does NOT backfill history/derivatives/hot/jobs
+    const dirWd = makeTempDir();
+    const march1Ts = Date.UTC(2026, 2, 1, 0, 0, 0);
+    const wdBarCalls: Array<{ sinceTs?: number; untilTs?: number; limit?: number }> = [];
+    let wdDerivCalls = 0;
+    const wdFeed = new FixtureMarketFeed({ bars: [] });
+    wdFeed.fetchHistoricalBars = async (_inst, _tf, opts) => {
+      wdBarCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs, limit: opts?.limit });
+      return [];
+    };
+    wdFeed.fetchHistoricalDerivatives = async () => {
+      wdDerivCalls += 1;
+      return [];
+    };
+    wdFeed.streamBars = async function* (_inst, _tf, signal) {
+      await new Promise<void>((r) => {
+        signal?.addEventListener("abort", () => r(), { once: true });
+      });
+    };
+    const dfWd = new TalariaDataFoundation({
+      dataDir: dirWd,
+      feed: wdFeed,
+      barStreamWatchdogIntervalMs: 15,
+      barStreamInitialTickTimeoutMs: 25,
+      now: () => march1Ts,
+    });
+    cleanups.push(() => dfWd.close());
+    dfWd.registerInstrument({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    });
+    await dfWd.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
+    const hotBeforeWd = dfWd.getHotStats().hotBarCount;
+
+    const acWd = new AbortController();
+    const iterWd = dfWd.subscribeRealtime("BINANCE:BTC-USDT-PERP", "1m", {
+      persistTarget: "viewing",
+      healPreSubscriptionGap: false,
+      healDerivatives: false,
+      signal: acWd.signal,
+    })[Symbol.asyncIterator]();
+    void iterWd.next();
+    await new Promise((r) => setTimeout(r, 120));
+    acWd.abort();
+    await iterWd.return?.();
+    expect(wdBarCalls).toEqual([]);
+    expect(wdDerivCalls).toBe(0);
+    expect(dfWd.getHotStats().hotBarCount).toBe(hotBeforeWd);
+    expect(dfWd.listDownloadJobs()).toHaveLength(0);
+
+    // 3. 1M first live tick on 2026-03-01 must NOT trigger backwards gap heal (02-01..01-30)
+    const monthBarCalls: Array<{ sinceTs?: number; untilTs?: number }> = [];
+    const monthFeed = new FixtureMarketFeed({ bars: [] });
+    monthFeed.fetchHistoricalBars = async (_inst, _tf, opts) => {
+      monthBarCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs });
+      return [];
+    };
+    monthFeed.streamBars = async function* (inst, tf, signal) {
+      yield {
+        instrumentId: inst.instrumentId,
+        timeframe: tf,
+        tsEvent: march1Ts,
+        tsAvailable: march1Ts + 1_000,
+        isBarClosed: false,
+        bar: {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: march1Ts,
+          tsAvailable: march1Ts + 1_000,
+          open: assertDecimalStr("100"),
+          high: assertDecimalStr("102"),
+          low: assertDecimalStr("99"),
+          close: assertDecimalStr("101"),
+          volume: assertDecimalStr("5"),
+          isClosed: false,
+        },
+      };
+      await new Promise<void>((r) => {
+        signal?.addEventListener("abort", () => r(), { once: true });
+      });
+    };
+    const dirM = makeTempDir();
+    const dfM = new TalariaDataFoundation({ dataDir: dirM, feed: monthFeed, now: () => march1Ts });
+    cleanups.push(() => dfM.close());
+    dfM.registerInstrument({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    });
+    const acM = new AbortController();
+    const iterM = dfM.subscribeRealtime("BINANCE:BTC-USDT-PERP", "1M", {
+      persistTarget: "viewing",
+      healPreSubscriptionGap: false,
+      healDerivatives: false,
+      signal: acM.signal,
+    })[Symbol.asyncIterator]();
+    await iterM.next();
+    await new Promise((r) => setTimeout(r, 20));
+    acM.abort();
+    await iterM.return?.();
+    expect(monthBarCalls).toEqual([]);
   });
 });

@@ -11,7 +11,7 @@ import {
   type WatchlistAlertRule,
 } from "@talaria/types";
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
-import { DeterministicCore } from "@talaria/core";
+import { DeterministicCore, PluginRegistry } from "@talaria/core";
 import { GatewayServer } from "../src/http-server.js";
 import { createMcpServer } from "../src/mcp-server.js";
 import { PermissionGateway } from "../src/permission-gateway.js";
@@ -584,5 +584,176 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     expect(restBarCalls).toEqual([]);
     expect(restDerivCalls).toEqual([]);
     expect(df.listDownloadJobs()).toHaveLength(0);
+  });
+
+  it("immediately switches archived instrument bar and derivative writes from hot to viewing on unpin downgrade", async () => {
+    const dir = makeTempDir();
+    const nowTs = 1_700_000_000_000;
+    let pushBar!: (barTs: number, close: string) => void;
+    let pushDeriv!: (ts: number, value: string) => void;
+
+    const feed = new FixtureMarketFeed({ bars: [] });
+    feed.fetchHistoricalBars = async () => [];
+    feed.fetchHistoricalDerivatives = async () => [];
+    feed.streamBars = async function* (inst, tf, signal) {
+      const queue: Array<{ ts: number; close: string }> = [];
+      let wake: (() => void) | null = null;
+      pushBar = (ts, close) => {
+        queue.push({ ts, close });
+        wake?.();
+        wake = null;
+      };
+      const onAbort = () => {
+        wake?.();
+        wake = null;
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        while (!signal?.aborted) {
+          if (queue.length === 0) {
+            await new Promise<void>((r) => {
+              wake = r;
+            });
+            continue;
+          }
+          const item = queue.shift()!;
+          yield {
+            instrumentId: inst.instrumentId,
+            timeframe: tf,
+            tsEvent: item.ts,
+            tsAvailable: item.ts + 60_000,
+            isBarClosed: true,
+            bar: {
+              instrumentId: inst.instrumentId,
+              timeframe: tf,
+              tsEvent: item.ts,
+              tsAvailable: item.ts + 60_000,
+              open: assertDecimalStr(item.close),
+              high: assertDecimalStr(item.close),
+              low: assertDecimalStr(item.close),
+              close: assertDecimalStr(item.close),
+              volume: assertDecimalStr("2"),
+              isClosed: true,
+            },
+          };
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    };
+    feed.streamDerivatives = async function* (inst, _kinds, signal) {
+      const queue: Array<{ ts: number; value: string }> = [];
+      let wake: (() => void) | null = null;
+      pushDeriv = (ts, value) => {
+        queue.push({ ts, value });
+        wake?.();
+        wake = null;
+      };
+      const onAbort = () => {
+        wake?.();
+        wake = null;
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        while (!signal?.aborted) {
+          if (queue.length === 0) {
+            await new Promise<void>((r) => {
+              wake = r;
+            });
+            continue;
+          }
+          const item = queue.shift()!;
+          yield {
+            instrumentId: inst.instrumentId,
+            kind: "mark_price",
+            granularity: "1m",
+            tsEvent: item.ts,
+            tsAvailable: item.ts,
+            value: assertDecimalStr(item.value),
+          };
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const df = new TalariaDataFoundation({ dataDir: dir, feed, now: () => nowTs });
+    cleanups.push(() => df.close());
+    await df.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "signal.deriv-probe",
+        version: "1.0.0",
+        kind: "signal",
+        displayName: "Deriv Probe",
+        paramsSchema: {},
+        seriesSchema: {},
+        dataRequirements: { derivativeKinds: ["mark_price"] },
+      },
+      compute: () => ({ series: {}, overlays: [], signals: [] }),
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      registry,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => nowTs,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    await core.setPinnedCollectors(["BINANCE:BTC-USDT-PERP"]);
+    await core.upsertWatchlist({
+      watchlistId: "wl-deriv-down",
+      name: "Deriv Downgrade",
+      source: "HUMAN",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      createdTs: nowTs,
+      updatedTs: nowTs,
+      active: true,
+    });
+    await core.upsertWatchlistAlertRule({
+      watchlistAlertId: "walert-deriv-down",
+      name: "Deriv Signal",
+      source: "HUMAN",
+      target: { kind: "watchlist", watchlistId: "wl-deriv-down" },
+      timeframe: "1m",
+      condition: { kind: "plugin_signal", pluginId: "signal.deriv-probe", signalName: "deriv_hit" },
+      enabled: true,
+      status: "active",
+      perInstrumentCooldownMs: 0,
+      batchWindowMs: 0,
+      rateLimitWindowMs: 180_000,
+      maxTriggersPerWindow: 10,
+      createdTs: nowTs,
+      updatedTs: nowTs,
+    });
+
+    await new Promise((r) => setTimeout(r, 30));
+    const hotBars0 = df.getHotStats().hotBarCount;
+    const hotDerivs0 = df.getHotStats().hotDerivativeCount;
+    pushBar(nowTs, "100");
+    pushDeriv(nowTs, "100");
+    await new Promise((r) => setTimeout(r, 40));
+    expect(df.getHotStats().hotBarCount).toBe(hotBars0 + 1);
+    expect(df.getHotStats().hotDerivativeCount).toBe(hotDerivs0 + 1);
+
+    // Unpin so ONLY the watchlist rule owns the bar & derivative subscriptions
+    const hotBarsAfterPin = df.getHotStats().hotBarCount;
+    const hotDerivsAfterPin = df.getHotStats().hotDerivativeCount;
+    const viewBarsBefore = df.getViewingCacheStats().barCount;
+    await core.setPinnedCollectors([]);
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Very first bar & derivative after downgrade must go strictly to Viewing Cache, never hot
+    pushBar(nowTs + 60_000, "101");
+    pushDeriv(nowTs + 60_000, "101");
+    await new Promise((r) => setTimeout(r, 40));
+    expect(df.getHotStats().hotBarCount).toBe(hotBarsAfterPin);
+    expect(df.getHotStats().hotDerivativeCount).toBe(hotDerivsAfterPin);
+    expect(df.getViewingCacheStats().barCount).toBeGreaterThan(viewBarsBefore);
   });
 });

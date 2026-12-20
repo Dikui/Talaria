@@ -1068,10 +1068,11 @@ export async function patchWatchlistForGateway(
     );
   }
 
-  const idsToValidate = [
+  const removeSet = new Set(parsed.data.removeInstrumentIds ?? []);
+  const idsToValidate = dedupeIds([
     ...(parsed.data.instrumentIds ?? []),
     ...(parsed.data.addInstrumentIds ?? []),
-  ];
+  ]).filter((id) => !removeSet.has(id));
   const { toRegister } = await resolveWatchlistInstrumentsReadOnly(
     host,
     ctx,
@@ -1108,17 +1109,17 @@ export async function patchWatchlistForGateway(
     );
   }
 
-  commitWatchlistInstrumentRegistrations(host, ctx, resource, toRegister, snapRef);
-
   let nextInstrumentIds: readonly string[] = parsed.data.instrumentIds ?? latest.instrumentIds;
   if (parsed.data.addInstrumentIds && parsed.data.addInstrumentIds.length > 0) {
     nextInstrumentIds = [...nextInstrumentIds, ...parsed.data.addInstrumentIds];
   }
-  if (parsed.data.removeInstrumentIds && parsed.data.removeInstrumentIds.length > 0) {
-    const removeSet = new Set(parsed.data.removeInstrumentIds);
+  if (removeSet.size > 0) {
     nextInstrumentIds = nextInstrumentIds.filter((id) => !removeSet.has(id));
   }
   const validInstrumentIds = dedupeIds(nextInstrumentIds);
+  const finalMemberSet = new Set(validInstrumentIds);
+  const finalToRegister = toRegister.filter((inst) => finalMemberSet.has(inst.instrumentId));
+  commitWatchlistInstrumentRegistrations(host, ctx, resource, finalToRegister, snapRef);
 
   const updated = ObservationWatchlistSchema.parse({
     ...latest,
@@ -1560,7 +1561,7 @@ export async function upsertWatchlistAlertRuleForGateway(
         ? { traceRef: existing.traceRef }
         : {}),
     createdTs: existing?.createdTs ?? parsed.data.createdTs ?? nowTs,
-    updatedTs: parsed.data.updatedTs ?? nowTs,
+    updatedTs: existing ? Math.max(nowTs, existing.updatedTs + 1) : nowTs,
   });
 
   const saved = await host.core.upsertWatchlistAlertRule(rule);
@@ -1681,7 +1682,7 @@ export async function patchWatchlistAlertRuleForGateway(
     maxTriggersPerWindow: parsed.data.maxTriggersPerWindow ?? existing.maxTriggersPerWindow,
     ...(parsed.data.snapshotId !== undefined ? { snapshotId: parsed.data.snapshotId } : {}),
     ...(parsed.data.traceRef !== undefined ? { traceRef: parsed.data.traceRef } : {}),
-    updatedTs: host.now(),
+    updatedTs: Math.max(host.now(), existing.updatedTs + 1),
   });
 
   const saved = await host.core.upsertWatchlistAlertRule(updated);

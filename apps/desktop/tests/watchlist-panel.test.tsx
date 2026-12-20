@@ -7,6 +7,10 @@ import {
   type ObservationWatchlist,
   type PositionRound,
 } from "@talaria/types";
+import {
+  mergeWatchlistAlertsList,
+  reconcileAuthoritativeWatchlistAlerts,
+} from "../src/renderer/App.js";
 import { WatchlistPanel } from "../src/renderer/components/WatchlistPanel.js";
 import {
   WorkbenchContext,
@@ -568,5 +572,42 @@ describe("WatchlistPanel", () => {
     await waitFor(() =>
       expect(updateScannerConfig).toHaveBeenLastCalledWith({ topVolumeCount: 25 }),
     );
+  });
+
+  it("prevents stale watchlist alert list responses from reverting paused or deactivated rules", () => {
+    const baseRule = {
+      watchlistAlertId: "wa-1",
+      name: "Breakout",
+      target: { kind: "dynamic_candidate_pool" as const },
+      timeframe: "5m" as const,
+      condition: { kind: "price_cross_above" as const, threshold: assertDecimalStr("100") },
+      source: "HUMAN" as const,
+      enabled: false,
+      status: "paused" as const,
+      perInstrumentCooldownMs: 900_000,
+      batchWindowMs: 10_000,
+      rateLimitWindowMs: 180_000,
+      maxTriggersPerWindow: 30,
+      createdTs: 1_000,
+      updatedTs: 2_000,
+    };
+    const staleActive = { ...baseRule, enabled: true, status: "active" as const, updatedTs: 1_500 };
+    const mergedPaused = mergeWatchlistAlertsList([baseRule], [staleActive], new Map());
+    expect(mergedPaused).toHaveLength(1);
+    expect(mergedPaused[0]!.status).toBe("paused");
+
+    const deactVersions = new Map([["wa-1", 2_500]]);
+    const mergedDeact = mergeWatchlistAlertsList([], [staleActive], deactVersions);
+    expect(mergedDeact).toHaveLength(0);
+
+    const remoteRemoved = { ...baseRule, watchlistAlertId: "wa-remote-gone", updatedTs: 1_000 };
+    const reconciled = reconcileAuthoritativeWatchlistAlerts(
+      [baseRule, remoteRemoved],
+      [staleActive],
+      new Map(),
+    );
+    expect(reconciled).toHaveLength(1);
+    expect(reconciled[0]!.watchlistAlertId).toBe("wa-1");
+    expect(reconciled[0]!.status).toBe("paused");
   });
 });

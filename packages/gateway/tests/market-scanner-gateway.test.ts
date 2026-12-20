@@ -401,5 +401,57 @@ describe("Market Scanner Gateway HTTP, WS, and MCP", () => {
     releasePatch();
     await expect(slowPatchP).rejects.toMatchObject({ statusCode: 409 });
     expect(df.instruments.get("BINANCE:PEPE-USDC-PERP")).toBeNull();
+
+    // C6/7: Same unknown symbol in both addInstrumentIds and removeInstrumentIds must NOT register in catalog
+    await gateway.upsertWatchlist(humanCtx, {
+      watchlistId: "wl-add-rm",
+      name: "Add Remove Same",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+    });
+    df.discoverVenueInstruments = async (venue, opts) => {
+      if (venue === "binance") {
+        return [
+          {
+            instrumentId: "BINANCE:WIF-USDC-PERP",
+            venue: "binance",
+            symbol: "WIF/USDC:USDC",
+            baseAsset: "WIF",
+            quoteAsset: "USDC",
+            contractType: "perpetual",
+            priceTick: assertDecimalStr("0.0001"),
+            qtyStep: assertDecimalStr("1"),
+            priceScale: 4,
+            qtyScale: 0,
+            active: true,
+          },
+        ];
+      }
+      return prevDiscover(venue, opts);
+    };
+    const addRmResult = await gateway.patchWatchlist(humanCtx, "wl-add-rm", {
+      addInstrumentIds: ["BINANCE:WIF-USDC-PERP"],
+      removeInstrumentIds: ["BINANCE:WIF-USDC-PERP"],
+    });
+    expect(addRmResult.instrumentIds).toEqual(["BINANCE:BTC-USDT-PERP"]);
+    expect(df.instruments.get("BINANCE:WIF-USDC-PERP")).toBeNull();
+
+    // C1: Forged/stale client updatedTs on upsertWatchlistAlertRule is ignored and bumped monotonically
+    const r1 = await gateway.upsertWatchlistAlertRule(humanCtx, {
+      watchlistAlertId: "walert-mono",
+      name: "Mono Rule",
+      target: { kind: "watchlist", watchlistId: "wl-add-rm" },
+      timeframe: "1m",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+      updatedTs: 5_000,
+    });
+    const r2 = await gateway.upsertWatchlistAlertRule(humanCtx, {
+      watchlistAlertId: "walert-mono",
+      name: "Mono Rule",
+      target: { kind: "watchlist", watchlistId: "wl-add-rm" },
+      timeframe: "1m",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("200") },
+      updatedTs: 1,
+    });
+    expect(r2.updatedTs).toBeGreaterThan(r1.updatedTs);
   });
 });

@@ -13,6 +13,12 @@ import {
 export interface WatchlistAlertAggregatorOptions {
   readonly now: () => number;
   readonly onFlushBatch: (batch: WatchlistAlertBatchEvent) => void;
+  readonly hasPendingQueuedTickInWindow?: (
+    windowStartedTs: number,
+    lastHitTs: number,
+    batchWindowMs: number,
+  ) => boolean;
+  readonly onCarriedSuppressedChanged?: (watchlistAlertId: string, persistedCount: number) => void;
 }
 
 export interface WatchlistHitReservation {
@@ -26,6 +32,7 @@ interface PendingBatch {
   readonly watchlistAlertId: string;
   readonly watchlistAlertName: string;
   readonly ruleVersion: number;
+  readonly batchWindowMs: number;
   readonly target: WatchlistAlertTarget;
   readonly timeframe: Timeframe;
   readonly source: OutputSource;
@@ -33,6 +40,7 @@ interface PendingBatch {
   lastHitTs: number;
   readonly hits: WatchlistAlertHit[];
   readonly reservedInstruments: Map<string, number>;
+  readonly activeReservations: Set<WatchlistHitReservation>;
   inFlightCount: number;
   timerExpired: boolean;
   cancelled: boolean;
@@ -71,6 +79,15 @@ function buildSummaryMessage(
 export class WatchlistAlertAggregator {
   private readonly now: () => number;
   private readonly onFlushBatch: (batch: WatchlistAlertBatchEvent) => void;
+  private readonly hasPendingQueuedTickInWindow?: (
+    windowStartedTs: number,
+    lastHitTs: number,
+    batchWindowMs: number,
+  ) => boolean;
+  private readonly onCarriedSuppressedChanged?: (
+    watchlistAlertId: string,
+    persistedCount: number,
+  ) => void;
   private readonly lastTriggerTsByRuleInstrument = new Map<string, number>();
   private readonly rateWindowTimestampsByRule = new Map<string, number[]>();
   private readonly pendingByRule = new Map<string, PendingBatch>();
@@ -82,6 +99,8 @@ export class WatchlistAlertAggregator {
   constructor(options: WatchlistAlertAggregatorOptions) {
     this.now = options.now;
     this.onFlushBatch = options.onFlushBatch;
+    this.hasPendingQueuedTickInWindow = options.hasPendingQueuedTickInWindow;
+    this.onCarriedSuppressedChanged = options.onCarriedSuppressedChanged;
   }
 
   loadInitialCooldowns(cooldowns: ReadonlyMap<string, number>): void {
@@ -91,6 +110,108 @@ export class WatchlistAlertAggregator {
         this.lastTriggerTsByRuleInstrument.set(key, ts);
       }
     }
+  }
+
+  loadInitialCarriedSuppressed(carried: ReadonlyMap<string, number>): void {
+    for (const [ruleId, count] of carried.entries()) {
+      if (count <= 0) continue;
+      const next = (this.carriedSuppressedByRule.get(ruleId) ?? 0) + count;
+      this.carriedSuppressedByRule.set(ruleId, next);
+      this.totalSuppressedByRule.set(ruleId, (this.totalSuppressedByRule.get(ruleId) ?? 0) + count);
+    }
+  }
+
+  onQueuedTickSettled(): void {
+    if (this.closed) return;
+    for (const batch of Array.from(this.pendingByRule.values())) {
+      if (batch.cancelled) continue;
+      if (batch.timerExpired && batch.inFlightCount === 0 && !this.hasQueuedInWindow(batch)) {
+        this.flushBatch(batch);
+      }
+    }
+  }
+
+  private hasQueuedInWindow(batch: PendingBatch): boolean {
+    if (batch.batchWindowMs <= 0 || !this.hasPendingQueuedTickInWindow) {
+      return false;
+    }
+    return this.hasPendingQueuedTickInWindow(
+      batch.windowStartedTs,
+      batch.lastHitTs,
+      batch.batchWindowMs,
+    );
+  }
+
+  private computePersistedSuppressed(watchlistAlertId: string): number {
+    let total = this.carriedSuppressedByRule.get(watchlistAlertId) ?? 0;
+    const pending = this.pendingByRule.get(watchlistAlertId);
+    if (pending && !pending.cancelled) {
+      total += pending.suppressedCount;
+    }
+    for (const batch of this.drainingBatches) {
+      if (batch.watchlistAlertId === watchlistAlertId && !batch.cancelled) {
+        total += batch.suppressedCount;
+      }
+    }
+    return total;
+  }
+
+  private notifyPersistedSuppressed(watchlistAlertId: string): void {
+    if (this.closed || !this.onCarriedSuppressedChanged) {
+      return;
+    }
+    this.onCarriedSuppressedChanged(
+      watchlistAlertId,
+      this.computePersistedSuppressed(watchlistAlertId),
+    );
+  }
+
+  private armBatchTimer(batch: PendingBatch): void {
+    if (batch.timer !== null) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+    if (batch.cancelled || batch.timerExpired || this.closed || batch.batchWindowMs <= 0) {
+      return;
+    }
+    const delayMs = Math.max(
+      0,
+      Math.min(batch.batchWindowMs, batch.windowStartedTs + batch.batchWindowMs - this.now()),
+    );
+    const timer = setTimeout(() => {
+      batch.timer = null;
+      batch.timerExpired = true;
+      if (batch.batchWindowMs > 0 && this.hasQueuedInWindow(batch)) {
+        return;
+      }
+      this.retireActiveBatch(batch);
+    }, delayMs);
+    timer.unref?.();
+    batch.timer = timer;
+  }
+
+  private carryBackSuppressedFromBatch(batch: PendingBatch): void {
+    if (!batch.cancelled && batch.suppressedCount > 0) {
+      const ruleId = batch.watchlistAlertId;
+      this.carriedSuppressedByRule.set(
+        ruleId,
+        (this.carriedSuppressedByRule.get(ruleId) ?? 0) + batch.suppressedCount,
+      );
+      batch.suppressedCount = 0;
+    }
+  }
+
+  private discardEmptyBatch(batch: PendingBatch): void {
+    if (this.pendingByRule.get(batch.watchlistAlertId) === batch) {
+      this.pendingByRule.delete(batch.watchlistAlertId);
+    }
+    this.drainingBatches.delete(batch);
+    if (batch.timer !== null) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+    this.carryBackSuppressedFromBatch(batch);
+    this.notifyPersistedSuppressed(batch.watchlistAlertId);
   }
 
   isInCooldown(rule: WatchlistAlertRule, instrumentId: string, tsAvailable: number): boolean {
@@ -124,6 +245,7 @@ export class WatchlistAlertAggregator {
         ruleId,
         (this.totalSuppressedByRule.get(ruleId) ?? 0) + 1,
       );
+      this.notifyPersistedSuppressed(ruleId);
       return false;
     }
     active.push(tsAvailable);
@@ -154,6 +276,7 @@ export class WatchlistAlertAggregator {
         watchlistAlertId: ruleId,
         watchlistAlertName: rule.name,
         ruleVersion: rule.updatedTs,
+        batchWindowMs: 0,
         target: rule.target,
         timeframe: rule.timeframe,
         source: resolveWatchlistAlertSource(rule),
@@ -161,14 +284,22 @@ export class WatchlistAlertAggregator {
         lastHitTs: tsTriggered,
         hits: [],
         reservedInstruments: new Map([[instrumentId, 1]]),
+        activeReservations: new Set(),
         inFlightCount: 1,
         timerExpired: true,
         cancelled: false,
         suppressedCount: carried,
         timer: null,
       };
+      const reservation: WatchlistHitReservation = {
+        watchlistAlertId: ruleId,
+        instrumentId,
+        tsTriggered,
+        batch,
+      };
+      batch.activeReservations.add(reservation);
       this.drainingBatches.add(batch);
-      return { watchlistAlertId: ruleId, instrumentId, tsTriggered, batch };
+      return reservation;
     }
 
     const existing = this.pendingByRule.get(ruleId);
@@ -187,7 +318,14 @@ export class WatchlistAlertAggregator {
           instrumentId,
           (existing.reservedInstruments.get(instrumentId) ?? 0) + 1,
         );
-        return { watchlistAlertId: ruleId, instrumentId, tsTriggered, batch: existing };
+        const reservation: WatchlistHitReservation = {
+          watchlistAlertId: ruleId,
+          instrumentId,
+          tsTriggered,
+          batch: existing,
+        };
+        existing.activeReservations.add(reservation);
+        return reservation;
       }
       this.retireActiveBatch(existing);
     }
@@ -197,6 +335,7 @@ export class WatchlistAlertAggregator {
       watchlistAlertId: ruleId,
       watchlistAlertName: rule.name,
       ruleVersion: rule.updatedTs,
+      batchWindowMs: rule.batchWindowMs,
       target: rule.target,
       timeframe: rule.timeframe,
       source: resolveWatchlistAlertSource(rule),
@@ -204,24 +343,23 @@ export class WatchlistAlertAggregator {
       lastHitTs: tsTriggered,
       hits: [],
       reservedInstruments: new Map([[instrumentId, 1]]),
+      activeReservations: new Set(),
       inFlightCount: 1,
       timerExpired: false,
       cancelled: false,
       suppressedCount: carried,
       timer: null,
     };
-    const delayMs = Math.max(
-      0,
-      Math.min(rule.batchWindowMs, tsTriggered + rule.batchWindowMs - this.now()),
-    );
-    const timer = setTimeout(() => {
-      pending.timer = null;
-      this.retireActiveBatch(pending);
-    }, delayMs);
-    timer.unref?.();
-    pending.timer = timer;
+    const reservation: WatchlistHitReservation = {
+      watchlistAlertId: ruleId,
+      instrumentId,
+      tsTriggered,
+      batch: pending,
+    };
+    pending.activeReservations.add(reservation);
     this.pendingByRule.set(ruleId, pending);
-    return { watchlistAlertId: ruleId, instrumentId, tsTriggered, batch: pending };
+    this.armBatchTimer(pending);
+    return reservation;
   }
 
   commitHit(
@@ -231,7 +369,7 @@ export class WatchlistAlertAggregator {
     options?: { readonly consumeRateLimit?: boolean },
   ): WatchlistAlertBatchEvent | null {
     const batch = reservation.batch;
-    this.decrementReservation(batch, reservation.instrumentId);
+    this.decrementReservation(batch, reservation);
 
     if (!this.closed && !batch.cancelled && batch.ruleVersion === latestRule.updatedTs) {
       const dupIdx = batch.hits.findIndex((h) => h.instrumentId === hit.instrumentId);
@@ -258,7 +396,12 @@ export class WatchlistAlertAggregator {
       }
     }
 
-    if (batch.inFlightCount === 0 && batch.timerExpired) {
+    if (batch.hits.length === 0 && batch.inFlightCount === 0) {
+      this.discardEmptyBatch(batch);
+      return null;
+    }
+
+    if (batch.inFlightCount === 0 && batch.timerExpired && !this.hasQueuedInWindow(batch)) {
       return this.flushBatch(batch);
     }
     return null;
@@ -266,8 +409,28 @@ export class WatchlistAlertAggregator {
 
   cancelReservation(reservation: WatchlistHitReservation): void {
     const batch = reservation.batch;
-    this.decrementReservation(batch, reservation.instrumentId);
-    if (batch.inFlightCount === 0 && batch.timerExpired) {
+    this.decrementReservation(batch, reservation);
+    if (batch.hits.length === 0 && batch.inFlightCount === 0) {
+      this.discardEmptyBatch(batch);
+      return;
+    }
+    if (batch.hits.length === 0 && batch.activeReservations.size > 0) {
+      let minTs = Number.POSITIVE_INFINITY;
+      let maxTs = Number.NEGATIVE_INFINITY;
+      for (const active of batch.activeReservations) {
+        if (active.tsTriggered < minTs) minTs = active.tsTriggered;
+        if (active.tsTriggered > maxTs) maxTs = active.tsTriggered;
+      }
+      if (Number.isFinite(minTs) && Number.isFinite(maxTs)) {
+        const startChanged = minTs !== batch.windowStartedTs;
+        batch.windowStartedTs = minTs;
+        batch.lastHitTs = maxTs;
+        if (startChanged && !batch.timerExpired && !batch.cancelled) {
+          this.armBatchTimer(batch);
+        }
+      }
+    }
+    if (batch.inFlightCount === 0 && batch.timerExpired && !this.hasQueuedInWindow(batch)) {
       this.flushBatch(batch);
     }
   }
@@ -318,6 +481,7 @@ export class WatchlistAlertAggregator {
   clearRule(watchlistAlertId: string): void {
     const pending = this.pendingByRule.get(watchlistAlertId);
     if (pending) {
+      this.carryBackSuppressedFromBatch(pending);
       pending.cancelled = true;
       if (pending.timer !== null) {
         clearTimeout(pending.timer);
@@ -327,6 +491,7 @@ export class WatchlistAlertAggregator {
     }
     for (const batch of Array.from(this.drainingBatches)) {
       if (batch.watchlistAlertId === watchlistAlertId) {
+        this.carryBackSuppressedFromBatch(batch);
         batch.cancelled = true;
         if (batch.timer !== null) {
           clearTimeout(batch.timer);
@@ -335,6 +500,7 @@ export class WatchlistAlertAggregator {
         this.drainingBatches.delete(batch);
       }
     }
+    this.notifyPersistedSuppressed(watchlistAlertId);
   }
 
   close(): void {
@@ -357,13 +523,16 @@ export class WatchlistAlertAggregator {
     this.drainingBatches.clear();
   }
 
-  private decrementReservation(batch: PendingBatch, instrumentId: string): void {
+  private decrementReservation(batch: PendingBatch, reservation: WatchlistHitReservation): void {
+    if (!batch.activeReservations.delete(reservation)) {
+      return;
+    }
     batch.inFlightCount = Math.max(0, batch.inFlightCount - 1);
-    const prevCount = batch.reservedInstruments.get(instrumentId) ?? 0;
+    const prevCount = batch.reservedInstruments.get(reservation.instrumentId) ?? 0;
     if (prevCount <= 1) {
-      batch.reservedInstruments.delete(instrumentId);
+      batch.reservedInstruments.delete(reservation.instrumentId);
     } else {
-      batch.reservedInstruments.set(instrumentId, prevCount - 1);
+      batch.reservedInstruments.set(reservation.instrumentId, prevCount - 1);
     }
   }
 
@@ -393,6 +562,8 @@ export class WatchlistAlertAggregator {
       pending.timer = null;
     }
     if (this.closed || pending.cancelled || pending.hits.length === 0) {
+      this.carryBackSuppressedFromBatch(pending);
+      this.notifyPersistedSuppressed(pending.watchlistAlertId);
       return null;
     }
     const batch = WatchlistAlertBatchEventSchema.parse({
@@ -413,6 +584,7 @@ export class WatchlistAlertAggregator {
       ),
     });
     this.onFlushBatch(batch);
+    this.notifyPersistedSuppressed(pending.watchlistAlertId);
     return batch;
   }
 

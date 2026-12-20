@@ -79,10 +79,25 @@ export interface MarketDataRefreshResult {
   readonly degraded: boolean;
 }
 
+export interface AbortSignalLike {
+  readonly aborted: boolean;
+  addEventListener?(
+    type: "abort",
+    listener: () => void,
+    options?: { readonly once?: boolean },
+  ): void;
+  removeEventListener?(type: "abort", listener: () => void): void;
+}
+
 export interface RealtimeSubscriptionOptions {
   readonly persistTarget?: "auto" | "viewing";
   readonly healPreSubscriptionGap?: boolean;
   readonly healDerivatives?: boolean;
+  readonly signal?: AbortSignalLike;
+}
+
+export interface DerivativeSubscriptionOptions {
+  readonly persistTarget?: "auto" | "viewing";
 }
 
 export interface DataFoundationPort {
@@ -107,7 +122,8 @@ export interface DataFoundationPort {
   subscribeDerivatives?(
     instrumentId: string,
     kinds?: readonly DerivativeKind[],
-    signal?: { readonly aborted: boolean },
+    signal?: AbortSignalLike,
+    options?: DerivativeSubscriptionOptions,
   ): AsyncIterable<DerivativeRecord>;
   subscribeMarketTickers?(
     venues?: readonly string[],

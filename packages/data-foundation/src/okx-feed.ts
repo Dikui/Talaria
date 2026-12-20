@@ -2352,18 +2352,19 @@ export class CcxtOkxFeed implements MarketFeed {
         if (!base || !quote || !allowedQuote) continue;
 
         if (!m.tickSz || !m.lotSz) continue;
+        if (instType === "SWAP" && !m.ctVal) continue;
         let priceTick: DecimalStr;
         let rawLot: DecimalStr;
         let contractSize: DecimalStr | undefined;
         try {
           priceTick = normalizeExchangeDecimal(m.tickSz);
           rawLot = normalizeExchangeDecimal(m.lotSz);
-          contractSize =
-            instType === "SWAP" && m.ctVal ? normalizeExchangeDecimal(m.ctVal) : undefined;
+          contractSize = instType === "SWAP" ? normalizeExchangeDecimal(m.ctVal) : undefined;
           if (
             cmpDec(priceTick, assertDecimalStr("0")) <= 0 ||
             cmpDec(rawLot, assertDecimalStr("0")) <= 0 ||
-            (contractSize !== undefined && cmpDec(contractSize, assertDecimalStr("0")) <= 0)
+            (instType === "SWAP" &&
+              (contractSize === undefined || cmpDec(contractSize, assertDecimalStr("0")) <= 0))
           ) {
             continue;
           }

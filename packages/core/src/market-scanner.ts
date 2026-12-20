@@ -148,9 +148,16 @@ export function evaluateDynamicCandidatePool(
 
   const metricsById = new Map<string, { anomalyReasons: CandidateSelectionReason[]; score: DecimalStr }>();
   for (const snap of eligible) {
+    const rawBaseline = input.previousBaseline.get(snap.instrumentId);
+    const freshBaseline =
+      rawBaseline &&
+      rawBaseline.tsEvent <= snap.tsEvent &&
+      nowTs - rawBaseline.tsEvent <= maxAgeMs
+        ? rawBaseline
+        : undefined;
     metricsById.set(
       snap.instrumentId,
-      computeCandidateMetrics(snap, input.previousBaseline.get(snap.instrumentId), config),
+      computeCandidateMetrics(snap, freshBaseline, config),
     );
   }
 

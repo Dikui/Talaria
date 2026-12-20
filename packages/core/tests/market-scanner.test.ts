@@ -299,4 +299,53 @@ describe("DeterministicCore Market Scanner integration", () => {
     expect(entry?.reasons).not.toContain("volume_spike");
     expect(entry?.reasons).not.toContain("oi_mover");
   });
+
+  it("ignores stale baseline snapshots after sleeping across multiple refresh intervals", async () => {
+    const dir = makeTempDir();
+    let nowTs = 1_700_000_000_000;
+    let currentTickers: MarketTickerSnapshot[] = [
+      makeSnap("BINANCE:SLEEP-USDT-PERP", "binance", "10000000", "1.0", {
+        openInterestValue: assertDecimalStr("10000000"),
+        tsEvent: nowTs,
+        tsAvailable: nowTs,
+      }),
+    ];
+    const df: DataFoundationPort = {
+      instruments: { get: () => null, list: () => [], findBySymbol: () => null },
+      async *subscribeRealtime() {},
+      getLatestMarketTickers: () => currentTickers,
+      isArchivedInstrument: () => false,
+      queryPit: async () => {
+        throw new Error("no pit");
+      },
+      freezeEvidenceSnapshot: async () => {
+        throw new Error("no snap");
+      },
+      getEvidenceSnapshot: async () => null,
+    };
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      enableMarketScanner: false,
+      now: () => nowTs,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    core.refreshMarketScannerNow();
+    // Simulate sleeping across multiple intervals (> maxAgeMs=600_000) without an empty intermediate refresh
+    nowTs += 700_000;
+    currentTickers = [
+      makeSnap("BINANCE:SLEEP-USDT-PERP", "binance", "18000000", "1.0", {
+        openInterestValue: assertDecimalStr("20000000"),
+        tsEvent: nowTs,
+        tsAvailable: nowTs,
+      }),
+    ];
+    const pool = core.refreshMarketScannerNow();
+    const entry = pool.entries.find((e) => e.instrumentId === "BINANCE:SLEEP-USDT-PERP");
+    expect(entry?.reasons).not.toContain("volume_spike");
+    expect(entry?.reasons).not.toContain("oi_mover");
+  });
 });

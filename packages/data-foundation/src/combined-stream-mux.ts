@@ -5,6 +5,7 @@ export const DEFAULT_COMBINED_STREAM_MAX_STREAMS = 1_024;
 export const DEFAULT_COMBINED_STREAM_CONTROL_PACE_MS = 250;
 export const DEFAULT_COMBINED_STREAM_MAX_BATCH = 50;
 export const DEFAULT_COMBINED_STREAM_MAX_LIFETIME_MS = 23 * 60 * 60 * 1_000;
+export const DEFAULT_COMBINED_STREAM_CONTROL_ACK_TIMEOUT_MS = 10_000;
 
 export interface BinanceCombinedStreamMuxOptions {
   readonly url: string;
@@ -13,6 +14,7 @@ export interface BinanceCombinedStreamMuxOptions {
   readonly controlPaceMs?: number;
   readonly maxStreamsPerControlFrame?: number;
   readonly maxConnectionLifetimeMs?: number;
+  readonly controlAckTimeoutMs?: number;
   readonly reconnectBaseMs?: number;
   readonly reconnectMaxMs?: number;
   readonly now?: () => number;
@@ -32,8 +34,10 @@ interface MuxShard {
   readonly streams: Map<string, Set<StreamDataListener>>;
   readonly pendingSub: Set<string>;
   readonly pendingUnsub: Set<string>;
+  readonly inFlightUnsub: Set<string>;
   readonly rotatingPendingSub: Set<string>;
-  readonly rotatingSentSub: Set<string>;
+  readonly rotatingInFlightSub: Set<string>;
+  readonly rotatingAckedSub: Set<string>;
   readonly pendingControlReqs: Map<
     number,
     {
@@ -41,6 +45,7 @@ interface MuxShard {
       readonly method: "SUBSCRIBE" | "UNSUBSCRIBE";
       readonly params: readonly string[];
       readonly isRotation: boolean;
+      readonly timer: ReturnType<typeof setTimeout> | null;
     }
   >;
   socket: WebSocketLike | null;
@@ -117,6 +122,7 @@ export class BinanceCombinedStreamMux {
   private readonly controlPaceMs: number;
   private readonly maxStreamsPerControlFrame: number;
   private readonly maxConnectionLifetimeMs: number;
+  private readonly controlAckTimeoutMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly now: () => number;
@@ -154,6 +160,10 @@ export class BinanceCombinedStreamMux {
       1,
       options.maxConnectionLifetimeMs ?? DEFAULT_COMBINED_STREAM_MAX_LIFETIME_MS,
     );
+    this.controlAckTimeoutMs = Math.max(
+      10,
+      options.controlAckTimeoutMs ?? DEFAULT_COMBINED_STREAM_CONTROL_ACK_TIMEOUT_MS,
+    );
     this.reconnectBaseMs = Math.max(1, options.reconnectBaseMs ?? 200);
     this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 15_000);
     this.now = options.now ?? (() => Date.now());
@@ -188,7 +198,11 @@ export class BinanceCombinedStreamMux {
       this.shards.find((s) => !s.disposed && s.streams.has(normalized)) ??
       this.shards.find((s) => {
         if (s.disposed) return false;
-        const occupied = new Set<string>([...s.streams.keys(), ...s.pendingUnsub]);
+        const occupied = new Set<string>([
+          ...s.streams.keys(),
+          ...s.pendingUnsub,
+          ...s.inFlightUnsub,
+        ]);
         return occupied.size < this.maxStreamsPerConnection;
       });
 
@@ -207,6 +221,9 @@ export class BinanceCombinedStreamMux {
         this.connectShardSocket(shard, false);
       } else {
         this.scheduleControlFlush(shard);
+        if (shard.rotatingSocket !== null && shard.rotatingSocket.readyState === 1) {
+          this.flushRotatingQueue(shard, shard.rotatingSocket);
+        }
       }
     }
     listeners.add(listener);
@@ -252,8 +269,10 @@ export class BinanceCombinedStreamMux {
       streams: new Map(),
       pendingSub: new Set(),
       pendingUnsub: new Set(),
+      inFlightUnsub: new Set(),
       rotatingPendingSub: new Set(),
-      rotatingSentSub: new Set(),
+      rotatingInFlightSub: new Set(),
+      rotatingAckedSub: new Set(),
       pendingControlReqs: new Map(),
       socket: null,
       rotatingSocket: null,
@@ -299,8 +318,13 @@ export class BinanceCombinedStreamMux {
     shard.socketOpen = false;
     shard.pendingSub.clear();
     shard.pendingUnsub.clear();
+    shard.inFlightUnsub.clear();
     shard.rotatingPendingSub.clear();
-    shard.rotatingSentSub.clear();
+    shard.rotatingInFlightSub.clear();
+    shard.rotatingAckedSub.clear();
+    for (const entry of shard.pendingControlReqs.values()) {
+      if (entry.timer !== null) clearTimeout(entry.timer);
+    }
     shard.pendingControlReqs.clear();
     shard.streams.clear();
     for (const sock of sockets) {
@@ -310,6 +334,38 @@ export class BinanceCombinedStreamMux {
       } catch {
         // Ignore teardown close errors
       }
+    }
+  }
+
+  private clearPendingReqsForSocket(shard: MuxShard, socket: WebSocketLike): void {
+    for (const [id, entry] of shard.pendingControlReqs.entries()) {
+      if (entry.socket === socket) {
+        if (entry.timer !== null) clearTimeout(entry.timer);
+        shard.pendingControlReqs.delete(id);
+      }
+    }
+  }
+
+  private abortRotation(shard: MuxShard, socket: WebSocketLike): void {
+    if (shard.rotatingControlTimer !== null) {
+      clearTimeout(shard.rotatingControlTimer);
+      shard.rotatingControlTimer = null;
+    }
+    this.clearPendingReqsForSocket(shard, socket);
+    shard.rotatingPendingSub.clear();
+    shard.rotatingInFlightSub.clear();
+    shard.rotatingAckedSub.clear();
+    if (shard.rotatingSocket === socket) {
+      shard.rotatingSocket = null;
+    }
+    shard.rotationPending = true;
+    try {
+      socket.close();
+    } catch {
+      // Ignore close error on rejected/failed rotation socket
+    }
+    if (shard.streams.size > 0 && shard.reconnectTimer === null) {
+      this.scheduleReconnect(shard);
     }
   }
 
@@ -337,7 +393,8 @@ export class BinanceCombinedStreamMux {
 
       if (isRotation && shard.rotatingSocket === socket) {
         shard.rotatingPendingSub.clear();
-        shard.rotatingSentSub.clear();
+        shard.rotatingInFlightSub.clear();
+        shard.rotatingAckedSub.clear();
         for (const name of shard.streams.keys()) {
           shard.rotatingPendingSub.add(name);
         }
@@ -354,6 +411,7 @@ export class BinanceCombinedStreamMux {
         shard.pendingSub.add(streamName);
       }
       shard.pendingUnsub.clear();
+      shard.inFlightUnsub.clear();
       this.armLifetimeTimer(shard);
       this.scheduleControlFlush(shard);
       if (wasReconnect) {
@@ -376,29 +434,12 @@ export class BinanceCombinedStreamMux {
         const req = msgId !== undefined ? shard.pendingControlReqs.get(msgId) : undefined;
         if (isBinanceControlErrorFrame(record)) {
           if (msgId !== undefined) {
+            if (req?.timer) clearTimeout(req.timer);
             shard.pendingControlReqs.delete(msgId);
           }
           this.onSocketError?.({ shardId: shard.id, error: extractSocketError(record) });
           if (socket === shard.rotatingSocket || req?.isRotation) {
-            if (shard.rotatingControlTimer !== null) {
-              clearTimeout(shard.rotatingControlTimer);
-              shard.rotatingControlTimer = null;
-            }
-            shard.rotatingPendingSub.clear();
-            shard.rotatingSentSub.clear();
-            shard.rotatingSocket = null;
-            shard.rotationPending = true;
-            for (const [id, entry] of shard.pendingControlReqs.entries()) {
-              if (entry.socket === socket) shard.pendingControlReqs.delete(id);
-            }
-            try {
-              socket.close();
-            } catch {
-              // Ignore close error on rejected rotation socket
-            }
-            if (shard.streams.size > 0 && shard.reconnectTimer === null) {
-              this.scheduleReconnect(shard);
-            }
+            this.abortRotation(shard, socket);
             return;
           }
           if (req && socket === shard.socket) {
@@ -410,6 +451,7 @@ export class BinanceCombinedStreamMux {
               }
             } else {
               for (const name of req.params) {
+                shard.inFlightUnsub.delete(name);
                 if (!shard.streams.has(name)) {
                   shard.pendingUnsub.add(name);
                 }
@@ -420,7 +462,19 @@ export class BinanceCombinedStreamMux {
           return;
         }
         if (msgId !== undefined && record.result === null && req && req.socket === socket) {
+          if (req.timer !== null) clearTimeout(req.timer);
           shard.pendingControlReqs.delete(msgId);
+          if (req.isRotation && socket === shard.rotatingSocket) {
+            for (const name of req.params) {
+              shard.rotatingInFlightSub.delete(name);
+              shard.rotatingAckedSub.add(name);
+            }
+            this.flushRotatingQueue(shard, socket);
+          } else if (req.method === "UNSUBSCRIBE" && socket === shard.socket) {
+            for (const name of req.params) {
+              shard.inFlightUnsub.delete(name);
+            }
+          }
           return;
         }
         if (socket !== shard.socket) return;
@@ -442,11 +496,7 @@ export class BinanceCombinedStreamMux {
 
     const handleCloseOrError = (event: unknown): void => {
       if (shard.disposed || this.closed) return;
-      for (const [id, entry] of shard.pendingControlReqs.entries()) {
-        if (entry.socket === socket) {
-          shard.pendingControlReqs.delete(id);
-        }
-      }
+      this.clearPendingReqsForSocket(shard, socket);
       const unwrappedError = extractSocketError(event);
       if (shard.rotatingSocket === socket) {
         if (shard.rotatingControlTimer !== null) {
@@ -454,7 +504,8 @@ export class BinanceCombinedStreamMux {
           shard.rotatingControlTimer = null;
         }
         shard.rotatingPendingSub.clear();
-        shard.rotatingSentSub.clear();
+        shard.rotatingInFlightSub.clear();
+        shard.rotatingAckedSub.clear();
         shard.rotatingSocket = null;
         shard.rotationPending = true;
         this.onSocketError?.({ shardId: shard.id, error: unwrappedError });
@@ -466,6 +517,7 @@ export class BinanceCombinedStreamMux {
       if (shard.socket !== socket) return;
       shard.socket = null;
       shard.socketOpen = false;
+      shard.inFlightUnsub.clear();
       this.onSocketError?.({ shardId: shard.id, error: unwrappedError });
       if (shard.lifetimeTimer !== null) {
         clearTimeout(shard.lifetimeTimer);
@@ -549,7 +601,7 @@ export class BinanceCombinedStreamMux {
       return;
     }
     for (const name of shard.streams.keys()) {
-      if (!shard.rotatingSentSub.has(name)) {
+      if (!shard.rotatingInFlightSub.has(name) && !shard.rotatingAckedSub.has(name)) {
         shard.rotatingPendingSub.add(name);
       }
     }
@@ -576,64 +628,70 @@ export class BinanceCombinedStreamMux {
       }
       const sent = this.sendControlFrame(shard, socket, "SUBSCRIBE", batch, true);
       if (!sent) {
-        if (shard.rotatingControlTimer !== null) {
-          clearTimeout(shard.rotatingControlTimer);
-          shard.rotatingControlTimer = null;
-        }
-        shard.rotatingPendingSub.clear();
-        shard.rotatingSentSub.clear();
-        shard.rotatingSocket = null;
-        shard.rotationPending = true;
-        try {
-          socket.close();
-        } catch {
-          // Ignore close error on failed rotation socket
-        }
-        if (shard.streams.size > 0 && shard.reconnectTimer === null) {
-          this.scheduleReconnect(shard);
-        }
+        this.abortRotation(shard, socket);
         return;
       }
       for (const name of batch) {
-        shard.rotatingSentSub.add(name);
+        shard.rotatingInFlightSub.add(name);
       }
     }
 
     for (const name of shard.streams.keys()) {
-      if (!shard.rotatingSentSub.has(name)) {
+      if (!shard.rotatingInFlightSub.has(name) && !shard.rotatingAckedSub.has(name)) {
         shard.rotatingPendingSub.add(name);
       }
     }
     if (shard.rotatingPendingSub.size > 0) {
-      const waitMs = Math.max(0, this.controlPaceMs);
-      shard.rotatingControlTimer = setTimeout(() => {
-        shard.rotatingControlTimer = null;
-        this.flushRotatingQueue(shard, socket);
-      }, waitMs);
-      shard.rotatingControlTimer.unref?.();
+      if (shard.rotatingControlTimer === null) {
+        const waitMs = Math.max(0, this.controlPaceMs);
+        shard.rotatingControlTimer = setTimeout(() => {
+          shard.rotatingControlTimer = null;
+          this.flushRotatingQueue(shard, socket);
+        }, waitMs);
+        shard.rotatingControlTimer.unref?.();
+      }
       return;
     }
 
-    // All active streams (including mid-rotation additions) have been subscribed on rotatingSocket.
+    this.tryCompleteRotation(shard, socket);
+  }
+
+  private tryCompleteRotation(shard: MuxShard, socket: WebSocketLike): void {
+    if (shard.disposed || this.closed || shard.rotatingSocket !== socket) {
+      return;
+    }
+    if (shard.rotatingPendingSub.size > 0 || shard.rotatingInFlightSub.size > 0) {
+      return;
+    }
+    for (const name of shard.streams.keys()) {
+      if (!shard.rotatingAckedSub.has(name)) {
+        shard.rotatingPendingSub.add(name);
+      }
+    }
+    if (shard.rotatingPendingSub.size > 0) {
+      this.flushRotatingQueue(shard, socket);
+      return;
+    }
+
+    // All active streams (including mid-rotation additions) have been ACKed on rotatingSocket.
     const oldSocket = shard.socket;
     shard.socket = socket;
     shard.rotatingSocket = null;
     shard.rotationPending = false;
     shard.socketOpen = true;
     shard.reconnectAttempt = 0;
+    if (oldSocket && oldSocket !== socket) {
+      this.clearPendingReqsForSocket(shard, oldSocket);
+    }
     shard.pendingUnsub.clear();
-    for (const name of shard.rotatingSentSub) {
+    shard.inFlightUnsub.clear();
+    for (const name of shard.rotatingAckedSub) {
       if (!shard.streams.has(name)) {
         shard.pendingUnsub.add(name);
       }
     }
     shard.pendingSub.clear();
-    for (const name of shard.streams.keys()) {
-      if (!shard.rotatingSentSub.has(name)) {
-        shard.pendingSub.add(name);
-      }
-    }
-    shard.rotatingSentSub.clear();
+    shard.rotatingAckedSub.clear();
     this.armLifetimeTimer(shard);
     if (oldSocket && oldSocket !== socket) {
       try {
@@ -664,8 +722,14 @@ export class BinanceCombinedStreamMux {
       const batch = Array.from(shard.pendingUnsub).slice(0, this.maxStreamsPerControlFrame);
       for (const name of batch) {
         shard.pendingUnsub.delete(name);
+        shard.inFlightUnsub.add(name);
       }
       sent = this.sendControlFrame(shard, shard.socket, "UNSUBSCRIBE", batch);
+      if (!sent) {
+        for (const name of batch) {
+          shard.inFlightUnsub.delete(name);
+        }
+      }
     } else if (shard.pendingSub.size > 0) {
       const batch = Array.from(shard.pendingSub).slice(0, this.maxStreamsPerControlFrame);
       for (const name of batch) {
@@ -711,25 +775,60 @@ export class BinanceCombinedStreamMux {
     shard.lastControlSentTs = this.now();
     try {
       socket.send(payload);
-      shard.pendingControlReqs.set(id, { socket, method, params, isRotation });
+      const timer = setTimeout(() => {
+        const entry = shard.pendingControlReqs.get(id);
+        if (!entry || shard.disposed || this.closed) return;
+        shard.pendingControlReqs.delete(id);
+        this.onSocketError?.({
+          shardId: shard.id,
+          error: new Error(`Control ${method} ACK timeout after ${this.controlAckTimeoutMs}ms (id=${id})`),
+        });
+        if (entry.isRotation || socket === shard.rotatingSocket) {
+          this.abortRotation(shard, socket);
+          return;
+        }
+        if (socket === shard.socket) {
+          if (entry.method === "SUBSCRIBE") {
+            for (const name of entry.params) {
+              if (shard.streams.has(name)) {
+                shard.pendingSub.add(name);
+              }
+            }
+          } else {
+            for (const name of entry.params) {
+              shard.inFlightUnsub.delete(name);
+              if (!shard.streams.has(name)) {
+                shard.pendingUnsub.add(name);
+              }
+            }
+          }
+          this.scheduleControlFlush(shard);
+        }
+      }, this.controlAckTimeoutMs);
+      timer.unref?.();
+      shard.pendingControlReqs.set(id, { socket, method, params, isRotation, timer });
       while (shard.pendingControlReqs.size > 256) {
         const oldestKey = shard.pendingControlReqs.keys().next().value;
         if (oldestKey === undefined) break;
+        const oldest = shard.pendingControlReqs.get(oldestKey);
+        if (oldest?.timer) clearTimeout(oldest.timer);
         shard.pendingControlReqs.delete(oldestKey);
       }
       return true;
     } catch (error) {
       this.onSocketError?.({ shardId: shard.id, error: extractSocketError(error) });
-      if (method === "SUBSCRIBE") {
-        for (const name of params) {
-          if (shard.streams.has(name)) {
-            shard.pendingSub.add(name);
+      if (!isRotation) {
+        if (method === "SUBSCRIBE") {
+          for (const name of params) {
+            if (shard.streams.has(name)) {
+              shard.pendingSub.add(name);
+            }
           }
-        }
-      } else {
-        for (const name of params) {
-          if (!shard.streams.has(name)) {
-            shard.pendingUnsub.add(name);
+        } else {
+          for (const name of params) {
+            if (!shard.streams.has(name)) {
+              shard.pendingUnsub.add(name);
+            }
           }
         }
       }
