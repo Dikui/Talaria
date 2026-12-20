@@ -11,7 +11,9 @@ import {
   NOOP_HEALTH_READER,
   type AgentReplaySessionRecord,
   type AnalysisConclusion,
+  type BarRecord,
   type MarketBriefing,
+  type SubAccountConfig,
   type WakeupEvent,
 } from "@talaria/types";
 import { AgentReplayLabView } from "../src/renderer/components/AgentReplayLabView.js";
@@ -323,6 +325,9 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
 
     fireEvent.click(screen.getByTestId("audit-subtab-conclusions"));
     expect(screen.getByTestId("conclusions-tab-count").textContent).toBe("3");
+    // Defaults to trajectory view; switch to card list to verify all card-view contracts
+    expect(screen.getByTestId("audit-trajectory-view")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("conclusions-view-cards"));
     expect(screen.getByTestId("conclusion-card-conc-1")).toBeTruthy();
     expect(screen.getByTestId("conclusion-card-conc-2")).toBeTruthy();
 
@@ -890,10 +895,12 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
       expect(secText).toContain("单向停止已锁死");
       expect(secText).toContain("拒绝");
 
-      // Conclusions sub-tab
+      // Conclusions sub-tab (trajectory view + funnel + card list)
       fireEvent.click(screen.getByTestId("audit-subtab-conclusions"));
-      const concText = screen.getByTestId("audit-conclusions-section").textContent ?? "";
-      for (const banned of [
+      const trajText = screen.getByTestId("audit-conclusions-section").textContent ?? "";
+      fireEvent.click(screen.getByTestId("audit-pipeline-mode-funnel"));
+      const funnelText = screen.getByTestId("audit-pipeline-funnel").textContent ?? "";
+      const bannedZhTokens = [
         "single_instrument",
         "multi_instrument",
         "market_wide",
@@ -915,7 +922,26 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
         "draft:",
         "round:",
         "replay:",
-      ]) {
+        "SYSTEM_HEALTH",
+        "TRIGGER",
+        "REGIME",
+        "STRUCTURE",
+        "SIZING",
+        "OUTPUT",
+        "PASS",
+        "WARN",
+        "BLOCK",
+        "SKIP",
+        "Sub-Account",
+        "Insufficient sample",
+      ];
+      for (const banned of bannedZhTokens) {
+        expect(trajText).not.toContain(banned);
+        expect(funnelText).not.toContain(banned);
+      }
+      fireEvent.click(screen.getByTestId("conclusions-view-cards"));
+      const concText = screen.getByTestId("audit-conclusions-section").textContent ?? "";
+      for (const banned of bannedZhTokens) {
         expect(concText).not.toContain(banned);
       }
       for (const expected of [
@@ -1387,5 +1413,294 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("supports trajectory dual-view toggle, blocked-gate filter, funnel conflicts, legacy degradation, counterfactual rulers, focusedConclusionId, and jump-to-trade", async () => {
+    const hourMs = 3_600_000;
+    const aligned = Math.floor(1_700_000_000_000 / hourMs) * hourMs;
+    const anchorMidBar = aligned + 15 * 60_000;
+
+    const subAccount: SubAccountConfig = {
+      subAccountId: "paper-risk",
+      displayName: "Paper Risk",
+      mode: "paper",
+      venue: "binance",
+      marginMode: "isolated",
+      positionMode: "one_way",
+      initialBalance: assertDecimalStr("10000"),
+      quoteAsset: "USDT",
+      maxLeverage: 75,
+      maxCompositeLeverage: assertDecimalStr("5"),
+      defaultRUnitPct: assertDecimalStr("1.5"),
+      maxSingleRPct: assertDecimalStr("3"),
+      maxOpenRiskR: assertDecimalStr("6"),
+      maxClusterRiskR: assertDecimalStr("3"),
+      minNetRR: assertDecimalStr("1.2"),
+      liqSafetyBufferPct: assertDecimalStr("1"),
+      dailyLossLimitPct: assertDecimalStr("5"),
+      peakDrawdownSoftPct: assertDecimalStr("10"),
+      peakDrawdownHardPct: assertDecimalStr("15"),
+      maxConsecutiveLosses: 5,
+      highVolPercentileThreshold: assertDecimalStr("85"),
+      highVolRiskScale: assertDecimalStr("0.5"),
+      minProfitRForBreakeven: assertDecimalStr("0.8"),
+      agentAutonomyMode: "DRAFT_ONLY",
+      active: true,
+      createdTs: 0,
+      updatedTs: 0,
+    };
+
+    const conclusions: AnalysisConclusion[] = [
+      {
+        conclusionId: "tr-1",
+        seq: 3,
+        analysisId: "ana-1",
+        source: "AI",
+        principal: "EXTERNAL_AGENT",
+        actorId: "bot-1",
+        scopeKind: "single_instrument",
+        verdict: "stand_aside",
+        analysisMode: "LIVE",
+        cutoffTs: anchorMidBar,
+        instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+        timeframes: ["1h"],
+        title: "盈亏比不足放弃做多",
+        summary: "候选计划未达最低净盈亏比。",
+        keyFindings: ["上方阻力压制"],
+        rationale: "等待更深回踩",
+        evidenceRefs: [],
+        snapshotIds: ["snap-1"],
+        wakeupId: "wk-1",
+        createdTs: anchorMidBar,
+        decisionTrace: {
+          actionTag: "HOLD",
+          gates: [
+            { stage: "TRIGGER", status: "PASS", summary: "收线唤醒有效" },
+            { stage: "SYSTEM_HEALTH", status: "PASS", summary: "系统运行正常" },
+            { stage: "REGIME", status: "WARN", summary: "波动偏高" },
+            { stage: "STRUCTURE", status: "PASS", summary: "支撑有效" },
+            { stage: "SIZING", status: "BLOCK", summary: "盈亏比不足" },
+            { stage: "OUTPUT", status: "PASS", summary: "已留档并投影幽灵框" },
+          ],
+          consideredSetup: {
+            direction: "long",
+            entryPrice: assertDecimalStr("100"),
+            stopLossPrice: assertDecimalStr("95"),
+            targetPrice: assertDecimalStr("106"),
+            rewardToRisk: assertDecimalStr("1.2"),
+            minRequiredRR: assertDecimalStr("1.8"),
+            rejectionReason: "净盈亏比低于门槛",
+          },
+          opsSummary: {
+            readCalls: 4,
+            snapshotFrozen: true,
+            overlaysUpserted: 2,
+            alertsUpserted: 1,
+            toolErrors: 0,
+          },
+        },
+      },
+      {
+        conclusionId: "tr-2",
+        seq: 2,
+        analysisId: "ana-2",
+        source: "AI",
+        principal: "EXTERNAL_AGENT",
+        actorId: "bot-1",
+        scopeKind: "single_instrument",
+        verdict: "risk_alert",
+        analysisMode: "LIVE",
+        cutoffTs: anchorMidBar + hourMs,
+        instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+        timeframes: ["4h"],
+        title: "系统锁停拦截执行",
+        summary: "处于单向停止状态。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: anchorMidBar + hourMs,
+        decisionTrace: {
+          actionTag: "SKIPPED",
+          gates: [
+            { stage: "TRIGGER", status: "PASS", summary: "唤醒到达" },
+            { stage: "SYSTEM_HEALTH", status: "BLOCK", summary: "单向停止已锁死" },
+          ],
+        },
+      },
+      {
+        conclusionId: "tr-legacy",
+        seq: 1,
+        analysisId: "ana-3",
+        source: "HUMAN",
+        principal: "HUMAN",
+        actorId: "trader-1",
+        scopeKind: "account",
+        verdict: "review",
+        analysisMode: "LIVE",
+        instrumentIds: [],
+        timeframes: [],
+        title: "旧版无轨迹复盘结论",
+        summary: "保留兼容性。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: anchorMidBar - hourMs,
+      },
+    ];
+
+    // Trap bar at `aligned` MUST be excluded (zero lookahead); only 6 complete bars follow (`+4h` ok, `+24h` insufficient)
+    const bars: BarRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: aligned,
+        tsAvailable: aligned,
+        open: assertDecimalStr("50"),
+        high: assertDecimalStr("999"),
+        low: assertDecimalStr("1"),
+        close: assertDecimalStr("90"),
+        volume: assertDecimalStr("100"),
+        isClosed: true,
+      },
+      ...Array.from({ length: 6 }, (_, i) => ({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h" as const,
+        tsEvent: aligned + (i + 1) * hourMs,
+        tsAvailable: aligned + (i + 1) * hourMs,
+        open: assertDecimalStr(i === 0 ? "100" : "102"),
+        high: assertDecimalStr(i === 2 ? "112" : "104"),
+        low: assertDecimalStr(i === 1 ? "97" : "99"),
+        close: assertDecimalStr(i === 3 ? "105" : "102"),
+        volume: assertDecimalStr("100"),
+        isClosed: true,
+      })),
+    ];
+
+    const focusConclusionInTrade = vi.fn(async () => {});
+    const queryCounterfactualBars = vi.fn(async () => bars);
+
+    render(
+      <WorkbenchContext.Provider
+        value={makeBaseContext({
+          locale: "zh-CN",
+          messages: getWorkbenchMessages("zh-CN"),
+          conclusions,
+          subAccounts: [subAccount],
+          activeSubAccountId: "paper-risk",
+          systemMode: "ANALYSIS_ONLY",
+          bars,
+          focusedConclusionId: "tr-2",
+          focusConclusionInTrade,
+          queryCounterfactualBars,
+        })}
+      >
+        <LedgerJournalWorkspace />
+      </WorkbenchContext.Provider>,
+    );
+
+    // `focusedConclusionId` auto-opens conclusions tab and highlights/selects row `tr-2`
+    expect(screen.getByTestId("audit-trajectory-view")).toBeTruthy();
+    expect(screen.getByTestId("audit-matrix-row-tr-2").getAttribute("data-focused")).toBe("true");
+    expect(screen.getByTestId("audit-matrix-row-tr-2").getAttribute("data-selected")).toBe("true");
+
+    // Switch to funnel mode and verify survival counts + Sub-Account conflicts
+    fireEvent.click(screen.getByTestId("audit-pipeline-mode-funnel"));
+    expect(screen.getByTestId("audit-rule-conflicts")).toBeTruthy();
+    expect(screen.getByTestId("audit-rule-conflict-MAX_COMPOSITE_LEVERAGE_EXCEEDED")).toBeTruthy();
+    expect(screen.getByTestId("audit-rule-conflict-RECORDED_MIN_RR_MISMATCH")).toBeTruthy();
+    expect(screen.getByTestId("audit-funnel-survival-TRIGGER").textContent).toContain("2/2");
+    expect(screen.getByTestId("audit-funnel-survival-SYSTEM_HEALTH").textContent).toContain("1/2");
+    expect(screen.getByTestId("audit-funnel-survival-SIZING").textContent).toContain("0/2");
+
+    // Filter blocked stage via funnel button -> only `tr-1` remains
+    fireEvent.click(screen.getByTestId("audit-funnel-filter-block-SIZING"));
+    expect(screen.getByTestId("audit-matrix-row-tr-1")).toBeTruthy();
+    expect(screen.queryByTestId("audit-matrix-row-tr-2")).toBeNull();
+    expect(screen.queryByTestId("audit-matrix-row-tr-legacy")).toBeNull();
+
+    // Wait for async counterfactual bars on `tr-1`
+    expect(queryCounterfactualBars).toHaveBeenCalled();
+    expect((await screen.findByTestId("audit-counterfactual-4h-return")).textContent).toBe("+5.00%");
+    expect(screen.getByTestId("audit-counterfactual-4h-mfe").textContent).toBe("+12.00%");
+    expect(screen.getByTestId("audit-counterfactual-4h-mae").textContent).toBe("-3.00%");
+    expect(screen.getByTestId("audit-counterfactual-24h-insufficient").textContent).toBe("样本不足");
+
+    // Jump to Trade invokes focusConclusionInTrade with selected conclusion
+    fireEvent.click(screen.getByTestId("conclusion-jump-to-trade"));
+    expect(focusConclusionInTrade).toHaveBeenCalledWith(conclusions[0]);
+
+    // Clear blocked filter, select legacy record -> graceful degradation
+    fireEvent.change(screen.getByTestId("conclusions-filter-blocked-stage"), {
+      target: { value: "ALL" },
+    });
+    fireEvent.click(screen.getByTestId("audit-pipeline-mode-single"));
+    fireEvent.click(screen.getByTestId("audit-matrix-row-tr-legacy"));
+    expect(screen.getByTestId("audit-single-legacy-notice")).toBeTruthy();
+    const legacyLeds = screen.getByTestId("audit-matrix-row-gates-tr-legacy");
+    expect(legacyLeds.querySelectorAll("[data-status='LEGACY']")).toHaveLength(6);
+    expect(screen.getByTestId("audit-counterfactual-4h-insufficient")).toBeTruthy();
+  });
+
+  it("handles empty state, 41+ dense records, and very long text cleanly in trajectory view", () => {
+    const { rerender } = render(
+      <WorkbenchContext.Provider
+        value={makeBaseContext({
+          locale: "zh-CN",
+          messages: getWorkbenchMessages("zh-CN"),
+          conclusions: [],
+          focusedConclusionId: "none",
+        })}
+      >
+        <LedgerJournalWorkspace />
+      </WorkbenchContext.Provider>,
+    );
+    expect(screen.getByTestId("conclusions-empty")).toBeTruthy();
+
+    const longText = "超长结构化复盘标题".repeat(12);
+    const dense: AnalysisConclusion[] = Array.from({ length: 45 }, (_, idx) => ({
+      conclusionId: `dense-${idx + 1}`,
+      seq: 45 - idx,
+      analysisId: `ana-d-${idx + 1}`,
+      source: idx % 3 === 0 ? "AI" : idx % 3 === 1 ? "SCRIPT" : "HUMAN",
+      principal: idx % 3 === 0 ? "EXTERNAL_AGENT" : idx % 3 === 1 ? "RESEARCH_SCRIPT" : "HUMAN",
+      actorId: `actor-${idx + 1}`,
+      scopeKind: "single_instrument",
+      verdict: idx % 2 === 0 ? "stand_aside" : "bullish",
+      analysisMode: idx % 4 === 0 ? "BACKTEST" : "LIVE",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      timeframes: ["1h"],
+      title: idx === 0 ? longText : `第 ${idx + 1} 轮复盘记录`,
+      summary: idx === 0 ? "非常长的说明文字".repeat(20) : `摘要 ${idx + 1}`,
+      keyFindings: [],
+      evidenceRefs: [],
+      snapshotIds: [],
+      createdTs: 1_700_000_000_000 + idx * 3_600_000,
+      ...(idx % 5 === 0
+        ? {}
+        : {
+            decisionTrace: {
+              actionTag: idx % 2 === 0 ? "HOLD" : "ENTER_LONG",
+              gates: [
+                { stage: "TRIGGER", status: "PASS", summary: "ok" },
+                { stage: "SYSTEM_HEALTH", status: idx % 7 === 0 ? "BLOCK" : "PASS", summary: "check" },
+              ],
+            },
+          }),
+    }));
+
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeBaseContext({
+          locale: "zh-CN",
+          messages: getWorkbenchMessages("zh-CN"),
+          conclusions: dense,
+        })}
+      >
+        <LedgerJournalWorkspace />
+      </WorkbenchContext.Provider>,
+    );
+    expect(screen.getByTestId("audit-matrix-row-dense-1")).toBeTruthy();
+    expect(screen.getByTestId("audit-matrix-row-dense-45")).toBeTruthy();
+    expect(screen.getByTestId("audit-conclusion-detail").textContent).toContain(longText);
   });
 });

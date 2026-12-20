@@ -1982,16 +1982,24 @@ export function VelaWorkbenchHost({
   const pendingTrajectoryFocus = workbenchCtx?.pendingTrajectoryFocus ?? null;
   useEffect(() => {
     if (!pendingTrajectoryFocus) return;
-    if (!trajectoryPrefs.masterVisible) {
-      updateTrajectoryPrefs({ ...trajectoryPrefs, masterVisible: true });
+    if (!bridgeRef.current) return;
+    if (!trajectoryPrefs.masterVisible || !trajectoryPrefs.subLayers.floatingInspector) {
+      updateTrajectoryPrefs({
+        ...trajectoryPrefs,
+        masterVisible: true,
+        subLayers: {
+          ...trajectoryPrefs.subLayers,
+          floatingInspector: true,
+        },
+      });
     }
     setClusterPickerIds(null);
     setSelectedConclusionId(pendingTrajectoryFocus.conclusionId);
-    bridgeRef.current?.centerOnTimestamp(
+    bridgeRef.current.centerOnTimestamp(
       pendingTrajectoryFocus.centerTs,
       DEFAULT_TRAJECTORY_FOCUS_SPAN_MS,
     );
-    setTrajectoryVisibleRange(bridgeRef.current?.getVisibleRange() ?? null);
+    setTrajectoryVisibleRange(bridgeRef.current.getVisibleRange() ?? null);
     workbenchCtxRef.current?.clearPendingTrajectoryFocus?.();
   }, [bridgeVersion, pendingTrajectoryFocus, trajectoryPrefs, updateTrajectoryPrefs]);
 

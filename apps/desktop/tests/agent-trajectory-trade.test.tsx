@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -1008,5 +1009,71 @@ describe("VelaWorkbenchHost trajectory controls, cluster picker, and floating in
     );
     expect(screen.getByTestId("agent-traj-gate-shield").textContent).toContain("Gate Block");
     expect(screen.getByTestId("agent-traj-snapshot-replay-btn").textContent).toContain("Snapshot Replay");
+  });
+
+  it("re-enables masterVisible and floatingInspector when consuming pendingTrajectoryFocus from Audit", async () => {
+    window.localStorage.setItem(
+      AGENT_TRAJECTORY_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        masterVisible: false,
+        groups: { trade: true, gate: true, setup: true, noise: false },
+        subLayers: {
+          ghostSetup: true,
+          runAlerts: true,
+          floatingInspector: false,
+          modeBands: true,
+        },
+      }),
+    );
+
+    const clearPendingTrajectoryFocus = vi.fn();
+    const gatewayClient = makeFakeGatewayClient();
+    const fake = createFakeChartAndWorkspace();
+
+    function StatefulFocusHarness() {
+      const [pending, setPending] = useState<{
+        readonly conclusionId: string;
+        readonly centerTs: number;
+        readonly nonce: number;
+      } | null>({
+        conclusionId: "conc-setup-1",
+        centerTs: BASE_TS + HOUR_MS * 8,
+        nonce: 1,
+      });
+      const ctx = makeWorkbenchContextValue({
+        pendingTrajectoryFocus: pending,
+        clearPendingTrajectoryFocus: () => {
+          clearPendingTrajectoryFocus();
+          setPending(null);
+        },
+      });
+      return (
+        <WorkbenchContext.Provider value={ctx}>
+          <VelaWorkbenchHost
+            gatewayClient={gatewayClient}
+            venues={VENUES}
+            venueCapabilities={VENUE_CAPS}
+            instruments={INSTRUMENTS}
+            theme="dark"
+            locale="zh-CN"
+            canMountWorkspace={() => true}
+            createWorkspace={() => fake.ws}
+          />
+        </WorkbenchContext.Provider>
+      );
+    }
+
+    render(<StatefulFocusHarness />);
+
+    await waitFor(() => {
+      expect(clearPendingTrajectoryFocus).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("agent-traj-inspector")).toBeTruthy();
+    });
+
+    const persisted = JSON.parse(
+      window.localStorage.getItem(AGENT_TRAJECTORY_PREFS_STORAGE_KEY) ?? "{}",
+    );
+    expect(persisted.masterVisible).toBe(true);
+    expect(persisted.subLayers?.floatingInspector).toBe(true);
   });
 });
