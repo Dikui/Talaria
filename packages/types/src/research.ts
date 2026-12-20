@@ -216,6 +216,8 @@ export const BacktestStrategyConfigSchema = z.object({
   entryType: EntryOrderTypeSchema.optional(),
   limitOffsetBps: DecimalStrSchema.optional(),
   probeRatio: DecimalStrSchema.optional(),
+  maxConsecutiveLosses: z.number().int().min(1).max(10_000).optional(),
+  consecutiveLossCooldownBars: z.number().int().min(0).max(1_000).optional(),
 });
 export type BacktestStrategyConfig = z.infer<typeof BacktestStrategyConfigSchema>;
 
@@ -439,6 +441,7 @@ export type AgentReplayDriverMode = z.infer<typeof AgentReplayDriverModeSchema>;
 export const AGENT_REPLAY_TRIGGER_MODES = [
   "bar_close",
   "signal_plugin",
+  "signal_and_position",
   "hybrid",
 ] as const;
 export const AgentReplayTriggerModeSchema = z.enum(AGENT_REPLAY_TRIGGER_MODES);
@@ -506,7 +509,8 @@ export const AgentReplayRequestSchema = z
     driverMode: AgentReplayDriverModeSchema,
     triggerMode: AgentReplayTriggerModeSchema.optional(),
     decisionStrideBars: z.number().int().min(1).max(200).optional(),
-    maxWakeups: z.number().int().min(1).max(500).optional(),
+    positionStrideBars: z.number().int().min(1).max(200).optional(),
+    maxWakeups: z.number().int().min(1).max(1000).optional(),
     thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
     orderLatencyMs: z.number().int().nonnegative().optional(),
     makerFeeRate: DecimalStrSchema.optional(),
@@ -535,6 +539,15 @@ export const AgentReplayRequestSchema = z
   );
 export type AgentReplayRequest = z.infer<typeof AgentReplayRequestSchema>;
 
+export const AgentReplayDecisionTakeProfitTargetSchema = z.object({
+  price: DecimalStrSchema,
+  ratioPct: DecimalStrSchema,
+  label: z.string().min(1).optional(),
+});
+export type AgentReplayDecisionTakeProfitTarget = z.infer<
+  typeof AgentReplayDecisionTakeProfitTargetSchema
+>;
+
 export const AgentReplayDecisionInputSchema = z.object({
   action: AgentReplayActionTypeSchema,
   direction: TradeDirectionSchema.optional(),
@@ -542,6 +555,9 @@ export const AgentReplayDecisionInputSchema = z.object({
   entryPrice: DecimalStrSchema.optional(),
   stopLossPrice: DecimalStrSchema.optional(),
   takeProfitPrice: DecimalStrSchema.optional(),
+  takeProfitTargets: z.array(AgentReplayDecisionTakeProfitTargetSchema).min(1).max(4).optional(),
+  trailingStop: TrailingStopConfigSchema.optional(),
+  probeRatio: DecimalStrSchema.optional(),
   rUnitPct: DecimalStrSchema.optional(),
   reduceRatioPct: DecimalStrSchema.optional(),
   rationale: z.string().min(1).max(2000),
@@ -572,6 +588,9 @@ export const AgentReplayWakeupPositionSchema = z.object({
   takeProfitPrice: DecimalStrSchema.optional(),
   unrealizedPnl: DecimalStrSchema,
   openedDisplayTs: z.number().int(),
+  initialRiskAmount: DecimalStrSchema.optional(),
+  unrealizedR: DecimalStrSchema.optional(),
+  mfePct: DecimalStrSchema.optional(),
 });
 export type AgentReplayWakeupPosition = z.infer<typeof AgentReplayWakeupPositionSchema>;
 
@@ -649,6 +668,16 @@ export const AgentReplayWakeupPacketSchema = z.object({
   marketRegime: AgentReplayRegimeContextSchema.optional(),
   higherTfRegime: AgentReplayRegimeContextSchema.optional(),
   keyLevels: z.array(AgentReplayKeyLevelSchema).optional(),
+  tlbReversalPrice: DecimalStrSchema.optional(),
+  auxiliarySignals: z
+    .array(
+      z.object({
+        pluginId: z.string().min(1),
+        signalName: z.string().min(1),
+        direction: z.string().min(1),
+      }),
+    )
+    .optional(),
   promptSummary: z.string(),
 });
 export type AgentReplayWakeupPacket = z.infer<typeof AgentReplayWakeupPacketSchema>;

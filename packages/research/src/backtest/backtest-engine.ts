@@ -40,6 +40,7 @@ import {
   evaluateRiskPipeline,
   fmtDec,
   resolveExecutionInstrumentSpec,
+  roundDownToStep,
   roundPriceToTick,
   shouldTriggerIsolatedLiquidation,
   ZERO_DEC,
@@ -803,6 +804,9 @@ export class BacktestEngine {
         maxLeverage: request.strategy.leverage ?? 50,
         defaultRUnitPct: request.strategy.rUnitPct ?? assertDecimalStr("1"),
         minNetRR: assertDecimalStr("0"),
+        maxConsecutiveLosses: request.strategy.maxConsecutiveLosses ?? 5,
+        peakDrawdownSoftPct: assertDecimalStr("50"),
+        peakDrawdownHardPct: assertDecimalStr("60"),
       });
       ledger.ensureSubAccount(subAccount);
       const machine = new PositionRoundMachine(ledger);
@@ -869,6 +873,8 @@ export class BacktestEngine {
       let markIdx = 0;
       let fundingIdx = 0;
       let latestMarkPrice = allBars[0]!.close;
+      let latestMarkSample: DecimalStr | null = null;
+      let latestMarkTs: number | null = null;
 
       let orderSeq = 0;
       let planSeq = 0;
@@ -888,6 +894,7 @@ export class BacktestEngine {
       let totalLiqPenalty = dec("0");
       let turnoverNotional = dec("0");
       let peakEq = dec(initialCapital);
+      let lastLossCloseTs: number | null = null;
       const orderLatencyMs = request.orderLatencyMs ?? 1000;
       const warmupBars = Math.min(allBars.length - 1, request.warmupBars ?? 0);
       const activeStartBar = allBars[warmupBars] ?? allBars[0]!;
@@ -938,14 +945,15 @@ export class BacktestEngine {
       };
 
       const processSettlementOnSubBar = (execBar: BarRecord, execCloseTs: number) => {
-        if (markPrices.length === 0) {
-          latestMarkPrice = execBar.close;
-        } else {
-          while (markIdx < markPrices.length && markPrices[markIdx]!.tsEvent <= execCloseTs) {
-            latestMarkPrice = markPrices[markIdx]!.value;
-            markIdx += 1;
-          }
+        while (markIdx < markPrices.length && markPrices[markIdx]!.tsEvent <= execCloseTs) {
+          latestMarkSample = markPrices[markIdx]!.value;
+          latestMarkTs = markPrices[markIdx]!.tsEvent;
+          markIdx += 1;
         }
+        latestMarkPrice =
+          latestMarkSample !== null && latestMarkTs !== null && latestMarkTs >= execBar.tsEvent
+            ? latestMarkSample
+            : execBar.close;
         // Apply any funding event up to bar open BEFORE new entries fill in this sub-bar
         applyFundingWindow(execBar.tsEvent, execBar.tsEvent);
 
@@ -966,12 +974,28 @@ export class BacktestEngine {
             brackets: spec.leverageBrackets,
             liquidationFeeRate: effLiqFeeRate,
           });
+          const isInterceptedByRestingStop = matcher.listOpenOrders(round.roundId).some((item) => {
+            if (
+              (item.order.purpose !== "HARD_STOP" && item.order.purpose !== "TRAILING_STOP") ||
+              item.order.type !== "STOP_MARKET" ||
+              !item.order.stopPrice ||
+              execCloseTs < item.eligibleTs
+            ) {
+              return false;
+            }
+            const stopPx = dec(item.order.stopPrice);
+            const liqDec = dec(liqPx);
+            return round.direction === "long"
+              ? stopPx.gt(liqDec) && dec(execBar.open).gt(liqDec) && dec(execBar.low).lte(stopPx)
+              : stopPx.lt(liqDec) && dec(execBar.open).lt(liqDec) && dec(execBar.high).gte(stopPx);
+          });
           if (
             shouldTriggerIsolatedLiquidation({
               direction: round.direction,
               markPrice: latestMarkPrice,
               liquidationPrice: liqPx,
-            })
+            }) &&
+            !isInterceptedByRestingStop
           ) {
             matcher.cancelOrdersForRound(round.roundId);
             const exitSide = round.direction === "long" ? "SELL" : "BUY";
@@ -1048,34 +1072,62 @@ export class BacktestEngine {
 
         for (const fill of fills) {
           const isEntry = fill.order.purpose === "ENTRY" || fill.order.purpose === "ADD_ON";
+          let effectiveFillQty = fill.fillQty;
+          let effectiveFee = fill.fee;
+          let effectiveSlippageCost = fill.slippageCost;
+          let effectiveLatencyDriftCost = fill.latencyDriftCost;
+
+          if (!isEntry) {
+            const preRound = ledger.getRound(fill.order.roundId);
+            if (!preRound || dec(preRound.currentQty).lte("0")) {
+              continue;
+            }
+            const preQty = dec(preRound.currentQty);
+            const rawQty = dec(fill.fillQty);
+            if (rawQty.gt("0") && preQty.lt(rawQty)) {
+              effectiveFillQty = fmtDec(preQty);
+              effectiveFee = fmtDec(
+                dec(fill.fee).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+              );
+              effectiveSlippageCost = fmtDec(
+                dec(fill.slippageCost).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+              );
+              effectiveLatencyDriftCost = fmtDec(
+                dec(fill.latencyDriftCost).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+              );
+            }
+          }
+
           const res = machine.recordFill({
             roundId: fill.order.roundId,
             orderId: fill.order.orderId,
             fillPrice: fill.fillPrice,
-            fillQty: fill.fillQty,
-            fee: fill.fee,
+            fillQty: effectiveFillQty,
+            fee: effectiveFee,
             feeAsset: fill.feeAsset,
             isMaker: fill.isMaker,
-            slippageCost: fill.slippageCost,
-            latencyDriftCost: fill.latencyDriftCost,
+            slippageCost: effectiveSlippageCost,
+            latencyDriftCost: effectiveLatencyDriftCost,
             tsUtc: fill.tsUtc,
             subAccount,
             pendingTransferId: fill.order.planId ? `pend-${fill.order.planId}` : undefined,
           });
-          turnoverNotional = turnoverNotional.plus(dec(fill.fillQty).times(dec(fill.fillPrice)));
-          totalTradingFees = totalTradingFees.plus(dec(fill.fee));
-          totalSlippage = totalSlippage.plus(dec(fill.slippageCost));
-          totalLatencyDrift = totalLatencyDrift.plus(dec(fill.latencyDriftCost));
+          turnoverNotional = turnoverNotional.plus(
+            dec(effectiveFillQty).times(dec(fill.fillPrice)),
+          );
+          totalTradingFees = totalTradingFees.plus(dec(effectiveFee));
+          totalSlippage = totalSlippage.plus(dec(effectiveSlippageCost));
+          totalLatencyDrift = totalLatencyDrift.plus(dec(effectiveLatencyDriftCost));
 
           const meta = roundAnalytics.get(fill.order.roundId);
           if (meta) {
-            meta.slippageCost = meta.slippageCost.plus(dec(fill.slippageCost));
-            meta.latencyDriftCost = meta.latencyDriftCost.plus(dec(fill.latencyDriftCost));
+            meta.slippageCost = meta.slippageCost.plus(dec(effectiveSlippageCost));
+            meta.latencyDriftCost = meta.latencyDriftCost.plus(dec(effectiveLatencyDriftCost));
           }
 
           if (isEntry && res.protectiveStopNeeded && dec(res.round.currentQty).gt("0")) {
             if (meta) {
-              const q = dec(fill.fillQty);
+              const q = dec(effectiveFillQty);
               const tot = meta.entryQtySeen.plus(q);
               meta.entryPriceWeighted = meta.entryPriceWeighted
                 .times(meta.entryQtySeen)
@@ -1117,7 +1169,10 @@ export class BacktestEngine {
             if (res.round.takeProfitTargets.length > 0) {
               const totalQ = dec(res.round.currentQty);
               for (const tp of res.round.takeProfitTargets) {
-                const tpQ = totalQ.times(dec(tp.ratioPct).dividedBy(dec("100")));
+                const rawTpQ = totalQ.times(dec(tp.ratioPct).dividedBy(dec("100")));
+                const tpQ = dec(tp.ratioPct).lt("100")
+                  ? dec(roundDownToStep(rawTpQ, dataset.instrument.qtyStep))
+                  : rawTpQ;
                 if (tpQ.lte("0")) continue;
                 const tpCid = nextCid("tp");
                 const tpOrder: ExecutionOrder = {
@@ -1154,7 +1209,7 @@ export class BacktestEngine {
               const refExit = fill.refExitPrice ?? fill.fillPrice;
               const sliceGrossTheo = dec(refExit)
                 .minus(dec(meta.signalRefPrice))
-                .times(dec(fill.fillQty))
+                .times(dec(effectiveFillQty))
                 .times(dirSign);
               meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
               meta.lastExitPrice = fill.fillPrice;
@@ -1257,6 +1312,9 @@ export class BacktestEngine {
           .minus(dec(round.totalFees))
           .plus(dec(round.netFunding))
           .minus(dec(round.liquidationPenalty));
+        if (netPnl.lt("0")) {
+          lastLossCloseTs = exitTs;
+        }
         const initRisk = dec(meta.plannedRiskAmount);
         const rMultiple = initRisk.gt("0") ? netPnl.dividedBy(initRisk) : dec("0");
         const entryAvg = dec(round.entryAvgPrice).gt("0")
@@ -1462,6 +1520,19 @@ export class BacktestEngine {
                   : request.endTs + 86_400_000,
               source: "SCRIPT",
             };
+
+            const cooldownBars = request.strategy.consecutiveLossCooldownBars ?? 6;
+            const riskStats = ledger.getSubAccountRiskStats(subAccountId, decisionCutoffTs);
+            if (
+              riskStats.consecutiveLosses >= subAccount.maxConsecutiveLosses &&
+              lastLossCloseTs !== null &&
+              decisionCutoffTs - lastLossCloseTs >= cooldownBars * timeframeToMs(request.timeframe)
+            ) {
+              ledger.updateSubAccountRiskStats(subAccountId, {
+                consecutiveLosses: 0,
+                updatedTs: decisionCutoffTs,
+              });
+            }
 
             planSeq += 1;
             const verdict = evaluateRiskPipeline({

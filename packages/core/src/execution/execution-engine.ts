@@ -1120,9 +1120,10 @@ export class ExecutionEngine implements ExecutionSeam {
     this.eventStream.emit({ type: "execution.order_updated", tsUtc, order: stopOrder });
     this.eventStream.emit({ type: "execution.round_updated", tsUtc, round: updatedRound });
 
-    // Place take-profit orders if none open yet
-    const existingTps = activeOrders.filter((o) => o.purpose === "TAKE_PROFIT");
-    if (existingTps.length === 0 && round.takeProfitTargets.length > 0) {
+    // Place take-profit orders only if none have ever been placed on this round yet
+    const allRoundOrders = this.ledger.listOrders({ roundId: round.roundId });
+    const anyTpPlaced = allRoundOrders.some((o) => o.purpose === "TAKE_PROFIT");
+    if (!anyTpPlaced && round.takeProfitTargets.length > 0) {
       const totalQty = dec(round.currentQty);
       for (const target of round.takeProfitTargets) {
         const tpQty = totalQty.times(dec(target.ratioPct).dividedBy(dec("100")));

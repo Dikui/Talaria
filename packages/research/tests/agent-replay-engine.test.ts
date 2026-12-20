@@ -20,6 +20,7 @@ import {
   aggregateSyntheticBars,
   generateRandomWalkBars,
 } from "../src/index.js";
+import { extractCausalKeyLevels } from "../src/backtest/agent-replay-engine.js";
 
 const tempDirs: string[] = [];
 
@@ -1063,6 +1064,433 @@ describe("Agent Historical Replay Engine", () => {
       expect(report.equityCurve).toHaveLength(4);
       expect(report.equityCurve[0]!.benchmarkEquity).toBe("10000");
       expect(report.equityCurve[3]!.benchmarkEquity).toBe("9000");
+      expect(report.waterfall.identityResidual).toBe("0");
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("drops ancient broken swing pivots and excludes curBar own wick from range_high/range_low", () => {
+    const startTs = 1_700_000_000_000;
+    const stepMs = 900_000;
+    const make15m = (i: number, open: string, high: string, low: string, close: string): BarRecord => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: startTs + i * stepMs,
+      tsAvailable: startTs + (i + 1) * stepMs,
+      open: assertDecimalStr(open),
+      high: assertDecimalStr(high),
+      low: assertDecimalStr(low),
+      close: assertDecimalStr(close),
+      volume: assertDecimalStr("100"),
+      isClosed: true,
+    });
+
+    const bars: BarRecord[] = [
+      make15m(0, "100", "105", "98", "102"),
+      make15m(1, "102", "108", "100", "106"),
+      make15m(2, "106", "112", "104", "110"),
+      make15m(3, "110", "120", "108", "115"), // ancient swing high @ 120
+      make15m(4, "115", "114", "107", "109"),
+      make15m(5, "109", "111", "105", "107"),
+      make15m(6, "107", "110", "104", "108"), // pivot @ 120 confirmed
+      make15m(7, "108", "126", "107", "125"), // breaks above 120 (firstBreakIdx=7 < 17-6=11)
+      make15m(8, "125", "128", "123", "126"),
+      make15m(9, "126", "129", "124", "127"),
+      make15m(10, "127", "130", "125", "128"),
+      make15m(11, "128", "134", "126", "132"), // fresh swing high @ 134 (if broken within last 6 bars)
+      make15m(12, "132", "131", "127", "129"),
+      make15m(13, "129", "131", "127", "129"),
+      make15m(14, "129", "131", "127", "130"),
+      make15m(15, "130", "132", "128", "131"),
+      // curBar (idx 16): breaks above 134 with huge wick high=160 and close=135
+      make15m(16, "131", "160", "128", "135"),
+    ];
+    const identityTransform = {
+      anonymized: false,
+      displaySymbol: "BTC",
+      toDisplayPrice: (p: ReturnType<typeof assertDecimalStr>) => p,
+      toDisplayPnl: (p: ReturnType<typeof assertDecimalStr>) => p,
+      fromDisplayPrice: (p: ReturnType<typeof assertDecimalStr>) => p,
+      toDisplayTs: (ts: number) => ts,
+    };
+
+    const lastIdx = bars.length - 1;
+    const levels = extractCausalKeyLevels({
+      baseBars: bars,
+      barIndex: lastIdx,
+      baseTf: "15m",
+      htfBars: [],
+      htfTf: null,
+      barEndTs: bars[lastIdx]!.tsAvailable,
+      curPrice: bars[lastIdx]!.close,
+      transform: identityTransform,
+    });
+
+    // Ancient broken swing high (120) must be discarded
+    expect(levels.some((lv) => lv.price === "120")).toBe(false);
+    // curBar's own breakout wick (160) must never become range_high resistance
+    expect(levels.some((lv) => lv.price === "160")).toBe(false);
+    // Fresh S/R-flip swing high (134) broken at idx 16 (>= 17-6) and < close(135) must be kept
+    expect(levels.some((lv) => lv.source === "swing_high" && lv.price === "134")).toBe(true);
+    // Prior 20-bar high (134) <= curPrice (135), so no range_high emitted
+    expect(levels.some((lv) => lv.source === "range_high")).toBe(false);
+    // Prior 20-bar low (98) < curPrice (135), so range_low is emitted
+    expect(levels.some((lv) => lv.source === "range_low" && lv.price === "98")).toBe(true);
+  });
+
+  it("pauses on CONSECUTIVE_LOSS_BREAKER for 6 cooldown bars then resets consecutiveLosses to 0", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const lossBars = new Set([3, 6, 9, 12, 15]);
+    const bars1m: BarRecord[] = [];
+    for (let i = 0; i < 25; i += 1) {
+      if (lossBars.has(i)) {
+        bars1m.push(makeCustom1mBar(startTs + i * 60_000, "50000", "50100", "48000", "50000"));
+      } else if (i === 22 || i === 23) {
+        bars1m.push(makeCustom1mBar(startTs + i * 60_000, "50000", "52000", "49900", "51500"));
+      } else {
+        bars1m.push(makeCustom1mBar(startTs + i * 60_000, "50000", "50100", "49900", "50000"));
+      }
+    }
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
+    const manager = new AgentReplayManager({ backtestEngine });
+
+    try {
+      let cur = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + 25 * 60_000,
+        warmupBars: 1,
+        driverMode: "external_mcp",
+        triggerMode: "bar_close",
+        decisionStrideBars: 1,
+        maxWakeups: 30,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
+        makerFeeRate: assertDecimalStr("0"),
+        takerFeeRate: assertDecimalStr("0"),
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("3"),
+        },
+      });
+
+      const outcomesByWakeup: Record<number, string> = {};
+      while (cur.status === "awaiting_decision" && cur.pendingWakeup) {
+        const idx = cur.pendingWakeup.wakeupIndex;
+        const barNum = idx; // warmupBars=1, stride=1 -> wakeup 1 is bar 1, wakeup 21 is bar 21
+        const shouldOpen = [1, 4, 7, 10, 13, 16, 20, 21].includes(barNum);
+        cur = manager.submitDecision(cur.sessionId, {
+          action: shouldOpen ? "OPEN_PLAN" : "HOLD",
+          ...(shouldOpen
+            ? {
+                direction: "long" as const,
+                stopLossPrice: assertDecimalStr("49000"),
+                takeProfitPrice: assertDecimalStr("53000"),
+              }
+            : {}),
+          expectedWakeupIndex: idx,
+          rationale: shouldOpen ? `Attempt open at bar ${barNum}` : "Wait cooldown",
+        });
+        const traces = cur.status === "completed" ? cur.runs[0]!.traces : cur.activeRunTraces;
+        const lastTrace = traces[traces.length - 1]!;
+        outcomesByWakeup[idx] = lastTrace.executionOutcome;
+      }
+
+      expect(cur.status).toBe("completed");
+      expect(outcomesByWakeup[1]).toBe("APPLIED");
+      expect(outcomesByWakeup[13]).toBe("APPLIED");
+      // 1 and 5 bars after 5th loss closed (bar 15 close) -> breaker denies
+      expect(outcomesByWakeup[16]).toBe("RISK_DENIED");
+      expect(outcomesByWakeup[20]).toBe("RISK_DENIED");
+      // 6 bars after 5th loss closed -> consecutiveLosses resets to 0
+      expect(outcomesByWakeup[21]).toBe("APPLIED");
+      const report = cur.runs[0]!.report;
+      expect(report.trades).toHaveLength(6);
+      expect(report.waterfall.identityResidual).toBe("0");
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("wakes on POSITION_CHECKPOINT in signal_and_position mode with R/MFE context and supports 50% TP1 + trailing stop + probeRatio", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const bars1m: BarRecord[] = [
+      makeCustom1mBar(startTs + 0 * 60_000, "50000", "50100", "49900", "50000"),
+      makeCustom1mBar(startTs + 1 * 60_000, "50000", "50100", "49900", "50000"), // bar 1: signal fires
+      makeCustom1mBar(startTs + 2 * 60_000, "50000", "50700", "49950", "50600"), // bar 2: entry fills & arms trailing stop (barsHeld=0)
+      makeCustom1mBar(startTs + 3 * 60_000, "50600", "51300", "50500", "51200"), // bar 3: TP1 50% fills @ 51000 (barsHeld=1)
+      makeCustom1mBar(startTs + 4 * 60_000, "51200", "51300", "51100", "51250"), // bar 4: barsHeld=2 -> POSITION_CHECKPOINT!
+      makeCustom1mBar(startTs + 5 * 60_000, "51250", "51300", "50200", "50400"), // bar 5: hits trailing stop on remaining 50%
+      makeCustom1mBar(startTs + 6 * 60_000, "50400", "50500", "50300", "50400"),
+    ];
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    registry.registerPlugin({
+      manifest: {
+        id: "signal.single-fire",
+        version: "1.0.0",
+        kind: "signal",
+        displayName: "Single Fire",
+        paramsSchema: {},
+        signalsSchema: {
+          long_entry: { label: "Long", direction: "bullish", description: "Long once" },
+        },
+      },
+      compute: (ctx) => {
+        const last = ctx.bars[ctx.bars.length - 1]!;
+        return {
+          signals:
+            ctx.bars.length === 2
+              ? [
+                  {
+                    tsEvent: last.tsEvent,
+                    signalName: "long_entry",
+                    direction: "bullish",
+                    price: last.close,
+                  },
+                ]
+              : [],
+        };
+      },
+    });
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.three-line-break",
+        version: "1.0.0",
+        kind: "indicator",
+        displayName: "Stub TLB",
+        paramsSchema: {},
+        seriesSchema: {
+          tlbReversalLevel: { label: "TLB Reversal", pane: "price", style: "line" },
+        },
+        signalsSchema: {
+          tlb_turn_bullish: { label: "Turn Bull", direction: "bullish", description: "Stub" },
+        },
+      },
+      compute: (ctx) => {
+        const last = ctx.bars[ctx.bars.length - 1]!;
+        return {
+          series: {
+            tlbReversalLevel: [{ tsEvent: last.tsEvent, value: assertDecimalStr("49500") }],
+          },
+          signals:
+            ctx.bars.length === 2
+              ? [
+                  {
+                    tsEvent: last.tsEvent,
+                    signalName: "tlb_turn_bullish",
+                    direction: "bullish",
+                    price: last.close,
+                  },
+                ]
+              : [],
+        };
+      },
+    });
+
+    const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
+    const manager = new AgentReplayManager({ backtestEngine });
+    try {
+      let cur = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + 7 * 60_000,
+        warmupBars: 1,
+        driverMode: "external_mcp",
+        triggerMode: "signal_and_position",
+        positionStrideBars: 2,
+        maxWakeups: 1000,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("2") },
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          pluginId: "signal.single-fire",
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+        },
+      });
+
+      // Wakeup 1: signal fire at bar 1
+      expect(cur.status).toBe("awaiting_decision");
+      expect(cur.pendingWakeup!.triggerReason).toBe("SIGNAL:LONG (signal.single-fire)");
+      expect(cur.pendingWakeup!.tlbReversalPrice).toBe("49500");
+      expect(cur.pendingWakeup!.auxiliarySignals).toEqual([
+        {
+          pluginId: "indicator.three-line-break",
+          signalName: "tlb_turn_bullish",
+          direction: "bullish",
+        },
+      ]);
+
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "long",
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [
+          { price: assertDecimalStr("51000"), ratioPct: assertDecimalStr("50"), label: "TP1" },
+        ],
+        trailingStop: {
+          enabled: true,
+          activationR: assertDecimalStr("0.5"),
+          callbackPct: assertDecimalStr("0.6"),
+        },
+        probeRatio: assertDecimalStr("0.5"),
+        expectedWakeupIndex: 1,
+        rationale: "Probe 50% with TP1 50% and trailing stop runner",
+      });
+
+      // Wakeup 2: POSITION_CHECKPOINT at bar 4 (barsHeld === 2)
+      expect(cur.status).toBe("awaiting_decision");
+      expect(cur.pendingWakeup!.triggerReason).toBe("POSITION_CHECKPOINT (stride=2)");
+      const pos = cur.pendingWakeup!.activePosition!;
+      expect(pos).not.toBeNull();
+      // Full 1R qty = 100 / 1000 = 0.1; probeRatio 0.5 => ~0.05; TP1 50% filled => ~0.025 remains
+      expect(Number(pos.qty)).toBeLessThan(0.03);
+      expect(pos.initialRiskAmount).toBeDefined();
+      expect(pos.unrealizedR).toBeDefined();
+      expect(Number(pos.unrealizedR)).toBeGreaterThan(0);
+      expect(Number(pos.mfePct)).toBeGreaterThan(2);
+
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "HOLD",
+        expectedWakeupIndex: 2,
+        rationale: "Let runner trail out",
+      });
+
+      expect(cur.status).toBe("completed");
+      const report = cur.runs[0]!.report;
+      expect(report.trades).toHaveLength(1);
+      expect(report.trades[0]!.exitReason).toBe("TRAILING_STOP");
+      expect(report.waterfall.identityResidual).toBe("0");
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("keeps trailingStop active after partial TP1 sets EXITING and does not resurrect TP1 on TIGHTEN_STOP", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const bars1m: BarRecord[] = [
+      makeCustom1mBar(startTs + 0 * 60_000, "50000", "50100", "49900", "50000"),
+      makeCustom1mBar(startTs + 1 * 60_000, "50000", "50100", "49900", "50000"), // bar 1: signal fires
+      makeCustom1mBar(startTs + 2 * 60_000, "50000", "50400", "49950", "50350"), // bar 2: entry fills (0.4R < 1.5R)
+      makeCustom1mBar(startTs + 3 * 60_000, "50350", "51200", "50300", "51150"), // bar 3: TP1 50% @ 51000 fills -> EXITING (1.2R < 1.5R)
+      makeCustom1mBar(startTs + 4 * 60_000, "51150", "51300", "51050", "51250"), // bar 4: barsHeld=2 -> POSITION_CHECKPOINT (1.3R < 1.5R)
+      makeCustom1mBar(startTs + 5 * 60_000, "51250", "51800", "51200", "51700"), // bar 5: 1.8R >= 1.5R activates trailing stop (~51489.2)
+      makeCustom1mBar(startTs + 6 * 60_000, "51700", "51700", "50800", "50900"), // bar 6: hits TRAILING_STOP (~51489) without re-hitting TP1 @ 51000
+      makeCustom1mBar(startTs + 7 * 60_000, "50900", "50950", "50850", "50900"),
+    ];
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    registry.registerPlugin({
+      manifest: {
+        id: "signal.single-fire-exit",
+        version: "1.0.0",
+        kind: "signal",
+        displayName: "Single Fire Exit",
+        paramsSchema: {},
+        signalsSchema: {
+          long_entry: { label: "Long", direction: "bullish", description: "Long once" },
+        },
+      },
+      compute: (ctx) => {
+        const last = ctx.bars[ctx.bars.length - 1]!;
+        return {
+          signals:
+            ctx.bars.length === 2
+              ? [
+                  {
+                    tsEvent: last.tsEvent,
+                    signalName: "long_entry",
+                    direction: "bullish",
+                    price: last.close,
+                  },
+                ]
+              : [],
+        };
+      },
+    });
+
+    const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
+    const manager = new AgentReplayManager({ backtestEngine });
+    try {
+      let cur = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + 8 * 60_000,
+        warmupBars: 1,
+        driverMode: "external_mcp",
+        triggerMode: "signal_and_position",
+        positionStrideBars: 2,
+        maxWakeups: 100,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          pluginId: "signal.single-fire-exit",
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+        },
+      });
+
+      expect(cur.status).toBe("awaiting_decision");
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "long",
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [
+          { price: assertDecimalStr("51000"), ratioPct: assertDecimalStr("50"), label: "TP1" },
+        ],
+        trailingStop: {
+          enabled: true,
+          activationR: assertDecimalStr("1.5"),
+          callbackPct: assertDecimalStr("0.6"),
+        },
+        expectedWakeupIndex: 1,
+        rationale: "Open with 50% TP1 before 1.5R trailing activation",
+      });
+
+      // Wakeup 2: POSITION_CHECKPOINT after TP1 filled -> apply TIGHTEN_STOP (must not resurrect TP1)
+      expect(cur.status).toBe("awaiting_decision");
+      expect(cur.pendingWakeup!.triggerReason).toBe("POSITION_CHECKPOINT (stride=2)");
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "TIGHTEN_STOP",
+        stopLossPrice: assertDecimalStr("50200"),
+        expectedWakeupIndex: 2,
+        rationale: "Protect runner above entry after TP1",
+      });
+
+      // Wakeup 3: POSITION_CHECKPOINT right after bar 5 activated trailingStop on EXITING runner
+      expect(cur.status).toBe("awaiting_decision");
+      expect(cur.pendingWakeup!.activePosition!.qty).toBe("0.045");
+      expect(cur.pendingWakeup!.activePosition!.stopLossPrice).toBe("51489.2");
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "HOLD",
+        expectedWakeupIndex: 3,
+        rationale: "Let trailed runner exit cleanly",
+      });
+
+      expect(cur.status).toBe("completed");
+      const report = cur.runs[0]!.report;
+      expect(report.trades).toHaveLength(1);
+      expect(report.trades[0]!.exitReason).toBe("TRAILING_STOP");
+      expect(Number(report.trades[0]!.exitPrice)).toBeGreaterThan(51300);
       expect(report.waterfall.identityResidual).toBe("0");
     } finally {
       await manager.dispose();

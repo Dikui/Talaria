@@ -26,6 +26,7 @@ import {
   type AgentReplaySessionStatus,
   type AgentReplaySessionSummary,
   type AgentReplayTraceEntry,
+  type AgentReplayTriggerMode,
   type AgentReplayWakeupBar,
   type AgentReplayWakeupPacket,
   type AgentReplayWakeupPosition,
@@ -148,7 +149,7 @@ interface PendingStopUpdate {
   readonly eligibleTs: number;
 }
 
-interface PriceTimeTransform {
+export interface PriceTimeTransform {
   readonly anonymized: boolean;
   readonly displaySymbol: string;
   readonly toDisplayPrice: (realPrice: DecimalStr) => DecimalStr;
@@ -410,7 +411,8 @@ function appendTimeframeLevelCandidates(params: {
   readonly out: RawKeyLevelCandidate[];
 }): void {
   const { bars, timeframe, minBarsForRange, curPriceDec, out } = params;
-  if (bars.length === 0) return;
+  const closedBars = bars.filter((b) => b.isClosed).slice().sort((a, b) => a.tsEvent - b.tsEvent);
+  if (closedBars.length === 0) return;
 
   const pushCandidate = (source: AgentReplayKeyLevelSource, rawPrice: DecimalStr): void => {
     const pDec = dec(rawPrice);
@@ -432,15 +434,43 @@ function appendTimeframeLevelCandidates(params: {
     });
   };
 
-  if (bars.length >= 7) {
-    const pivots = findConfirmedSwingPivots(bars, 3);
+  if (closedBars.length >= 7) {
+    const pivots = findConfirmedSwingPivots(closedBars, 3);
     for (const p of pivots) {
-      pushCandidate(p.kind === "high" ? "swing_high" : "swing_low", p.price);
+      const pDec = dec(p.price);
+      if (p.kind === "high") {
+        let firstBreakIdx = -1;
+        for (let j = p.pivotIndex + 1; j < closedBars.length; j += 1) {
+          if (dec(closedBars[j]!.close).gt(pDec)) {
+            firstBreakIdx = j;
+            break;
+          }
+        }
+        if (firstBreakIdx === -1) {
+          pushCandidate("swing_high", p.price);
+        } else if (firstBreakIdx >= closedBars.length - 6 && pDec.lt(curPriceDec)) {
+          pushCandidate("swing_high", p.price);
+        }
+      } else {
+        let firstBreakIdx = -1;
+        for (let j = p.pivotIndex + 1; j < closedBars.length; j += 1) {
+          if (dec(closedBars[j]!.close).lt(pDec)) {
+            firstBreakIdx = j;
+            break;
+          }
+        }
+        if (firstBreakIdx === -1) {
+          pushCandidate("swing_low", p.price);
+        } else if (firstBreakIdx >= closedBars.length - 6 && pDec.gt(curPriceDec)) {
+          pushCandidate("swing_low", p.price);
+        }
+      }
     }
   }
 
-  if (bars.length >= minBarsForRange) {
-    const recent = bars.slice(-20);
+  if (closedBars.length > minBarsForRange) {
+    const priorBars = closedBars.slice(0, -1);
+    const recent = priorBars.slice(-20);
     let rHigh = dec(recent[0]!.high);
     let rLow = dec(recent[0]!.low);
     for (const b of recent) {
@@ -450,9 +480,15 @@ function appendTimeframeLevelCandidates(params: {
       if (l.lt(rLow)) rLow = l;
     }
     const rMid = rHigh.plus(rLow).dividedBy(dec("2"));
-    pushCandidate("range_high", fmtDec(rHigh));
-    pushCandidate("range_low", fmtDec(rLow));
-    pushCandidate("range_mid", fmtDec(rMid));
+    if (rHigh.gt(curPriceDec)) {
+      pushCandidate("range_high", fmtDec(rHigh));
+    }
+    if (rLow.lt(curPriceDec)) {
+      pushCandidate("range_low", fmtDec(rLow));
+    }
+    if (curPriceDec.lt(rHigh) && curPriceDec.gt(rLow)) {
+      pushCandidate("range_mid", fmtDec(rMid));
+    }
   }
 }
 
@@ -460,7 +496,7 @@ function appendTimeframeLevelCandidates(params: {
  * Extracts strictly causal multi-timeframe swing pivots and closed range boundaries,
  * deduplicates nearby levels per timeframe, and projects prices through `transform.toDisplayPrice`.
  */
-function extractCausalKeyLevels(params: {
+export function extractCausalKeyLevels(params: {
   readonly baseBars: readonly BarRecord[];
   readonly barIndex: number;
   readonly baseTf: Timeframe;
@@ -581,8 +617,9 @@ export class AgentReplayRunStepper {
   private readonly initialCapital: DecimalStr;
   private readonly warmupBars: number;
   private readonly decisionStrideBars: number;
+  private readonly positionStrideBars: number;
   private readonly maxWakeups: number;
-  private readonly triggerMode: "bar_close" | "signal_plugin" | "hybrid";
+  private readonly triggerMode: AgentReplayTriggerMode;
   private readonly baseThinkingLatencyMs: number;
   private readonly orderLatencyMs: number;
 
@@ -591,6 +628,8 @@ export class AgentReplayRunStepper {
   private markIdx = 0;
   private fundingIdx = 0;
   private latestMarkPrice: DecimalStr;
+  private latestMarkSample: DecimalStr | null = null;
+  private latestMarkTs: number | null = null;
   private latestFundingRate: DecimalStr | undefined;
   private orderSeq = 0;
   private planSeq = 0;
@@ -618,6 +657,7 @@ export class AgentReplayRunStepper {
   private totalLiqPenalty = dec("0");
   private turnoverNotional = dec("0");
   private peakEq: ReturnType<typeof dec>;
+  private lastLossCloseTs: number | null = null;
   private readonly firstClose: DecimalStr;
   private readonly buyHoldFirstClose: DecimalStr;
   private readonly pitTimeline: PitBarTimeline;
@@ -662,6 +702,9 @@ export class AgentReplayRunStepper {
       maxLeverage: params.request.strategy.leverage ?? 50,
       defaultRUnitPct: params.request.strategy.rUnitPct ?? assertDecimalStr("1"),
       minNetRR: assertDecimalStr("0"),
+      maxConsecutiveLosses: params.request.strategy.maxConsecutiveLosses ?? 5,
+      peakDrawdownSoftPct: assertDecimalStr("50"),
+      peakDrawdownHardPct: assertDecimalStr("60"),
     });
     this.ledger.ensureSubAccount(this.subAccount);
     this.machine = new PositionRoundMachine(this.ledger);
@@ -686,6 +729,7 @@ export class AgentReplayRunStepper {
     );
     this.buyHoldFirstClose = params.dataset.bars[this.warmupBars]?.close ?? this.firstClose;
     this.decisionStrideBars = Math.max(1, params.request.decisionStrideBars ?? 4);
+    this.positionStrideBars = Math.max(1, params.request.positionStrideBars ?? 2);
     this.maxWakeups = Math.max(1, params.request.maxWakeups ?? 60);
     this.triggerMode = params.request.triggerMode ?? "hybrid";
     this.baseThinkingLatencyMs = params.request.thinkingLatencyMs ?? 5000;
@@ -805,12 +849,18 @@ export class AgentReplayRunStepper {
     this.totalNetFunding = this.totalNetFunding.plus(res.netFundingDelta);
   }
 
-  private submitProtectiveOrders(round: PositionRound, eligibleTs: number): void {
-    this.matcher.cancelOrdersForRound(round.roundId, [
-      "HARD_STOP",
-      "TRAILING_STOP",
-      "TAKE_PROFIT",
-    ]);
+  private submitProtectiveOrders(
+    round: PositionRound,
+    eligibleTs: number,
+    options?: { readonly stopOnly?: boolean },
+  ): void {
+    const stopOnly = options?.stopOnly === true;
+    this.matcher.cancelOrdersForRound(
+      round.roundId,
+      stopOnly
+        ? ["HARD_STOP", "TRAILING_STOP"]
+        : ["HARD_STOP", "TRAILING_STOP", "TAKE_PROFIT"],
+    );
     for (const existing of this.ledger.listOrders({
       roundId: round.roundId,
       activeOnly: true,
@@ -818,7 +868,7 @@ export class AgentReplayRunStepper {
       if (
         existing.purpose === "HARD_STOP" ||
         existing.purpose === "TRAILING_STOP" ||
-        existing.purpose === "TAKE_PROFIT"
+        (!stopOnly && existing.purpose === "TAKE_PROFIT")
       ) {
         this.ledger.saveOrder({
           ...existing,
@@ -857,10 +907,13 @@ export class AgentReplayRunStepper {
       signalRefPrice: round.stopLossPrice,
     });
 
-    if (round.takeProfitTargets.length > 0) {
+    if (!stopOnly && round.takeProfitTargets.length > 0) {
       const totalQ = dec(round.currentQty);
       for (const tp of round.takeProfitTargets) {
-        const tpQ = totalQ.times(dec(tp.ratioPct).dividedBy(dec("100")));
+        const rawTpQ = totalQ.times(dec(tp.ratioPct).dividedBy(dec("100")));
+        const tpQ = dec(tp.ratioPct).lt("100")
+          ? dec(roundDownToStep(rawTpQ, this.dataset.instrument.qtyStep))
+          : rawTpQ;
         if (tpQ.lte("0")) continue;
         const tpCid = this.nextCid("tp");
         const tpOrder: ExecutionOrder = {
@@ -914,7 +967,7 @@ export class AgentReplayRunStepper {
         interventionCount: round.interventionCount + 1,
       };
       this.ledger.saveRound(updated, execCloseTs);
-      this.submitProtectiveOrders(updated, execCloseTs);
+      this.submitProtectiveOrders(updated, execCloseTs, { stopOnly: true });
     }
   }
 
@@ -927,6 +980,9 @@ export class AgentReplayRunStepper {
       .minus(dec(round.totalFees))
       .plus(dec(round.netFunding))
       .minus(dec(round.liquidationPenalty));
+    if (netPnl.lt("0")) {
+      this.lastLossCloseTs = exitTs;
+    }
     const initRisk = dec(meta.plannedRiskAmount);
     const rMultiple = initRisk.gt("0") ? netPnl.dividedBy(initRisk) : dec("0");
     const entryAvg = dec(round.entryAvgPrice).gt("0")
@@ -973,14 +1029,17 @@ export class AgentReplayRunStepper {
 
   private processSettlementOnSubBar(execBar: BarRecord, execCloseTs: number): void {
     const markPrices = this.dataset.markPrices;
-    if (markPrices.length === 0) {
-      this.latestMarkPrice = execBar.close;
-    } else {
-      while (this.markIdx < markPrices.length && markPrices[this.markIdx]!.tsEvent <= execCloseTs) {
-        this.latestMarkPrice = markPrices[this.markIdx]!.value;
-        this.markIdx += 1;
-      }
+    while (this.markIdx < markPrices.length && markPrices[this.markIdx]!.tsEvent <= execCloseTs) {
+      this.latestMarkSample = markPrices[this.markIdx]!.value;
+      this.latestMarkTs = markPrices[this.markIdx]!.tsEvent;
+      this.markIdx += 1;
     }
+    this.latestMarkPrice =
+      this.latestMarkSample !== null &&
+      this.latestMarkTs !== null &&
+      this.latestMarkTs >= execBar.tsEvent
+        ? this.latestMarkSample
+        : execBar.close;
     this.applyDuePendingStopUpdates(execCloseTs);
     this.applyFundingWindow(execBar.tsEvent, execBar.tsEvent);
 
@@ -1003,12 +1062,30 @@ export class AgentReplayRunStepper {
         brackets: this.spec.leverageBrackets,
         liquidationFeeRate: this.effLiqFeeRate,
       });
+      const isInterceptedByRestingStop = this.matcher
+        .listOpenOrders(round.roundId)
+        .some((item) => {
+          if (
+            (item.order.purpose !== "HARD_STOP" && item.order.purpose !== "TRAILING_STOP") ||
+            item.order.type !== "STOP_MARKET" ||
+            !item.order.stopPrice ||
+            execCloseTs < item.eligibleTs
+          ) {
+            return false;
+          }
+          const stopPx = dec(item.order.stopPrice);
+          const liqDec = dec(liqPx);
+          return round.direction === "long"
+            ? stopPx.gt(liqDec) && dec(execBar.open).gt(liqDec) && dec(execBar.low).lte(stopPx)
+            : stopPx.lt(liqDec) && dec(execBar.open).lt(liqDec) && dec(execBar.high).gte(stopPx);
+        });
       if (
         shouldTriggerIsolatedLiquidation({
           direction: round.direction,
           markPrice: this.latestMarkPrice,
           liquidationPrice: liqPx,
-        })
+        }) &&
+        !isInterceptedByRestingStop
       ) {
         this.matcher.cancelOrdersForRound(round.roundId);
         const exitSide = round.direction === "long" ? "SELL" : "BUY";
@@ -1097,12 +1174,17 @@ export class AgentReplayRunStepper {
         }
         const preQty = dec(preRound.currentQty);
         const rawQty = dec(fill.fillQty);
-        if (rawQty.gt(preQty)) {
-          const scale = preQty.dividedBy(rawQty);
+        if (rawQty.gt("0") && preQty.lt(rawQty)) {
           effectiveFillQty = fmtDec(preQty);
-          effectiveFee = fmtDec(dec(fill.fee).times(scale));
-          effectiveSlippageCost = fmtDec(dec(fill.slippageCost).times(scale));
-          effectiveLatencyDriftCost = fmtDec(dec(fill.latencyDriftCost).times(scale));
+          effectiveFee = fmtDec(
+            dec(fill.fee).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+          );
+          effectiveSlippageCost = fmtDec(
+            dec(fill.slippageCost).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+          );
+          effectiveLatencyDriftCost = fmtDec(
+            dec(fill.latencyDriftCost).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+          );
         }
       }
 
@@ -1153,11 +1235,8 @@ export class AgentReplayRunStepper {
           if (meta) {
             this.recordClosedRoundTrade(res.round, meta, execCloseTs);
           }
-        } else if (
-          fill.order.purpose === "INTERVENTION_REDUCE" &&
-          dec(res.round.currentQty).gt("0")
-        ) {
-          this.submitProtectiveOrders(res.round, execCloseTs);
+        } else if (dec(res.round.currentQty).gt("0")) {
+          this.submitProtectiveOrders(res.round, execCloseTs, { stopOnly: true });
         }
       }
     }
@@ -1331,6 +1410,22 @@ export class AgentReplayRunStepper {
         currentQty: openRound.currentQty,
         markPrice: this.latestMarkPrice,
       });
+      const meta = this.roundAnalytics.get(openRound.roundId);
+      const initialRiskDec = meta ? dec(meta.plannedRiskAmount) : dec("0");
+      const unrealizedR =
+        meta && initialRiskDec.gt("0")
+          ? fmtDec(dec(upnl).dividedBy(initialRiskDec).toDecimalPlaces(2))
+          : undefined;
+      const entryAvg = dec(openRound.entryAvgPrice);
+      const rawMfePct =
+        meta && entryAvg.gt("0")
+          ? openRound.direction === "long"
+            ? meta.bestHigh.minus(entryAvg).dividedBy(entryAvg).times(dec("100"))
+            : entryAvg.minus(meta.worstLow).dividedBy(entryAvg).times(dec("100"))
+          : undefined;
+      const mfePct = rawMfePct
+        ? fmtDec((rawMfePct.gt("0") ? rawMfePct : dec("0")).toDecimalPlaces(2))
+        : undefined;
       activePosition = {
         roundId: openRound.roundId,
         direction: openRound.direction,
@@ -1348,6 +1443,9 @@ export class AgentReplayRunStepper {
         openedDisplayTs: this.transform.toDisplayTs(
           openRound.firstFillTs ?? openRound.openedTs,
         ),
+        ...(meta ? { initialRiskAmount: this.transform.toDisplayPnl(meta.plannedRiskAmount) } : {}),
+        ...(unrealizedR !== undefined ? { unrealizedR } : {}),
+        ...(mfePct !== undefined ? { mfePct } : {}),
       };
     }
 
@@ -1413,6 +1511,58 @@ export class AgentReplayRunStepper {
       transform: this.transform,
     });
 
+    let tlbReversalPrice: DecimalStr | undefined;
+    const auxiliarySignals: Array<{
+      readonly pluginId: string;
+      readonly signalName: string;
+      readonly direction: string;
+    }> = [];
+    const auxSlice = visibleBars.slice(-60);
+    if (auxSlice.length > 0) {
+      const auxCtx = createPluginReadonlyContext({
+        instrument: this.dataset.instrument,
+        timeframe: this.request.timeframe,
+        cutoffTs: barEndTs,
+        bars: auxSlice,
+        derivatives: [],
+      });
+      for (const pluginId of [
+        "indicator.three-line-break",
+        "structure.nison-zones",
+        "signal.liquidity-sweep",
+      ] as const) {
+        const plugin = this.registry.get(pluginId);
+        if (!plugin) continue;
+        try {
+          const validatedParams = this.registry.validateParams(pluginId, {});
+          const result = plugin.compute(auxCtx, validatedParams);
+          if (pluginId === "indicator.three-line-break") {
+            const revSeries = result.series?.tlbReversalLevel;
+            if (revSeries && revSeries.length > 0) {
+              for (let idx = revSeries.length - 1; idx >= 0; idx -= 1) {
+                const pt = revSeries[idx]!;
+                if (pt.value !== null) {
+                  tlbReversalPrice = this.transform.toDisplayPrice(pt.value);
+                  break;
+                }
+              }
+            }
+          }
+          for (const sig of result.signals ?? []) {
+            if (sig.tsEvent === curBar.tsEvent) {
+              auxiliarySignals.push({
+                pluginId,
+                signalName: sig.signalName,
+                direction: sig.direction,
+              });
+            }
+          }
+        } catch {
+          // Ignore missing params / insufficient warmup for optional auxiliary context
+        }
+      }
+    }
+
     const posDesc = activePosition
       ? `OPEN ${activePosition.direction.toUpperCase()} qty=${activePosition.qty} entry=${activePosition.entryAvgPrice} sl=${activePosition.stopLossPrice} upnl=${activePosition.unrealizedPnl}`
       : "FLAT (no open position)";
@@ -1476,6 +1626,8 @@ export class AgentReplayRunStepper {
       ...(marketRegime ? { marketRegime } : {}),
       ...(higherTfRegime ? { higherTfRegime } : {}),
       ...(keyLevels.length > 0 ? { keyLevels: [...keyLevels] } : {}),
+      ...(tlbReversalPrice !== undefined ? { tlbReversalPrice } : {}),
+      ...(auxiliarySignals.length > 0 ? { auxiliarySignals } : {}),
       promptSummary,
     };
   }
@@ -1772,20 +1924,31 @@ export class AgentReplayRunStepper {
         const pluginSignals = this.collectPluginSignalsAtBar(visibleBarsForBar, barEndTs);
         const isStrideBar = (i - this.warmupBars) % this.decisionStrideBars === 0;
         const hasPluginSignal = pluginSignals.length > 0;
+        const openPos = this.findOpenPositionRound();
+        const isPositionCheckpoint = (() => {
+          if (!openPos) return false;
+          const anchorTs = openPos.firstFillTs ?? openPos.openedTs;
+          const barsHeld = Math.max(
+            0,
+            Math.round((barEndTs - anchorTs) / timeframeToMs(this.request.timeframe)),
+          );
+          return barsHeld >= 1 && barsHeld % this.positionStrideBars === 0;
+        })();
         const shouldWake =
           this.triggerMode === "signal_plugin"
             ? hasPluginSignal
-            : this.triggerMode === "bar_close"
-              ? isStrideBar
-              : hasPluginSignal || isStrideBar;
+            : this.triggerMode === "signal_and_position"
+              ? hasPluginSignal || isPositionCheckpoint
+              : this.triggerMode === "bar_close"
+                ? isStrideBar
+                : hasPluginSignal || isStrideBar;
 
         if (shouldWake) {
           this.wakeupCount += 1;
-          const openPos = this.findOpenPositionRound();
           const triggerReason = hasPluginSignal
             ? `SIGNAL:${pluginSignals[0]!.direction.toUpperCase()} (${pluginSignals[0]!.pluginId})`
             : openPos
-              ? `POSITION_CHECKPOINT (stride=${this.decisionStrideBars})`
+              ? `POSITION_CHECKPOINT (stride=${this.triggerMode === "signal_and_position" ? this.positionStrideBars : this.decisionStrideBars})`
               : `BAR_CLOSE (stride=${this.decisionStrideBars})`;
           const packet = this.buildWakeupPacket({
             barEndTs,
@@ -1874,19 +2037,33 @@ export class AgentReplayRunStepper {
             )
           : defaultStops.stopLossPrice;
 
-        const takeProfitTargets = decision.takeProfitPrice
-          ? [
-              {
+        const effTrailing = decision.trailingStop ?? this.request.strategy.trailingStop;
+        const takeProfitTargets =
+          decision.takeProfitTargets && decision.takeProfitTargets.length > 0
+            ? decision.takeProfitTargets.map((t) => ({
                 price: this.transform.fromDisplayPrice(
-                  decision.takeProfitPrice,
+                  t.price,
                   this.dataset.instrument.priceTick,
                   direction === "long" ? "ceil" : "floor",
                 ),
-                ratioPct: assertDecimalStr("100"),
-                label: "TP1",
-              },
-            ]
-          : [...defaultStops.takeProfitTargets];
+                ratioPct: t.ratioPct,
+                ...(t.label ? { label: t.label } : {}),
+              }))
+            : decision.takeProfitPrice
+              ? [
+                  {
+                    price: this.transform.fromDisplayPrice(
+                      decision.takeProfitPrice,
+                      this.dataset.instrument.priceTick,
+                      direction === "long" ? "ceil" : "floor",
+                    ),
+                    ratioPct: assertDecimalStr("100"),
+                    label: "TP1",
+                  },
+                ]
+              : effTrailing?.enabled && this.request.strategy.takeProfitRR === undefined
+                ? []
+                : [...defaultStops.takeProfitTargets];
 
         const planCandidate: TradePlanPayload = {
           subAccountId: this.subAccount.subAccountId,
@@ -1896,9 +2073,7 @@ export class AgentReplayRunStepper {
           entryPrice,
           stopLossPrice,
           takeProfitTargets,
-          ...(this.request.strategy.trailingStop
-            ? { trailingStop: this.request.strategy.trailingStop }
-            : {}),
+          ...(effTrailing ? { trailingStop: effTrailing } : {}),
           ...(this.request.strategy.maxHoldingMs !== undefined
             ? { maxHoldingMs: this.request.strategy.maxHoldingMs }
             : {}),
@@ -1914,12 +2089,30 @@ export class AgentReplayRunStepper {
             ? { leverage: this.request.strategy.leverage }
             : {}),
           marginMode: this.request.strategy.marginMode ?? "isolated",
+          ...(decision.probeRatio
+            ? { probeRatio: decision.probeRatio }
+            : this.request.strategy.probeRatio
+              ? { probeRatio: this.request.strategy.probeRatio }
+              : {}),
           validUntilTs:
             entryType === "LIMIT" || entryType === "POST_ONLY"
               ? barEndTs + 2 * timeframeToMs(this.request.timeframe)
               : this.request.endTs + 86_400_000,
           source: "AI",
         };
+
+        const cooldownBars = this.request.strategy.consecutiveLossCooldownBars ?? 6;
+        const riskStats = this.ledger.getSubAccountRiskStats(this.subAccount.subAccountId, barEndTs);
+        if (
+          riskStats.consecutiveLosses >= this.subAccount.maxConsecutiveLosses &&
+          this.lastLossCloseTs !== null &&
+          barEndTs - this.lastLossCloseTs >= cooldownBars * timeframeToMs(this.request.timeframe)
+        ) {
+          this.ledger.updateSubAccountRiskStats(this.subAccount.subAccountId, {
+            consecutiveLosses: 0,
+            updatedTs: barEndTs,
+          });
+        }
 
         this.planSeq += 1;
         const verdict = evaluateRiskPipeline({

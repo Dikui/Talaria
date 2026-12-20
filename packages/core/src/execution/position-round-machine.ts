@@ -466,7 +466,9 @@ export class PositionRoundMachine {
     if (
       !round.trailingStop?.enabled ||
       dec(round.currentQty).lte("0") ||
-      (round.status !== "ACTIVE_PROTECTED" && round.status !== "PARTIALLY_FILLED_PROTECTED")
+      (round.status !== "ACTIVE_PROTECTED" &&
+        round.status !== "PARTIALLY_FILLED_PROTECTED" &&
+        round.status !== "EXITING")
     ) {
       return null;
     }
