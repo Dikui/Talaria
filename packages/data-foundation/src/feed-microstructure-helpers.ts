@@ -202,6 +202,7 @@ export async function runPeriodicDerivPoller(params: {
           streamKey: `deriv:${instrumentId}`,
           checkedTs: now(),
           message: `${errorPrefix} periodic derivative REST poll failed: ${detail}`,
+          details: { advisory: true, auxiliaryDerivativePoll: true },
         });
       }
     }

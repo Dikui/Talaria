@@ -784,4 +784,78 @@ describe("@talaria/health SystemHealthMonitor", () => {
     const activeCodes = monitor.listAnomalies({ status: "active" }).map((a) => a.code).sort();
     expect(activeCodes).toEqual(["EXCHANGE_ACCESS_FORBIDDEN", "EXCHANGE_GEO_BLOCKED"]);
   });
+
+  it("keeps advisory warn anomalies and checks visible without degrading summary or instrument health", () => {
+    let clock = 1_700_000_000_000;
+    const monitor = createMonitor({ now: () => clock, jitterSuppressionMs: 0 });
+
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "Unexpected external weight (12%)",
+      venue: "binance",
+      streamKey: "binance:fapi",
+      metadata: { advisory: true, suspectedNonExclusive: true },
+    });
+    monitor.recordComponentCheck({
+      componentId: "feed:binance:deriv_poll:BINANCE:BTC-USDT-PERP",
+      sourceLayer: "data-foundation",
+      status: "warn",
+      venue: "binance",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      checkedTs: clock,
+      message: "OI poll failed",
+      details: { advisory: true, auxiliaryDerivativePoll: true },
+    });
+
+    expect(monitor.listAnomalies({ status: "active" })).toHaveLength(1);
+    const summary1 = monitor.getSummary();
+    expect(summary1.status).toBe("healthy");
+    expect(summary1.summaryNotice).toBeNull();
+    expect(summary1.affectedInstruments).toEqual([]);
+    expect(summary1.checks.some((c) => c.status === "warn")).toBe(true);
+
+    const inst1 = monitor.getInstrumentHealth("BINANCE:BTC-USDT-PERP");
+    expect(inst1.status).toBe("healthy");
+    expect(inst1.degradedNotice).toBeNull();
+    expect(inst1.activeAnomalyCount).toBe(1);
+    expect(inst1.activeAnomalies).toHaveLength(1);
+
+    // Updating the anomaly to advisory: false must immediately degrade summary and instrument health
+    clock += 1_000;
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "High watermark weight (65%)",
+      venue: "binance",
+      streamKey: "binance:fapi",
+      metadata: { advisory: false, usedPct: 65 },
+    });
+
+    const summary2 = monitor.getSummary();
+    expect(summary2.status).toBe("degraded");
+    expect(summary2.summaryNotice).toContain("RATE_LIMIT_APPROACHING");
+    const inst2 = monitor.getInstrumentHealth("BINANCE:BTC-USDT-PERP");
+    expect(inst2.status).toBe("degraded");
+    expect(inst2.degradedNotice).toContain("RATE_LIMIT_APPROACHING");
+
+    // Flipping back to advisory: true restores healthy immediately
+    clock += 1_000;
+    monitor.reportAnomaly({
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit",
+      severity: "warn",
+      sourceLayer: "data-foundation",
+      message: "Back to canary only (15%)",
+      venue: "binance",
+      streamKey: "binance:fapi",
+      metadata: { advisory: true, usedPct: 15 },
+    });
+    expect(monitor.getSummary().status).toBe("healthy");
+    expect(monitor.getInstrumentHealth("BINANCE:BTC-USDT-PERP").status).toBe("healthy");
+  });
 });

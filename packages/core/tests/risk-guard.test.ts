@@ -795,4 +795,113 @@ describe("7-Step Deterministic Risk Guard", () => {
     });
     expect(agentRecovered.status).toBe("ALLOW");
   });
+
+  it("allows EXTERNAL_AGENT when only advisory warn checks and low-weight canary anomalies exist", () => {
+    const btc = makeInstrument();
+    const advisoryAnomaly = {
+      anomalyId: "anom-canary-1",
+      fingerprint: "RATE_LIMIT_APPROACHING|binance||binance:fapi|",
+      code: "RATE_LIMIT_APPROACHING",
+      category: "rate_limit" as const,
+      severity: "warn" as const,
+      status: "active" as const,
+      sourceLayer: "data-foundation" as const,
+      message: "Unexpected external weight (12%)",
+      venue: "binance",
+      streamKey: "binance:fapi",
+      occurrenceCount: 1,
+      firstSeenTs: 1_700_000_000_000,
+      lastSeenTs: 1_700_000_000_000,
+      metadata: { advisory: true, suspectedNonExclusive: true } as Record<string, unknown>,
+    };
+    const nonAdvisoryAnomaly = {
+      ...advisoryAnomaly,
+      anomalyId: "anom-hw-1",
+      message: "Weight at 65%",
+      metadata: { advisory: false, usedPct: 65 } as Record<string, unknown>,
+    };
+
+    let activeAnomalies = [advisoryAnomaly];
+    let checks: SystemHealthSummary["checks"] = [
+      {
+        componentId: "feed:binance:deriv_poll:BINANCE:BTC-USDT-PERP",
+        sourceLayer: "data-foundation" as const,
+        status: "warn" as const,
+        checkedTs: 1_700_000_000_000,
+        message: "Auxiliary OI poll failed",
+        details: { advisory: true, auxiliaryDerivativePoll: true },
+      },
+      {
+        componentId: "feed:binance:fapi:weight",
+        sourceLayer: "data-foundation" as const,
+        status: "warn" as const,
+        checkedTs: 1_700_000_000_000,
+        message: "Weight 300/2400 (12%)",
+        details: { advisory: true, suspectedNonExclusive: true },
+      },
+    ];
+
+    const healthReader: HealthReader = {
+      ...NOOP_HEALTH_READER,
+      listAnomalies: () => activeAnomalies,
+      getSummary: () => ({
+        ...NOOP_HEALTH_READER.getSummary(),
+        status: "healthy",
+        counts: {
+          ...NOOP_HEALTH_READER.getSummary().counts,
+          activeTotal: activeAnomalies.length,
+          bySeverity: { info: 0, warn: activeAnomalies.length, error: 0, critical: 0 },
+          byCategory: {
+            ...NOOP_HEALTH_READER.getSummary().counts.byCategory,
+            rate_limit: activeAnomalies.length,
+          },
+        },
+        checks,
+        summaryNotice: null,
+      }),
+      getInstrumentHealth: (instrumentId) => ({
+        ...NOOP_HEALTH_READER.getInstrumentHealth(instrumentId),
+        instrumentId,
+        status: "healthy",
+        degradedNotice: null,
+        activeAnomalyCount: activeAnomalies.length,
+        activeAnomalies,
+      }),
+    };
+
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).allowed,
+    ).toBe(true);
+
+    // Non-advisory warn check blocks immediately
+    checks = [
+      {
+        ...checks[0]!,
+        componentId: "stream:BINANCE:BTC-USDT-PERP:1m",
+        details: { advisory: false },
+      },
+    ];
+    const blockedByCheck = evaluateHealthGate({
+      instrumentId: btc.instrumentId,
+      healthReader,
+      blockOnDegradedHealth: true,
+    });
+    expect(blockedByCheck.allowed).toBe(false);
+    expect(blockedByCheck.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // Non-advisory high-watermark anomaly blocks immediately even when checks are clean
+    checks = [];
+    activeAnomalies = [nonAdvisoryAnomaly];
+    const blockedByAnomaly = evaluateHealthGate({
+      instrumentId: btc.instrumentId,
+      healthReader,
+      blockOnDegradedHealth: true,
+    });
+    expect(blockedByAnomaly.allowed).toBe(false);
+    expect(blockedByAnomaly.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+  });
 });

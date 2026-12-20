@@ -97,9 +97,18 @@ export function evaluateHealthGate(input: EvaluateHealthGateInput): HealthGateVe
 
   if (input.blockOnDegradedHealth === true) {
     const instNotice = instrumentHealth.degradedNotice?.trim() || null;
+    const hasBlockingInstAnomaly =
+      instrumentHealth.activeAnomalies.length > 0
+        ? instrumentHealth.activeAnomalies.some(
+            (a) =>
+              a.severity === "error" ||
+              a.severity === "critical" ||
+              a.metadata?.advisory !== true,
+          )
+        : instrumentHealth.activeAnomalyCount > 0;
     if (
       instrumentHealth.status !== "healthy" ||
-      instrumentHealth.activeAnomalyCount > 0 ||
+      hasBlockingInstAnomaly ||
       instNotice !== null
     ) {
       return {
@@ -115,11 +124,21 @@ export function evaluateHealthGate(input: EvaluateHealthGateInput): HealthGateVe
 
     const sysNotice = systemHealth.summaryNotice?.trim() || null;
     const unhealthyCheck = systemHealth.checks.find(
-      (c) => c.status === "warn" || c.status === "fail",
+      (c) => c.status === "fail" || (c.status === "warn" && c.details?.advisory !== true),
     );
+    const activeSysAnomalies = input.healthReader.listAnomalies({ status: "active" });
+    const hasBlockingSysAnomaly =
+      activeSysAnomalies.length > 0
+        ? activeSysAnomalies.some(
+            (a) =>
+              a.severity === "error" ||
+              a.severity === "critical" ||
+              a.metadata?.advisory !== true,
+          )
+        : systemHealth.counts.activeTotal > 0;
     if (
       systemHealth.status !== "healthy" ||
-      systemHealth.counts.activeTotal > 0 ||
+      hasBlockingSysAnomaly ||
       sysNotice !== null ||
       unhealthyCheck !== undefined
     ) {

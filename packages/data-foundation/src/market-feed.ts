@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
@@ -200,6 +201,9 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly weightWarnThresholdPct?: number;
   readonly batchWeightBudgetPct?: number;
   readonly unexpectedWeightThresholdPct?: number;
+  readonly rateLimitStatePath?: string;
+  readonly postBanRecoveryWindowMs?: number;
+  readonly postBanBatchWeightBudgetPct?: number;
   readonly sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
@@ -227,6 +231,8 @@ const DEFAULT_FAPI_WEIGHT_LIMIT_1M = 2_400;
 const DEFAULT_SPOT_WEIGHT_LIMIT_1M = 6_000;
 const DEFAULT_WEIGHT_WARN_THRESHOLD_PCT = 60;
 const DEFAULT_BATCH_WEIGHT_BUDGET_PCT = 50;
+const DEFAULT_POST_BAN_RECOVERY_WINDOW_MS = 15 * 60_000;
+const DEFAULT_POST_BAN_BATCH_WEIGHT_BUDGET_PCT = 25;
 const DEFAULT_UNEXPECTED_WEIGHT_THRESHOLD_PCT = 10;
 const BATCH_WEIGHT_WINDOW_MARGIN_MS = 250;
 const MAX_OWN_REQUEST_WEIGHT_ESTIMATE = 20;
@@ -558,6 +564,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     spot: new Set(),
     spot_vision: new Set(),
   };
+  private readonly postBanRecoveryUntilByScope: Record<"fapi" | "spot" | "spot_vision", number> = {
+    fapi: 0,
+    spot: 0,
+    spot_vision: 0,
+  };
+  private readonly rateLimitStatePath: string | undefined;
+  private readonly postBanRecoveryWindowMs: number;
+  private readonly postBanBatchWeightBudgetPct: number;
   private readonly accessBlockedByScope: Record<
     "fapi" | "spot" | "spot_vision",
     ScopeAccessBlockState | null
@@ -642,6 +656,116 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       0,
       options.fundingSettlementDelayMs ?? DEFAULT_FUNDING_SETTLEMENT_DELAY_MS,
     );
+    this.rateLimitStatePath = options.rateLimitStatePath;
+    this.postBanRecoveryWindowMs = Math.max(
+      0,
+      options.postBanRecoveryWindowMs ?? DEFAULT_POST_BAN_RECOVERY_WINDOW_MS,
+    );
+    this.postBanBatchWeightBudgetPct = Math.max(
+      1,
+      Math.min(100, options.postBanBatchWeightBudgetPct ?? DEFAULT_POST_BAN_BATCH_WEIGHT_BUDGET_PCT),
+    );
+    this.loadPersistedRateLimitState();
+  }
+
+  private loadPersistedRateLimitState(): void {
+    if (!this.rateLimitStatePath || !existsSync(this.rateLimitStatePath)) {
+      return;
+    }
+    try {
+      const raw = readFileSync(this.rateLimitStatePath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        version?: number;
+        scopes?: Partial<
+          Record<
+            "fapi" | "spot" | "spot_vision",
+            {
+              retryUntilTs?: unknown;
+              codes?: unknown;
+              postBanRecoveryUntilTs?: unknown;
+            }
+          >
+        >;
+      };
+      if (!parsed || parsed.version !== 1 || !parsed.scopes || typeof parsed.scopes !== "object") {
+        return;
+      }
+      const nowTs = this.now();
+      for (const scope of ["fapi", "spot", "spot_vision"] as const) {
+        const entry = parsed.scopes[scope];
+        if (!entry || typeof entry !== "object") {
+          continue;
+        }
+        if (typeof entry.retryUntilTs === "number" && Number.isFinite(entry.retryUntilTs) && entry.retryUntilTs > nowTs) {
+          this.rateLimitedUntilByScope[scope] = entry.retryUntilTs;
+          if (Array.isArray(entry.codes)) {
+            for (const c of entry.codes) {
+              if (c === "RATE_LIMIT_EXCEEDED" || c === "RATE_LIMIT_IP_BANNED") {
+                this.activeRateLimitCodesByScope[scope].add(c);
+              }
+            }
+          }
+          if (this.activeRateLimitCodesByScope[scope].size === 0) {
+            this.activeRateLimitCodesByScope[scope].add("RATE_LIMIT_EXCEEDED");
+          }
+          this.health.recordComponentCheck({
+            componentId: `feed:binance:${scope}`,
+            sourceLayer: "data-foundation",
+            status: "warn",
+            venue: BINANCE_VENUE,
+            streamKey: `binance:${scope}`,
+            checkedTs: nowTs,
+            message: "Hydrated rate-limit cooldown",
+            details: { market: scope, retryUntilTs: entry.retryUntilTs },
+          });
+        }
+        if (
+          typeof entry.postBanRecoveryUntilTs === "number" &&
+          Number.isFinite(entry.postBanRecoveryUntilTs) &&
+          entry.postBanRecoveryUntilTs > nowTs
+        ) {
+          this.postBanRecoveryUntilByScope[scope] = entry.postBanRecoveryUntilTs;
+        }
+      }
+    } catch {
+      // Ignore corrupt or unreadable persisted cooldown state
+    }
+  }
+
+  private persistRateLimitState(): void {
+    if (!this.rateLimitStatePath) {
+      return;
+    }
+    try {
+      const dir = path.dirname(this.rateLimitStatePath);
+      mkdirSync(dir, { recursive: true });
+      const payload = {
+        version: 1,
+        updatedTs: this.now(),
+        scopes: {
+          fapi: {
+            retryUntilTs: this.rateLimitedUntilByScope.fapi,
+            codes: Array.from(this.activeRateLimitCodesByScope.fapi),
+            postBanRecoveryUntilTs: this.postBanRecoveryUntilByScope.fapi,
+          },
+          spot: {
+            retryUntilTs: this.rateLimitedUntilByScope.spot,
+            codes: Array.from(this.activeRateLimitCodesByScope.spot),
+            postBanRecoveryUntilTs: this.postBanRecoveryUntilByScope.spot,
+          },
+          spot_vision: {
+            retryUntilTs: this.rateLimitedUntilByScope.spot_vision,
+            codes: Array.from(this.activeRateLimitCodesByScope.spot_vision),
+            postBanRecoveryUntilTs: this.postBanRecoveryUntilByScope.spot_vision,
+          },
+        },
+      };
+      const tmpPath = `${this.rateLimitStatePath}.tmp-${process.pid}`;
+      writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+      renameSync(tmpPath, this.rateLimitStatePath);
+    } catch {
+      // Persistence failure must never break request handling
+    }
   }
 
   private resolveBinanceScope(url: string): "fapi" | "spot" | "spot_vision" | null {
@@ -689,19 +813,23 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     scope: "fapi" | "spot",
     signal?: AbortSignal,
   ): Promise<void> {
-    if (this.batchWeightBudgetPct >= 100) {
+    const nowTs = this.now();
+    const effectiveBudgetPct =
+      nowTs < this.postBanRecoveryUntilByScope[scope]
+        ? Math.min(this.batchWeightBudgetPct, this.postBanBatchWeightBudgetPct)
+        : this.batchWeightBudgetPct;
+    if (effectiveBudgetPct >= 100) {
       return;
     }
     const snapshot = this.lastWeightSnapshotByScope[scope];
     if (!snapshot) {
       return;
     }
-    const nowTs = this.now();
     const currentBucket = Math.floor(nowTs / 60_000);
     if (snapshot.minuteBucket !== currentBucket) {
       return;
     }
-    if (snapshot.usedWeight * 100 < snapshot.limit * this.batchWeightBudgetPct) {
+    if (snapshot.usedWeight * 100 < snapshot.limit * effectiveBudgetPct) {
       return;
     }
     const waitMs = Math.max(
@@ -837,6 +965,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
 
     if (isApproaching) {
       const usedPct = Math.floor((primary.usedWeight * 100) / limit);
+      const advisory = !isHighWatermark;
       this.activeWeightWarnByScope[scope] = true;
       const message =
         isUnexpectedExternalWeight && !isHighWatermark
@@ -860,6 +989,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           usedPct,
           suspectedNonExclusive: isUnexpectedExternalWeight,
           recentOwnRequests,
+          advisory,
         },
       });
       this.health.recordComponentCheck({
@@ -876,6 +1006,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           usedPct,
           suspectedNonExclusive: isUnexpectedExternalWeight,
           recentOwnRequests,
+          advisory,
         },
       });
     } else if (this.activeWeightWarnByScope[scope]) {
@@ -932,10 +1063,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       this.rateLimitedUntilByScope[scope],
       Math.max(retryUntilTs, nowTs + MIN_RATE_LIMIT_BACKOFF_MS),
     );
+    this.postBanRecoveryUntilByScope[scope] = Math.max(
+      this.postBanRecoveryUntilByScope[scope],
+      this.rateLimitedUntilByScope[scope] + this.postBanRecoveryWindowMs,
+    );
     const streamKey = `binance:${scope}`;
     const componentId = `feed:binance:${scope}`;
     const code = status === 418 ? "RATE_LIMIT_IP_BANNED" : "RATE_LIMIT_EXCEEDED";
     this.activeRateLimitCodesByScope[scope].add(code);
+    this.persistRateLimitState();
     this.health.reportAnomaly({
       code,
       category: "rate_limit",
@@ -982,6 +1118,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.rateLimitedUntilByScope[scope] = 0;
     const codesToResolve = Array.from(this.activeRateLimitCodesByScope[scope]);
     this.activeRateLimitCodesByScope[scope].clear();
+    this.persistRateLimitState();
     const streamKey = `binance:${scope}`;
     const componentId = `feed:binance:${scope}`;
     for (const prevCode of codesToResolve) {
@@ -2934,6 +3071,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                   streamKey: `deriv:${instrument.instrumentId}`,
                   checkedTs: this.now(),
                   message: `Binance derivative REST poll failed: ${detail}`,
+                  details: { advisory: true, auxiliaryDerivativePoll: true },
                 });
               }
             }

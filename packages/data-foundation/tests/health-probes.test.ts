@@ -1878,4 +1878,115 @@ describe("Ticket 02 — Data Foundation health probes", () => {
     expect(markSpy.reports.some((r) => r.code === "NET_STREAM_OFFLINE")).toBe(true);
     await markFoundation.close();
   });
+
+  it("marks low-weight exclusivity canary as advisory while high watermark is non-advisory", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const spy = new SpyHealthReporter();
+    const clock = Date.UTC(2026, 11, 19, 12, 0, 10);
+    let reportedWeight = "300"; // 12.5% (< 60% high watermark) -> advisory: true
+
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      health: spy,
+      fetchFn: async () =>
+        makeResponse({
+          ok: true,
+          status: 200,
+          headers: { "X-MBX-USED-WEIGHT-1M": reportedWeight },
+          jsonBody: [],
+        }),
+    });
+
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(spy.reports.at(-1)?.code).toBe("RATE_LIMIT_APPROACHING");
+    expect(spy.reports.at(-1)?.metadata?.advisory).toBe(true);
+    expect(spy.checks.at(-1)?.details?.advisory).toBe(true);
+
+    reportedWeight = "1500"; // 62.5% (>= 60% high watermark) -> advisory: false
+    await feed.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(spy.reports.at(-1)?.code).toBe("RATE_LIMIT_APPROACHING");
+    expect(spy.reports.at(-1)?.metadata?.advisory).toBe(false);
+    expect(spy.checks.at(-1)?.details?.advisory).toBe(false);
+
+    await feed.close();
+  });
+
+  it("persists HTTP 418 cooldown across restart and throttles batch weight to 25% during post-ban recovery", async () => {
+    const dataDir = makeTempDir();
+    const statePath = path.join(dataDir, "binance-rate-limit-state.json");
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btcPerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const banStart = Date.UTC(2026, 11, 19, 12, 0, 10);
+    const retryUntilTs = banStart + 5 * 60_000;
+    let clock = banStart;
+
+    const feed1 = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      rateLimitStatePath: statePath,
+      unexpectedWeightThresholdPct: 100,
+      fetchFn: async () =>
+        makeResponse({
+          ok: false,
+          status: 418,
+          textBody: JSON.stringify({
+            code: -1003,
+            msg: `Way too much request weight used; IP banned until ${retryUntilTs}.`,
+          }),
+        }),
+    });
+
+    await expect(feed1.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/418|banned/i);
+    await feed1.close();
+
+    // Restarted feed instance must block outbound FAPI REST with 0 calls until retryUntilTs, without re-reporting critical anomaly
+    const spy2 = new SpyHealthReporter();
+    let fapi2Calls = 0;
+    const sleeps2: number[] = [];
+    let weight2 = "600"; // 25% of 2400 -> should pause during 15m post-ban recovery window
+    const feed2 = new CcxtBinanceUsdmFeed({
+      now: () => clock,
+      health: spy2,
+      rateLimitStatePath: statePath,
+      unexpectedWeightThresholdPct: 100,
+      sleepFn: async (ms) => {
+        sleeps2.push(ms);
+        clock += ms;
+      },
+      fetchFn: async (url) => {
+        if (url.startsWith("https://fapi.binance.com")) {
+          fapi2Calls += 1;
+        }
+        return makeResponse({
+          ok: true,
+          status: 200,
+          headers: { "X-MBX-USED-WEIGHT-1M": weight2 },
+          jsonBody: [],
+        });
+      },
+    });
+
+    expect(spy2.reports.some((r) => r.code === "RATE_LIMIT_IP_BANNED")).toBe(false);
+    expect(
+      spy2.checks.some((c) => c.componentId === "feed:binance:fapi" && c.status === "warn"),
+    ).toBe(true);
+
+    await expect(feed2.fetchHistoricalBars(btcPerp, "1m", { limit: 1 })).rejects.toThrow(/rate-limited/i);
+    expect(fapi2Calls).toBe(0);
+
+    // Advance just past ban expiry (inside 15m recovery window) -> first call clears ban and records 25% weight
+    clock = retryUntilTs + 10_000;
+    await feed2.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(fapi2Calls).toBe(1);
+    expect(sleeps2).toEqual([]);
+
+    // Next batch call during recovery window sleeps because weight 600/2400 == 25%
+    weight2 = "100";
+    await feed2.fetchHistoricalBars(btcPerp, "1m", { limit: 1 });
+    expect(fapi2Calls).toBe(2);
+    expect(sleeps2).toEqual([40_250]);
+
+    await feed2.close();
+  });
 });

@@ -212,6 +212,18 @@ function matchesComponentCheckScope(
   return false;
 }
 
+function isAdvisoryAnomaly(record: SystemAnomalyRecord): boolean {
+  return (
+    record.metadata?.advisory === true &&
+    record.severity !== "error" &&
+    record.severity !== "critical"
+  );
+}
+
+function isAdvisoryCheck(check: ComponentHealthCheck): boolean {
+  return check.details?.advisory === true && check.status !== "fail";
+}
+
 /**
  * Standalone L1 global System Health Monitor implementing HealthReporter and HealthReader.
  * Maintains O(1) in-memory state for hot-path reporting/queries and asynchronously
@@ -343,6 +355,7 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
 
       const activeExisting = this.activeByFingerprint.get(fingerprint);
       if (activeExisting !== undefined) {
+        const wasAdvisory = isAdvisoryAnomaly(activeExisting.record);
         const escalated =
           SEVERITY_RANK[input.severity] > SEVERITY_RANK[activeExisting.record.severity];
         const nextSeverity = escalated ? input.severity : activeExisting.record.severity;
@@ -359,11 +372,12 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
           lastSeenTs: Math.max(activeExisting.record.lastSeenTs, ts),
           ...(nextMetadata !== undefined ? { metadata: nextMetadata } : {}),
         };
+        const advisoryChanged = wasAdvisory !== isAdvisoryAnomaly(activeExisting.record);
         activeExisting.resolveWindowStartTs = undefined;
         activeExisting.pendingResolutionReason = undefined;
         this.lastUpdatedTs = Math.max(this.lastUpdatedTs, ts);
 
-        if (escalated) {
+        if (escalated || advisoryChanged) {
           this.store?.enqueue(cloneRecord(activeExisting.record));
           this.emitAnomalyEvent("updated", activeExisting.record, ts);
           activeExisting.lastBroadcastTs = ts;
@@ -585,7 +599,10 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
         });
       }
 
-      const statusChanged = prev === undefined || prev.status !== normalized.status;
+      const statusChanged =
+        prev === undefined ||
+        prev.status !== normalized.status ||
+        isAdvisoryCheck(prev) !== isAdvisoryCheck(normalized);
       if (statusChanged) {
         this.notifyHealthChanged(ts);
       }
@@ -692,9 +709,21 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
         };
       }
 
+      const degradingMatched = matched.filter((a) => !isAdvisoryAnomaly(a));
+      if (degradingMatched.length === 0) {
+        return {
+          instrumentId,
+          status: "healthy",
+          pauseAlerts: false,
+          degradedNotice: null,
+          activeAnomalyCount: matched.length,
+          activeAnomalies: matched,
+        };
+      }
+
       let hasSevere = false;
       let pauseAlerts = false;
-      for (const anomaly of matched) {
+      for (const anomaly of degradingMatched) {
         const isSevere = anomaly.severity === "error" || anomaly.severity === "critical";
         if (isSevere) {
           hasSevere = true;
@@ -709,7 +738,7 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
         instrumentId,
         status,
         pauseAlerts,
-        degradedNotice: formatDegradedNotice(matched),
+        degradedNotice: formatDegradedNotice(degradingMatched),
         activeAnomalyCount: matched.length,
         activeAnomalies: matched,
       };
@@ -1147,7 +1176,7 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
       activeList.push(rec);
       bySeverity[rec.severity] += 1;
       byCategory[rec.category] += 1;
-      if (rec.instrumentId !== undefined) {
+      if (rec.instrumentId !== undefined && !isAdvisoryAnomaly(rec)) {
         affectedSet.add(rec.instrumentId);
       }
     }
@@ -1162,7 +1191,7 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
       });
       if (check.status === "fail") {
         hasCheckFail = true;
-      } else if (check.status === "warn") {
+      } else if (check.status === "warn" && !isAdvisoryCheck(check)) {
         hasCheckWarn = true;
       }
     }
@@ -1188,10 +1217,11 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
       },
     };
 
+    const degradingActiveList = activeList.filter((a) => !isAdvisoryAnomaly(a));
     let status: HealthState = "healthy";
     if (bySeverity.error > 0 || bySeverity.critical > 0 || hasCheckFail) {
       status = "unhealthy";
-    } else if (activeList.length > 0 || hasCheckWarn) {
+    } else if (degradingActiveList.length > 0 || hasCheckWarn) {
       status = "degraded";
     }
 
@@ -1201,7 +1231,7 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
       counts,
       checks,
       affectedInstruments: Array.from(affectedSet).sort(),
-      summaryNotice: formatDegradedNotice(activeList),
+      summaryNotice: formatDegradedNotice(degradingActiveList),
     };
   }
 

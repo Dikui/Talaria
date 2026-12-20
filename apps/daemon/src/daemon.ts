@@ -243,7 +243,13 @@ export async function startTalariaDaemon(
     }
     feed = fixtureFeed;
   } else {
-    feed = new MultiVenueMarketFeed({ now, health: healthMonitor });
+    feed = new MultiVenueMarketFeed({
+      now,
+      health: healthMonitor,
+      binanceOptions: {
+        rateLimitStatePath: path.join(dataDir, "binance-rate-limit-state.json"),
+      },
+    });
   }
 
   const dataFoundation = new TalariaDataFoundation({
