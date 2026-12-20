@@ -23,6 +23,7 @@ export interface BacktestPendingOrder {
   readonly eligibleTs: number; // Dual latency wall: order only arrives at venue after this ts
   readonly signalRefPrice: DecimalStr;
   readonly pendingTransferId?: string;
+  readonly expiresAtTs?: number;
 }
 
 export interface BacktestSimulatedFill {
@@ -176,6 +177,17 @@ export class BacktestMatchingAdapter {
 
       const idx = this.pendingOrders.indexOf(item);
       if (idx < 0) continue;
+
+      if (item.expiresAtTs !== undefined && bar.tsEvent >= item.expiresAtTs) {
+        this.pendingOrders.splice(idx, 1);
+        rejections.push({
+          order,
+          reason: "ORDER_EXPIRED",
+          ...(item.pendingTransferId ? { pendingTransferId: item.pendingTransferId } : {}),
+          tsUtc: item.expiresAtTs,
+        });
+        continue;
+      }
 
       if (order.type === "MARKET") {
         this.pendingOrders.splice(idx, 1);

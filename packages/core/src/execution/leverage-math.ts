@@ -75,12 +75,12 @@ export function calculateIsolatedLiquidationPrice(params: {
     if (denom.lte("0")) {
       return ZERO_DEC;
     }
-    const raw = entry.times(qty).minus(locked).minus(cum).dividedBy(denom);
+    const raw = entry.times(qty).minus(locked).minus(cum).dividedBy(denom).toDecimalPlaces(10);
     return raw.gt("0") ? fmtDec(raw) : ZERO_DEC;
   }
 
   const denom = qty.times(dec("1").plus(mmr).plus(liqFee));
-  const raw = entry.times(qty).plus(locked).plus(cum).dividedBy(denom);
+  const raw = entry.times(qty).plus(locked).plus(cum).dividedBy(denom).toDecimalPlaces(10);
   return raw.gt("0") ? fmtDec(raw) : ZERO_DEC;
 }
 

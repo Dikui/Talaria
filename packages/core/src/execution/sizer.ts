@@ -147,7 +147,7 @@ export function previewSizing(input: PreviewSizingInput): SizingDecision {
             ? { referencePrice: input.referenceMarkPrice }
             : {}),
         });
-  const initialMarginDec = notionalDec.dividedBy(intDec(appliedLeverage));
+  const initialMarginDec = notionalDec.dividedBy(intDec(appliedLeverage)).toDecimalPlaces(12);
   const slippageBufferDec = notionalDec.times(slippageRate).plus(
     qtyDec.times(stop).times(slippageRate),
   );

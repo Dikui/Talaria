@@ -253,7 +253,7 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
         timeframe: "15m",
         startTs: baseTs,
         endTs: baseTs + 2_700_000,
-        strategy: { entryType: "MARKET", rUnitPct: assertDecimalStr("1") },
+        strategy: { entryType: "MARKET", rUnitPct: assertDecimalStr("1"), leverage: 10 },
       },
       {
         signalGenerator: ({ barIndex }) =>

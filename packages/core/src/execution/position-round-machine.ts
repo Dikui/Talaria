@@ -237,7 +237,7 @@ export class PositionRoundMachine {
           ? prevAvg.times(prevQty).plus(fillPriceDec.times(fillQtyDec)).dividedBy(nextQty)
           : dec("0");
 
-        const sliceMargin = fillQtyDec.times(fillPriceDec).dividedBy(dec(String(round.leverage)));
+        const sliceMargin = fillQtyDec.times(fillPriceDec).dividedBy(dec(String(round.leverage))).toDecimalPlaces(12);
         const sliceMarginStr = fmtDec(sliceMargin);
 
         if (input.pendingTransferId) {
@@ -311,8 +311,10 @@ export class PositionRoundMachine {
         realizedSlicePnl = priceDiff.times(closeQty);
 
         const prevLocked = dec(round.lockedMargin);
-        const releaseRatio = prevQty.gt("0") ? closeQty.dividedBy(prevQty) : dec("1");
-        const releasedMargin = prevLocked.times(releaseRatio);
+        const isFullExit = closeQty.gte(prevQty);
+        const releasedMargin = isFullExit
+          ? prevLocked
+          : prevLocked.times(closeQty).dividedBy(prevQty).toDecimalPlaces(12);
         const remainingLocked = prevLocked.minus(releasedMargin);
         const remainingQty = prevQty.minus(closeQty);
 

@@ -795,3 +795,83 @@ describe("Defect 08: Backtest runId Full Parameter Hash & Ledger Isolation", () 
     }
   });
 });
+
+describe("Historical Archive Backfill Replay Normalization", () => {
+  it("loads and executes trades on single-revision 2025 bars downloaded in 2026 while preserving multi-revision blocking", async () => {
+    const dataDir = makeTempDir("talaria-df-backfill-");
+    const df = new TalariaDataFoundation({ dataDir });
+    foundations.push(df);
+
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    await df.promoteToArchivedDataset(instrumentId, "download_job");
+
+    const t0 = Date.UTC(2025, 0, 1, 0, 0, 0);
+    const step = 4 * 3_600_000;
+    const downloadTs = Date.UTC(2026, 11, 6, 7, 42, 0); // strictly > 2025 endTs
+    const bars4h: BarRecord[] = [
+      { instrumentId, timeframe: "4h", tsEvent: t0, tsAvailable: downloadTs, open: assertDecimalStr("93000"), high: assertDecimalStr("93500"), low: assertDecimalStr("92800"), close: assertDecimalStr("93400"), volume: assertDecimalStr("100"), isClosed: true, revision: 1 },
+      { instrumentId, timeframe: "4h", tsEvent: t0 + step, tsAvailable: downloadTs, open: assertDecimalStr("93400"), high: assertDecimalStr("94200"), low: assertDecimalStr("93200"), close: assertDecimalStr("94000"), volume: assertDecimalStr("120"), isClosed: true, revision: 1 },
+      { instrumentId, timeframe: "4h", tsEvent: t0 + 2 * step, tsAvailable: downloadTs, open: assertDecimalStr("94000"), high: assertDecimalStr("95000"), low: assertDecimalStr("93800"), close: assertDecimalStr("94800"), volume: assertDecimalStr("130"), isClosed: true, revision: 1 },
+      { instrumentId, timeframe: "4h", tsEvent: t0 + 3 * step, tsAvailable: downloadTs, open: assertDecimalStr("94800"), high: assertDecimalStr("95500"), low: assertDecimalStr("94500"), close: assertDecimalStr("95200"), volume: assertDecimalStr("110"), isClosed: true, revision: 1 },
+    ];
+    for (const b of bars4h) {
+      await df.ingestBar(b);
+    }
+    await df.flushColdStore();
+
+    const engine = new BacktestEngine({
+      dataFoundation: df,
+      registry: new PluginRegistry({ includeClassic: false }),
+    });
+    const btReport = await engine.run(
+      {
+        instrumentId,
+        timeframe: "4h",
+        startTs: t0,
+        endTs: Date.UTC(2025, 11, 31, 23, 59, 59),
+        warmupBars: 0,
+        runLookAheadAudit: false,
+        runWarmupDriftAudit: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("0.5"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          trailingStop: { enabled: true, activationR: assertDecimalStr("1.0"), callbackPct: assertDecimalStr("2.5") },
+        },
+      },
+      {
+        skipValidationSuite: true,
+        signalGenerator: ({ barIndex }) => (barIndex === 0 ? { direction: "long" } : null),
+      },
+    );
+    expect(btReport.trades).toHaveLength(1);
+    expect(btReport.trades[0]!.takeProfitPrice).toBeUndefined();
+
+    const manager = new AgentReplayManager({ backtestEngine: engine });
+    replayManagers.push(manager);
+    const sess = await manager.createSession({
+      instrumentId,
+      timeframe: "4h",
+      startTs: t0,
+      endTs: Date.UTC(2025, 11, 31, 23, 59, 59),
+      warmupBars: 0,
+      driverMode: "external_mcp",
+      triggerMode: "bar_close",
+      decisionStrideBars: 1,
+      compareWithDeterministicBaseline: false,
+      strategy: {
+        entryType: "MARKET",
+        rUnitPct: assertDecimalStr("0.5"),
+        fixedStopLossPct: assertDecimalStr("2"),
+        trailingStop: { enabled: true, activationR: assertDecimalStr("1.0"), callbackPct: assertDecimalStr("2.5") },
+      },
+    });
+    expect(sess.status).toBe("awaiting_decision");
+    const afterOpen = manager.submitDecision(sess.sessionId, {
+      action: "OPEN_PLAN",
+      direction: "long",
+      rationale: "archive backfill long",
+    });
+    expect(afterOpen.activeRunTraces[0]!.executionOutcome).toBe("APPLIED");
+  });
+});

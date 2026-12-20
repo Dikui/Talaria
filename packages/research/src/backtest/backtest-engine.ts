@@ -146,6 +146,81 @@ function stableDigest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
+function normalizeHistoricalBackfillDataset(
+  dataset: HistoricalRangeDataset,
+  request: BacktestRequest,
+): HistoricalRangeDataset {
+  const tf = request.timeframe;
+  const sourceRevs =
+    dataset.barRevisions && dataset.barRevisions.length > 0
+      ? dataset.barRevisions
+      : dataset.bars;
+  const revCountByEventTs = new Map<number, number>();
+  for (const b of sourceRevs) {
+    revCountByEventTs.set(b.tsEvent, (revCountByEventTs.get(b.tsEvent) ?? 0) + 1);
+  }
+  const normalizeBar = (b: BarRecord): BarRecord => {
+    const closeTs = barCloseTs(b.tsEvent, tf);
+    if (
+      (b.revision ?? 1) <= 1 &&
+      (revCountByEventTs.get(b.tsEvent) ?? 1) === 1 &&
+      b.tsAvailable > closeTs
+    ) {
+      return { ...b, tsAvailable: closeTs };
+    }
+    return b;
+  };
+  const inPrimaryRange = (b: BarRecord): boolean =>
+    b.tsEvent >= request.startTs &&
+    b.tsEvent <= request.endTs &&
+    barCloseTs(b.tsEvent, tf) <= request.endTs;
+
+  const bars = dataset.bars.filter(inPrimaryRange).map(normalizeBar);
+  const barRevisions =
+    dataset.barRevisions !== undefined
+      ? dataset.barRevisions.filter(inPrimaryRange).map(normalizeBar)
+      : undefined;
+  const executionBars1m = dataset.executionBars1m
+    .filter(
+      (eb) =>
+        eb.tsEvent >= request.startTs &&
+        eb.tsEvent <= request.endTs &&
+        barCloseTs(eb.tsEvent, "1m") <= request.endTs,
+    )
+    .map((eb) => {
+      const closeTs = barCloseTs(eb.tsEvent, "1m");
+      if ((eb.revision ?? 1) <= 1 && eb.tsAvailable > closeTs) {
+        return { ...eb, tsAvailable: closeTs };
+      }
+      return eb;
+    });
+  const normalizeDeriv = (d: DerivativeRecord): DerivativeRecord => {
+    if ((d.revision ?? 1) <= 1 && d.tsAvailable > d.tsEvent) {
+      return { ...d, tsAvailable: d.tsEvent };
+    }
+    return d;
+  };
+  const fundingRates = dataset.fundingRates
+    .filter((d) => d.tsEvent <= request.endTs)
+    .map(normalizeDeriv);
+  const markPrices = dataset.markPrices
+    .filter((d) => d.tsEvent <= request.endTs)
+    .map(normalizeDeriv);
+  const indexPrices = dataset.indexPrices
+    .filter((d) => d.tsEvent <= request.endTs)
+    .map(normalizeDeriv);
+
+  return {
+    ...dataset,
+    bars,
+    ...(barRevisions !== undefined ? { barRevisions } : {}),
+    executionBars1m,
+    fundingRates,
+    markPrices,
+    indexPrices,
+  };
+}
+
 /**
  * Advances through funding rate records up to `maxTs`, skipping non-settlement
  * (predicted/live) quotes and settling each round idempotently per settlement timestamp.
@@ -237,7 +312,8 @@ export class BacktestEngine {
 
   async loadHistoricalDataset(request: BacktestRequest): Promise<HistoricalRangeDataset> {
     const dataset = await this.loadDataset(request);
-    return this.hydrateBarRevisionsIfNeeded(request, dataset);
+    const hydrated = await this.hydrateBarRevisionsIfNeeded(request, dataset);
+    return normalizeHistoricalBackfillDataset(hydrated, request);
   }
 
   evaluateBarSignalAt(params: {
@@ -274,7 +350,7 @@ export class BacktestEngine {
         timeframe: request.timeframe,
         startTs: request.startTs,
         endTs: request.endTs,
-        cutoffTs: request.endTs,
+        cutoffTs: Number.MAX_SAFE_INTEGER,
         includeExecutionBars1m: true,
         includeDerivatives: true,
         includeAllBarRevisions: true,
@@ -665,7 +741,7 @@ export class BacktestEngine {
           label: rule.label ?? `TP${idx + 1}`,
         });
       });
-    } else {
+    } else if (!strategy.trailingStop?.enabled || strategy.takeProfitRR !== undefined) {
       const rr = dec(strategy.takeProfitRR ?? assertDecimalStr("2"));
       const reward = stopDist.times(rr);
       const tpRaw = direction === "long" ? refDec.plus(reward) : refDec.minus(reward);
@@ -724,7 +800,7 @@ export class BacktestEngine {
         marginMode: request.strategy.marginMode ?? "isolated",
         initialBalance: initialCapital,
         quoteAsset: dataset.instrument.quoteAsset,
-        maxLeverage: request.strategy.leverage ?? 20,
+        maxLeverage: request.strategy.leverage ?? 50,
         defaultRUnitPct: request.strategy.rUnitPct ?? assertDecimalStr("1"),
         minNetRR: assertDecimalStr("0"),
       });
@@ -1368,10 +1444,15 @@ export class BacktestEngine {
                 ? { fixedNotional: request.strategy.fixedNotional }
                 : {}),
               ...(request.strategy.fixedQty ? { fixedQty: request.strategy.fixedQty } : {}),
-              leverage: request.strategy.leverage ?? 10,
+              ...(request.strategy.leverage !== undefined
+                ? { leverage: request.strategy.leverage }
+                : {}),
               marginMode: request.strategy.marginMode ?? "isolated",
               ...(request.strategy.probeRatio ? { probeRatio: request.strategy.probeRatio } : {}),
-              validUntilTs: request.endTs + 86_400_000,
+              validUntilTs:
+                entryType === "LIMIT" || entryType === "POST_ONLY"
+                  ? barEndTs + 2 * timeframeToMs(request.timeframe)
+                  : request.endTs + 86_400_000,
               source: "SCRIPT",
             };
 
@@ -1425,6 +1506,9 @@ export class BacktestEngine {
                 eligibleTs: Math.max(decisionCutoffTs, decisionBar.tsAvailable) + orderLatencyMs,
                 signalRefPrice: entryPrice,
                 pendingTransferId: plan.pendingTransferId,
+                ...(entryType === "LIMIT" || entryType === "POST_ONLY"
+                  ? { expiresAtTs: plan.expiresAtTs }
+                  : {}),
               });
             }
           }
@@ -1600,7 +1684,9 @@ export class BacktestEngine {
 
   async run(requestInput: BacktestRequest, options: BacktestRunOptions = {}): Promise<BacktestReport> {
     const request = BacktestRequestSchema.parse(requestInput);
-    const dataset = await this.loadDataset(request);
+    const rawDataset = await this.loadDataset(request);
+    const hydratedDataset = await this.hydrateBarRevisionsIfNeeded(request, rawDataset);
+    const dataset = normalizeHistoricalBackfillDataset(hydratedDataset, request);
     const preflight = await this.runPreFlightAudits(
       request,
       dataset.bars,

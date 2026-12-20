@@ -658,7 +658,7 @@ export class AgentReplayRunStepper {
       marginMode: params.request.strategy.marginMode ?? "isolated",
       initialBalance: this.initialCapital,
       quoteAsset: params.dataset.instrument.quoteAsset,
-      maxLeverage: params.request.strategy.leverage ?? 20,
+      maxLeverage: params.request.strategy.leverage ?? 50,
       defaultRUnitPct: params.request.strategy.rUnitPct ?? assertDecimalStr("1"),
       minNetRR: assertDecimalStr("0"),
     });
@@ -1901,9 +1901,14 @@ export class AgentReplayRunStepper {
           ...(this.request.strategy.fixedQty
             ? { fixedQty: this.request.strategy.fixedQty }
             : {}),
-          leverage: this.request.strategy.leverage ?? 10,
+          ...(this.request.strategy.leverage !== undefined
+            ? { leverage: this.request.strategy.leverage }
+            : {}),
           marginMode: this.request.strategy.marginMode ?? "isolated",
-          validUntilTs: this.request.endTs + 86_400_000,
+          validUntilTs:
+            entryType === "LIMIT" || entryType === "POST_ONLY"
+              ? barEndTs + 2 * timeframeToMs(this.request.timeframe)
+              : this.request.endTs + 86_400_000,
           source: "AI",
         };
 
@@ -1955,6 +1960,9 @@ export class AgentReplayRunStepper {
             eligibleTs,
             signalRefPrice: entryPrice,
             pendingTransferId: plan.pendingTransferId,
+            ...(entryType === "LIMIT" || entryType === "POST_ONLY"
+              ? { expiresAtTs: plan.expiresAtTs }
+              : {}),
           });
           executionOutcome = verdict.status === "RESIZE" ? "RESIZED" : "APPLIED";
           outcomeDetail = `Queued ${direction.toUpperCase()} ${plan.qty} (SL=${plan.stopLossPrice}) eligible after ${effectiveLatencyMs}ms`;

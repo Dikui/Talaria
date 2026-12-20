@@ -944,4 +944,79 @@ describe("Agent Historical Replay Engine", () => {
       await manager.dispose();
     }
   });
+
+  it("expires unfilled LIMIT orders after 2 primary bars, voids pending reserve, and unblocks subsequent entries", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const bars1m: BarRecord[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const px = String(50_000 + i * 10);
+      bars1m.push(
+        makeCustom1mBar(
+          startTs + i * 60_000,
+          px,
+          String(50_020 + i * 10),
+          String(49_980 + i * 10),
+          px,
+        ),
+      );
+    }
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
+    const manager = new AgentReplayManager({ backtestEngine });
+
+    try {
+      let cur = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: bars1m[bars1m.length - 1]!.tsEvent,
+        warmupBars: 3,
+        driverMode: "external_mcp",
+        triggerMode: "bar_close",
+        decisionStrideBars: 4,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      });
+      expect(cur.status).toBe("awaiting_decision");
+      expect(cur.pendingWakeup?.wakeupIndex).toBe(1);
+
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "long",
+        entryType: "LIMIT",
+        entryPrice: assertDecimalStr("40000"),
+        stopLossPrice: assertDecimalStr("39000"),
+        takeProfitPrice: assertDecimalStr("43000"),
+        expectedWakeupIndex: 1,
+        rationale: "Unfilled limit order must expire after 2 bars",
+      });
+      expect(cur.status).toBe("awaiting_decision");
+      expect(cur.pendingWakeup?.wakeupIndex).toBe(2);
+
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "long",
+        entryType: "MARKET",
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitPrice: assertDecimalStr("52000"),
+        expectedWakeupIndex: 2,
+        rationale: "Subsequent entry after LIMIT expiry must succeed",
+      });
+      expect(cur.status).toBe("completed");
+      const run = cur.runs[0]!;
+      expect(run.traces[0]?.executionOutcome).toBe("APPLIED");
+      expect(run.traces[1]?.executionOutcome).toBe("APPLIED");
+      expect(run.report.trades).toHaveLength(1);
+      expect(run.report.waterfall.identityResidual).toBe("0");
+    } finally {
+      await manager.dispose();
+    }
+  });
 });
