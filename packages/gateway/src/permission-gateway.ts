@@ -16,6 +16,7 @@ import {
   ChartOverlayGeometrySchema,
   ChartOverlaySchema,
   CreateDownloadJobInputSchema,
+  DecisionTraceSchema,
   ExecutionInterventionSchema,
   FreezeEvidenceSnapshotOptionsSchema,
   MarketBriefingSchema,
@@ -83,6 +84,7 @@ import {
   type CreateDownloadJobInput,
   type DataFoundationPort,
   type DecimalStr,
+  type DecisionTrace,
   type DeleteArchivedDatasetResult,
   type DerivativeKind,
   type DerivativeRecord,
@@ -313,6 +315,7 @@ export interface PublishBriefingInput {
   readonly cutoffTs?: number;
   readonly verdict?: AnalysisConclusionVerdict;
   readonly model?: string;
+  readonly decisionTrace?: DecisionTrace;
 }
 
 export interface AiOverlayPatchInput {
@@ -494,6 +497,7 @@ const PublishBriefingInputSchema = z.object({
   cutoffTs: z.number().int().nonnegative().optional(),
   verdict: AnalysisConclusionVerdictSchema.optional(),
   model: z.string().trim().min(1).optional(),
+  decisionTrace: DecisionTraceSchema.optional(),
 });
 
 export class GatewayError extends Error {
@@ -2576,6 +2580,7 @@ export class PermissionGateway {
       readonly roundId?: string;
       readonly replaySessionId?: string;
       readonly triggerId?: string;
+      readonly decisionTrace?: DecisionTrace;
       readonly createdTs?: number;
     },
   ): { readonly created: boolean; readonly conclusion: AnalysisConclusion } {
@@ -2619,6 +2624,7 @@ export class PermissionGateway {
       ...(params.roundId ? { roundId: params.roundId } : {}),
       ...(params.replaySessionId ? { replaySessionId: params.replaySessionId } : {}),
       ...(params.triggerId ? { triggerId: params.triggerId } : {}),
+      ...(params.decisionTrace !== undefined ? { decisionTrace: params.decisionTrace } : {}),
       createdTs,
     });
     if (res.created) {
@@ -2787,6 +2793,9 @@ export class PermissionGateway {
         : linkedWakeup?.triggerId
           ? { triggerId: linkedWakeup.triggerId }
           : {}),
+      ...(parsed.data.decisionTrace !== undefined
+        ? { decisionTrace: parsed.data.decisionTrace }
+        : {}),
     });
 
     this.recordAudit(
@@ -2973,6 +2982,30 @@ export class PermissionGateway {
         lines.push("");
         lines.push(`**Evidence Refs**: ${item.evidenceRefs.join(", ")}`);
       }
+      if (item.decisionTrace) {
+        const trace = item.decisionTrace;
+        lines.push("");
+        lines.push(`**Decision Trace**: \`${trace.actionTag}\``);
+        for (const gate of trace.gates) {
+          lines.push(
+            `- \`${gate.stage}\` [${gate.status}]: ${gate.summary}${gate.detail ? ` — ${gate.detail}` : ""}`,
+          );
+        }
+        if (trace.consideredSetup) {
+          const setup = trace.consideredSetup;
+          lines.push(
+            `- **Considered Setup**: ${setup.direction} · entry=${setup.entryPrice} · stop=${setup.stopLossPrice} · target=${setup.targetPrice} · R:R=${setup.rewardToRisk}${setup.minRequiredRR !== undefined ? ` (min ${setup.minRequiredRR})` : ""}${setup.rejectionReason ? ` · rejected: ${setup.rejectionReason}` : ""}`,
+          );
+        }
+        if (trace.opsSummary) {
+          const opsParts = Object.entries(trace.opsSummary)
+            .filter(([, value]) => value !== undefined)
+            .map(([key, value]) => `${key}=${String(value)}`);
+          if (opsParts.length > 0) {
+            lines.push(`- **Ops**: ${opsParts.join(", ")}`);
+          }
+        }
+      }
       lines.push("");
       lines.push("---");
       lines.push("");
@@ -3155,6 +3188,9 @@ export class PermissionGateway {
       ...(saved.wakeupId ? { wakeupId: saved.wakeupId } : {}),
       briefingId: saved.briefingId,
       ...(linkedWakeup?.triggerId ? { triggerId: linkedWakeup.triggerId } : {}),
+      ...(parsed.data.decisionTrace !== undefined
+        ? { decisionTrace: parsed.data.decisionTrace }
+        : {}),
       createdTs: nowTs,
     });
 

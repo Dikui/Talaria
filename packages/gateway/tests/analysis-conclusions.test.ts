@@ -20,6 +20,7 @@ import {
 import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import { DeterministicCore } from "@talaria/core";
 import { GatewayError, PermissionGateway, type GatewayCallerContext } from "../src/permission-gateway.js";
+import { GatewayStore } from "../src/gateway-store.js";
 import { GatewayServer } from "../src/http-server.js";
 import { AGENT_REPLAY_SANDBOX_TOOL_NAMES } from "../src/mcp-server.js";
 
@@ -706,5 +707,348 @@ describe("AnalysisConclusion Persistence, Wakeup Gate & PIT Briefing Fixes", () 
     expect(sandboxTools.tools.map((t) => t.name).sort()).toEqual(
       [...AGENT_REPLAY_SANDBOX_TOOL_NAMES].sort(),
     );
+  });
+
+  it("migrates legacy analysis_conclusions idempotently without breaking append-only triggers", () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "legacy-gateway.sqlite");
+    const raw = new DatabaseSync(dbPath);
+    raw.exec(`
+      CREATE TABLE analysis_conclusions (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        conclusion_id TEXT NOT NULL UNIQUE,
+        analysis_id TEXT NOT NULL,
+        idempotency_key TEXT,
+        source TEXT NOT NULL,
+        principal TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        reported_actor TEXT,
+        mcp_session_id TEXT,
+        model TEXT,
+        scope_kind TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        analysis_mode TEXT NOT NULL,
+        cutoff_ts INTEGER,
+        primary_instrument_id TEXT,
+        instrument_ids_json TEXT NOT NULL,
+        timeframes_json TEXT NOT NULL,
+        title TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        key_findings_json TEXT NOT NULL,
+        rationale TEXT,
+        evidence_refs_json TEXT NOT NULL,
+        snapshot_ids_json TEXT NOT NULL,
+        wakeup_id TEXT,
+        briefing_id TEXT,
+        draft_id TEXT,
+        round_id TEXT,
+        replay_session_id TEXT,
+        trigger_id TEXT,
+        created_ts INTEGER NOT NULL
+      );
+
+      CREATE TRIGGER trg_analysis_conclusions_no_update
+      BEFORE UPDATE ON analysis_conclusions
+      BEGIN
+        SELECT RAISE(ABORT, 'analysis_conclusions is append-only; UPDATE is forbidden');
+      END;
+
+      CREATE TRIGGER trg_analysis_conclusions_no_delete
+      BEFORE DELETE ON analysis_conclusions
+      BEGIN
+        SELECT RAISE(ABORT, 'analysis_conclusions is append-only; DELETE is forbidden');
+      END;
+
+      INSERT INTO analysis_conclusions (
+        conclusion_id, analysis_id, source, principal, actor_id,
+        scope_kind, verdict, analysis_mode, primary_instrument_id,
+        instrument_ids_json, timeframes_json, title, summary,
+        key_findings_json, evidence_refs_json, snapshot_ids_json, created_ts
+      ) VALUES (
+        'conc-legacy-1', 'an-legacy-1', 'AI', 'EXTERNAL_AGENT', 'agent-legacy',
+        'single_instrument', 'stand_aside', 'LIVE', 'BINANCE:BTC-USDT-PERP',
+        '["BINANCE:BTC-USDT-PERP"]', '["4h"]', 'Legacy Stand Aside', 'Old row without trace',
+        '[]', '[]', '[]', 1700000000000
+      );
+    `);
+    raw.close();
+
+    const store1 = new GatewayStore({ dbPath });
+    const legacy = store1.getAnalysisConclusion("conc-legacy-1");
+    expect(legacy).not.toBeNull();
+    expect(legacy?.decisionTrace).toBeUndefined();
+    expect(legacy?.title).toBe("Legacy Stand Aside");
+
+    const trace = {
+      actionTag: "HOLD" as const,
+      gates: [{ stage: "SIZING" as const, status: "BLOCK" as const, summary: "R:R too low" }],
+      opsSummary: { readCalls: 2, toolErrors: 0 },
+    };
+    store1.appendAnalysisConclusion({
+      conclusionId: "conc-new-1",
+      analysisId: "an-new-1",
+      source: "AI",
+      principal: "EXTERNAL_AGENT",
+      actorId: "agent-new",
+      scopeKind: "single_instrument",
+      verdict: "stand_aside",
+      analysisMode: "LIVE",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      timeframes: ["4h"],
+      title: "New With Trace",
+      summary: "Blocked on SIZING",
+      keyFindings: [],
+      evidenceRefs: [],
+      snapshotIds: [],
+      decisionTrace: trace,
+      createdTs: 1_700_000_060_000,
+    });
+    store1.close();
+
+    // Re-open to verify migration idempotency
+    const store2 = new GatewayStore({ dbPath });
+    expect(store2.getAnalysisConclusion("conc-legacy-1")?.decisionTrace).toBeUndefined();
+    expect(store2.getAnalysisConclusion("conc-new-1")?.decisionTrace).toEqual(trace);
+    store2.close();
+
+    // Verify append-only triggers remain active after ALTER TABLE migration
+    const verifyRaw = new DatabaseSync(dbPath);
+    expect(() =>
+      verifyRaw
+        .prepare("UPDATE analysis_conclusions SET summary = 'tampered' WHERE conclusion_id = ?")
+        .run("conc-new-1"),
+    ).toThrow(/append-only|forbidden|abort/i);
+    expect(() =>
+      verifyRaw
+        .prepare("DELETE FROM analysis_conclusions WHERE conclusion_id = ?")
+        .run("conc-legacy-1"),
+    ).toThrow(/append-only|forbidden|abort/i);
+    verifyRaw.close();
+  });
+
+  it("passes decisionTrace through HTTP, publish_briefing mirroring, MCP, and exports cleanly", async () => {
+    const env = await setupEnv();
+    const { started } = env;
+
+    const fullTrace = {
+      actionTag: "HOLD" as const,
+      gates: [
+        { stage: "TRIGGER" as const, status: "PASS" as const, summary: "4H收线触发" },
+        {
+          stage: "SIZING" as const,
+          status: "BLOCK" as const,
+          summary: "盈亏比不足",
+          detail: "R:R 1.45 < 2.0",
+        },
+      ],
+      consideredSetup: {
+        direction: "long" as const,
+        entryPrice: "50000.5",
+        stopLossPrice: "49500",
+        targetPrice: "50725",
+        rewardToRisk: "1.45",
+        minRequiredRR: "2.0",
+        rejectionReason: "R:R below gate",
+      },
+      opsSummary: {
+        readCalls: 5,
+        snapshotFrozen: true,
+        overlaysUpserted: 1,
+        previewSizingCalled: 1,
+        ordersSubmitted: 0,
+        toolErrors: 0,
+      },
+    };
+
+    // 1. HTTP POST /api/conclusions rejects invalid decisionTrace
+    const badRes = await fetch(`${started.baseUrl}/api/conclusions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${started.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        scopeKind: "single_instrument",
+        verdict: "stand_aside",
+        title: "Invalid Trace",
+        summary: "Should fail",
+        decisionTrace: {
+          actionTag: "HOLD",
+          gates: [],
+          thinking: "should not be allowed",
+        },
+      }),
+    });
+    expect(badRes.status).toBe(400);
+
+    // 2. HTTP POST /api/conclusions without decisionTrace (legacy-compatible)
+    const plainRes = await fetch(`${started.baseUrl}/api/conclusions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${started.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        scopeKind: "market_wide",
+        verdict: "neutral",
+        title: "Plain Conclusion Without Trace",
+        summary: "No trace provided.",
+      }),
+    });
+    expect(plainRes.status).toBe(201);
+    const plainCreated = (await plainRes.json()) as AnalysisConclusion;
+    expect(plainCreated.decisionTrace).toBeUndefined();
+
+    // 3. HTTP POST /api/briefings mirrors decisionTrace verbatim to AnalysisConclusion
+    const briefingRes = await fetch(`${started.baseUrl}/api/briefings`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${started.tokens.EXTERNAL_AGENT}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        snapshotId: env.snapshot.snapshotId,
+        verdict: "stand_aside",
+        title: "Briefing With Trace",
+        summary: "Mirrored conclusion carries full trace.",
+        keyFindings: ["Setup rejected at sizing"],
+        decisionTrace: fullTrace,
+      }),
+    });
+    expect(briefingRes.status).toBe(201);
+    const briefingCreated = (await briefingRes.json()) as { conclusionId: string };
+
+    const mirroredRes = await fetch(
+      `${started.baseUrl}/api/conclusions/${encodeURIComponent(briefingCreated.conclusionId)}`,
+      {
+        headers: { authorization: `Bearer ${started.tokens.HUMAN}` },
+      },
+    );
+    expect(mirroredRes.status).toBe(200);
+    const mirroredConclusion = (await mirroredRes.json()) as AnalysisConclusion;
+    expect(mirroredConclusion.decisionTrace).toEqual(fullTrace);
+
+    // 4. MCP record_analysis_conclusion and publish_briefing carry decisionTrace verbatim
+    const mcpTransport = new StreamableHTTPClientTransport(new URL(started.mcpUrl), {
+      requestInit: {
+        headers: {
+          authorization: `Bearer ${started.tokens.EXTERNAL_AGENT}`,
+        },
+      },
+    });
+    const client = new Client({ name: "trace-mcp-client", version: "1.0.0" });
+    await client.connect(mcpTransport);
+    cleanups.push(async () => {
+      await client.close();
+      await mcpTransport.close();
+    });
+
+    const mcpTrace = {
+      actionTag: "SKIPPED" as const,
+      gates: [{ stage: "TRIGGER" as const, status: "SKIP" as const, summary: "未收线跳过" }],
+      opsSummary: {},
+    };
+    const mcpConcRes = await client.callTool({
+      name: "record_analysis_conclusion",
+      arguments: {
+        scopeKind: "single_instrument",
+        verdict: "stand_aside",
+        instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+        title: "MCP Conclusion With Trace",
+        summary: "Empty opsSummary should omit Ops line in markdown.",
+        decisionTrace: mcpTrace,
+      },
+    });
+    expect(mcpConcRes.isError).toBeFalsy();
+    const mcpConc = JSON.parse(
+      (mcpConcRes.content as Array<{ text: string }>)[0]!.text,
+    ) as AnalysisConclusion;
+    expect(mcpConc.decisionTrace).toEqual(mcpTrace);
+
+    const mcpBriefRes = await client.callTool({
+      name: "publish_briefing",
+      arguments: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        snapshotId: env.snapshot.snapshotId,
+        verdict: "stand_aside",
+        title: "MCP Briefing With Trace",
+        summary: "Mirrored via MCP publish_briefing.",
+        keyFindings: ["Trigger passed, sizing blocked"],
+        decisionTrace: fullTrace,
+      },
+    });
+    expect(mcpBriefRes.isError).toBeFalsy();
+    const mcpBrief = JSON.parse(
+      (mcpBriefRes.content as Array<{ text: string }>)[0]!.text,
+    ) as { conclusionId: string };
+
+    const listRes = await client.callTool({
+      name: "list_analysis_conclusions",
+      arguments: { limit: 20 },
+    });
+    expect(listRes.isError).toBeFalsy();
+    const listedPage = JSON.parse(
+      (listRes.content as Array<{ text: string }>)[0]!.text,
+    ) as AnalysisConclusionPage;
+    expect(
+      listedPage.items.find((c) => c.conclusionId === mcpBrief.conclusionId)?.decisionTrace,
+    ).toEqual(fullTrace);
+
+    // 5. Invalid MCP decisionTrace is rejected
+    const mcpBadRes = await client.callTool({
+      name: "record_analysis_conclusion",
+      arguments: {
+        scopeKind: "single_instrument",
+        verdict: "stand_aside",
+        title: "Bad MCP Trace",
+        summary: "Should fail schema",
+        decisionTrace: {
+          actionTag: "HOLD",
+          gates: [],
+          opsSummary: { readCalls: -3 },
+        },
+      },
+    });
+    expect(mcpBadRes.isError).toBe(true);
+
+    // 6. Export JSON & Markdown: present when populated, omitted when absent
+    const jsonExportRes = await fetch(`${started.baseUrl}/api/conclusions/export?format=json`, {
+      headers: { authorization: `Bearer ${started.tokens.HUMAN}` },
+    });
+    expect(jsonExportRes.status).toBe(200);
+    const jsonPayload = (await jsonExportRes.json()) as { items: AnalysisConclusion[] };
+    const jsonPlain = jsonPayload.items.find((c) => c.conclusionId === plainCreated.conclusionId);
+    const jsonMirrored = jsonPayload.items.find(
+      (c) => c.conclusionId === briefingCreated.conclusionId,
+    );
+    expect(jsonPlain).toBeDefined();
+    expect("decisionTrace" in jsonPlain!).toBe(false);
+    expect(jsonMirrored?.decisionTrace).toEqual(fullTrace);
+
+    const mdExportRes = await fetch(`${started.baseUrl}/api/conclusions/export?format=markdown`, {
+      headers: { authorization: `Bearer ${started.tokens.HUMAN}` },
+    });
+    expect(mdExportRes.status).toBe(200);
+    const mdText = await mdExportRes.text();
+    const sections = mdText.split(/^## /m).slice(1);
+    const plainSection = sections.find((s) => s.startsWith("Plain Conclusion Without Trace"));
+    const mirroredSection = sections.find((s) => s.startsWith("Briefing With Trace"));
+    const mcpSection = sections.find((s) => s.startsWith("MCP Conclusion With Trace"));
+
+    expect(plainSection).toBeDefined();
+    expect(plainSection).not.toContain("**Decision Trace**");
+    expect(mirroredSection).toContain("**Decision Trace**: `HOLD`");
+    expect(mirroredSection).toContain("`SIZING` [BLOCK]: 盈亏比不足 — R:R 1.45 < 2.0");
+    expect(mirroredSection).toContain(
+      "**Considered Setup**: long · entry=50000.5 · stop=49500 · target=50725 · R:R=1.45 (min 2.0) · rejected: R:R below gate",
+    );
+    expect(mirroredSection).toContain(
+      "**Ops**: readCalls=5, snapshotFrozen=true, overlaysUpserted=1, previewSizingCalled=1, ordersSubmitted=0, toolErrors=0",
+    );
+    expect(mcpSection).toContain("**Decision Trace**: `SKIPPED`");
+    expect(mcpSection).not.toContain("**Ops**:");
   });
 });
