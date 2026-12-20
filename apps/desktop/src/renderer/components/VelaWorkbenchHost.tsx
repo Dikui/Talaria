@@ -645,12 +645,6 @@ export function VelaWorkbenchHost({
       }
       return null;
     },
-    onTriggerLatchingStop: async (reason) => {
-      await workbenchCtxRef.current?.triggerLatchingStop(reason);
-    },
-    onReleaseLatchingStop: async () => {
-      await workbenchCtxRef.current?.releaseLatchingStop();
-    },
     onTogglePlugin: async (pluginId, enabled, params) => {
       await workbenchCtxRef.current?.togglePlugin(pluginId, enabled, params);
     },
@@ -1202,10 +1196,6 @@ export function VelaWorkbenchHost({
         chromeCallbacksRef.current.onToggleWatchCurrent?.() ?? Promise.resolve(),
       onFreezeSnapshot: () =>
         chromeCallbacksRef.current.onFreezeSnapshot?.() ?? Promise.resolve(null),
-      onTriggerLatchingStop: (reason) =>
-        chromeCallbacksRef.current.onTriggerLatchingStop?.(reason) ?? Promise.resolve(),
-      onReleaseLatchingStop: () =>
-        chromeCallbacksRef.current.onReleaseLatchingStop?.() ?? Promise.resolve(),
       onTogglePlugin: (pluginId, enabled, params) =>
         chromeCallbacksRef.current.onTogglePlugin?.(pluginId, enabled, params) ??
         Promise.resolve(),

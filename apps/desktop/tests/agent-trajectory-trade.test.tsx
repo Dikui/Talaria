@@ -613,8 +613,8 @@ function makeWorkbenchContextValue(
     disableAlertRule: vi.fn(async () => {}),
     inspectSnapshot: vi.fn(async () => {}),
     clearInspectedSnapshot: vi.fn(),
-    triggerLatchingStop: vi.fn(async () => {}),
-    releaseLatchingStop: vi.fn(async () => {}),
+    triggerLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "LATCHED_STOP" as const })),
+    releaseLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const })),
     openDownloadsModal: vi.fn(),
     enqueueDownloadJob: vi.fn(async () => {
       throw new Error("unused");

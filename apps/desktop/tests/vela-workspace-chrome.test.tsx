@@ -290,8 +290,8 @@ function makeWorkbenchContextValue(
     freezeCurrentSnapshot: vi.fn(async () => null),
     inspectSnapshot: vi.fn(async () => {}),
     clearInspectedSnapshot: vi.fn(),
-    triggerLatchingStop: vi.fn(async () => {}),
-    releaseLatchingStop: vi.fn(async () => {}),
+    triggerLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "LATCHED_STOP" as const })),
+    releaseLatchingStop: vi.fn(async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const })),
     openDownloadsModal: vi.fn(),
     enqueueDownloadJob: vi.fn(),
     controlDownloadJob: vi.fn(async () => {}),
@@ -650,8 +650,8 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       sha256: "abc",
       createdTs: Date.now(),
     }));
-    const triggerLatchingStop = vi.fn(async () => {});
-    const releaseLatchingStop = vi.fn(async () => {});
+    const triggerLatchingStop = vi.fn(async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }));
+    const releaseLatchingStop = vi.fn(async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }));
     const createAlertRule = vi.fn(async () => {});
 
     const client = makeFakeGatewayClient();
@@ -698,42 +698,8 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     });
     expect(freezeCurrentSnapshot).toHaveBeenCalledTimes(1);
 
-    // 3. Latching Stop toggle (trigger -> release)
-    const stopAct = topbarList.find((a) => a.id === TALARIA_ACTION_IDS.latchingStop)!;
-    expect(stopAct).toBeDefined();
-    await act(async () => {
-      stopAct.run(ctx);
-    });
-    expect(triggerLatchingStop).toHaveBeenCalledTimes(1);
-
-    systemMode = "LATCHED_STOP";
-    rerender(
-      <WorkbenchContext.Provider
-        value={makeWorkbenchContextValue({
-          systemMode,
-          freezeCurrentSnapshot: freezeCurrentSnapshot as WorkbenchContextValue["freezeCurrentSnapshot"],
-          triggerLatchingStop,
-          releaseLatchingStop,
-          createAlertRule,
-        })}
-      >
-        <VelaWorkbenchHost
-          gatewayClient={client}
-          venues={VENUES}
-          instruments={INSTRUMENTS}
-          theme="dark"
-          locale="en"
-          onOpenDownloads={onOpenDownloads}
-          canMountWorkspace={() => true}
-          createWorkspace={spy.createWorkspace}
-        />
-      </WorkbenchContext.Provider>,
-    );
-
-    await act(async () => {
-      stopAct.run(ctx);
-    });
-    expect(releaseLatchingStop).toHaveBeenCalledTimes(1);
+    // 3. Latching Stop action removed from Vela topbar (single emergency stop lives in App header)
+    expect(topbarList.find((a) => a.id === "talaria.latching-stop")).toBeUndefined();
 
     // 4. Right-click context:body quick price alert (pointer has price)
     const bodyCtx: WidgetContext = {
@@ -2239,7 +2205,6 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
       "talaria-downloads",
       "talaria-connect",
       "talaria-snapshot",
-      "talaria-stop",
       "talaria-bell",
     ];
     for (const id of iconIds) {

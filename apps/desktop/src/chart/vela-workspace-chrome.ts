@@ -69,7 +69,6 @@ export const TALARIA_ACTION_IDS = {
   downloads: "talaria.downloads",
   externalAiConnect: "talaria.external-ai-connect",
   freezeSnapshot: "talaria.freeze-snapshot",
-  latchingStop: "talaria.latching-stop",
   contextPriceAlertBody: "talaria.context.price-alert-body",
   contextPriceAlertAxis: "talaria.context.price-alert-axis",
   contextWakeAiBody: "talaria.context.wake-ai-body",
@@ -221,8 +220,6 @@ export interface TalariaChromeCallbacks {
   readonly onOpenExternalAiConnect?: () => void;
   readonly onToggleWatchCurrent?: () => Promise<void> | void;
   readonly onFreezeSnapshot?: () => Promise<unknown>;
-  readonly onTriggerLatchingStop?: (reason: string) => Promise<void>;
-  readonly onReleaseLatchingStop?: () => Promise<void>;
   readonly onTogglePlugin?: (
     pluginId: string,
     enabled: boolean,
@@ -335,7 +332,6 @@ const MSG_ACTION_TOGGLE_WATCH = msg("talaria.action.toggleWatch", "Watch");
 const MSG_ACTION_DOWNLOADS = msg("talaria.action.downloads", "Data Downloads");
 const MSG_ACTION_EXTERNAL_AI_CONNECT = msg("talaria.action.externalAiConnect", "External AI");
 const MSG_ACTION_FREEZE_SNAPSHOT = msg("talaria.action.freezeSnapshot", "Freeze Evidence Snapshot");
-const MSG_ACTION_LATCHING_STOP = msg("talaria.action.latchingStop", "Latching Stop");
 const MSG_ACTION_PRICE_ALERT = msg(
   "talaria.action.createPriceAlert",
   "Create Price Alert at Cursor",
@@ -405,7 +401,6 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.action.downloads": "Data Downloads",
     "talaria.action.externalAiConnect": "External AI",
     "talaria.action.freezeSnapshot": "Freeze Evidence Snapshot",
-    "talaria.action.latchingStop": "Latching Stop",
     "talaria.action.createPriceAlert": "Create Price Alert",
     "talaria.action.wakeAiBar": "Select Bar for Wake AI",
     "talaria.action.legendCreateAlert": "Create Indicator Alert",
@@ -427,7 +422,6 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.action.downloads": "历史数据下载",
     "talaria.action.externalAiConnect": "外部 AI",
     "talaria.action.freezeSnapshot": "冻结证据快照",
-    "talaria.action.latchingStop": "紧急停机",
     "talaria.action.createPriceAlert": "快捷创建价格预警",
     "talaria.action.wakeAiBar": "选中 K 线用于唤醒 AI",
     "talaria.action.legendCreateAlert": "设为指标预警",
@@ -479,10 +473,6 @@ function ensureIconsAndLocales(): void {
   registerIcon(
     "talaria-snapshot",
     wrapSvg('<path d="M5 4 6 2.5h4L11 4h2a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><circle cx="8" cy="8.5" r="2.2"/>'),
-  );
-  registerIcon(
-    "talaria-stop",
-    wrapSvg('<path d="M5.5 2.2h5l3.3 3.3v5l-3.3 3.3h-5L2.2 10.5v-5z"/><path d="M8 5.2v3.3"/><circle cx="8" cy="10.8" r="0.7" fill="currentColor" stroke="none"/>'),
   );
   registerIcon(
     "talaria-bell",
@@ -923,37 +913,6 @@ function syncExternalAiConnectButton(state: ChromeHostState): void {
     : isZh
       ? "外部 AI 接入（空闲，点击查看配置与轮换凭据）"
       : "External AI Connect (idle, click for MCP config & credential rotation)";
-}
-
-function syncLatchingStopButton(state: ChromeHostState): void {
-  const btn = state.host.querySelector<HTMLButtonElement>(
-    `[data-action-id="${TALARIA_ACTION_IDS.latchingStop}"]`,
-  );
-  if (!btn) return;
-  const isZh = state.snapshot.locale === "zh-CN";
-  const latched = state.snapshot.systemMode === "LATCHED_STOP";
-  btn.dataset.systemMode = state.snapshot.systemMode;
-  btn.setAttribute("aria-pressed", latched ? "true" : "false");
-  btn.classList.toggle("is-latched-stop", latched);
-  const label = latched
-    ? isZh
-      ? "解除停机"
-      : "Release Stop"
-    : state.snapshot.systemMode === "ACTIVE"
-      ? isZh
-        ? "运行中 · 停机"
-        : "Active · Stop"
-      : isZh
-        ? "紧急停机"
-        : "Latching Stop";
-  setTopbarActionLabel(btn, label);
-  btn.title = latched
-    ? isZh
-      ? "当前处于紧急停机锁定态，点击解除"
-      : "System is in Latched Stop; click to release"
-    : isZh
-      ? "触发紧急停机锁定"
-      : "Trigger Latching Stop";
 }
 
 function syncDockStripUI(state: ChromeHostState): void {
@@ -2638,30 +2597,6 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
   });
 
   registerWidgetAction({
-    id: TALARIA_ACTION_IDS.latchingStop,
-    target: "topbar",
-    label: MSG_ACTION_LATCHING_STOP,
-    icon: "talaria-stop",
-    iconOnly: false,
-    align: "right",
-    order: 30,
-    run: (ctx) => {
-      const state = getOrCreateHostState(ctx.host);
-      const isZh = state.snapshot.locale === "zh-CN";
-      if (state.snapshot.systemMode === "LATCHED_STOP") {
-        void state.callbacks.onReleaseLatchingStop?.().then(() => {
-          ctx.toast(isZh ? "已解除紧急停机" : "Latching stop released", "info");
-        });
-      } else {
-        const reason = isZh ? "工作台顶栏手动触发紧急停机" : "Manual stop from Vela topbar";
-        void state.callbacks.onTriggerLatchingStop?.(reason).then(() => {
-          ctx.toast(isZh ? "已触发紧急停机" : "Latching stop triggered", "error");
-        });
-      }
-    },
-  });
-
-  registerWidgetAction({
     id: TALARIA_ACTION_IDS.contextPriceAlertBody,
     target: "context:body",
     label: MSG_ACTION_PRICE_ALERT,
@@ -2722,7 +2657,6 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
       state.portals = { ...state.portals, alertsDockBody: dockStrip.bodyEl };
       syncDockStripUI(state);
       syncWatchButton(state);
-      syncLatchingStopButton(state);
       syncExternalAiConnectButton(state);
       emitPortals(state);
       emitAlertsDockState(state);
@@ -2837,7 +2771,6 @@ export function bindTalariaWorkspaceChrome(
   syncSidebarBadge(state);
   syncDockStripUI(state);
   syncWatchButton(state);
-  syncLatchingStopButton(state);
   syncExternalAiConnectButton(state);
   syncBottombarRangeTooltips(state);
   emitPortals(state);
@@ -2863,7 +2796,6 @@ export function updateTalariaWorkspaceChrome(
   syncSidebarBadge(state);
   syncDockStripUI(state);
   syncWatchButton(state);
-  syncLatchingStopButton(state);
   syncExternalAiConnectButton(state);
   syncBottombarRangeTooltips(state);
   state.indicatorsDialog?.refresh();

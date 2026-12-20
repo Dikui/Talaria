@@ -319,9 +319,29 @@ export interface WorkbenchMessages {
   readonly localeButtonAria: string;
   readonly triggerLatchingStop: string;
   readonly manualStopReason: string;
+  readonly emergencyStopBtn: string;
+  readonly emergencyStopPendingBtn: string;
+  readonly emergencyStopUnconfirmedBtn: string;
+  readonly emergencyStopLockedBtn: string;
+  readonly emergencyStopTooltip: string;
+  readonly emergencyStopUnconfirmedTooltip: string;
+  readonly emergencyStopLockedTooltip: string;
+  readonly stopModePending: string;
+  readonly stopModeUnconfirmed: string;
+  readonly stopModeLocked: string;
   readonly latchedStopTitle: string;
   readonly latchedStopBody: string;
   readonly unlockSystem: string;
+  readonly unlockConfirmTitle: string;
+  readonly unlockConfirmBody: string;
+  readonly unlockConfirmAuditNote: string;
+  readonly unlockConfirmBtn: string;
+  readonly unlockConfirmPendingBtn: string;
+  stopUnconfirmedError(actualMode?: string): string;
+  readonly unlockStillLockedError: string;
+  readonly auditRefreshFailedPrefix: string;
+  readonly gatewayModeApiUnavailable: string;
+  modeSwitchMismatchError(expected: string, actual: string): string;
   readonly gatewayErrorPrefix: string;
   readonly retry: string;
 
@@ -1961,9 +1981,34 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   localeButtonAria: "切换中英文 / Switch language",
   triggerLatchingStop: "触发单向停止",
   manualStopReason: "工作台人工触发单向停止",
-  latchedStopTitle: "单向停止保护态已激活",
-  latchedStopBody: " — 执行边界已锁死，仅经身份核实的人工操作员可手动解锁恢复。",
-  unlockSystem: "人工解锁恢复",
+  emergencyStopBtn: "紧急停机",
+  emergencyStopPendingBtn: "停机中…",
+  emergencyStopUnconfirmedBtn: "停机未确认 · 重试",
+  emergencyStopLockedBtn: "已锁定",
+  emergencyStopTooltip: "触发系统单向停止保护态（全局锁死执行边界，非当前账户平仓）",
+  emergencyStopUnconfirmedTooltip: "网关未确认系统停机已生效，点击重试",
+  emergencyStopLockedTooltip: "系统已锁定；解锁请使用下方横幅",
+  stopModePending: "停机请求中",
+  stopModeUnconfirmed: "停机未确认",
+  stopModeLocked: "已锁定",
+  latchedStopTitle: "系统已锁定停机",
+  latchedStopBody: " — 执行边界已锁死（非仅当前账户平仓），仅经人工确认后可解锁至仅分析模式。",
+  unlockSystem: "解锁至仅分析…",
+  unlockConfirmTitle: "确认解锁至「仅分析」",
+  unlockConfirmBody:
+    "解锁后系统将进入仅分析模式，可以看盘、唤醒 AI 与生成草稿，不会自动恢复交易。如需恢复交易，请在执行账户面板中手动切换。",
+  unlockConfirmAuditNote: "此操作将写入不可变审计记录。",
+  unlockConfirmBtn: "确认解锁至仅分析",
+  unlockConfirmPendingBtn: "解锁中…",
+  stopUnconfirmedError: (actualMode) =>
+    actualMode
+      ? `网关未确认停机已锁定（返回模式：${actualMode}），请重试。`
+      : "网关未确认停机已锁定，请检查连接后重试。",
+  unlockStillLockedError: "网关仍返回锁定状态，解锁未完成。",
+  auditRefreshFailedPrefix: "操作已生效，但审计记录刷新失败：",
+  gatewayModeApiUnavailable: "当前网关未提供交易模式切换接口。",
+  modeSwitchMismatchError: (expected, actual) =>
+    `请求切换为「${expected}」，但网关返回「${actual}」。`,
   gatewayErrorPrefix: "网关错误：",
   retry: "重试",
 
@@ -4027,10 +4072,36 @@ const EN_MESSAGES: WorkbenchMessages = {
   localeButtonAria: "切换中英文 / Switch language",
   triggerLatchingStop: "Trigger Latching Stop",
   manualStopReason: "Manual workbench stop",
-  latchedStopTitle: "Latched Stop Active",
+  emergencyStopBtn: "Emergency Stop",
+  emergencyStopPendingBtn: "Stopping…",
+  emergencyStopUnconfirmedBtn: "Stop unconfirmed · Retry",
+  emergencyStopLockedBtn: "Locked",
+  emergencyStopTooltip:
+    "Trigger system latching stop (locks the execution seam globally, not just closing this account)",
+  emergencyStopUnconfirmedTooltip: "Gateway did not confirm latching stop; click to retry",
+  emergencyStopLockedTooltip: "System is locked; use the banner below to unlock",
+  stopModePending: "Stop Requested",
+  stopModeUnconfirmed: "Stop Unconfirmed",
+  stopModeLocked: "Locked",
+  latchedStopTitle: "System Locked (Latched Stop)",
   latchedStopBody:
-    " — System execution seam is locked. Only an authenticated human operator can release this stop.",
-  unlockSystem: "Unlock System",
+    " — System execution seam is locked (not just this account flattened). Manual confirmation is required to unlock to Analysis Only mode.",
+  unlockSystem: "Unlock to Analysis Only…",
+  unlockConfirmTitle: "Confirm Unlock to Analysis Only",
+  unlockConfirmBody:
+    "Unlocking puts the system into Analysis Only mode so you can inspect charts, wake AI, and draft proposals. It will not automatically resume trading. Switch trading mode manually in the Execution & Account panel if needed.",
+  unlockConfirmAuditNote: "This action will be recorded in the immutable audit log.",
+  unlockConfirmBtn: "Confirm Unlock to Analysis Only",
+  unlockConfirmPendingBtn: "Unlocking…",
+  stopUnconfirmedError: (actualMode) =>
+    actualMode
+      ? `Gateway did not confirm latched stop (returned mode: ${actualMode}). Please retry.`
+      : "Gateway did not confirm latched stop. Check connection and retry.",
+  unlockStillLockedError: "Gateway still reports locked mode; unlock did not complete.",
+  auditRefreshFailedPrefix: "Action succeeded, but refreshing audit records failed: ",
+  gatewayModeApiUnavailable: "Trading mode API is unavailable on this gateway.",
+  modeSwitchMismatchError: (expected, actual) =>
+    `Requested ${expected}, but gateway returned ${actual}.`,
   gatewayErrorPrefix: "Gateway error: ",
   retry: "Retry",
 

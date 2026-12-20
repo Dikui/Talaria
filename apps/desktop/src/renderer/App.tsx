@@ -113,6 +113,7 @@ import {
   type PendingTrajectoryFocus,
   type PluginConfigToggleUpdate,
   type SnapshotReplayTriggerMeta,
+  type SystemModeActionResult,
   type WorkbenchContextValue,
   type WorkbenchTheme,
   type StrategyLabMode,
@@ -464,6 +465,15 @@ export function App({
   const messages = useMemo(() => getWorkbenchMessages(locale), [locale]);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("disconnected");
   const [systemMode, setSystemMode] = useState<SystemTradingMode>("ANALYSIS_ONLY");
+  const [stopRequestState, setStopRequestState] = useState<
+    "idle" | "pending" | "unconfirmed" | "locked"
+  >("idle");
+  const stopInFlightRef = useRef(false);
+  const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
+  const [unlockPending, setUnlockPending] = useState(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+  const unlockTriggerRef = useRef<HTMLElement | null>(null);
+  const unlockCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const [subAccounts, setSubAccounts] = useState<readonly SubAccountConfig[]>([]);
   const [activeSubAccountId, setActiveSubAccountId] = useState<string>("paper-default");
   const activeSubAccountIdRef = useRef<string>(activeSubAccountId);
@@ -2805,24 +2815,147 @@ export function App({
     }
   }, [collectChartPluginInstances, gatewayClient]);
 
+  useEffect(() => {
+    if (systemMode === "LATCHED_STOP") {
+      setStopRequestState("locked");
+      return;
+    }
+    setStopRequestState((prev) => (prev === "locked" ? "idle" : prev));
+    setUnlockDialogOpen(false);
+    setUnlockError(null);
+  }, [systemMode]);
+
+  useEffect(() => {
+    if (!unlockDialogOpen || typeof document === "undefined") return;
+    unlockCancelBtnRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !unlockPending) {
+        setUnlockDialogOpen(false);
+        setUnlockError(null);
+        const trigger = unlockTriggerRef.current;
+        unlockTriggerRef.current = null;
+        if (trigger && trigger.isConnected) {
+          trigger.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [unlockDialogOpen, unlockPending]);
+
   const triggerLatchingStop = useCallback(
-    async (reason: string) => {
-      await runMutation(async () => {
+    async (reason: string): Promise<SystemModeActionResult> => {
+      if (stopInFlightRef.current) {
+        return { ok: false, error: messages.emergencyStopPendingBtn };
+      }
+      if (systemMode === "LATCHED_STOP") {
+        return { ok: true, mode: "LATCHED_STOP" };
+      }
+      stopInFlightRef.current = true;
+      setStopRequestState("pending");
+      setErrorBanner(null);
+      try {
         const res = await gatewayClient.triggerLatchingStop(reason);
-        setSystemMode(res.mode);
-        setAudits(await gatewayClient.listAuditRecords(20));
-      });
+        if (!res || res.mode !== "LATCHED_STOP") {
+          const returnedMode = res && typeof res.mode === "string" ? res.mode : undefined;
+          if (returnedMode) {
+            setSystemMode(returnedMode);
+          }
+          const msg = messages.stopUnconfirmedError(returnedMode);
+          setStopRequestState("unconfirmed");
+          setErrorBanner(msg);
+          return returnedMode
+            ? { ok: false, mode: returnedMode, error: msg }
+            : { ok: false, error: msg };
+        }
+        setSystemMode("LATCHED_STOP");
+        setStopRequestState("locked");
+        let auditError: string | undefined;
+        try {
+          setAudits(await gatewayClient.listAuditRecords(20));
+        } catch (error) {
+          auditError = error instanceof Error ? error.message : String(error);
+          setErrorBanner(`${messages.auditRefreshFailedPrefix}${auditError}`);
+        }
+        return auditError ? { ok: true, mode: res.mode, auditError } : { ok: true, mode: res.mode };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setStopRequestState("unconfirmed");
+        setErrorBanner(msg);
+        return { ok: false, error: msg };
+      } finally {
+        stopInFlightRef.current = false;
+      }
     },
-    [gatewayClient, runMutation],
+    [gatewayClient, messages, systemMode],
   );
 
-  const releaseLatchingStop = useCallback(async () => {
-    await runMutation(async () => {
+  const releaseLatchingStop = useCallback(async (): Promise<SystemModeActionResult> => {
+    setErrorBanner(null);
+    try {
       const res = await gatewayClient.releaseLatchingStop();
+      if (!res || typeof res.mode !== "string") {
+        setErrorBanner(messages.unlockStillLockedError);
+        return { ok: false, error: messages.unlockStillLockedError };
+      }
       setSystemMode(res.mode);
-      setAudits(await gatewayClient.listAuditRecords(20));
-    });
-  }, [gatewayClient, runMutation]);
+      if (res.mode === "LATCHED_STOP") {
+        setStopRequestState("locked");
+        setErrorBanner(messages.unlockStillLockedError);
+        return { ok: false, mode: res.mode, error: messages.unlockStillLockedError };
+      }
+      setStopRequestState("idle");
+      let auditError: string | undefined;
+      try {
+        setAudits(await gatewayClient.listAuditRecords(20));
+      } catch (error) {
+        auditError = error instanceof Error ? error.message : String(error);
+        setErrorBanner(`${messages.auditRefreshFailedPrefix}${auditError}`);
+      }
+      return auditError ? { ok: true, mode: res.mode, auditError } : { ok: true, mode: res.mode };
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      setErrorBanner(msg);
+      return { ok: false, error: msg };
+    }
+  }, [gatewayClient, messages]);
+
+  const requestUnlockConfirm = useCallback(() => {
+    if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      unlockTriggerRef.current = document.activeElement;
+    }
+    setUnlockError(null);
+    setUnlockDialogOpen(true);
+  }, []);
+
+  const closeUnlockConfirm = useCallback(() => {
+    if (unlockPending) return;
+    setUnlockDialogOpen(false);
+    setUnlockError(null);
+    const trigger = unlockTriggerRef.current;
+    unlockTriggerRef.current = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+    }
+  }, [unlockPending]);
+
+  const confirmUnlockFromDialog = useCallback(async () => {
+    if (unlockPending) return;
+    setUnlockPending(true);
+    setUnlockError(null);
+    try {
+      const res = await releaseLatchingStop();
+      if (!res.ok) {
+        setUnlockError(res.error);
+        return;
+      }
+      setUnlockDialogOpen(false);
+      setUnlockError(null);
+      unlockTriggerRef.current = null;
+    } finally {
+      setUnlockPending(false);
+    }
+  }, [releaseLatchingStop, unlockPending]);
 
   const focusedEffectiveInstrumentId = focusedReplay
     ? focusedReplay.snapshot.instrumentId
@@ -3243,15 +3376,41 @@ export function App({
   );
 
   const setTradingModeAction = useCallback(
-    async (mode: SystemTradingMode, reason: string) => {
-      if (!gatewayClient.setTradingMode) return;
-      await runMutation(async () => {
-        const res = await gatewayClient.setTradingMode!(mode, reason);
+    async (mode: SystemTradingMode, reason: string): Promise<SystemModeActionResult> => {
+      if (!gatewayClient.setTradingMode) {
+        return { ok: false, error: messages.gatewayModeApiUnavailable };
+      }
+      setErrorBanner(null);
+      try {
+        const res = await gatewayClient.setTradingMode(mode, reason);
         setSystemMode(res.mode);
-        await refreshExecutionState();
-      });
+        setStopRequestState(res.mode === "LATCHED_STOP" ? "locked" : "idle");
+        let auditError: string | undefined;
+        try {
+          await refreshExecutionState();
+        } catch (refreshError) {
+          auditError = refreshError instanceof Error ? refreshError.message : String(refreshError);
+          setErrorBanner(`${messages.auditRefreshFailedPrefix}${auditError}`);
+        }
+        if (res.mode !== mode) {
+          const msg = messages.modeSwitchMismatchError(
+            messages.systemMode[mode],
+            messages.systemMode[res.mode],
+          );
+          setErrorBanner(msg);
+          return { ok: false, mode: res.mode, error: msg };
+        }
+        return auditError ? { ok: true, mode: res.mode, auditError } : { ok: true, mode: res.mode };
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setErrorBanner(msg);
+        if (mode === "LATCHED_STOP") {
+          setStopRequestState("unconfirmed");
+        }
+        return { ok: false, error: msg };
+      }
     },
-    [gatewayClient, refreshExecutionState, runMutation],
+    [gatewayClient, messages, refreshExecutionState],
   );
 
   const upsertSubAccountAction = useCallback(
@@ -4001,6 +4160,7 @@ export function App({
     clearInspectedSnapshot,
     triggerLatchingStop,
     releaseLatchingStop,
+    requestUnlockConfirm,
     openDownloadsModal,
     enqueueDownloadJob,
     controlDownloadJob,
@@ -4104,6 +4264,49 @@ export function App({
     [systemHealth, systemAnomalies, feedStatuses, messages],
   );
   const shortLocale: "zh" | "en" = locale === "zh-CN" ? "zh" : "en";
+  const effectiveStopState: "idle" | "pending" | "unconfirmed" | "locked" =
+    systemMode === "LATCHED_STOP"
+      ? "locked"
+      : stopRequestState === "pending"
+        ? "pending"
+        : stopRequestState === "unconfirmed"
+          ? "unconfirmed"
+          : "idle";
+  const headerModeLabel =
+    effectiveStopState === "pending"
+      ? messages.stopModePending
+      : effectiveStopState === "unconfirmed"
+        ? messages.stopModeUnconfirmed
+        : effectiveStopState === "locked"
+          ? messages.stopModeLocked
+          : messages.systemMode[systemMode];
+  const headerModeToneClass =
+    effectiveStopState === "locked"
+      ? "is-locked"
+      : effectiveStopState === "pending"
+        ? "is-pending"
+        : effectiveStopState === "unconfirmed"
+          ? "is-unconfirmed"
+          : systemMode === "ACTIVE"
+            ? "is-active"
+            : systemMode === "REDUCING"
+              ? "is-reducing"
+              : "is-analysis";
+  const headerStopBtnLabel =
+    effectiveStopState === "pending"
+      ? messages.emergencyStopPendingBtn
+      : effectiveStopState === "unconfirmed"
+        ? messages.emergencyStopUnconfirmedBtn
+        : effectiveStopState === "locked"
+          ? messages.emergencyStopLockedBtn
+          : messages.emergencyStopBtn;
+  const headerStopBtnTooltip =
+    effectiveStopState === "unconfirmed"
+      ? messages.emergencyStopUnconfirmedTooltip
+      : effectiveStopState === "locked"
+        ? messages.emergencyStopLockedTooltip
+        : messages.emergencyStopTooltip;
+
   const focusedBarGaps = useMemo(
     () =>
       detectOhlcvBarGaps(
@@ -4323,18 +4526,41 @@ export function App({
               </select>
             )}
 
-            <button
-              type="button"
-              className={`btn-xs ${systemMode === "LATCHED_STOP" ? "btn-primary" : "btn-danger-outline"}`}
-              data-testid="header-stop-btn"
-              onClick={() =>
-                systemMode === "LATCHED_STOP"
-                  ? void releaseLatchingStop()
-                  : void triggerLatchingStop(messages.manualStopReason)
-              }
-            >
-              {messages.systemMode[systemMode]}
-            </button>
+            <div className="header-stop-group">
+              <span
+                className={`header-mode-label ${headerModeToneClass}`}
+                data-testid="header-system-mode-label"
+                data-stop-state={effectiveStopState}
+                data-system-mode={systemMode}
+              >
+                <span className="header-mode-dot" aria-hidden="true" />
+                <span>{headerModeLabel}</span>
+              </span>
+              <button
+                type="button"
+                className={`btn-xs header-stop-btn ${
+                  effectiveStopState === "locked"
+                    ? "is-locked"
+                    : effectiveStopState === "pending"
+                      ? "is-pending"
+                      : effectiveStopState === "unconfirmed"
+                        ? "is-unconfirmed"
+                        : ""
+                }`}
+                data-testid="header-stop-btn"
+                data-stop-state={effectiveStopState}
+                disabled={effectiveStopState === "pending" || effectiveStopState === "locked"}
+                aria-busy={effectiveStopState === "pending"}
+                data-tooltip={headerStopBtnTooltip}
+                data-tooltip-placement="bottom"
+                onClick={() => {
+                  if (effectiveStopState === "pending" || effectiveStopState === "locked") return;
+                  void triggerLatchingStop(messages.manualStopReason);
+                }}
+              >
+                {headerStopBtnLabel}
+              </button>
+            </div>
             <button
               type="button"
               className={`background-mode-indicator ${
@@ -4461,7 +4687,8 @@ export function App({
             <button
               type="button"
               className="btn-unlock-stop"
-              onClick={() => void releaseLatchingStop()}
+              data-testid="unlock-stop-btn"
+              onClick={requestUnlockConfirm}
             >
               {messages.unlockSystem}
             </button>
@@ -4700,12 +4927,6 @@ export function App({
                 </span>
               </button>
             )}
-            <span
-              className={`mode-badge ${systemMode === "LATCHED_STOP" ? "mode-latched" : "mode-normal"}`}
-              data-testid="system-mode-badge"
-            >
-              {messages.systemMode[systemMode]}
-            </span>
           </div>
           <div className="statusbar-right">
             <span className="statusbar-meta mono-small">{focusedEffectiveInstrumentId}</span>
@@ -4734,6 +4955,59 @@ export function App({
           onClose={() => setDownloadsOpen(false)}
           preselectedInstrument={downloadPreselectInstrument}
         />
+        {unlockDialogOpen && (
+          <div
+            className="picker-backdrop unlock-stop-backdrop"
+            data-testid="unlock-stop-backdrop"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) {
+                closeUnlockConfirm();
+              }
+            }}
+          >
+            <div
+              className="picker-dialog unlock-stop-dialog"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="unlock-stop-dialog-title"
+              data-testid="unlock-stop-dialog"
+            >
+              <div className="picker-dialog-header">
+                <h3 id="unlock-stop-dialog-title">{messages.unlockConfirmTitle}</h3>
+              </div>
+              <div className="unlock-stop-body">
+                <p>{messages.unlockConfirmBody}</p>
+                <p className="unlock-stop-note">{messages.unlockConfirmAuditNote}</p>
+                {unlockError && (
+                  <p className="unlock-stop-error" role="alert" data-testid="unlock-stop-error">
+                    {unlockError}
+                  </p>
+                )}
+              </div>
+              <div className="unlock-stop-actions">
+                <button
+                  ref={unlockCancelBtnRef}
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  data-testid="unlock-stop-cancel-btn"
+                  disabled={unlockPending}
+                  onClick={closeUnlockConfirm}
+                >
+                  {messages.cancelBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn-danger btn-xs"
+                  data-testid="unlock-stop-confirm-btn"
+                  disabled={unlockPending}
+                  onClick={() => void confirmUnlockFromDialog()}
+                >
+                  {unlockPending ? messages.unlockConfirmPendingBtn : messages.unlockConfirmBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
         <WorkbenchTooltipLayer />
       </div>
     </WorkbenchContext.Provider>
