@@ -753,17 +753,17 @@ export async function setAlertRuleStatusForGateway(
   }
 }
 
-async function validateWatchlistInstrumentsOrDeny(
+async function resolveWatchlistInstrumentsReadOnly(
   host: AlertWatchlistHost,
   ctx: GatewayCallerContext,
   resource: string,
   instrumentIds: readonly string[],
   snapshotId: string | null,
-): Promise<string[]> {
+): Promise<{ readonly deduped: string[]; readonly toRegister: readonly Instrument[] }> {
   const deduped = dedupeIds(instrumentIds);
   const missing = deduped.filter((id) => !host.dataFoundation.instruments.get(id));
   if (missing.length === 0) {
-    return deduped;
+    return { deduped, toRegister: [] };
   }
 
   const tickers = host.dataFoundation.getLatestMarketTickers?.() ?? [];
@@ -818,23 +818,34 @@ async function validateWatchlistInstrumentsOrDeny(
   const toRegister = Array.from(resolved.values()).filter(
     (inst) => !host.dataFoundation.instruments.get(inst.instrumentId),
   );
-  if (toRegister.length > 0) {
-    host.authorizeOrThrow(ctx, "catalog.write", `catalog:watchlist_register:${resource}`, snapshotId, true);
-    for (const inst of toRegister) {
-      if (!host.dataFoundation.instruments.get(inst.instrumentId)) {
-        host.dataFoundation.registerInstrument(inst);
-        host.recordAudit(
-          ctx,
-          "catalog.write",
-          `catalog:watchlist_register:${inst.instrumentId}`,
-          "ALLOW",
-          `Registered verified instrument ${inst.instrumentId} for ${resource}`,
-          snapshotId,
-        );
-      }
+  return { deduped, toRegister };
+}
+
+function commitWatchlistInstrumentRegistrations(
+  host: AlertWatchlistHost,
+  ctx: GatewayCallerContext,
+  resource: string,
+  toRegister: readonly Instrument[],
+  snapshotId: string | null,
+): void {
+  const pending = toRegister.filter((inst) => !host.dataFoundation.instruments.get(inst.instrumentId));
+  if (pending.length === 0 || !host.dataFoundation.registerInstrument) {
+    return;
+  }
+  host.authorizeOrThrow(ctx, "catalog.write", `catalog:watchlist_register:${resource}`, snapshotId, true);
+  for (const inst of pending) {
+    if (!host.dataFoundation.instruments.get(inst.instrumentId)) {
+      host.dataFoundation.registerInstrument(inst);
+      host.recordAudit(
+        ctx,
+        "catalog.write",
+        `catalog:watchlist_register:${inst.instrumentId}`,
+        "ALLOW",
+        `Registered verified instrument ${inst.instrumentId} for ${resource}`,
+        snapshotId,
+      );
     }
   }
-  return deduped;
 }
 
 export async function listWatchlistsForGateway(
@@ -919,13 +930,53 @@ export async function upsertWatchlistForGateway(
     );
   }
 
-  const validInstrumentIds = await validateWatchlistInstrumentsOrDeny(
+  if (existing && !existing.active) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      targetResource,
+      "CONFLICT",
+      409,
+      `Watchlist is deactivated and cannot be overwritten: ${watchlistId}`,
+      snapRef,
+    );
+  }
+
+  const { deduped: validInstrumentIds, toRegister } = await resolveWatchlistInstrumentsReadOnly(
     host,
     ctx,
     targetResource,
     parsed.data.instrumentIds,
     snapRef,
   );
+
+  // Re-read after awaiting discovery so concurrent deactivation/source conflict aborts before registering.
+  const latest = host.core.getWatchlist(watchlistId);
+  if (latest && latest.source !== expectedSource) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      targetResource,
+      "FORBIDDEN",
+      403,
+      `Cross-source mutation forbidden: ${ctx.principal} (${expectedSource}) cannot overwrite ${latest.source} watchlist ${watchlistId}`,
+      snapRef,
+    );
+  }
+  if (latest && !latest.active) {
+    host.denyGate(
+      ctx,
+      "watchlist.write",
+      targetResource,
+      "CONFLICT",
+      409,
+      `Watchlist was deactivated concurrently: ${watchlistId}`,
+      snapRef,
+    );
+  }
+
+  commitWatchlistInstrumentRegistrations(host, ctx, targetResource, toRegister, snapRef);
+
   const nowTs = host.now();
   const watchlist = ObservationWatchlistSchema.parse({
     watchlistId,
@@ -935,7 +986,7 @@ export async function upsertWatchlistForGateway(
     ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
     ...(parsed.data.snapshotId !== undefined ? { snapshotId: parsed.data.snapshotId } : {}),
     actorId: ctx.reportedActor ?? ctx.actorId,
-    createdTs: existing?.createdTs ?? nowTs,
+    createdTs: latest?.createdTs ?? nowTs,
     updatedTs: nowTs,
     active: true,
   });
@@ -1021,9 +1072,15 @@ export async function patchWatchlistForGateway(
     ...(parsed.data.instrumentIds ?? []),
     ...(parsed.data.addInstrumentIds ?? []),
   ];
-  await validateWatchlistInstrumentsOrDeny(host, ctx, resource, idsToValidate, snapRef);
+  const { toRegister } = await resolveWatchlistInstrumentsReadOnly(
+    host,
+    ctx,
+    resource,
+    idsToValidate,
+    snapRef,
+  );
 
-  // Re-read after awaiting validation/discovery so concurrent edits or deactivation are preserved.
+  // Re-read after awaiting validation/discovery so concurrent edits or deactivation abort before registering.
   const latest = host.core.getWatchlist(normalizedId);
   if (!latest) {
     host.denyGate(ctx, "watchlist.write", resource, "NOT_FOUND", 404, `Watchlist not found: ${normalizedId}`, snapRef);
@@ -1050,6 +1107,8 @@ export async function patchWatchlistForGateway(
       snapRef,
     );
   }
+
+  commitWatchlistInstrumentRegistrations(host, ctx, resource, toRegister, snapRef);
 
   let nextInstrumentIds: readonly string[] = parsed.data.instrumentIds ?? latest.instrumentIds;
   if (parsed.data.addInstrumentIds && parsed.data.addInstrumentIds.length > 0) {

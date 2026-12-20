@@ -3179,13 +3179,15 @@ export function App({
           const res = await gatewayClient.updateScannerConfig!(patch);
           setScannerConfig(res.config);
           setCandidatePool(res.pool);
-          if (gatewayClient.getMarketTickers) {
-            setMarketTickers(await gatewayClient.getMarketTickers());
-          }
-          setAudits(await gatewayClient.listAuditRecords(20));
         },
         { rethrow: true },
       );
+      void Promise.allSettled([
+        gatewayClient.getMarketTickers
+          ? gatewayClient.getMarketTickers().then(setMarketTickers)
+          : Promise.resolve(),
+        gatewayClient.listAuditRecords(20).then(setAudits),
+      ]);
     },
     [gatewayClient, runMutation],
   );
@@ -3207,18 +3209,25 @@ export function App({
       if (!gatewayClient.upsertWatchlistAlertRule) return;
       await runMutation(
         async () => {
-          await gatewayClient.upsertWatchlistAlertRule!(input);
-          const [rules, auditList] = await Promise.all([
-            gatewayClient.listWatchlistAlertRules
-              ? gatewayClient.listWatchlistAlertRules()
-              : Promise.resolve([] as readonly WatchlistAlertRule[]),
-            gatewayClient.listAuditRecords(20),
-          ]);
-          setWatchlistAlerts(rules);
-          setAudits(auditList);
+          const created = await gatewayClient.upsertWatchlistAlertRule!(input);
+          setWatchlistAlerts((prev) => {
+            const idx = prev.findIndex((r) => r.watchlistAlertId === created.watchlistAlertId);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = created;
+              return next;
+            }
+            return [created, ...prev];
+          });
         },
         { rethrow: true },
       );
+      void Promise.allSettled([
+        gatewayClient.listWatchlistAlertRules
+          ? gatewayClient.listWatchlistAlertRules().then(setWatchlistAlerts)
+          : Promise.resolve(),
+        gatewayClient.listAuditRecords(20).then(setAudits),
+      ]);
     },
     [gatewayClient, runMutation],
   );

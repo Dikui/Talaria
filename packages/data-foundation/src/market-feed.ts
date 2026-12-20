@@ -548,8 +548,7 @@ function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
 function decimalStepFromFilterOrPrecision(
   rawFilterStep: unknown,
   rawPrecision: unknown,
-  fallback: DecimalStr,
-): DecimalStr {
+): DecimalStr | null {
   if (rawFilterStep !== undefined && rawFilterStep !== null && rawFilterStep !== "") {
     try {
       const normalized = normalizeExchangeDecimal(rawFilterStep as string | number);
@@ -557,7 +556,7 @@ function decimalStepFromFilterOrPrecision(
         return normalized;
       }
     } catch {
-      // Fall through to precision fallback
+      // Fall through to precision
     }
   }
   if (
@@ -568,7 +567,7 @@ function decimalStepFromFilterOrPrecision(
   ) {
     return assertDecimalStr(rawPrecision === 0 ? "1" : `0.${"0".repeat(rawPrecision - 1)}1`);
   }
-  return fallback;
+  return null;
 }
 
 function scaleFromDecimalStr(step: DecimalStr): number {
@@ -4030,16 +4029,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           }
         }
 
-        const priceTick = decimalStepFromFilterOrPrecision(
-          rawTickSize,
-          s.pricePrecision,
-          assertDecimalStr("0.01"),
-        );
-        const qtyStep = decimalStepFromFilterOrPrecision(
-          rawStepSize,
-          s.quantityPrecision,
-          assertDecimalStr("0.001"),
-        );
+        const priceTick = decimalStepFromFilterOrPrecision(rawTickSize, s.pricePrecision);
+        const qtyStep = decimalStepFromFilterOrPrecision(rawStepSize, s.quantityPrecision);
+        if (priceTick === null || qtyStep === null) {
+          continue;
+        }
         byId.set(instrumentId, {
           instrumentId,
           venue: BINANCE_VENUE,

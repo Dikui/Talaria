@@ -243,14 +243,10 @@ describe("BarConsolidator", () => {
     const instId = "BINANCE:BTC-USDT-PERP";
     consolidator.setTargetTimeframes(instId, ["5m"]);
 
-    // Case A: Live minute 1 starts tracking bucket 0, then missing minute 0 arrives via gap backfill
-    expect(
-      consolidator.ingest1mTick(make1mTick(instId, 1, "100", "102", "99", "101", "1", true))[0]
-        ?.isBarClosed,
-    ).toBe(false);
+    // Case A: First minute (0) arrives via gap_heal BEFORE live minute 1 (must stage and complete on min 4)
     const backfilledMin0 = make1mTick(instId, 0, "100", "101", "99", "100", "1", true).bar;
     expect(consolidator.ingestBackfilled1mBars([backfilledMin0])).toEqual([]);
-    for (let m = 2; m <= 3; m += 1) {
+    for (let m = 1; m <= 3; m += 1) {
       const ev = consolidator.ingest1mTick(make1mTick(instId, m, "100", "102", "99", "101", "1", true));
       expect(ev[0]?.isBarClosed).toBe(false);
     }

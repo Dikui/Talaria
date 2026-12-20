@@ -79,6 +79,12 @@ export interface MarketDataRefreshResult {
   readonly degraded: boolean;
 }
 
+export interface RealtimeSubscriptionOptions {
+  readonly persistTarget?: "auto" | "viewing";
+  readonly healPreSubscriptionGap?: boolean;
+  readonly healDerivatives?: boolean;
+}
+
 export interface DataFoundationPort {
   readonly instruments: InstrumentCatalog;
   listVenues?(): readonly VenueDescriptor[];
@@ -93,7 +99,11 @@ export interface DataFoundationPort {
     },
   ): Promise<readonly Instrument[]>;
   registerInstrument?(instrument: Instrument): Instrument;
-  subscribeRealtime(instrumentId: string, timeframe: Timeframe): AsyncIterable<MarketTickEvent>;
+  subscribeRealtime(
+    instrumentId: string,
+    timeframe: Timeframe,
+    options?: RealtimeSubscriptionOptions,
+  ): AsyncIterable<MarketTickEvent>;
   subscribeDerivatives?(
     instrumentId: string,
     kinds?: readonly DerivativeKind[],

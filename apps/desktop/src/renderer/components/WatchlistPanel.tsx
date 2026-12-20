@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_SCANNER_CONFIG,
   MAX_PINNED_COLLECTORS,
@@ -159,25 +159,34 @@ export function WatchlistPanel({
   const [cfgDirtyFields, setCfgDirtyFields] = useState<ReadonlySet<ScannerConfigDirtyField>>(
     () => new Set(),
   );
+  const cfgDirtyRef = useRef<Set<ScannerConfigDirtyField>>(new Set());
+  const cfgFieldRevRef = useRef<Record<ScannerConfigDirtyField, number>>({
+    enabled: 0,
+    venues: 0,
+    refreshIntervalMs: 0,
+    topVolumeCount: 0,
+    anomalyCount: 0,
+    maxPoolSize: 0,
+    minQuoteVolume24h: 0,
+    minAbsPriceChangePct24h: 0,
+    minAbsFundingRate: 0,
+  });
   const [refreshingPool, setRefreshingPool] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
 
   const markCfgDirty = (field: ScannerConfigDirtyField) => {
+    cfgFieldRevRef.current[field] += 1;
+    cfgDirtyRef.current.add(field);
     setCfgSaved(false);
     setCfgError(null);
-    setCfgDirtyFields((prev) => {
-      if (prev.has(field)) return prev;
-      const next = new Set(prev);
-      next.add(field);
-      return next;
-    });
+    setCfgDirtyFields(new Set(cfgDirtyRef.current));
   };
 
   const effectiveScannerConfig = scannerConfig ?? DEFAULT_SCANNER_CONFIG;
   const effectiveScannerVenuesKey = effectiveScannerConfig.venues.join(",");
 
   useEffect(() => {
-    if (configOpen) {
+    if (configOpen || cfgDirtyFields.size > 0) {
       return;
     }
     setCfgEnabled(effectiveScannerConfig.enabled);
@@ -189,6 +198,7 @@ export function WatchlistPanel({
     setCfgMinVolM(toMillionsInput(effectiveScannerConfig.minQuoteVolume24h));
     setCfgMinChangePct(effectiveScannerConfig.minAbsPriceChangePct24h);
     setCfgMinFundingPct(toPctInput(effectiveScannerConfig.minAbsFundingRate));
+    cfgDirtyRef.current.clear();
     setCfgDirtyFields(new Set());
   }, [
     configOpen,
@@ -458,13 +468,26 @@ export function WatchlistPanel({
       return;
     }
 
+    const submittedRevs: Partial<Record<ScannerConfigDirtyField, number>> = {};
+    for (const field of Object.keys(patch) as ScannerConfigDirtyField[]) {
+      submittedRevs[field] = cfgFieldRevRef.current[field];
+    }
+
     setCfgSaving(true);
     setCfgSaved(false);
     setCfgError(null);
     try {
       await updateScannerConfig(patch);
-      setCfgDirtyFields(new Set());
-      setCfgSaved(true);
+      for (const [field, rev] of Object.entries(submittedRevs) as Array<
+        [ScannerConfigDirtyField, number]
+      >) {
+        if (cfgFieldRevRef.current[field] === rev) {
+          cfgDirtyRef.current.delete(field);
+        }
+      }
+      const nextDirty = new Set(cfgDirtyRef.current);
+      setCfgDirtyFields(nextDirty);
+      setCfgSaved(nextDirty.size === 0);
       setNowTick(Date.now());
     } catch (err) {
       setCfgError(err instanceof Error ? err.message : String(err));

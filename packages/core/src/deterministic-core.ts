@@ -44,6 +44,7 @@ import {
   type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
   type PointInTimeView,
+  type RealtimeSubscriptionOptions,
   type ScannerConfig,
   type SnapshotPluginContextEntry,
   type SnapshotReplayInstance,
@@ -442,7 +443,10 @@ export class DeterministicCore implements DeterministicCorePort {
   >();
   private readonly activeStreams = new Set<{ abort: () => void; done: Promise<void> }>();
   private readonly streamRetryTimers = new Set<ReturnType<typeof setTimeout>>();
-  private readonly managedBarStreams = new Map<string, () => void>();
+  private readonly managedBarStreams = new Map<
+    string,
+    { readonly stop: () => void; readonly modeKey: string }
+  >();
   private readonly managedDerivStreams = new Map<string, AbortController>();
   private focusedStreamTargets: readonly {
     readonly instrumentId: string;
@@ -706,8 +710,8 @@ export class DeterministicCore implements DeterministicCorePort {
       unsub();
     }
     this.foundationUnsubscribers.length = 0;
-    for (const stop of this.managedBarStreams.values()) {
-      stop();
+    for (const entry of this.managedBarStreams.values()) {
+      entry.stop();
     }
     this.managedBarStreams.clear();
     for (const ac of this.managedDerivStreams.values()) {
@@ -785,9 +789,17 @@ export class DeterministicCore implements DeterministicCorePort {
       nowTs,
     });
     this.latestCandidatePool = nextPool;
-    const nextBaseline = new Map<string, MarketTickerSnapshot>(this.previousTickerBaseline);
+    const venueSet = new Set(this.scannerConfig.venues.map((v) => v.trim().toLowerCase()));
+    const maxAgeMs = Math.max(this.scannerConfig.refreshIntervalMs * 2, 120_000);
+    const nextBaseline = new Map<string, MarketTickerSnapshot>();
     for (const snap of snapshots) {
-      nextBaseline.set(snap.instrumentId, snap);
+      if (
+        snap.contractType === "perpetual" &&
+        venueSet.has(snap.venue.trim().toLowerCase()) &&
+        nowTs - snap.tsEvent <= maxAgeMs
+      ) {
+        nextBaseline.set(snap.instrumentId, snap);
+      }
     }
     this.previousTickerBaseline = nextBaseline;
     this.eventStreamImpl.emit({
@@ -1853,19 +1865,46 @@ export class DeterministicCore implements DeterministicCorePort {
     }
     const desiredBars = this.computeDesiredBarTargets();
 
-    for (const [key, stop] of this.managedBarStreams.entries()) {
+    for (const [key, entry] of this.managedBarStreams.entries()) {
       if (!desiredBars.has(key)) {
-        stop();
+        entry.stop();
         this.managedBarStreams.delete(key);
       }
     }
 
     for (const [key, target] of desiredBars.entries()) {
+      const watchlistOnly = this.isWatchlistOnlyStream(target.instrumentId, target.timeframe);
+      let subOptions: RealtimeSubscriptionOptions | undefined;
+      let modeKey = "auto:1:1";
+      if (watchlistOnly) {
+        const directRules =
+          this.activeWatchlistAlertsByStreamKey.get(`${target.timeframe}|${target.instrumentId}`) ??
+          [];
+        const synthNeedsDerivs =
+          target.timeframe === "1m" &&
+          Array.from(this.watchlistSynthesizedTargets.get(target.instrumentId) ?? []).some((tf) =>
+            (this.activeWatchlistAlertsByStreamKey.get(`${tf}|${target.instrumentId}`) ?? []).some(
+              (r) => this.conditionRequiresDerivatives(r.condition, tf),
+            ),
+          );
+        const needsDerivs =
+          synthNeedsDerivs ||
+          directRules.some((r) => this.conditionRequiresDerivatives(r.condition, target.timeframe));
+        subOptions = {
+          persistTarget: "viewing",
+          healPreSubscriptionGap: false,
+          healDerivatives: needsDerivs,
+        };
+        modeKey = `viewing:0:${needsDerivs ? 1 : 0}`;
+      }
+      const existing = this.managedBarStreams.get(key);
+      if (existing && existing.modeKey !== modeKey) {
+        existing.stop();
+        this.managedBarStreams.delete(key);
+      }
       if (!this.managedBarStreams.has(key)) {
-        this.managedBarStreams.set(
-          key,
-          this.startRealtimeStream(target.instrumentId, target.timeframe),
-        );
+        const stop = this.startRealtimeStream(target.instrumentId, target.timeframe, subOptions);
+        this.managedBarStreams.set(key, { stop, modeKey });
       }
     }
 
@@ -2852,6 +2891,13 @@ export class DeterministicCore implements DeterministicCorePort {
       this.dataFoundation.ingestSynthesizedClosedBar?.(tick.bar);
     }
 
+    const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
+    const prevCloseTs = this.lastCloseTsByStream.get(streamKey);
+    if (prevCloseTs !== undefined && tick.tsEvent < prevCloseTs) {
+      // Late historical/out-of-order bar is persisted in Viewing Cache only; never evaluate or broadcast as live.
+      return [];
+    }
+
     this.eventStreamImpl.emit({
       type: "market.tick",
       tsUtc: this.now(),
@@ -2877,8 +2923,6 @@ export class DeterministicCore implements DeterministicCorePort {
 
     const triggered = await this.evaluateAlertsForTick(tick, projection);
     await this.evaluateWatchlistAlertsForTick(tick, projection, localOnlyEval);
-    const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
-    const prevCloseTs = this.lastCloseTsByStream.get(streamKey);
     const isFreshOrEqual = prevCloseTs === undefined || tick.tsEvent >= prevCloseTs;
     if (this.executionEngine && isFreshOrEqual) {
       const currentFinest = this.executionTickTimeframeByInstrument.get(tick.instrumentId);
@@ -3274,7 +3318,12 @@ export class DeterministicCore implements DeterministicCorePort {
       if (!match.matched) {
         continue;
       }
-      if (!this.watchlistAlertAggregator.tryConsumeRateLimit(rule, tick.tsAvailable)) {
+      const reservation = this.watchlistAlertAggregator.reserveHit(
+        rule,
+        tick.instrumentId,
+        tick.tsAvailable,
+      );
+      if (!reservation) {
         continue;
       }
 
@@ -3310,26 +3359,34 @@ export class DeterministicCore implements DeterministicCorePort {
         ]);
       }
 
-      const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
-        {
-          instrumentId: tick.instrumentId,
-          timeframe: tick.timeframe,
-          cutoffTs: tick.tsAvailable,
-          limitBars: Math.min(this.defaultLimitBars, 300),
-          includeDerivatives: this.conditionRequiresDerivatives(rule.condition, tick.timeframe),
-          localOnly: true,
-        },
-        "ALERT_TRIGGER",
-        { pluginContext },
-      );
+      let snapshot: EvidenceSnapshot;
+      try {
+        snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
+          {
+            instrumentId: tick.instrumentId,
+            timeframe: tick.timeframe,
+            cutoffTs: tick.tsAvailable,
+            limitBars: Math.min(this.defaultLimitBars, 300),
+            includeDerivatives: this.conditionRequiresDerivatives(rule.condition, tick.timeframe),
+            localOnly: true,
+          },
+          "ALERT_TRIGGER",
+          { pluginContext },
+        );
+      } catch {
+        this.watchlistAlertAggregator.cancelReservation(reservation);
+        continue;
+      }
 
-      // Re-check rule lifecycle, membership, health, and cooldown after awaiting snapshot freeze.
+      // Re-check rule lifecycle, version, membership, health, and cooldown after awaiting snapshot freeze.
       if (this.isClosed) {
+        this.watchlistAlertAggregator.cancelReservation(reservation);
         return;
       }
       const latestRule = this.store.getWatchlistAlertRule(rule.watchlistAlertId);
       if (
         !latestRule ||
+        latestRule.updatedTs !== rule.updatedTs ||
         resolveWatchlistAlertStatus(latestRule) !== "active" ||
         !latestRule.enabled ||
         !this.resolveWatchlistAlertInstruments(latestRule).includes(tick.instrumentId) ||
@@ -3340,6 +3397,7 @@ export class DeterministicCore implements DeterministicCorePort {
           tick.tsAvailable,
         )
       ) {
+        this.watchlistAlertAggregator.cancelReservation(reservation);
         continue;
       }
 
@@ -3354,7 +3412,7 @@ export class DeterministicCore implements DeterministicCorePort {
         ...(prevClose !== undefined ? { prevClose } : {}),
         ...(match.pluginId ? { pluginId: match.pluginId } : {}),
       };
-      this.watchlistAlertAggregator.enqueueHit(latestRule, hit);
+      this.watchlistAlertAggregator.commitHit(reservation, latestRule, hit);
     }
   }
 
@@ -3509,8 +3567,16 @@ export class DeterministicCore implements DeterministicCorePort {
     }
   }
 
-  startRealtimeStream(instrumentId: string, timeframe: Timeframe): () => void {
+  startRealtimeStream(
+    instrumentId: string,
+    timeframe: Timeframe,
+    options?: RealtimeSubscriptionOptions,
+  ): () => void {
     const streamKey = `${instrumentId}:${timeframe}`;
+    const modeKey =
+      options?.persistTarget === "viewing"
+        ? `viewing:${options.healPreSubscriptionGap === false ? 0 : 1}:${options.healDerivatives === false ? 0 : 1}`
+        : "auto:1:1";
     let aborted = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let activeHandle: { abort: () => void; done: Promise<void> } | null = null;
@@ -3526,10 +3592,11 @@ export class DeterministicCore implements DeterministicCorePort {
         activeHandle.abort();
         this.activeStreams.delete(activeHandle);
       }
-      if (this.managedBarStreams.get(streamKey) === stopFn) {
+      if (this.managedBarStreams.get(streamKey)?.stop === stopFn) {
         this.managedBarStreams.delete(streamKey);
       }
     };
+    const managedEntry = { stop: stopFn, modeKey };
 
     const runAttempt = (attempt: number) => {
       if (aborted || this.isClosed) {
@@ -3557,7 +3624,7 @@ export class DeterministicCore implements DeterministicCorePort {
       handle.done = (async () => {
         let wasManaged = false;
         try {
-          const iterable = this.dataFoundation.subscribeRealtime(instrumentId, timeframe);
+          const iterable = this.dataFoundation.subscribeRealtime(instrumentId, timeframe, options);
           iterator = iterable[Symbol.asyncIterator]();
           while (!aborted && !this.isClosed) {
             const step = await iterator.next();
@@ -3577,7 +3644,7 @@ export class DeterministicCore implements DeterministicCorePort {
           if (activeHandle === handle) {
             activeHandle = null;
           }
-          if (this.managedBarStreams.get(streamKey) === stopFn) {
+          if (this.managedBarStreams.get(streamKey)?.stop === stopFn) {
             wasManaged = true;
             this.managedBarStreams.delete(streamKey);
           }
@@ -3619,7 +3686,7 @@ export class DeterministicCore implements DeterministicCorePort {
                   if (this.managedBarStreams.has(streamKey)) {
                     return;
                   }
-                  this.managedBarStreams.set(streamKey, stopFn);
+                  this.managedBarStreams.set(streamKey, managedEntry);
                 }
                 runAttempt(nextAttempt);
               }, delayMs);

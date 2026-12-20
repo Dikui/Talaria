@@ -153,14 +153,8 @@ function createStubDataFoundation(instruments: readonly Instrument[]): {
       state.warmupCalls.push({ instrumentId, timeframe, limitBars });
       return 0;
     },
-    async *subscribeRealtime(_instId: string, _tf: Timeframe, signal?: AbortSignal) {
-      await new Promise<void>((resolve) => {
-        if (signal?.aborted) {
-          resolve();
-          return;
-        }
-        signal?.addEventListener("abort", () => resolve(), { once: true });
-      });
+    async *subscribeRealtime(_instId: string, _tf: Timeframe, _options?: unknown) {
+      await new Promise<void>(() => {});
     },
     async *subscribeDerivatives(
       _instId: string,
@@ -547,7 +541,8 @@ describe("WatchlistAlert engine", () => {
     expect(batches[0]!.suppressedCount).toBe(1);
     expect(batches[0]!.summaryMessage).toContain("1 suppressed");
     expect(core.getWatchlistAlertSuppressedCount("walert-1")).toBe(1);
-    expect(state.snapshotCalls).toHaveLength(2);
+    // Rate limit is settled at commitHit after dedup + post-freeze revalidation (3 matched snapshots evaluated, 1 suppressed).
+    expect(state.snapshotCalls).toHaveLength(3);
     expect(state.promoteCalls).toEqual([]);
   });
 
@@ -788,5 +783,167 @@ describe("WatchlistAlert engine", () => {
     resolveDiscovery?.();
     await upsertPool;
     expect(core.getManagedStreamKeys()).not.toContain("OKX:AVAX-USDT-PERP:1m");
+  });
+
+  it("blocks late out-of-order closed bars from false-triggering live alerts, waits for in-flight window reservations, dedups A/A/B without burning quota, and isolates rule versions", async () => {
+    const dir = makeTempDir();
+    const insts = [
+      makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC"),
+      makeInstrument("BINANCE:ETH-USDT-PERP", "binance", "ETH"),
+    ];
+    const { df } = createStubDataFoundation(insts);
+    let nowTs = 1_700_000_000_000;
+    const freezeResolvers: Array<() => void> = [];
+    const origFreeze = df.freezeEvidenceSnapshot.bind(df);
+    let delayFreeze = false;
+    df.freezeEvidenceSnapshot = async (opts, reason, fOpts) => {
+      if (delayFreeze) {
+        await new Promise<void>((r) => {
+          freezeResolvers.push(r);
+        });
+      }
+      return origFreeze(opts, reason, fOpts);
+    };
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => nowTs,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    const batches: WatchlistAlertBatchEvent[] = [];
+    core.eventStream.subscribe((e) => {
+      if (e.type === "watchlist_alert.triggered") batches.push(e.batch);
+    });
+
+    await core.upsertWatchlist(
+      makeWatchlist("wl-s1s5", ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"]),
+    );
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-s1",
+        target: { kind: "watchlist", watchlistId: "wl-s1s5" },
+        timeframe: "5m",
+        batchWindowMs: 0,
+        perInstrumentCooldownMs: 0,
+        maxTriggersPerWindow: 2,
+        condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+      }),
+    );
+
+    // S1: newer live close is 99, late old 5m bar at 105 must NOT false-trigger or overwrite prevClose
+    await core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "5m", nowTs, "98", "99.5", "97", "99"),
+    );
+    await core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "5m", nowTs - 600_000, "104", "106", "103", "105"),
+    );
+    expect(batches).toHaveLength(0);
+
+    // S5 A/A/B with cooldown=0, maxTriggersPerWindow=2: dedup A so BOTH A and B emit (suppressed=0)
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-aab",
+        target: { kind: "watchlist", watchlistId: "wl-s1s5" },
+        timeframe: "1m",
+        batchWindowMs: 120,
+        perInstrumentCooldownMs: 0,
+        maxTriggersPerWindow: 2,
+        updatedTs: nowTs,
+        condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+      }),
+    );
+    await core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "1m", nowTs - 60_000, "99", "99", "98", "99"),
+    );
+    await core.processMarketTick(
+      makeTick("BINANCE:ETH-USDT-PERP", "1m", nowTs - 60_000, "99", "99", "98", "99"),
+    );
+    await core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "1m", nowTs, "99", "102", "99", "101", true, 60_000),
+    );
+    await core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "1m", nowTs, "99", "103", "99", "102", true, 60_020),
+    );
+    await core.processMarketTick(
+      makeTick("BINANCE:ETH-USDT-PERP", "1m", nowTs, "99", "104", "99", "103", true, 60_040),
+    );
+    await new Promise((r) => setTimeout(r, 170));
+    const aabBatch = batches.find((b) => b.watchlistAlertId === "walert-aab");
+    expect(aabBatch?.hits).toHaveLength(2);
+    expect(aabBatch?.suppressedCount).toBe(0);
+
+    // C1: updating rule updatedTs/threshold while freeze is in flight discards stale-version hit
+    batches.length = 0;
+    delayFreeze = true;
+    const staleHitPromise = core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "1m", nowTs + 60_000, "99", "105", "99", "104", true, 60_000),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-aab",
+        target: { kind: "watchlist", watchlistId: "wl-s1s5" },
+        timeframe: "1m",
+        batchWindowMs: 120,
+        perInstrumentCooldownMs: 0,
+        maxTriggersPerWindow: 2,
+        updatedTs: nowTs + 10_000,
+        condition: { kind: "price_cross_above", threshold: assertDecimalStr("500") },
+      }),
+    );
+    while (freezeResolvers.length > 0) freezeResolvers.shift()!();
+    await staleHitPromise;
+    await new Promise((r) => setTimeout(r, 150));
+    expect(batches).toHaveLength(0);
+  });
+
+  it("keeps two hits 9990ms apart in a single batch when the second snapshot settles after the timer", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowTs = 1_700_000_000_000;
+      const emitted: WatchlistAlertBatchEvent[] = [];
+      const agg = new WatchlistAlertAggregator({
+        now: () => nowTs,
+        onFlushBatch: (b) => emitted.push(b),
+      });
+      const rule = makeRule({
+        watchlistAlertId: "walert-late-snap",
+        batchWindowMs: 10_000,
+        perInstrumentCooldownMs: 0,
+        maxTriggersPerWindow: 2,
+      });
+      const r1 = agg.reserveHit(rule, "BINANCE:BTC-USDT-PERP", nowTs)!;
+      agg.commitHit(r1, rule, {
+        triggerId: "t1",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        snapshotId: "s1",
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: nowTs,
+        message: "hit",
+      });
+      // Second hit reserves at +9990ms (inside 10s window), timer expires at +10000ms, commit arrives at +10020ms
+      nowTs += 9_990;
+      vi.advanceTimersByTime(9_990);
+      const r2 = agg.reserveHit(rule, "BINANCE:ETH-USDT-PERP", nowTs)!;
+      nowTs += 30;
+      vi.advanceTimersByTime(30);
+      expect(emitted).toHaveLength(0); // Held open while r2 is in flight
+      agg.commitHit(r2, rule, {
+        triggerId: "t2",
+        instrumentId: "BINANCE:ETH-USDT-PERP",
+        snapshotId: "s2",
+        triggerPrice: assertDecimalStr("102"),
+        tsTriggered: nowTs - 30,
+        message: "hit",
+      });
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]!.hits).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

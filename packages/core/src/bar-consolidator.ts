@@ -186,8 +186,44 @@ export class BarConsolidator {
 
     const minLiveBucket = this.minLiveBucketByStream.get(streamKey);
     if (backfillOnly) {
-      // Never synthesize or finalize pre-live historical buckets from backfill/warmup.
-      if (minLiveBucket === undefined || bucketStart < minLiveBucket) {
+      if (minLiveBucket === undefined) {
+        // Stage at most one incomplete pre-live bucket so first-bucket gap_heal (e.g. min 0
+        // arriving before live min 1) works, while never finalizing pre-live historical bars.
+        let buckets = this.bucketsByStream.get(streamKey);
+        if (!buckets) {
+          buckets = new Map<number, PendingBucket>();
+          this.bucketsByStream.set(streamKey, buckets);
+        }
+        let bucket = buckets.get(bucketStart);
+        if (!bucket) {
+          bucket = {
+            bucketStart,
+            closedBarsByTs: new Map(),
+            openBar: null,
+          };
+          buckets.set(bucketStart, bucket);
+          while (buckets.size > 1) {
+            const oldestKey = Array.from(buckets.keys()).sort((a, b) => a - b)[0];
+            if (oldestKey === undefined) break;
+            buckets.delete(oldestKey);
+          }
+        }
+        if (isClosed) {
+          bucket.closedBarsByTs.set(bar.tsEvent, bar);
+          if (bucket.openBar && bucket.openBar.tsEvent === bar.tsEvent) {
+            bucket.openBar = null;
+          }
+        }
+        if (this.isBucketComplete(bucket, bucketStart, expectedCount)) {
+          buckets.delete(bucketStart);
+          if (buckets.size === 0) {
+            this.bucketsByStream.delete(streamKey);
+          }
+          this.recordFinalizedBucket(streamKey, bucketStart);
+        }
+        return null;
+      }
+      if (bucketStart < minLiveBucket) {
         return null;
       }
     } else if (minLiveBucket === undefined || bucketStart < minLiveBucket) {

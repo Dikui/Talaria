@@ -328,10 +328,78 @@ describe("Market Scanner Gateway HTTP, WS, and MCP", () => {
     expect(merged.instrumentIds).toContain("BINANCE:DOGE-USDC-PERP");
     expect(df.instruments.get("BINANCE:DOGE-USDC-PERP")?.priceTick).toBe("0.00001");
 
-    // Deactivated watchlist cannot be patched back to active
+    // Deactivated watchlist cannot be patched OR revived via POST upsertWatchlist
     await gateway.deactivateWatchlist(humanCtx, "wl-ok");
     await expect(
       gateway.patchWatchlist(humanCtx, "wl-ok", { addInstrumentIds: ["BINANCE:BTC-USDT-PERP"] }),
     ).rejects.toMatchObject({ statusCode: 409 });
+    await expect(
+      gateway.upsertWatchlist(humanCtx, {
+        watchlistId: "wl-ok",
+        name: "Revive Attempt",
+        instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+
+    // Slow PATCH where watchlist is deactivated during discovery leaves ZERO catalog writes
+    await gateway.upsertWatchlist(humanCtx, {
+      watchlistId: "wl-slow-deact",
+      name: "Slow Deact",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+    });
+    const prevDiscover = df.discoverVenueInstruments.bind(df);
+    let patchStarted!: () => void;
+    const patchStartedP = new Promise<void>((r) => {
+      patchStarted = r;
+    });
+    let releasePatch!: () => void;
+    const patchGate = new Promise<void>((r) => {
+      releasePatch = r;
+    });
+    df.discoverVenueInstruments = async (venue, opts) => {
+      if (venue === "binance") {
+        patchStarted();
+        await patchGate;
+        return [
+          {
+            instrumentId: "BINANCE:PEPE-USDC-PERP",
+            venue: "binance",
+            symbol: "PEPE/USDC:USDC",
+            baseAsset: "PEPE",
+            quoteAsset: "USDC",
+            contractType: "perpetual",
+            priceTick: assertDecimalStr("0.000001"),
+            qtyStep: assertDecimalStr("1"),
+            priceScale: 6,
+            qtyScale: 0,
+            active: true,
+          },
+        ];
+      }
+      return prevDiscover(venue, opts);
+    };
+    const origGetTickers = df.getLatestMarketTickers.bind(df);
+    df.getLatestMarketTickers = (v) => [
+      ...origGetTickers(v),
+      {
+        instrumentId: "BINANCE:PEPE-USDC-PERP",
+        venue: "binance",
+        symbol: "PEPE/USDC:USDC",
+        contractType: "perpetual",
+        lastPrice: assertDecimalStr("0.00002"),
+        priceChangePct24h: assertDecimalStr("15"),
+        quoteVolume24h: assertDecimalStr("50000000"),
+        tsEvent: 1_700_000_000_000,
+        tsAvailable: 1_700_000_000_000,
+      },
+    ];
+    const slowPatchP = gateway.patchWatchlist(humanCtx, "wl-slow-deact", {
+      addInstrumentIds: ["BINANCE:PEPE-USDC-PERP"],
+    });
+    await patchStartedP;
+    await gateway.deactivateWatchlist(humanCtx, "wl-slow-deact");
+    releasePatch();
+    await expect(slowPatchP).rejects.toMatchObject({ statusCode: 409 });
+    expect(df.instruments.get("BINANCE:PEPE-USDC-PERP")).toBeNull();
   });
 });

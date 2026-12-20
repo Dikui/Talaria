@@ -487,4 +487,102 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     });
     expect(restCalls).toEqual([]);
   });
+
+  it("keeps archived unpinned watchlist-only live subscribeRealtime writes strictly in Viewing Cache and skips pre-subscription gap/derivative backfill", async () => {
+    const dir = makeTempDir();
+    const nowTs = 1_700_000_000_000;
+    const restBarCalls: Array<{ sinceTs?: number; untilTs?: number }> = [];
+    const restDerivCalls: number[] = [];
+    const feed = new FixtureMarketFeed({ bars: [] });
+    feed.fetchHistoricalBars = async (_inst, _tf, opts) => {
+      restBarCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs });
+      return [];
+    };
+    feed.fetchHistoricalDerivatives = async () => {
+      restDerivCalls.push(Date.now());
+      return [];
+    };
+    feed.streamBars = async function* (inst, tf) {
+      yield {
+        instrumentId: inst.instrumentId,
+        timeframe: tf,
+        tsEvent: nowTs,
+        tsAvailable: nowTs + 60_000,
+        isBarClosed: true,
+        bar: {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: nowTs,
+          tsAvailable: nowTs + 60_000,
+          open: assertDecimalStr("100"),
+          high: assertDecimalStr("105"),
+          low: assertDecimalStr("99"),
+          close: assertDecimalStr("104"),
+          volume: assertDecimalStr("3"),
+          isClosed: true,
+        },
+      };
+      await new Promise<void>(() => {});
+    };
+
+    const df = new TalariaDataFoundation({ dataDir: dir, feed, now: () => nowTs });
+    cleanups.push(() => df.close());
+    await df.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
+    const hotBefore = df.getHotStats().hotBarCount;
+
+    // Seed an older bar in Viewing Cache so pre-subscription gap would otherwise look like a gap
+    df.ingestSynthesizedClosedBar({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: nowTs - 600_000,
+      tsAvailable: nowTs - 540_000,
+      open: assertDecimalStr("90"),
+      high: assertDecimalStr("92"),
+      low: assertDecimalStr("89"),
+      close: assertDecimalStr("91"),
+      volume: assertDecimalStr("1"),
+      isClosed: true,
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => nowTs,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    await core.upsertWatchlist({
+      watchlistId: "wl-live-tier",
+      name: "Live Tier",
+      source: "HUMAN",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      createdTs: nowTs,
+      updatedTs: nowTs,
+      active: true,
+    });
+    await core.upsertWatchlistAlertRule({
+      watchlistAlertId: "walert-live-price",
+      name: "Live 1m Price",
+      source: "HUMAN",
+      target: { kind: "watchlist", watchlistId: "wl-live-tier" },
+      timeframe: "1m",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("200") },
+      enabled: true,
+      status: "active",
+      perInstrumentCooldownMs: 900_000,
+      batchWindowMs: 0,
+      rateLimitWindowMs: 180_000,
+      maxTriggersPerWindow: 30,
+      createdTs: nowTs,
+      updatedTs: nowTs,
+    });
+
+    await new Promise((r) => setTimeout(r, 60));
+    expect(df.getHotStats().hotBarCount).toBe(hotBefore);
+    expect(restBarCalls).toEqual([]);
+    expect(restDerivCalls).toEqual([]);
+    expect(df.listDownloadJobs()).toHaveLength(0);
+  });
 });

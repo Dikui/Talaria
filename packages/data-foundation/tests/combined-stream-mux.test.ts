@@ -575,4 +575,103 @@ describe("warmupViewingHistory", () => {
     expect(feedClosed).toBe(true);
     await Promise.all([p1, p2]);
   });
+
+  it("aborts rotation on server error id frame, paces mid-rotation addition before closing oldSocket, drops late L0 warm fetch after unsubscribe, and paces multi-gap warmup", async () => {
+    // 1. Rotation rejected by server { id, code: 2, msg } -> aborts rotation & keeps oldSocket open
+    const rejSockets: FakeMuxSocket[] = [];
+    const rejMux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 10,
+      maxStreamsPerControlFrame: 1,
+      controlPaceMs: 25,
+      maxConnectionLifetimeMs: 60,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        rejSockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => rejMux.close());
+    rejMux.subscribe("a@kline_1m", () => {});
+    rejMux.subscribe("b@kline_1m", () => {});
+    const oldRej = rejSockets[0]!;
+    oldRej.open();
+    await new Promise((r) => setTimeout(r, 110));
+    const rotRej = rejSockets[1]!;
+    rotRej.open();
+    const rotMsgId = rotRej.sent[0]!.payload.id;
+    rotRej.emit("message", { data: JSON.stringify({ id: rotMsgId, code: 2, msg: "Invalid request" }) });
+    expect(rotRej.closed).toBe(true);
+    expect(oldRej.closed).toBe(false);
+
+    // 2. Mid-rotation stream C added while B is sending -> C subscribed on newSock paced >=25ms after B before oldSock closes
+    const midSockets: FakeMuxSocket[] = [];
+    const sendTimes: number[] = [];
+    const midMux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 10,
+      maxStreamsPerControlFrame: 1,
+      controlPaceMs: 30,
+      maxConnectionLifetimeMs: 60,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        const origSend = ws.send.bind(ws);
+        ws.send = (raw: string) => {
+          sendTimes.push(Date.now());
+          origSend(raw);
+        };
+        midSockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => midMux.close());
+    midMux.subscribe("a@kline_1m", () => {});
+    midMux.subscribe("b@kline_1m", () => {});
+    const oldMid = midSockets[0]!;
+    oldMid.open();
+    await new Promise((r) => setTimeout(r, 110));
+    const newMid = midSockets[1]!;
+    sendTimes.length = 0;
+    newMid.open();
+    midMux.subscribe("c@kline_1m", () => {});
+    await new Promise((r) => setTimeout(r, 110));
+    expect(newMid.sent.length).toBeGreaterThanOrEqual(3);
+    expect(oldMid.closed).toBe(true);
+    expect(sendTimes[2]! - sendTimes[1]!).toBeGreaterThanOrEqual(20);
+
+    // 3. Late L0 warm fetch resolving after unsubscribe must NOT refill latestMarketTickersByInstrument
+    const dir = makeTempDir();
+    let releaseWarm!: () => void;
+    const nowStart = Date.now();
+    const feed = new FixtureMarketFeed({ bars: [] });
+    feed.fetchMarketTickerSnapshots = async () => {
+      await new Promise<void>((r) => {
+        releaseWarm = r;
+      });
+      return [
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          venue: "binance",
+          symbol: "BTC/USDT:USDT",
+          contractType: "perpetual",
+          lastPrice: assertDecimalStr("95000"),
+          priceChangePct24h: assertDecimalStr("1"),
+          quoteVolume24h: assertDecimalStr("900000000"),
+          tsEvent: nowStart,
+          tsAvailable: nowStart,
+        },
+      ];
+    };
+    const df = new TalariaDataFoundation({ dataDir: dir, feed });
+    cleanups.push(() => df.close());
+    const ac = new AbortController();
+    const iter = df.subscribeMarketTickers(["binance"], ac.signal)[Symbol.asyncIterator]();
+    const nextP = iter.next();
+    await new Promise((r) => setTimeout(r, 15));
+    ac.abort();
+    await nextP;
+    releaseWarm?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(df.getLatestMarketTickers("binance")).toHaveLength(0);
+  });
 });

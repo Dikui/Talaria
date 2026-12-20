@@ -550,5 +550,23 @@ describe("WatchlistPanel", () => {
     failSave = false;
     fireEvent.click(screen.getByTestId("scanner-cfg-save"));
     await waitFor(() => expect(screen.getByText(/已保存|Saved/)).toBeTruthy());
+
+    // C13: Editing another field while save is in flight preserves the new dirty edit after save resolves
+    let resolveInFlight!: () => void;
+    updateScannerConfig.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          resolveInFlight = r;
+        }),
+    );
+    fireEvent.change(screen.getByTestId("scanner-cfg-max-pool"), { target: { value: "60" } });
+    fireEvent.click(screen.getByTestId("scanner-cfg-save"));
+    fireEvent.change(screen.getByTestId("scanner-cfg-top-vol"), { target: { value: "25" } });
+    resolveInFlight!();
+    await waitFor(() => expect(screen.queryByText(/已保存|Saved/)).toBeNull());
+    fireEvent.click(screen.getByTestId("scanner-cfg-save"));
+    await waitFor(() =>
+      expect(updateScannerConfig).toHaveBeenLastCalledWith({ topVolumeCount: 25 }),
+    );
   });
 });
