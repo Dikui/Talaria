@@ -904,4 +904,95 @@ describe("7-Step Deterministic Risk Guard", () => {
     expect(blockedByAnomaly.allowed).toBe(false);
     expect(blockedByAnomaly.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
   });
+
+  it("allows partial take-profit below minNetRR when trailing stop is enabled on the remainder and net R:R is positive", () => {
+    const ledger = new TwoPhaseLedger();
+    const inst = makeInstrument();
+    const sub = createDefaultSubAccountConfig("paper-partial-tp", 1_700_000_000_000, {
+      minNetRR: assertDecimalStr("1.5"),
+    });
+    ledger.ensureSubAccount(sub);
+
+    const allowed = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: sub.subAccountId,
+        entryPrice: assertDecimalStr("50000"),
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [{ price: assertDecimalStr("50900"), ratioPct: assertDecimalStr("50") }],
+        trailingStop: { enabled: true, callbackPct: assertDecimalStr("4.5") },
+      }),
+      instrument: inst,
+      subAccount: sub,
+      systemMode: "ACTIVE",
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(allowed.status).toBe("ALLOW");
+    const step5 = allowed.steps.find((s) => s.step === 5);
+    expect(step5?.passed).toBe(true);
+    expect(step5?.message).toContain("Partial take-profit (50%");
+    expect(step5?.message).toContain("trailing stop enabled on remaining 50%");
+  });
+
+  it("denies 100% capped take-profit below minNetRR even when trailing stop is enabled", () => {
+    const ledger = new TwoPhaseLedger();
+    const inst = makeInstrument();
+    const sub = createDefaultSubAccountConfig("paper-capped-tp", 1_700_000_000_000, {
+      minNetRR: assertDecimalStr("1.5"),
+    });
+    ledger.ensureSubAccount(sub);
+
+    const denied = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: sub.subAccountId,
+        entryPrice: assertDecimalStr("50000"),
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [{ price: assertDecimalStr("50900"), ratioPct: assertDecimalStr("100") }],
+        trailingStop: { enabled: true, callbackPct: assertDecimalStr("4.5") },
+      }),
+      instrument: inst,
+      subAccount: sub,
+      systemMode: "ACTIVE",
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(denied.status).toBe("DENY");
+    expect(denied.code).toBe("INSUFFICIENT_NET_RR");
+  });
+
+  it("denies partial take-profit with non-positive full-cost net R:R even when trailing stop is enabled", () => {
+    const ledger = new TwoPhaseLedger();
+    const inst = makeInstrument();
+    const sub = createDefaultSubAccountConfig("paper-neg-partial-tp", 1_700_000_000_000, {
+      minNetRR: assertDecimalStr("1.5"),
+    });
+    ledger.ensureSubAccount(sub);
+
+    const denied = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: sub.subAccountId,
+        entryPrice: assertDecimalStr("50000"),
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [{ price: assertDecimalStr("50010"), ratioPct: assertDecimalStr("50") }],
+        trailingStop: { enabled: true, callbackPct: assertDecimalStr("4.5") },
+      }),
+      instrument: inst,
+      subAccount: sub,
+      systemMode: "ACTIVE",
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(denied.status).toBe("DENY");
+    expect(denied.code).toBe("INSUFFICIENT_NET_RR");
+    expect(denied.reason).toContain("must be positive after full-cost friction");
+  });
 });

@@ -812,6 +812,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
   if (plan.takeProfitTargets && plan.takeProfitTargets.length > 0) {
     let weightedNetRR = dec("0");
     let totalRatio = dec("0");
+    let minTargetNetRR: ReturnType<typeof dec> | null = null;
     for (const tp of plan.takeProfitTargets) {
       const ratio = dec(tp.ratioPct);
       totalRatio = totalRatio.plus(ratio);
@@ -844,24 +845,46 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
       const netReward = reward.minus(entryFric).minus(exitFric).minus(fundingDragPerUnit);
       const riskPerUnit = stopDist.plus(entryFric).plus(stopExitFric);
       const rr = riskPerUnit.gt("0") ? netReward.dividedBy(riskPerUnit) : dec("0");
+      if (minTargetNetRR === null || rr.lt(minTargetNetRR)) {
+        minTargetNetRR = rr;
+      }
       weightedNetRR = weightedNetRR.plus(rr.times(ratio));
     }
     const finalNetRR = totalRatio.gt("0") ? weightedNetRR.dividedBy(totalRatio) : dec("0");
-    if (finalNetRR.lt(dec(subAccount.minNetRR))) {
-      return deny(
-        5,
-        "net_rr_gate",
-        "INSUFFICIENT_NET_RR",
-        `Full-cost net R:R ${fmtDec(finalNetRR)} is below minNetRR ${subAccount.minNetRR}`,
-        sizing,
-      );
+    if (plan.trailingStop?.enabled === true && totalRatio.gt("0") && totalRatio.lt(dec("100"))) {
+      const floorNetRR = minTargetNetRR ?? dec("0");
+      if (!floorNetRR.gt("0")) {
+        return deny(
+          5,
+          "net_rr_gate",
+          "INSUFFICIENT_NET_RR",
+          `Partial take-profit net R:R ${fmtDec(floorNetRR)} must be positive after full-cost friction`,
+          sizing,
+        );
+      }
+      steps.push({
+        step: 5,
+        name: "net_rr_gate",
+        passed: true,
+        message: `Partial take-profit (${fmtDec(totalRatio)}% @ net R:R ${fmtDec(finalNetRR)}) with trailing stop enabled on remaining ${fmtDec(dec("100").minus(totalRatio))}%`,
+      });
+    } else {
+      if (finalNetRR.lt(dec(subAccount.minNetRR))) {
+        return deny(
+          5,
+          "net_rr_gate",
+          "INSUFFICIENT_NET_RR",
+          `Full-cost net R:R ${fmtDec(finalNetRR)} is below minNetRR ${subAccount.minNetRR}`,
+          sizing,
+        );
+      }
+      steps.push({
+        step: 5,
+        name: "net_rr_gate",
+        passed: true,
+        message: `Full-cost net R:R ${fmtDec(finalNetRR)} >= ${subAccount.minNetRR}`,
+      });
     }
-    steps.push({
-      step: 5,
-      name: "net_rr_gate",
-      passed: true,
-      message: `Full-cost net R:R ${fmtDec(finalNetRR)} >= ${subAccount.minNetRR}`,
-    });
   } else {
     steps.push({
       step: 5,

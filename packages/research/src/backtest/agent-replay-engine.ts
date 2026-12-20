@@ -619,6 +619,7 @@ export class AgentReplayRunStepper {
   private turnoverNotional = dec("0");
   private peakEq: ReturnType<typeof dec>;
   private readonly firstClose: DecimalStr;
+  private readonly buyHoldFirstClose: DecimalStr;
   private readonly pitTimeline: PitBarTimeline;
   private readonly hasDelayedBarRevisions: boolean;
   private readonly baseRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
@@ -683,6 +684,7 @@ export class AgentReplayRunStepper {
       Math.max(0, totalBars - 2),
       params.request.warmupBars ?? defaultWarmup,
     );
+    this.buyHoldFirstClose = params.dataset.bars[this.warmupBars]?.close ?? this.firstClose;
     this.decisionStrideBars = Math.max(1, params.request.decisionStrideBars ?? 4);
     this.maxWakeups = Math.max(1, params.request.maxWakeups ?? 60);
     this.triggerMode = params.request.triggerMode ?? "hybrid";
@@ -1632,15 +1634,20 @@ export class AgentReplayRunStepper {
       latencyDriftTotal: fmtDec(this.totalLatencyDrift),
       grossTheoreticalPnlTotal: fmtDec(this.totalGrossTheo),
     });
+    const activeStartBar = allBars[this.warmupBars] ?? allBars[0]!;
+    const activeStartTs =
+      this.warmupBars > 0
+        ? barCloseTs(activeStartBar.tsEvent, this.request.timeframe)
+        : this.request.startTs;
     const metrics = computeBacktestMetrics({
       initialCapital: this.initialCapital,
       finalEquity,
-      startTs: this.request.startTs,
+      startTs: activeStartTs,
       endTs: this.request.endTs,
       trades: this.completedTrades,
       equityCurve: this.equityCurve,
       waterfall,
-      buyHoldFirstClose: this.firstClose,
+      buyHoldFirstClose: this.buyHoldFirstClose,
       buyHoldLastClose: finalBar.close,
       turnoverNotional: fmtDec(this.turnoverNotional),
     });
@@ -1740,22 +1747,24 @@ export class AgentReplayRunStepper {
         this.processSettlementOnSubBar(settlementBar, barEndTs);
       }
 
-      const curEq = this.getCurrentEquity(this.latestMarkPrice);
-      if (curEq.gt(this.peakEq)) this.peakEq = curEq;
-      const dd = this.peakEq.gt(curEq) ? this.peakEq.minus(curEq) : dec("0");
-      const ddPct = this.peakEq.gt("0")
-        ? dd.dividedBy(this.peakEq).times(dec("100"))
-        : dec("0");
-      const benchEq = dec(this.initialCapital).times(
-        dec(settlementBar.close).dividedBy(dec(this.firstClose)),
-      );
-      this.equityCurve.push({
-        tsEvent: barEndTs,
-        equity: fmtDec(curEq),
-        drawdown: fmtDec(dd),
-        drawdownPct: fmtDec(ddPct),
-        benchmarkEquity: fmtDec(benchEq),
-      });
+      if (i >= this.warmupBars) {
+        const curEq = this.getCurrentEquity(this.latestMarkPrice);
+        if (curEq.gt(this.peakEq)) this.peakEq = curEq;
+        const dd = this.peakEq.gt(curEq) ? this.peakEq.minus(curEq) : dec("0");
+        const ddPct = this.peakEq.gt("0")
+          ? dd.dividedBy(this.peakEq).times(dec("100"))
+          : dec("0");
+        const benchEq = dec(this.initialCapital).times(
+          dec(settlementBar.close).dividedBy(dec(this.buyHoldFirstClose)),
+        );
+        this.equityCurve.push({
+          tsEvent: barEndTs,
+          equity: fmtDec(curEq),
+          drawdown: fmtDec(dd),
+          drawdownPct: fmtDec(ddPct),
+          benchmarkEquity: fmtDec(benchEq),
+        });
+      }
 
       const eligibleForDecision = canWakeHere && decisionBar !== undefined;
 

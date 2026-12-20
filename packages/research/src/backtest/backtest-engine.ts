@@ -888,9 +888,12 @@ export class BacktestEngine {
       let totalLiqPenalty = dec("0");
       let turnoverNotional = dec("0");
       let peakEq = dec(initialCapital);
-      const firstClose = allBars[0]!.close;
       const orderLatencyMs = request.orderLatencyMs ?? 1000;
       const warmupBars = Math.min(allBars.length - 1, request.warmupBars ?? 0);
+      const activeStartBar = allBars[warmupBars] ?? allBars[0]!;
+      const buyHoldFirstClose = activeStartBar.close;
+      const activeStartTs =
+        warmupBars > 0 ? barCloseTs(activeStartBar.tsEvent, request.timeframe) : request.startTs;
 
       const getCurrentEquity = (refMark: DecimalStr): ReturnType<typeof dec> => {
         const snap = ledger.getBalanceSnapshot(
@@ -1374,18 +1377,22 @@ export class BacktestEngine {
         }
 
         // Record equity curve point at primary bar close
-        const curEq = getCurrentEquity(latestMarkPrice);
-        if (curEq.gt(peakEq)) peakEq = curEq;
-        const dd = peakEq.gt(curEq) ? peakEq.minus(curEq) : dec("0");
-        const ddPct = peakEq.gt("0") ? dd.dividedBy(peakEq).times(dec("100")) : dec("0");
-        const benchEq = dec(initialCapital).times(dec(settlementBar.close).dividedBy(dec(firstClose)));
-        equityCurve.push({
-          tsEvent: barEndTs,
-          equity: fmtDec(curEq),
-          drawdown: fmtDec(dd),
-          drawdownPct: fmtDec(ddPct),
-          benchmarkEquity: fmtDec(benchEq),
-        });
+        if (i >= warmupBars) {
+          const curEq = getCurrentEquity(latestMarkPrice);
+          if (curEq.gt(peakEq)) peakEq = curEq;
+          const dd = peakEq.gt(curEq) ? peakEq.minus(curEq) : dec("0");
+          const ddPct = peakEq.gt("0") ? dd.dividedBy(peakEq).times(dec("100")) : dec("0");
+          const benchEq = dec(initialCapital).times(
+            dec(settlementBar.close).dividedBy(dec(buyHoldFirstClose)),
+          );
+          equityCurve.push({
+            tsEvent: barEndTs,
+            equity: fmtDec(curEq),
+            drawdown: fmtDec(dd),
+            drawdownPct: fmtDec(ddPct),
+            benchmarkEquity: fmtDec(benchEq),
+          });
+        }
 
         // 2. Evaluate strategy signal strictly on closed PIT-visible bar (after warmup)
         if (i >= warmupBars && i < allBars.length - 1 && decisionBar) {
@@ -1616,12 +1623,12 @@ export class BacktestEngine {
       const metrics = computeBacktestMetrics({
         initialCapital,
         finalEquity,
-        startTs: request.startTs,
+        startTs: activeStartTs,
         endTs: request.endTs,
         trades: completedTrades,
         equityCurve,
         waterfall,
-        buyHoldFirstClose: firstClose,
+        buyHoldFirstClose,
         buyHoldLastClose: finalBar.close,
         turnoverNotional: fmtDec(turnoverNotional),
       });

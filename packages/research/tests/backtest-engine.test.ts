@@ -555,4 +555,48 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
     expect(Number(report.trades[0]!.exitPrice)).toBeGreaterThan(51000);
     expect(report.waterfall.identityResidual).toBe("0");
   });
+
+  it("excludes warmup bars from buyHoldReturnPct and equityCurve benchmark baseline", async () => {
+    const inst = makeInstrument();
+    const baseTs = 1_700_000_000_000;
+    const closes = ["50000", "62500", "75000", "72000", "69000", "67500"];
+    const bars1m = closes.map((px, i) =>
+      makeBar("1m", baseTs + i * 60_000, px, px, px, px),
+    );
+    const df = makeFakeDf({
+      instrument: inst,
+      bars15m: bars1m,
+      bars1m,
+    });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const engine = new BacktestEngine({ dataFoundation: df, registry });
+    const report = await engine.run(
+      {
+        instrumentId: inst.instrumentId,
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + closes.length * 60_000,
+        warmupBars: 2,
+        runLookAheadAudit: false,
+        runWarmupDriftAudit: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      },
+      {
+        skipValidationSuite: true,
+        signalGenerator: () => null,
+      },
+    );
+
+    expect(report.startTs).toBe(baseTs);
+    expect(report.metrics.buyHoldReturnPct).toBe("-10");
+    expect(report.equityCurve).toHaveLength(4);
+    expect(report.equityCurve[0]!.benchmarkEquity).toBe("10000");
+    expect(report.equityCurve[3]!.benchmarkEquity).toBe("9000");
+    expect(report.waterfall.identityResidual).toBe("0");
+  });
 });

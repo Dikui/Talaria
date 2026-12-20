@@ -1019,4 +1019,53 @@ describe("Agent Historical Replay Engine", () => {
       await manager.dispose();
     }
   });
+
+  it("excludes warmup bars from buyHoldReturnPct and equityCurve benchmark baseline", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const closes = ["50000", "62500", "75000", "72000", "69000", "67500"];
+    const bars1m = closes.map((px, i) =>
+      makeCustom1mBar(startTs + i * 60_000, px, px, px, px),
+    );
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
+    const manager = new AgentReplayManager({ backtestEngine });
+
+    try {
+      let cur = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + closes.length * 60_000,
+        warmupBars: 2,
+        driverMode: "external_mcp",
+        triggerMode: "bar_close",
+        decisionStrideBars: 10,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      });
+      expect(cur.status).toBe("awaiting_decision");
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "HOLD",
+        expectedWakeupIndex: 1,
+        rationale: "Hold through active window to verify benchmark baseline excludes warmup",
+      });
+      expect(cur.status).toBe("completed");
+      const report = cur.runs[0]!.report;
+      expect(report.startTs).toBe(startTs);
+      expect(report.metrics.buyHoldReturnPct).toBe("-10");
+      expect(report.equityCurve).toHaveLength(4);
+      expect(report.equityCurve[0]!.benchmarkEquity).toBe("10000");
+      expect(report.equityCurve[3]!.benchmarkEquity).toBe("9000");
+      expect(report.waterfall.identityResidual).toBe("0");
+    } finally {
+      await manager.dispose();
+    }
+  });
 });
