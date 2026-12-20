@@ -528,6 +528,12 @@ export class DeterministicCore implements DeterministicCorePort {
           );
         }
       },
+      loadRateLimitHistory: (watchlistAlertId, minTsExclusive, maxTsInclusive) =>
+        this.store.getWatchlistAlertTriggerTimestampsInRange(
+          watchlistAlertId,
+          minTsExclusive,
+          maxTsInclusive,
+        ),
     });
     const executionEnabled = options.execution?.enabled !== false;
     if (executionEnabled) {

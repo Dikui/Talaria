@@ -1641,4 +1641,135 @@ describe("WatchlistAlert engine", () => {
       vi.useRealTimers();
     }
   });
+
+  it("widens rateLimitWindowMs without false suppression and hydrates pruned history from SQLite without bypass or double-counting", () => {
+    const t0 = 1_700_000_000_000;
+    const emitImm = (
+      agg: WatchlistAlertAggregator,
+      rule: WatchlistAlertRule,
+      id: string,
+      inst: string,
+      ts: number,
+    ) => {
+      const r = agg.reserveHit(rule, inst, ts)!;
+      return agg.commitHit(r, rule, {
+        triggerId: id,
+        instrumentId: inst,
+        snapshotId: `snap-${id}`,
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: ts,
+        message: id,
+      });
+    };
+
+    // 1. Standalone default retention: widening 60s -> 180s emits all 5 hits with 0 suppressed
+    const standaloneEmitted: WatchlistAlertBatchEvent[] = [];
+    const standaloneAgg = new WatchlistAlertAggregator({
+      now: () => t0,
+      onFlushBatch: (b) => standaloneEmitted.push(b),
+    });
+    const sV1 = makeRule({
+      watchlistAlertId: "walert-widen-standalone",
+      batchWindowMs: 0,
+      perInstrumentCooldownMs: 0,
+      rateLimitWindowMs: 60_000,
+      maxTriggersPerWindow: 30,
+      updatedTs: 1_000,
+    });
+    const sV2 = { ...sV1, rateLimitWindowMs: 180_000, updatedTs: 2_000 };
+    emitImm(standaloneAgg, sV1, "x0", "BINANCE:X-USDT-PERP", t0);
+    emitImm(standaloneAgg, sV1, "y121", "BINANCE:Y-USDT-PERP", t0 + 121_000);
+    emitImm(standaloneAgg, sV2, "a122", "BINANCE:A-USDT-PERP", t0 + 122_000);
+    emitImm(standaloneAgg, sV2, "b179", "BINANCE:B-USDT-PERP", t0 + 179_000);
+    emitImm(standaloneAgg, sV2, "c180", "BINANCE:C-USDT-PERP", t0 + 180_000);
+    expect(standaloneEmitted.map((b) => b.hits[0]!.triggerId)).toEqual([
+      "x0",
+      "y121",
+      "a122",
+      "b179",
+      "c180",
+    ]);
+    expect(standaloneEmitted.every((b) => b.suppressedCount === 0)).toBe(true);
+
+    // 2. Forced prune + SQLite hydration (cap=30): zero false suppressions after widening
+    const dir = makeTempDir();
+    const store = new CoreStateStore({ dbPath: path.join(dir, "widen.sqlite") });
+    cleanups.push(() => store.close());
+    const makeBackedAgg = (out: WatchlistAlertBatchEvent[]) =>
+      new WatchlistAlertAggregator({
+        now: () => t0,
+        minRetainedRateLimitEntries: 1,
+        onFlushBatch: (batch, remainingCarry) => {
+          store.recordWatchlistAlertBatch(batch, {
+            remainingSuppressedCarry: remainingCarry,
+            updatedTs: t0,
+          });
+          out.push(batch);
+        },
+        loadRateLimitHistory: (id, minExcl, maxIncl) =>
+          store.getWatchlistAlertTriggerTimestampsInRange(id, minExcl, maxIncl),
+      });
+
+    const em30: WatchlistAlertBatchEvent[] = [];
+    const agg30 = makeBackedAgg(em30);
+    const r30v1 = makeRule({
+      watchlistAlertId: "walert-widen-sql-30",
+      batchWindowMs: 0,
+      perInstrumentCooldownMs: 0,
+      rateLimitWindowMs: 60_000,
+      maxTriggersPerWindow: 30,
+      updatedTs: 1_000,
+    });
+    const r30v2 = { ...r30v1, rateLimitWindowMs: 180_000, updatedTs: 2_000 };
+    emitImm(agg30, r30v1, "x0", "BINANCE:X-USDT-PERP", t0);
+    emitImm(agg30, r30v1, "y121", "BINANCE:Y-USDT-PERP", t0 + 121_000);
+    emitImm(agg30, r30v2, "a122", "BINANCE:A-USDT-PERP", t0 + 122_000);
+    emitImm(agg30, r30v2, "b179", "BINANCE:B-USDT-PERP", t0 + 179_000);
+    emitImm(agg30, r30v2, "c180", "BINANCE:C-USDT-PERP", t0 + 180_000);
+    expect(em30.map((b) => b.hits[0]!.triggerId)).toEqual(["x0", "y121", "a122", "b179", "c180"]);
+    expect(em30.every((b) => b.suppressedCount === 0)).toBe(true);
+
+    // 3. Forced prune + SQLite hydration (cap=2): hydrated old timestamp enforces cap (no bypass)
+    const em2: WatchlistAlertBatchEvent[] = [];
+    const agg2 = makeBackedAgg(em2);
+    const r2v1 = makeRule({
+      watchlistAlertId: "walert-widen-sql-2",
+      batchWindowMs: 0,
+      perInstrumentCooldownMs: 0,
+      rateLimitWindowMs: 60_000,
+      maxTriggersPerWindow: 2,
+      updatedTs: 1_000,
+    });
+    const r2v2 = { ...r2v1, rateLimitWindowMs: 180_000, updatedTs: 2_000 };
+    emitImm(agg2, r2v1, "x0", "BINANCE:X-USDT-PERP", t0);
+    emitImm(agg2, r2v1, "y121", "BINANCE:Y-USDT-PERP", t0 + 121_000);
+    emitImm(agg2, r2v2, "a122", "BINANCE:A-USDT-PERP", t0 + 122_000);
+    expect(em2.map((b) => b.hits[0]!.triggerId)).toEqual(["x0", "y121"]);
+    expect(agg2.getSuppressedCount("walert-widen-sql-2")).toBe(1);
+    emitImm(agg2, r2v2, "b180", "BINANCE:B-USDT-PERP", t0 + 180_000);
+    expect(em2.map((b) => b.hits[0]!.triggerId)).toEqual(["x0", "y121", "b180"]);
+    expect(em2[2]!.suppressedCount).toBe(1);
+
+    // 4. Equal timestamps across prune boundary are hydrated exactly once (no double-count)
+    const emEq: WatchlistAlertBatchEvent[] = [];
+    const aggEq = makeBackedAgg(emEq);
+    const rEqV1 = makeRule({
+      watchlistAlertId: "walert-widen-eq",
+      batchWindowMs: 0,
+      perInstrumentCooldownMs: 0,
+      rateLimitWindowMs: 60_000,
+      maxTriggersPerWindow: 4,
+      updatedTs: 1_000,
+    });
+    const rEqV2 = { ...rEqV1, rateLimitWindowMs: 180_000, updatedTs: 2_000 };
+    emitImm(aggEq, rEqV1, "x0a", "BINANCE:X-USDT-PERP", t0);
+    emitImm(aggEq, rEqV1, "x0b", "BINANCE:Y-USDT-PERP", t0);
+    emitImm(aggEq, rEqV1, "z121", "BINANCE:Z-USDT-PERP", t0 + 121_000);
+    emitImm(aggEq, rEqV2, "a122", "BINANCE:A-USDT-PERP", t0 + 122_000);
+    expect(emEq.map((b) => b.hits[0]!.triggerId)).toEqual(["x0a", "x0b", "z121", "a122"]);
+    expect(aggEq.getSuppressedCount("walert-widen-eq")).toBe(0);
+    emitImm(aggEq, rEqV2, "b123", "BINANCE:B-USDT-PERP", t0 + 123_000);
+    expect(emEq).toHaveLength(4);
+    expect(aggEq.getSuppressedCount("walert-widen-eq")).toBe(1);
+  });
 });

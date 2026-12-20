@@ -2346,6 +2346,36 @@ export class CoreStateStore {
     return map;
   }
 
+  getWatchlistAlertTriggerTimestampsInRange(
+    watchlistAlertId: string,
+    minTsExclusive: number,
+    maxTsInclusive: number,
+  ): { readonly timestamps: readonly number[]; readonly highestOlderTs: number | null } {
+    const rows = this.db
+      .prepare("SELECT hits_json FROM watchlist_alert_batches WHERE watchlist_alert_id = ?")
+      .all(watchlistAlertId) as Array<{ hits_json: string }>;
+    const timestamps: number[] = [];
+    let highestOlderTs: number | null = null;
+    for (const row of rows) {
+      const rawHits = JSON.parse(row.hits_json) as Array<{ tsTriggered?: unknown }>;
+      for (const hit of rawHits) {
+        if (typeof hit.tsTriggered !== "number" || !Number.isFinite(hit.tsTriggered)) {
+          continue;
+        }
+        const ts = hit.tsTriggered;
+        if (ts > minTsExclusive && ts <= maxTsInclusive) {
+          timestamps.push(ts);
+        } else if (ts <= minTsExclusive) {
+          if (highestOlderTs === null || ts > highestOlderTs) {
+            highestOlderTs = ts;
+          }
+        }
+      }
+    }
+    timestamps.sort((a, b) => a - b);
+    return { timestamps, highestOlderTs };
+  }
+
   setWatchlistAlertSuppressedCarry(
     watchlistAlertId: string,
     suppressedCount: number,

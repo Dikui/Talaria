@@ -18,6 +18,12 @@ export interface WatchlistAlertAggregatorOptions {
   ) => void;
   readonly getMinPendingQueuedTickTs?: () => number | null;
   readonly onCarriedSuppressedChanged?: (watchlistAlertId: string, persistedCount: number) => void;
+  readonly loadRateLimitHistory?: (
+    watchlistAlertId: string,
+    minTsExclusive: number,
+    maxTsInclusive: number,
+  ) => { readonly timestamps: readonly number[]; readonly highestOlderTs: number | null };
+  readonly minRetainedRateLimitEntries?: number;
 }
 
 export interface WatchlistHitReservation {
@@ -90,6 +96,12 @@ export class WatchlistAlertAggregator {
     watchlistAlertId: string,
     persistedCount: number,
   ) => void;
+  private readonly loadRateLimitHistory?: (
+    watchlistAlertId: string,
+    minTsExclusive: number,
+    maxTsInclusive: number,
+  ) => { readonly timestamps: readonly number[]; readonly highestOlderTs: number | null };
+  private readonly explicitMinRetainedRateLimitEntries?: number;
   private readonly lastTriggerTsByRuleInstrument = new Map<string, number>();
   private readonly rateWindowTimestampsByRule = new Map<string, number[]>();
   private readonly prunedRateLimitWatermarkByRule = new Map<string, number>();
@@ -104,6 +116,11 @@ export class WatchlistAlertAggregator {
     this.onFlushBatch = options.onFlushBatch;
     this.getMinPendingQueuedTickTs = options.getMinPendingQueuedTickTs;
     this.onCarriedSuppressedChanged = options.onCarriedSuppressedChanged;
+    this.loadRateLimitHistory = options.loadRateLimitHistory;
+    this.explicitMinRetainedRateLimitEntries =
+      options.minRetainedRateLimitEntries !== undefined
+        ? Math.max(1, Math.trunc(options.minRetainedRateLimitEntries))
+        : undefined;
   }
 
   loadInitialCooldowns(cooldowns: ReadonlyMap<string, number>): void {
@@ -231,13 +248,30 @@ export class WatchlistAlertAggregator {
     }
     const ruleId = rule.watchlistAlertId;
     const windowMs = rule.rateLimitWindowMs;
+    const existing = this.rateWindowTimestampsByRule.get(ruleId) ?? [];
+    let candidate = [...existing];
+
     const prunedWatermark = this.prunedRateLimitWatermarkByRule.get(ruleId);
     if (prunedWatermark !== undefined && tsAvailable < prunedWatermark + windowMs) {
-      return false;
+      if (!this.loadRateLimitHistory) {
+        return false;
+      }
+      const hydrated = this.loadRateLimitHistory(
+        ruleId,
+        tsAvailable - windowMs,
+        prunedWatermark,
+      );
+      if (hydrated.timestamps.length > 0) {
+        candidate = [...hydrated.timestamps, ...candidate].sort((a, b) => a - b);
+      }
+      if (hydrated.highestOlderTs !== null) {
+        this.prunedRateLimitWatermarkByRule.set(ruleId, hydrated.highestOlderTs);
+      } else {
+        this.prunedRateLimitWatermarkByRule.delete(ruleId);
+      }
+      this.rateWindowTimestampsByRule.set(ruleId, [...candidate]);
     }
 
-    const existing = this.rateWindowTimestampsByRule.get(ruleId) ?? [];
-    const candidate = [...existing];
     let insertIdx = candidate.length;
     while (insertIdx > 0 && candidate[insertIdx - 1]! > tsAvailable) {
       insertIdx -= 1;
@@ -256,9 +290,20 @@ export class WatchlistAlertAggregator {
     const minPendingTs = this.getMinPendingTsAcrossRule(ruleId);
     const retentionAnchor = minPendingTs !== null ? Math.min(maxTs, minPendingTs) : maxTs;
     const retainCutoff = retentionAnchor - Math.max(windowMs * 2, windowMs + 60_000);
+    const minRetained = this.explicitMinRetainedRateLimitEntries ?? Math.max(cap * 4, 4_096);
     let pruneCount = 0;
-    while (pruneCount < candidate.length && candidate[pruneCount]! <= retainCutoff) {
+    while (
+      candidate.length - pruneCount > minRetained &&
+      candidate[pruneCount]! <= retainCutoff
+    ) {
       pruneCount += 1;
+    }
+    while (
+      pruneCount > 0 &&
+      pruneCount < candidate.length &&
+      candidate[pruneCount - 1] === candidate[pruneCount]
+    ) {
+      pruneCount -= 1;
     }
     if (pruneCount > 0) {
       const highestPruned = candidate[pruneCount - 1]!;
@@ -364,6 +409,10 @@ export class WatchlistAlertAggregator {
     this.drainRuleBuffer(buffer, false);
   }
 
+  /**
+   * Enqueues an already-admitted hit bypassing cooldown and rate-limit checks.
+   * Reserved for tests and pre-admitted callers; production code must use `reserveHit` + `commitHit`.
+   */
   enqueueHit(rule: WatchlistAlertRule, hit: WatchlistAlertHit): WatchlistAlertBatchEvent | null {
     if (this.closed) {
       return null;
