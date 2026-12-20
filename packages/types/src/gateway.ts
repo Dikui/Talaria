@@ -85,6 +85,30 @@ export const SYSTEM_TRADING_MODES = [
 export const SystemTradingModeSchema = z.enum(SYSTEM_TRADING_MODES);
 export type SystemTradingMode = z.infer<typeof SystemTradingModeSchema>;
 
+export const SystemTradingModeTransitionSchema = z.object({
+  seq: z.number().int().positive().optional(),
+  fromMode: SystemTradingModeSchema,
+  toMode: SystemTradingModeSchema,
+  reason: z.string().min(1),
+  actorId: z.string().min(1),
+  changedTs: z.number().int().nonnegative(),
+});
+export type SystemTradingModeTransition = z.infer<typeof SystemTradingModeTransitionSchema>;
+
+export const SystemTradingModeIntervalSchema = z.object({
+  mode: SystemTradingModeSchema,
+  startTs: z.number().int().nonnegative(),
+  endTs: z.number().int().nonnegative(),
+  reason: z.string().min(1),
+  actorId: z.string().min(1),
+});
+export type SystemTradingModeInterval = z.infer<typeof SystemTradingModeIntervalSchema>;
+
+export interface SystemTradingModeIntervalQuery {
+  readonly fromTs: number;
+  readonly toTs: number;
+}
+
 export type GatewayAction =
   | "snapshot.read"
   | "core.read"

@@ -2558,6 +2558,17 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/system/mode-history") {
+        const fromTs = parseOptionalInt(url.searchParams.get("fromTs"), "fromTs");
+        const toTs = parseOptionalInt(url.searchParams.get("toTs"), "toTs");
+        const intervals = await this.gateway.getSystemModeIntervals(ctx, {
+          ...(fromTs !== undefined ? { fromTs } : {}),
+          ...(toTs !== undefined ? { toTs } : {}),
+        });
+        sendJson(res, 200, intervals);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/system/health") {
         const summary = await this.gateway.getSystemHealth(ctx);
         sendJson(res, 200, summary);

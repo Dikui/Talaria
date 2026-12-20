@@ -43,6 +43,9 @@ import {
   type SnapshotReplayPayload,
   type SnapshotReplaySignal,
   type SubAccountConfig,
+  type SystemTradingModeInterval,
+  type SystemTradingModeIntervalQuery,
+  type SystemTradingModeTransition,
   type Timeframe,
 } from "@talaria/types";
 import {
@@ -453,8 +456,8 @@ export class DeterministicCore implements DeterministicCorePort {
         instrumentCatalog: this.dataFoundation.instruments,
         initialMode: this.store.getSystemTradingMode(),
         now: this.now,
-        onModeChange: (mode, tsUtc) => {
-          this.store.setSystemTradingMode(mode, tsUtc);
+        onModeChange: (mode, tsUtc, meta) => {
+          this.store.setSystemTradingMode(mode, tsUtc, meta);
         },
         healthReporter: this.healthReporter,
         healthReader: this.healthReader,
@@ -485,8 +488,8 @@ export class DeterministicCore implements DeterministicCorePort {
         eventStream: this.eventStreamImpl,
         initialMode: this.store.getSystemTradingMode(),
         now: this.now,
-        onModeChange: (mode, tsUtc) => {
-          this.store.setSystemTradingMode(mode, tsUtc);
+        onModeChange: (mode, tsUtc, meta) => {
+          this.store.setSystemTradingMode(mode, tsUtc, meta);
         },
       });
     }
@@ -1140,6 +1143,20 @@ export class DeterministicCore implements DeterministicCorePort {
 
   async listPinnedCollectors(): Promise<readonly string[]> {
     return this.store.listPinnedCollectors();
+  }
+
+  async listSystemModeHistory(filter?: {
+    readonly fromTs?: number;
+    readonly toTs?: number;
+    readonly limit?: number;
+  }): Promise<readonly SystemTradingModeTransition[]> {
+    return this.store.listSystemTradingModeTransitions(filter);
+  }
+
+  async getSystemModeIntervals(
+    query: SystemTradingModeIntervalQuery,
+  ): Promise<readonly SystemTradingModeInterval[]> {
+    return this.store.querySystemTradingModeIntervals(query.fromTs, query.toTs);
   }
 
   async setPinnedCollectors(instrumentIds: readonly string[]): Promise<readonly string[]> {

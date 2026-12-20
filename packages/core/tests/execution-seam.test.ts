@@ -116,4 +116,55 @@ describe("DisabledExecutionSeam", () => {
       reason: "Human released latching stop",
     });
   });
+
+  it("forwards transition metadata to onModeChange and preserves mode atomicity when persistence fails", async () => {
+    const stream = new CoreEventStreamImpl();
+    const events: CoreEvent[] = [];
+    stream.subscribe((e) => events.push(e));
+    const recorded: Array<{
+      mode: string;
+      tsUtc: number;
+      fromMode?: string;
+      reason?: string;
+      actorId?: string;
+    }> = [];
+    let shouldFail = false;
+
+    const seam = new DisabledExecutionSeam({
+      eventStream: stream,
+      now: () => 1_700_000_010_000,
+      onModeChange: (mode, tsUtc, meta) => {
+        if (shouldFail) {
+          throw new Error("sqlite write failed");
+        }
+        recorded.push({ mode, tsUtc, ...meta });
+      },
+    });
+
+    await seam.triggerLatchingStop("disk check", "agent:guard");
+    await seam.releaseLatchingStop("human:alice", "HUMAN");
+    expect(recorded).toEqual([
+      {
+        mode: "LATCHED_STOP",
+        tsUtc: 1_700_000_010_000,
+        fromMode: "ANALYSIS_ONLY",
+        reason: "disk check",
+        actorId: "agent:guard",
+      },
+      {
+        mode: "ANALYSIS_ONLY",
+        tsUtc: 1_700_000_010_000,
+        fromMode: "LATCHED_STOP",
+        reason: "Human released latching stop",
+        actorId: "human:alice",
+      },
+    ]);
+
+    shouldFail = true;
+    await expect(seam.triggerLatchingStop("should fail", "agent:guard")).rejects.toThrow(
+      /sqlite write failed/,
+    );
+    expect(seam.mode).toBe("ANALYSIS_ONLY");
+    expect(events).toHaveLength(2);
+  });
 });

@@ -18,7 +18,13 @@ import type {
   TradeJournalEntry,
   TradeJournalSummary,
 } from "./execution.js";
-import type { Principal, SystemTradingMode } from "./gateway.js";
+import type {
+  Principal,
+  SystemTradingMode,
+  SystemTradingModeInterval,
+  SystemTradingModeIntervalQuery,
+  SystemTradingModeTransition,
+} from "./gateway.js";
 import type {
   ArchivePromotionReason,
   BarRecord,
@@ -239,6 +245,14 @@ export interface DeterministicCorePort {
   ): Promise<void>;
   listPinnedCollectors?(): Promise<readonly string[]>;
   setPinnedCollectors?(instrumentIds: readonly string[]): Promise<readonly string[]>;
+  listSystemModeHistory?(filter?: {
+    readonly fromTs?: number;
+    readonly toTs?: number;
+    readonly limit?: number;
+  }): Promise<readonly SystemTradingModeTransition[]>;
+  getSystemModeIntervals?(
+    query: SystemTradingModeIntervalQuery,
+  ): Promise<readonly SystemTradingModeInterval[]>;
 }
 
 export const MAX_PINNED_COLLECTORS = 10 as const;

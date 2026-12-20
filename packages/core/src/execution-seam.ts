@@ -7,11 +7,21 @@ import type {
 } from "@talaria/types";
 import type { CoreEventStreamImpl } from "./event-stream.js";
 
+export interface ModeChangeMeta {
+  readonly fromMode: SystemTradingMode;
+  readonly reason: string;
+  readonly actorId: string;
+}
+
 export interface DisabledExecutionSeamOptions {
   readonly eventStream: CoreEventStreamImpl;
   readonly initialMode?: SystemTradingMode;
   readonly now?: () => number;
-  readonly onModeChange?: (mode: SystemTradingMode, tsUtc: number) => void;
+  readonly onModeChange?: (
+    mode: SystemTradingMode,
+    tsUtc: number,
+    meta?: ModeChangeMeta,
+  ) => void;
 }
 
 const HUMAN_ACTOR_PATTERN = /^human(?:[:_-]|$)/i;
@@ -20,7 +30,11 @@ export class DisabledExecutionSeam implements ExecutionSeam {
   private currentMode: SystemTradingMode;
   private readonly eventStream: CoreEventStreamImpl;
   private readonly now: () => number;
-  private readonly onModeChange?: (mode: SystemTradingMode, tsUtc: number) => void;
+  private readonly onModeChange?: (
+    mode: SystemTradingMode,
+    tsUtc: number,
+    meta?: ModeChangeMeta,
+  ) => void;
 
   constructor(options: DisabledExecutionSeamOptions) {
     this.eventStream = options.eventStream;
@@ -66,8 +80,12 @@ export class DisabledExecutionSeam implements ExecutionSeam {
     }
     const previousMode = this.currentMode;
     const tsUtc = this.now();
+    this.onModeChange?.("LATCHED_STOP", tsUtc, {
+      fromMode: previousMode,
+      reason,
+      actorId,
+    });
     this.currentMode = "LATCHED_STOP";
-    this.onModeChange?.("LATCHED_STOP", tsUtc);
     this.eventStream.emit({
       type: "system.mode_changed",
       tsUtc,
@@ -98,15 +116,20 @@ export class DisabledExecutionSeam implements ExecutionSeam {
       return;
     }
     const tsUtc = this.now();
+    const reason = "Human released latching stop";
+    this.onModeChange?.("ANALYSIS_ONLY", tsUtc, {
+      fromMode: previousMode,
+      reason,
+      actorId,
+    });
     this.currentMode = "ANALYSIS_ONLY";
-    this.onModeChange?.("ANALYSIS_ONLY", tsUtc);
     this.eventStream.emit({
       type: "system.mode_changed",
       tsUtc,
       previousMode,
       nextMode: "ANALYSIS_ONLY",
       actorId,
-      reason: "Human released latching stop",
+      reason,
     });
   }
 }

@@ -78,6 +78,7 @@ import type {
   SystemAnomalyRecord,
   SystemHealthSummary,
   SystemTradingMode,
+  SystemTradingModeInterval,
   TestNotificationReceiverInput,
   TestNotificationReceiverResult,
   Timeframe,
@@ -528,6 +529,10 @@ export interface TalariaGatewayClient {
     },
   ): Promise<readonly AuditRecord[]>;
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
+  getSystemModeIntervals?(query?: {
+    readonly fromTs?: number;
+    readonly toTs?: number;
+  }): Promise<readonly SystemTradingModeInterval[]>;
   getSystemHealth?(): Promise<SystemHealthSummary>;
   listSystemAnomalies?(filter?: AnomalyListFilter): Promise<readonly SystemAnomalyRecord[]>;
   triggerLatchingStop(reason: string): Promise<{ readonly mode: SystemTradingMode }>;
@@ -1164,6 +1169,16 @@ export class HttpGatewayClient implements TalariaGatewayClient {
 
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }> {
     return this.requestJson("/api/system/state");
+  }
+
+  getSystemModeIntervals(
+    query: { readonly fromTs?: number; readonly toTs?: number } = {},
+  ): Promise<readonly SystemTradingModeInterval[]> {
+    const params = new URLSearchParams();
+    if (query.fromTs !== undefined) params.set("fromTs", String(query.fromTs));
+    if (query.toTs !== undefined) params.set("toTs", String(query.toTs));
+    const qs = params.toString();
+    return this.requestJson(`/api/system/mode-history${qs ? `?${qs}` : ""}`);
   }
 
   getSystemHealth(): Promise<SystemHealthSummary> {
