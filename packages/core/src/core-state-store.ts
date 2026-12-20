@@ -1831,6 +1831,11 @@ export class CoreStateStore {
 
   setScannerConfig(config: ScannerConfig): ScannerConfig {
     const parsed = ScannerConfigSchema.parse(config);
+    const existing = this.getScannerConfig();
+    const monotonic: ScannerConfig = {
+      ...parsed,
+      updatedTs: Math.max(parsed.updatedTs, existing.updatedTs + 1),
+    };
     this.db
       .prepare(
         `INSERT INTO system_state (key, value, updated_ts)
@@ -1839,8 +1844,8 @@ export class CoreStateStore {
            value = excluded.value,
            updated_ts = excluded.updated_ts`,
       )
-      .run(JSON.stringify(parsed), parsed.updatedTs);
-    return parsed;
+      .run(JSON.stringify(monotonic), monotonic.updatedTs);
+    return monotonic;
   }
 
   listSystemTradingModeTransitions(

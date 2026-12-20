@@ -3396,22 +3396,32 @@ export class TalariaDataFoundation implements DataFoundation {
   }
 
   private async backfillIntoTarget(
-    options: BackfillOptions,
+    options: BackfillOptions & { readonly shouldContinue?: () => boolean },
     target: "hot" | "viewing",
   ): Promise<InternalBackfillResult> {
+    const isAborted = (): boolean =>
+      this.closed ||
+      Boolean(options.signal?.aborted) ||
+      (options.shouldContinue !== undefined && !options.shouldContinue());
+    const emptyAbortedResult = (
+      coveredRanges: readonly BarCoverageInterval[] = [],
+    ): InternalBackfillResult => ({
+      barsIngested: 0,
+      derivativesIngested: 0,
+      closedBars: [],
+      coveredRanges,
+      degraded: true,
+    });
+    if (isAborted()) {
+      return emptyAbortedResult();
+    }
     const instrument = this.instruments.get(options.instrumentId);
     if (!instrument) {
       throw new Error(`Unknown instrumentId: ${options.instrumentId}`);
     }
     const fetched = await this.fetchBarsWithCoverage(instrument, options.timeframe, options);
-    if (this.closed || options.signal?.aborted) {
-      return {
-        barsIngested: 0,
-        derivativesIngested: 0,
-        closedBars: [],
-        coveredRanges: [],
-        degraded: true,
-      };
+    if (isAborted()) {
+      return emptyAbortedResult();
     }
     const bars = fetched.bars;
     const untilBound = options.untilTs;
@@ -3431,6 +3441,9 @@ export class TalariaDataFoundation implements DataFoundation {
       target === "hot" && rawClosedBars.length > 0
         ? await this.filterUnchangedPersistedHotBars(instrument, options.timeframe, rawClosedBars)
         : rawClosedBars;
+    if (isAborted()) {
+      return emptyAbortedResult();
+    }
     let maxTsAvailable: number | undefined;
     for (const bar of closedBars) {
       if (maxTsAvailable === undefined || bar.tsAvailable > maxTsAvailable) {
@@ -3463,7 +3476,7 @@ export class TalariaDataFoundation implements DataFoundation {
     if (options.includeDerivatives && instrument.contractType !== "spot") {
       const kinds = options.derivativeKinds ?? DERIVATIVE_KINDS;
       const rawDerivs = await this.feed.fetchHistoricalDerivatives(instrument, kinds, options);
-      if (this.closed || options.signal?.aborted) {
+      if (isAborted()) {
         return {
           barsIngested: closedBars.length,
           derivativesIngested: 0,
@@ -3488,7 +3501,7 @@ export class TalariaDataFoundation implements DataFoundation {
       derivativesIngested = derivs.length;
     }
 
-    if (target === "hot") {
+    if (target === "hot" && !isAborted()) {
       await this.maybeAutoFlush();
     }
     return {
@@ -3836,12 +3849,54 @@ export class TalariaDataFoundation implements DataFoundation {
     options?: {
       readonly persistTarget?: "auto" | "viewing";
       readonly includeDerivatives?: boolean;
+      readonly signal?: AbortSignal;
+      readonly shouldContinue?: () => boolean;
     },
   ): Promise<void> {
     this.assertOpen();
     if (this.readOnly) {
       return;
     }
+    const isCancelled = (): boolean =>
+      this.closed ||
+      Boolean(options?.signal?.aborted) ||
+      (options?.shouldContinue !== undefined && !options.shouldContinue());
+    if (isCancelled()) {
+      return;
+    }
+    const hasCancelGuard = options?.signal !== undefined || options?.shouldContinue !== undefined;
+    const runTargetBackfill = async (
+      flightKey: string,
+      backfillOpts: BackfillOptions,
+      target: "hot" | "viewing",
+      cooldownKeys: readonly string[],
+    ): Promise<{ readonly result: InternalBackfillResult; readonly coalesced: boolean }> => {
+      if (!hasCancelGuard) {
+        return this.runSafeSingleFlightTargetBackfill(flightKey, backfillOpts, target, cooldownKeys);
+      }
+      try {
+        const res = await this.backfillIntoTarget(
+          {
+            ...backfillOpts,
+            signal: options?.signal,
+            shouldContinue: options?.shouldContinue,
+          },
+          target,
+        );
+        if (isCancelled()) {
+          return { result: TalariaDataFoundation.emptyDegradedBackfillResult(), coalesced: false };
+        }
+        if (res.degraded && cooldownKeys.length > 0) {
+          this.markCooldownKeys(cooldownKeys);
+        }
+        return { result: res, coalesced: false };
+      } catch {
+        if (!isCancelled() && cooldownKeys.length > 0) {
+          this.markCooldownKeys(cooldownKeys);
+        }
+        return { result: TalariaDataFoundation.emptyDegradedBackfillResult(), coalesced: false };
+      }
+    };
     const instrument = this.instruments.get(instrumentId);
     if (!instrument) {
       throw new Error(`Unknown instrumentId: ${instrumentId}`);
@@ -3877,7 +3932,7 @@ export class TalariaDataFoundation implements DataFoundation {
         if (this.isGapInCooldown(emptyCooldownKey, nowTs)) {
           return;
         }
-        const { result, coalesced } = await this.runSafeSingleFlightTargetBackfill(
+        const { result, coalesced } = await runTargetBackfill(
           streamKey,
           {
             instrumentId,
@@ -3891,7 +3946,7 @@ export class TalariaDataFoundation implements DataFoundation {
           "viewing",
           [emptyCooldownKey],
         );
-        if (!this.closed && !coalesced && result.closedBars.length > 0) {
+        if (!isCancelled() && !coalesced && result.closedBars.length > 0) {
           this.emitBarsBackfilled({
             instrumentId,
             timeframe,
@@ -3903,6 +3958,9 @@ export class TalariaDataFoundation implements DataFoundation {
       }
 
       for (let i = missing.length - 1; i >= 0; i -= 1) {
+        if (isCancelled()) {
+          return;
+        }
         const gap = missing[i]!;
         const gapKey = `${streamKey}|${gap.startTs}|${gap.endTs}`;
         const isTailGap = maxViewingTs !== null && gap.endTs > barCloseTs(maxViewingTs, timeframe);
@@ -3912,7 +3970,7 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         const estBars = estimateBarsInInterval(gap, timeframe);
         const gapLimit = Math.min(1000, this.viewingCacheMaxBars, Math.max(recentLimit, estBars));
-        const { result, coalesced } = await this.runSafeSingleFlightTargetBackfill(
+        const { result, coalesced } = await runTargetBackfill(
           i === missing.length - 1 ? streamKey : `${streamKey}|gap|${gap.startTs}|${gap.endTs}`,
           {
             instrumentId,
@@ -3927,7 +3985,10 @@ export class TalariaDataFoundation implements DataFoundation {
           "viewing",
           cooldownKeys,
         );
-        if (!this.closed && !coalesced && result.closedBars.length > 0) {
+        if (isCancelled()) {
+          return;
+        }
+        if (!coalesced && result.closedBars.length > 0) {
           this.emitBarsBackfilled({
             instrumentId,
             timeframe,
@@ -3945,7 +4006,7 @@ export class TalariaDataFoundation implements DataFoundation {
       if (this.isGapInCooldown(emptyCooldownKey, nowTs)) {
         return;
       }
-      const { result, coalesced } = await this.runSafeSingleFlightTargetBackfill(
+      const { result, coalesced } = await runTargetBackfill(
         streamKey,
         {
           instrumentId,
@@ -3959,7 +4020,7 @@ export class TalariaDataFoundation implements DataFoundation {
         "hot",
         [emptyCooldownKey],
       );
-      if (!this.closed && !coalesced && result.closedBars.length > 0) {
+      if (!isCancelled() && !coalesced && result.closedBars.length > 0) {
         this.emitBarsBackfilled({
           instrumentId,
           timeframe,
@@ -3981,7 +4042,7 @@ export class TalariaDataFoundation implements DataFoundation {
         nowTs,
         timeframe,
       );
-      const { result, coalesced } = await this.runSafeSingleFlightTargetBackfill(
+      const { result, coalesced } = await runTargetBackfill(
         streamKey,
         {
           instrumentId,
@@ -3996,7 +4057,10 @@ export class TalariaDataFoundation implements DataFoundation {
         "hot",
         [catchupCooldownKey],
       );
-      if (!this.closed && !coalesced && result.closedBars.length > 0) {
+      if (isCancelled()) {
+        return;
+      }
+      if (!coalesced && result.closedBars.length > 0) {
         this.emitBarsBackfilled({
           instrumentId,
           timeframe,
@@ -4004,7 +4068,7 @@ export class TalariaDataFoundation implements DataFoundation {
           reason: "catchup",
         });
       }
-      if (!this.closed && !result.degraded && bridgeJobRange) {
+      if (!isCancelled() && !result.degraded && bridgeJobRange) {
         await this.enqueueGapBridgeJob(
           instrument,
           timeframe,
@@ -4676,6 +4740,8 @@ export class TalariaDataFoundation implements DataFoundation {
                       includeDerivatives: shouldHealDerivs(),
                       strictSince: true,
                       signal: channel.abortController.signal,
+                      shouldContinue: () =>
+                        isChannelActive() && (!writeArchive || shouldWriteArchive()),
                     },
                     writeArchive ? "hot" : "viewing",
                   );
@@ -4740,7 +4806,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   });
                 }
                 await flushPendingGaps();
-                if (!isChannelActive()) {
+                if (!isChannelActive() || !shouldWriteArchive()) {
                   return;
                 }
                 if (bridgeJobRange) {
@@ -5098,10 +5164,16 @@ export class TalariaDataFoundation implements DataFoundation {
 
                 if (stalledByWatchdog) {
                   if (shouldHealPreSubGap()) {
+                    const writeArchive = shouldWriteArchive();
                     await self
                       .ensureRecentHistory(instrumentId, timeframe, 200, {
-                        persistTarget: shouldWriteArchive() ? "auto" : "viewing",
+                        persistTarget: writeArchive ? "auto" : "viewing",
                         includeDerivatives: shouldHealDerivs(),
+                        signal: channel.abortController.signal,
+                        shouldContinue: () =>
+                          isChannelActive() &&
+                          shouldHealPreSubGap() &&
+                          (!writeArchive || shouldWriteArchive()),
                       })
                       .catch(() => {});
                     if (!isChannelActive()) {

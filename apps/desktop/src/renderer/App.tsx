@@ -486,6 +486,89 @@ export function reconcileAuthoritativeWatchlistAlerts(
   return result;
 }
 
+export function upsertWatchlistInList(
+  prev: readonly ObservationWatchlist[],
+  watchlist: ObservationWatchlist,
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly ObservationWatchlist[] {
+  const deactivatedTs = deactivatedVersions?.get(watchlist.watchlistId);
+  if (deactivatedTs !== undefined && watchlist.updatedTs <= deactivatedTs) {
+    return prev.filter((item) => item.watchlistId !== watchlist.watchlistId);
+  }
+  const existing = prev.find((item) => item.watchlistId === watchlist.watchlistId);
+  if (existing && existing.updatedTs > watchlist.updatedTs) {
+    return prev;
+  }
+  if (!watchlist.active) {
+    return prev.filter((item) => item.watchlistId !== watchlist.watchlistId);
+  }
+  const idx = prev.findIndex((item) => item.watchlistId === watchlist.watchlistId);
+  if (idx >= 0) {
+    const next = [...prev];
+    next[idx] = watchlist;
+    return next;
+  }
+  return [watchlist, ...prev];
+}
+
+export function mergeWatchlistsList(
+  prev: readonly ObservationWatchlist[],
+  incoming: readonly ObservationWatchlist[],
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly ObservationWatchlist[] {
+  let next: readonly ObservationWatchlist[] = prev;
+  for (const watchlist of incoming) {
+    next = upsertWatchlistInList(next, watchlist, deactivatedVersions);
+  }
+  return next;
+}
+
+export function reconcileAuthoritativeWatchlists(
+  prev: readonly ObservationWatchlist[],
+  incoming: readonly ObservationWatchlist[],
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly ObservationWatchlist[] {
+  const prevById = new Map<string, ObservationWatchlist>();
+  for (const item of prev) {
+    prevById.set(item.watchlistId, item);
+  }
+  const result: ObservationWatchlist[] = [];
+  for (const wl of incoming) {
+    const deactivatedTs = deactivatedVersions?.get(wl.watchlistId);
+    if (deactivatedTs !== undefined && wl.updatedTs <= deactivatedTs) {
+      continue;
+    }
+    const existing = prevById.get(wl.watchlistId);
+    if (existing && existing.updatedTs > wl.updatedTs) {
+      if (existing.active) {
+        result.push(existing);
+      }
+      continue;
+    }
+    if (wl.active) {
+      result.push(wl);
+    }
+  }
+  return result;
+}
+
+export function mergeWatchlistAlertBatches(
+  prev: readonly WatchlistAlertBatchEvent[],
+  incoming: readonly WatchlistAlertBatchEvent[],
+  limit = 50,
+): readonly WatchlistAlertBatchEvent[] {
+  const byId = new Map<string, WatchlistAlertBatchEvent>();
+  for (const batch of prev) {
+    byId.set(batch.batchId, batch);
+  }
+  for (const batch of incoming) {
+    byId.set(batch.batchId, batch);
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.windowEndedTs - a.windowEndedTs || b.batchId.localeCompare(a.batchId))
+    .slice(0, Math.max(1, limit));
+}
+
 function mergeOverlays(
   persisted: readonly ChartOverlay[],
   projected: readonly ChartOverlay[],
@@ -705,6 +788,8 @@ export function App({
 
   const [pinnedCollectors, setPinnedCollectors] = useState<readonly string[]>([]);
   const [watchlists, setWatchlists] = useState<readonly ObservationWatchlist[]>([]);
+  const watchlistsVersionRef = useRef<number>(0);
+  const deactivatedWatchlistVersionsRef = useRef<Map<string, number>>(new Map());
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
   const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
   const [localDatasets, setLocalDatasets] = useState<readonly LocalDatasetSummary[]>([]);
@@ -748,8 +833,10 @@ export function App({
   const indicatorAlertPrefillSeqRef = useRef<number>(0);
   const [scannerConfig, setScannerConfig] = useState<ScannerConfig | null>(null);
   const scannerConfigVersionRef = useRef<number>(0);
+  const scannerConfigReqSeqRef = useRef<number>(0);
   const [candidatePool, setCandidatePool] = useState<DynamicCandidatePool | null>(null);
   const candidatePoolVersionRef = useRef<number>(0);
+  const candidatePoolReqSeqRef = useRef<number>(0);
   const [marketTickers, setMarketTickers] = useState<readonly MarketTickerSnapshot[]>([]);
   const [watchlistAlerts, setWatchlistAlerts] = useState<readonly WatchlistAlertRule[]>([]);
   const watchlistAlertsVersionRef = useRef<number>(0);
@@ -1350,6 +1437,7 @@ export function App({
     try {
       const cutoffTs = Date.now();
       const initAlertsGen = watchlistAlertsVersionRef.current;
+      const initWatchlistsGen = watchlistsVersionRef.current;
       const initTickerSeq = ++marketTickersReqSeqRef.current;
       const initScannerConfigGen = scannerConfigVersionRef.current;
       const initCandidatePoolGen = candidatePoolVersionRef.current;
@@ -1523,7 +1611,23 @@ export function App({
       }
       setPinnedCollectors(pinnedState.instrumentIds);
       if (watchlistList !== null) {
-        setWatchlists(watchlistList);
+        if (watchlistsVersionRef.current === initWatchlistsGen) {
+          setWatchlists((prev) =>
+            reconcileAuthoritativeWatchlists(
+              prev,
+              watchlistList,
+              deactivatedWatchlistVersionsRef.current,
+            ),
+          );
+        } else {
+          setWatchlists((prev) =>
+            mergeWatchlistsList(
+              prev,
+              watchlistList,
+              deactivatedWatchlistVersionsRef.current,
+            ),
+          );
+        }
       }
       if (scannerStateRes) {
         if (scannerConfigVersionRef.current === initScannerConfigGen) {
@@ -1556,7 +1660,9 @@ export function App({
         }
       }
       if (watchlistBatchList !== null) {
-        setWatchlistAlertBatches(watchlistBatchList);
+        setWatchlistAlertBatches((prev) =>
+          mergeWatchlistAlertBatches(prev, watchlistBatchList, 50),
+        );
       }
       setWakeupFocus(wakeupFocusRes);
       setRecentWakeups(wakeupListRes);
@@ -1787,18 +1893,17 @@ export function App({
         } else if (event.type === "streams.pinned_updated") {
           setPinnedCollectors(event.instrumentIds);
         } else if (event.type === "watchlist.updated") {
-          setWatchlists((prev) => {
-            if (!event.watchlist.active) {
-              return prev.filter((wl) => wl.watchlistId !== event.watchlist.watchlistId);
+          watchlistsVersionRef.current += 1;
+          const wl = event.watchlist;
+          if (!wl.active) {
+            const prevTs = deactivatedWatchlistVersionsRef.current.get(wl.watchlistId);
+            if (prevTs === undefined || wl.updatedTs > prevTs) {
+              deactivatedWatchlistVersionsRef.current.set(wl.watchlistId, wl.updatedTs);
             }
-            const idx = prev.findIndex((wl) => wl.watchlistId === event.watchlist.watchlistId);
-            if (idx >= 0) {
-              const next = [...prev];
-              next[idx] = event.watchlist;
-              return next;
-            }
-            return [event.watchlist, ...prev];
-          });
+          }
+          setWatchlists((prev) =>
+            upsertWatchlistInList(prev, wl, deactivatedWatchlistVersionsRef.current),
+          );
         } else if (event.type === "scanner.pool_updated") {
           candidatePoolVersionRef.current += 1;
           setCandidatePool((prev) => pickLatestCandidatePool(prev, event.pool));
@@ -1832,12 +1937,9 @@ export function App({
             upsertWatchlistAlertInList(prev, rule, deactivatedWatchlistAlertVersionsRef.current),
           );
         } else if (event.type === "watchlist_alert.triggered") {
-          setWatchlistAlertBatches((prev) => {
-            if (prev.some((b) => b.batchId === event.batch.batchId)) {
-              return prev;
-            }
-            return [event.batch, ...prev].slice(0, 50);
-          });
+          setWatchlistAlertBatches((prev) =>
+            mergeWatchlistAlertBatches(prev, [event.batch], 50),
+          );
           if (gatewayClient.listSnapshots) {
             void gatewayClient.listSnapshots({ limit: 50 }).then(setSnapshots).catch(() => {});
           }
@@ -3213,18 +3315,16 @@ export function App({
   );
 
   const upsertWatchlistState = useCallback((saved: ObservationWatchlist) => {
-    setWatchlists((prev) => {
-      if (!saved.active) {
-        return prev.filter((wl) => wl.watchlistId !== saved.watchlistId);
+    watchlistsVersionRef.current += 1;
+    if (!saved.active) {
+      const prevTs = deactivatedWatchlistVersionsRef.current.get(saved.watchlistId);
+      if (prevTs === undefined || saved.updatedTs > prevTs) {
+        deactivatedWatchlistVersionsRef.current.set(saved.watchlistId, saved.updatedTs);
       }
-      const idx = prev.findIndex((wl) => wl.watchlistId === saved.watchlistId);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = saved;
-        return next;
-      }
-      return [saved, ...prev];
-    });
+    }
+    setWatchlists((prev) =>
+      upsertWatchlistInList(prev, saved, deactivatedWatchlistVersionsRef.current),
+    );
   }, []);
 
   const toggleWatchInstrument = useCallback(
@@ -3317,11 +3417,17 @@ export function App({
       if (!gatewayClient.updateScannerConfig) return;
       await runMutation(
         async () => {
+          const configSeq = ++scannerConfigReqSeqRef.current;
+          const poolSeq = ++candidatePoolReqSeqRef.current;
           const res = await gatewayClient.updateScannerConfig!(patch);
           scannerConfigVersionRef.current += 1;
           candidatePoolVersionRef.current += 1;
-          setScannerConfig((prev) => pickLatestScannerConfig(prev, res.config));
-          setCandidatePool((prev) => pickLatestCandidatePool(prev, res.pool));
+          if (scannerConfigReqSeqRef.current === configSeq) {
+            setScannerConfig((prev) => pickLatestScannerConfig(prev, res.config));
+          }
+          if (candidatePoolReqSeqRef.current === poolSeq) {
+            setCandidatePool((prev) => pickLatestCandidatePool(prev, res.pool));
+          }
         },
         { rethrow: true },
       );
@@ -3345,9 +3451,12 @@ export function App({
   const refreshMarketScanner = useCallback(async (): Promise<void> => {
     if (!gatewayClient.refreshMarketScanner) return;
     await runMutation(async () => {
+      const poolSeq = ++candidatePoolReqSeqRef.current;
       const pool = await gatewayClient.refreshMarketScanner!();
       candidatePoolVersionRef.current += 1;
-      setCandidatePool((prev) => pickLatestCandidatePool(prev, pool));
+      if (candidatePoolReqSeqRef.current === poolSeq) {
+        setCandidatePool((prev) => pickLatestCandidatePool(prev, pool));
+      }
       if (gatewayClient.getMarketTickers) {
         const tickerSeq = ++marketTickersReqSeqRef.current;
         const list = await gatewayClient.getMarketTickers();

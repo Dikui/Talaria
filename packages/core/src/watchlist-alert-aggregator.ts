@@ -96,7 +96,7 @@ export class WatchlistAlertAggregator {
   ) => void;
   private readonly lastTriggerTsByRuleInstrument = new Map<string, number>();
   private readonly rateWindowTimestampsByRule = new Map<string, number[]>();
-  private readonly pendingByRule = new Map<string, PendingBatch>();
+  private readonly pendingByRule = new Map<string, PendingBatch[]>();
   private readonly drainingBatches = new Set<PendingBatch>();
   private readonly carriedSuppressedByRule = new Map<string, number>();
   private readonly totalSuppressedByRule = new Map<string, number>();
@@ -127,9 +127,27 @@ export class WatchlistAlertAggregator {
     }
   }
 
+  private removePendingBatch(batch: PendingBatch): void {
+    const list = this.pendingByRule.get(batch.watchlistAlertId);
+    if (!list) return;
+    const idx = list.indexOf(batch);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    }
+    if (list.length === 0) {
+      this.pendingByRule.delete(batch.watchlistAlertId);
+    }
+  }
+
   onQueuedTickSettled(): void {
     if (this.closed) return;
-    for (const batch of Array.from(this.pendingByRule.values())) {
+    const snapshot: PendingBatch[] = [];
+    for (const list of this.pendingByRule.values()) {
+      for (const batch of list) {
+        snapshot.push(batch);
+      }
+    }
+    for (const batch of snapshot) {
       if (batch.cancelled) continue;
       if (batch.timerExpired && batch.inFlightCount === 0 && !this.hasQueuedInWindow(batch)) {
         this.flushBatch(batch);
@@ -150,9 +168,13 @@ export class WatchlistAlertAggregator {
 
   private computePersistedSuppressed(watchlistAlertId: string): number {
     let total = this.carriedSuppressedByRule.get(watchlistAlertId) ?? 0;
-    const pending = this.pendingByRule.get(watchlistAlertId);
-    if (pending && !pending.cancelled) {
-      total += pending.suppressedCount;
+    const pendingList = this.pendingByRule.get(watchlistAlertId);
+    if (pendingList) {
+      for (const pending of pendingList) {
+        if (!pending.cancelled) {
+          total += pending.suppressedCount;
+        }
+      }
     }
     for (const batch of this.drainingBatches) {
       if (batch.watchlistAlertId === watchlistAlertId && !batch.cancelled) {
@@ -208,9 +230,7 @@ export class WatchlistAlertAggregator {
   }
 
   private discardEmptyBatch(batch: PendingBatch): void {
-    if (this.pendingByRule.get(batch.watchlistAlertId) === batch) {
-      this.pendingByRule.delete(batch.watchlistAlertId);
-    }
+    this.removePendingBatch(batch);
     this.drainingBatches.delete(batch);
     if (batch.timer !== null) {
       clearTimeout(batch.timer);
@@ -238,7 +258,8 @@ export class WatchlistAlertAggregator {
     const active = existing.filter((ts) => ts > cutoff);
     if (active.length >= rule.maxTriggersPerWindow) {
       this.rateWindowTimestampsByRule.set(ruleId, active);
-      const pending = targetBatch ?? this.pendingByRule.get(ruleId);
+      const pending =
+        targetBatch ?? this.pendingByRule.get(ruleId)?.find((b) => !b.cancelled);
       if (pending && !pending.cancelled) {
         pending.suppressedCount += 1;
       } else {
@@ -308,15 +329,14 @@ export class WatchlistAlertAggregator {
       return reservation;
     }
 
-    const existing = this.pendingByRule.get(ruleId);
-    if (existing) {
+    const existingList = this.pendingByRule.get(ruleId) ?? [];
+    for (const existing of existingList) {
+      if (existing.cancelled || existing.ruleVersion !== rule.updatedTs) {
+        continue;
+      }
       const nextStart = Math.min(existing.windowStartedTs, tsTriggered);
       const nextEnd = Math.max(existing.lastHitTs, tsTriggered);
-      if (
-        !existing.cancelled &&
-        existing.ruleVersion === rule.updatedTs &&
-        nextEnd - nextStart < rule.batchWindowMs
-      ) {
+      if (nextEnd - nextStart < rule.batchWindowMs) {
         existing.windowStartedTs = nextStart;
         existing.lastHitTs = nextEnd;
         existing.inFlightCount += 1;
@@ -333,7 +353,16 @@ export class WatchlistAlertAggregator {
         existing.activeReservations.add(reservation);
         return reservation;
       }
-      this.retireActiveBatch(existing);
+    }
+    for (const existing of Array.from(existingList)) {
+      if (existing.ruleVersion !== rule.updatedTs) {
+        this.retireActiveBatch(existing);
+      } else if (
+        !this.hasQueuedInWindow(existing) &&
+        (existing.timerExpired || tsTriggered >= existing.windowStartedTs + existing.batchWindowMs)
+      ) {
+        this.retireActiveBatch(existing);
+      }
     }
 
     const carried = this.takeCarriedSuppressed(ruleId);
@@ -363,7 +392,12 @@ export class WatchlistAlertAggregator {
       batch: pending,
     };
     pending.activeReservations.add(reservation);
-    this.pendingByRule.set(ruleId, pending);
+    const nextList = this.pendingByRule.get(ruleId);
+    if (nextList) {
+      nextList.push(pending);
+    } else {
+      this.pendingByRule.set(ruleId, [pending]);
+    }
     this.armBatchTimer(pending);
     return reservation;
   }
@@ -458,19 +492,31 @@ export class WatchlistAlertAggregator {
   }
 
   flushRule(watchlistAlertId: string): WatchlistAlertBatchEvent | null {
-    const pending = this.pendingByRule.get(watchlistAlertId);
-    if (!pending) {
+    const list = this.pendingByRule.get(watchlistAlertId);
+    if (!list || list.length === 0) {
       return null;
     }
-    return this.flushBatch(pending);
+    let last: WatchlistAlertBatchEvent | null = null;
+    for (const pending of Array.from(list)) {
+      const emitted = this.flushBatch(pending);
+      if (emitted) {
+        last = emitted;
+      }
+    }
+    return last;
   }
 
   flushAll(): readonly WatchlistAlertBatchEvent[] {
-    const ids = Array.from(this.pendingByRule.keys());
+    const pendingSnapshot: PendingBatch[] = [];
+    for (const list of this.pendingByRule.values()) {
+      for (const pending of list) {
+        pendingSnapshot.push(pending);
+      }
+    }
     const draining = Array.from(this.drainingBatches);
     const emitted: WatchlistAlertBatchEvent[] = [];
-    for (const id of ids) {
-      const batch = this.flushRule(id);
+    for (const pending of pendingSnapshot) {
+      const batch = this.flushBatch(pending);
       if (batch) {
         emitted.push(batch);
       }
@@ -485,13 +531,15 @@ export class WatchlistAlertAggregator {
   }
 
   clearRule(watchlistAlertId: string): void {
-    const pending = this.pendingByRule.get(watchlistAlertId);
-    if (pending) {
-      this.carryBackSuppressedFromBatch(pending);
-      pending.cancelled = true;
-      if (pending.timer !== null) {
-        clearTimeout(pending.timer);
-        pending.timer = null;
+    const list = this.pendingByRule.get(watchlistAlertId);
+    if (list) {
+      for (const pending of list) {
+        this.carryBackSuppressedFromBatch(pending);
+        pending.cancelled = true;
+        if (pending.timer !== null) {
+          clearTimeout(pending.timer);
+          pending.timer = null;
+        }
       }
       this.pendingByRule.delete(watchlistAlertId);
     }
@@ -511,11 +559,13 @@ export class WatchlistAlertAggregator {
 
   close(): void {
     this.closed = true;
-    for (const pending of this.pendingByRule.values()) {
-      pending.cancelled = true;
-      if (pending.timer !== null) {
-        clearTimeout(pending.timer);
-        pending.timer = null;
+    for (const list of this.pendingByRule.values()) {
+      for (const pending of list) {
+        pending.cancelled = true;
+        if (pending.timer !== null) {
+          clearTimeout(pending.timer);
+          pending.timer = null;
+        }
       }
     }
     this.pendingByRule.clear();
@@ -543,9 +593,7 @@ export class WatchlistAlertAggregator {
   }
 
   private retireActiveBatch(batch: PendingBatch): void {
-    if (this.pendingByRule.get(batch.watchlistAlertId) === batch) {
-      this.pendingByRule.delete(batch.watchlistAlertId);
-    }
+    this.removePendingBatch(batch);
     if (batch.timer !== null) {
       clearTimeout(batch.timer);
       batch.timer = null;
@@ -559,9 +607,7 @@ export class WatchlistAlertAggregator {
   }
 
   private flushBatch(pending: PendingBatch): WatchlistAlertBatchEvent | null {
-    if (this.pendingByRule.get(pending.watchlistAlertId) === pending) {
-      this.pendingByRule.delete(pending.watchlistAlertId);
-    }
+    this.removePendingBatch(pending);
     this.drainingBatches.delete(pending);
     if (pending.timer !== null) {
       clearTimeout(pending.timer);

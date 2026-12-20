@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertDecimalStr,
@@ -1100,11 +1101,12 @@ describe("WatchlistAlert engine", () => {
 
   it("commits watchlist alert batch and remaining suppressed carry atomically in one SQLite transaction", () => {
     const dir = makeTempDir();
-    const store = new CoreStateStore({ dbPath: path.join(dir, "tx_carry.sqlite") });
+    const dbPath = path.join(dir, "tx_carry.sqlite");
+    const store = new CoreStateStore({ dbPath });
     cleanups.push(() => store.close());
 
     store.setWatchlistAlertSuppressedCarry("wa-tx", 1, 100);
-    const batch: WatchlistAlertBatchEvent = {
+    const batch1: WatchlistAlertBatchEvent = {
       batchId: "b-tx-1",
       watchlistAlertId: "wa-tx",
       watchlistAlertName: "TX Rule",
@@ -1126,14 +1128,24 @@ describe("WatchlistAlert engine", () => {
       suppressedCount: 1,
       summaryMessage: "hit (1 suppressed)",
     };
-    store.recordWatchlistAlertBatch(batch, { remainingSuppressedCarry: 0, updatedTs: 200 });
+    store.recordWatchlistAlertBatch(batch1, { remainingSuppressedCarry: 0, updatedTs: 200 });
     expect(store.getWatchlistAlertSuppressedCarry().size).toBe(0);
 
-    // Simulate interruption/rollback on duplicate batch_id -> carry MUST remain untouched at 2
+    // Fail on the SECOND statement (carry DELETE) via SQLite trigger so the FIRST batch INSERT must roll back
     store.setWatchlistAlertSuppressedCarry("wa-tx", 2, 250);
-    expect(() =>
-      store.recordWatchlistAlertBatch(batch, { remainingSuppressedCarry: 0, updatedTs: 300 }),
-    ).toThrow();
+    const rawDb = new DatabaseSync(dbPath);
+    try {
+      rawDb.exec(
+        "CREATE TRIGGER fail_carry_delete BEFORE DELETE ON watchlist_alert_suppressed_carry BEGIN SELECT RAISE(ABORT, 'simulated carry failure'); END;",
+      );
+      const batch2: WatchlistAlertBatchEvent = { ...batch1, batchId: "b-tx-2" };
+      expect(() =>
+        store.recordWatchlistAlertBatch(batch2, { remainingSuppressedCarry: 0, updatedTs: 300 }),
+      ).toThrow(/simulated carry failure/);
+    } finally {
+      rawDb.close();
+    }
+    expect(store.listWatchlistAlertBatches(10).map((b) => b.batchId)).toEqual(["b-tx-1"]);
     expect(store.getWatchlistAlertSuppressedCarry().get("wa-tx")).toBe(2);
   });
 

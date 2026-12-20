@@ -347,5 +347,11 @@ describe("DeterministicCore Market Scanner integration", () => {
     const entry = pool.entries.find((e) => e.instrumentId === "BINANCE:SLEEP-USDT-PERP");
     expect(entry?.reasons).not.toContain("volume_spike");
     expect(entry?.reasons).not.toContain("oi_mover");
+
+    // Same-millisecond repeated config updates must bump updatedTs and pool.refreshedTs monotonically
+    const firstCfg = core.updateScannerConfig({ maxPoolSize: 20 }, "tester");
+    const secondCfg = core.updateScannerConfig({ maxPoolSize: 25 }, "tester");
+    expect(secondCfg.config.updatedTs).toBeGreaterThan(firstCfg.config.updatedTs);
+    expect(secondCfg.pool.refreshedTs).toBeGreaterThan(firstCfg.pool.refreshedTs);
   });
 });

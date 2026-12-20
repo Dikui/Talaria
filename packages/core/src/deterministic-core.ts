@@ -814,13 +814,25 @@ export class DeterministicCore implements DeterministicCorePort {
   refreshMarketScannerNow(): DynamicCandidatePool {
     const nowTs = this.now();
     const snapshots = this.getMarketTickers();
-    const nextPool = evaluateDynamicCandidatePool({
+    const evaluated = evaluateDynamicCandidatePool({
       snapshots,
       config: this.scannerConfig,
       previousPool: this.latestCandidatePool,
       previousBaseline: this.previousTickerBaseline,
       nowTs,
     });
+    const monoRefreshedTs = Math.max(
+      evaluated.refreshedTs,
+      this.latestCandidatePool.refreshedTs + 1,
+    );
+    const nextPool: DynamicCandidatePool =
+      monoRefreshedTs === evaluated.refreshedTs
+        ? evaluated
+        : {
+            ...evaluated,
+            refreshedTs: monoRefreshedTs,
+            nextRefreshTs: monoRefreshedTs + this.scannerConfig.refreshIntervalMs,
+          };
     this.latestCandidatePool = nextPool;
     const venueSet = new Set(this.scannerConfig.venues.map((v) => v.trim().toLowerCase()));
     const maxAgeMs = Math.max(this.scannerConfig.refreshIntervalMs * 2, 120_000);
@@ -852,6 +864,7 @@ export class DeterministicCore implements DeterministicCorePort {
   ): { readonly config: ScannerConfig; readonly pool: DynamicCandidatePool } {
     const parsedPatch = UpdateScannerConfigInputSchema.parse(patch);
     const nowTs = this.now();
+    const nextUpdatedTs = Math.max(nowTs, this.scannerConfig.updatedTs + 1);
     const merged: ScannerConfig = ScannerConfigSchema.parse({
       ...this.scannerConfig,
       ...(parsedPatch.enabled !== undefined ? { enabled: parsedPatch.enabled } : {}),
@@ -879,7 +892,7 @@ export class DeterministicCore implements DeterministicCorePort {
       ...(parsedPatch.minAbsFundingRate !== undefined
         ? { minAbsFundingRate: parsedPatch.minAbsFundingRate }
         : {}),
-      updatedTs: nowTs,
+      updatedTs: nextUpdatedTs,
       ...(updatedBy !== undefined && updatedBy.trim().length > 0
         ? { updatedBy: updatedBy.trim() }
         : this.scannerConfig.updatedBy !== undefined

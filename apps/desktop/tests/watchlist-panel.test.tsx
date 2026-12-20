@@ -8,10 +8,13 @@ import {
   type PositionRound,
 } from "@talaria/types";
 import {
+  mergeWatchlistAlertBatches,
   mergeWatchlistAlertsList,
+  mergeWatchlistsList,
   pickLatestCandidatePool,
   pickLatestScannerConfig,
   reconcileAuthoritativeWatchlistAlerts,
+  reconcileAuthoritativeWatchlists,
 } from "../src/renderer/App.js";
 import { WatchlistPanel } from "../src/renderer/components/WatchlistPanel.js";
 import {
@@ -643,5 +646,49 @@ describe("WatchlistPanel", () => {
     const tieStaleCfgPool = { ...newerPool, config: staleCfg, totalUniverseCount: 8 };
     expect(pickLatestCandidatePool(newerPool, stalePool)?.totalUniverseCount).toBe(1);
     expect(pickLatestCandidatePool(newerPool, tieStaleCfgPool)?.totalUniverseCount).toBe(1);
+  });
+
+  it("prevents stale watchlist lists from resurrecting deactivated watchlists and merges alert batches by batchId", () => {
+    const activeNewer: ObservationWatchlist = {
+      watchlistId: "wl-1",
+      name: "Newer",
+      source: "HUMAN",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+      createdTs: 1_000,
+      updatedTs: 3_000,
+      active: true,
+    };
+    const staleOlder: ObservationWatchlist = { ...activeNewer, name: "Older", updatedTs: 2_000 };
+    const remoteRemoved: ObservationWatchlist = { ...activeNewer, watchlistId: "wl-gone", updatedTs: 1_000 };
+
+    const merged = mergeWatchlistsList([activeNewer], [staleOlder], new Map([["wl-deact", 2_500]]));
+    expect(merged[0]!.name).toBe("Newer");
+
+    const deactRevive: ObservationWatchlist = { ...activeNewer, watchlistId: "wl-deact", updatedTs: 2_000 };
+    const reconciled = reconcileAuthoritativeWatchlists(
+      [activeNewer, remoteRemoved],
+      [staleOlder, deactRevive],
+      new Map([["wl-deact", 2_500]]),
+    );
+    expect(reconciled).toHaveLength(1);
+    expect(reconciled[0]!.watchlistId).toBe("wl-1");
+    expect(reconciled[0]!.name).toBe("Newer");
+
+    const olderBatch = {
+      batchId: "b-old",
+      watchlistAlertId: "wa-1",
+      watchlistAlertName: "R",
+      target: { kind: "dynamic_candidate_pool" as const },
+      timeframe: "1m" as const,
+      source: "HUMAN" as const,
+      windowStartedTs: 1_000,
+      windowEndedTs: 2_000,
+      hits: [],
+      suppressedCount: 0,
+      summaryMessage: "old",
+    };
+    const newerSseBatch = { ...olderBatch, batchId: "b-new", windowEndedTs: 5_000, summaryMessage: "new" };
+    const mergedBatches = mergeWatchlistAlertBatches([newerSseBatch], [olderBatch, newerSseBatch], 50);
+    expect(mergedBatches.map((b) => b.batchId)).toEqual(["b-new", "b-old"]);
   });
 });

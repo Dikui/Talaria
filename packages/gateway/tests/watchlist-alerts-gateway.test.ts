@@ -831,16 +831,31 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     const iter = df.subscribeDerivatives("BINANCE:ETH-USDT-PERP", undefined, ac.signal)[
       Symbol.asyncIterator
     ]();
-    void iter.next();
+    const firstNext = iter.next();
     await new Promise((r) => setTimeout(r, 20));
     pushDeriv(nowTs, "2000");
-    await new Promise((r) => setTimeout(r, 30));
+    const firstStep = await firstNext;
+    expect(firstStep.done).toBe(false);
+    expect(firstStep.value?.value).toBe("2000");
     expect(df.getHotStats().hotDerivativeCount).toBe(0);
 
     await df.promoteToArchivedDataset("BINANCE:ETH-USDT-PERP", "manual_ingest");
+    const hotAfterPromote = df.getHotStats().hotDerivativeCount;
+    const secondNext = iter.next();
     pushDeriv(nowTs + 60_000, "2010");
-    await new Promise((r) => setTimeout(r, 30));
-    expect(df.getHotStats().hotDerivativeCount).toBe(1);
+    const secondStep = await secondNext;
+    expect(secondStep.done).toBe(false);
+    expect(secondStep.value?.value).toBe("2010");
+    expect(df.getHotStats().hotDerivativeCount).toBe(hotAfterPromote + 1);
+    const hotDb = new DatabaseSync(path.join(dir, "data_hot.sqlite"));
+    try {
+      const rows = hotDb
+        .prepare("SELECT value FROM hot_derivatives WHERE instrument_id = ?")
+        .all("BINANCE:ETH-USDT-PERP") as Array<{ value: string }>;
+      expect(rows.some((r) => r.value === "2010")).toBe(true);
+    } finally {
+      hotDb.close();
+    }
     await iter.return?.();
   });
 
@@ -1073,6 +1088,371 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     expect(batches[0]!.hits.map((h) => h.instrumentId).sort()).toEqual([
       "BINANCE:BTC-USDT-PERP",
       "BINANCE:ETH-USDT-PERP",
+    ]);
+  });
+
+  it("aborts late hot writes, catchup emits, and bridge jobs when cancelled during watchdog catchup or hot dedup", async () => {
+    // (a) Watchdog ensureRecentHistory cancelled mid-flight
+    const dirA = makeTempDir();
+    const nowA = Date.UTC(2026, 2, 1, 1, 0, 0);
+    let releaseRestA!: () => void;
+    let restStartedA!: () => void;
+    const restStartedAP = new Promise<void>((r) => {
+      restStartedA = r;
+    });
+    const feedA = new FixtureMarketFeed({ bars: [] });
+    feedA.fetchHistoricalBars = async () => {
+      restStartedA();
+      await new Promise<void>((r) => {
+        releaseRestA = r;
+      });
+      return [
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsEvent: nowA - 60_000,
+          tsAvailable: nowA,
+          open: assertDecimalStr("100"),
+          high: assertDecimalStr("101"),
+          low: assertDecimalStr("99"),
+          close: assertDecimalStr("100"),
+          volume: assertDecimalStr("1"),
+          isClosed: true,
+        },
+      ];
+    };
+    feedA.streamBars = async function* (_inst, _tf, signal) {
+      await new Promise<void>((r) => {
+        signal?.addEventListener("abort", () => r(), { once: true });
+      });
+    };
+    const startRealA = Date.now();
+    const dfA = new TalariaDataFoundation({
+      dataDir: dirA,
+      feed: feedA,
+      feedMode: "LIVE",
+      maxGapBars: 2,
+      barStreamWatchdogIntervalMs: 15,
+      barStreamInitialTickTimeoutMs: 25,
+      now: () => nowA + (Date.now() - startRealA),
+    });
+    cleanups.push(() => dfA.close());
+    await dfA.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
+    await dfA.ingestBar({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: nowA - 10 * 60_000,
+      tsAvailable: nowA - 9 * 60_000,
+      open: assertDecimalStr("99"),
+      high: assertDecimalStr("100"),
+      low: assertDecimalStr("98"),
+      close: assertDecimalStr("99"),
+      volume: assertDecimalStr("1"),
+      isClosed: true,
+    });
+    const hotBeforeA = dfA.getHotStats().hotBarCount;
+    const catchupsA: unknown[] = [];
+    dfA.onBarsBackfilled((e) => {
+      if (e.reason === "catchup") catchupsA.push(e);
+    });
+    const acA = new AbortController();
+    const iterA = dfA.subscribeRealtime("BINANCE:BTC-USDT-PERP", "1m", {
+      persistTarget: "auto",
+      healPreSubscriptionGap: true,
+      signal: acA.signal,
+    })[Symbol.asyncIterator]();
+    void iterA.next();
+    await restStartedAP;
+    acA.abort();
+    await iterA.return?.();
+    releaseRestA();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(dfA.getHotStats().hotBarCount).toBe(hotBeforeA);
+    expect(catchupsA).toHaveLength(0);
+    expect(dfA.listDownloadJobs()).toHaveLength(0);
+
+    // (b) Normal gap heal cancelled while filterUnchangedPersistedHotBars (cold dedup) awaits
+    const dirB = makeTempDir();
+    const nowB = Date.UTC(2026, 2, 1, 2, 0, 0);
+    let releaseDedup!: () => void;
+    let dedupStarted!: () => void;
+    const dedupStartedP = new Promise<void>((r) => {
+      dedupStarted = r;
+    });
+    const feedB = new FixtureMarketFeed({ bars: [] });
+    feedB.fetchHistoricalBars = async () => [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: nowB + 60_000,
+        tsAvailable: nowB + 120_000,
+        open: assertDecimalStr("100"),
+        high: assertDecimalStr("101"),
+        low: assertDecimalStr("99"),
+        close: assertDecimalStr("100"),
+        volume: assertDecimalStr("1"),
+        isClosed: true,
+      },
+    ];
+    feedB.streamBars = async function* (inst, tf, signal) {
+      yield {
+        instrumentId: inst.instrumentId,
+        timeframe: tf,
+        tsEvent: nowB,
+        tsAvailable: nowB + 60_000,
+        isBarClosed: true,
+        bar: {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: nowB,
+          tsAvailable: nowB + 60_000,
+          open: assertDecimalStr("100"),
+          high: assertDecimalStr("101"),
+          low: assertDecimalStr("99"),
+          close: assertDecimalStr("100"),
+          volume: assertDecimalStr("1"),
+          isClosed: true,
+        },
+      };
+      yield {
+        instrumentId: inst.instrumentId,
+        timeframe: tf,
+        tsEvent: nowB + 120_000,
+        tsAvailable: nowB + 180_000,
+        isBarClosed: true,
+        bar: {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: nowB + 120_000,
+          tsAvailable: nowB + 180_000,
+          open: assertDecimalStr("101"),
+          high: assertDecimalStr("102"),
+          low: assertDecimalStr("100"),
+          close: assertDecimalStr("101"),
+          volume: assertDecimalStr("1"),
+          isClosed: true,
+        },
+      };
+      await new Promise<void>((r) => {
+        signal?.addEventListener("abort", () => r(), { once: true });
+      });
+    };
+    const dfB = new TalariaDataFoundation({
+      dataDir: dirB,
+      feed: feedB,
+      now: () => nowB + 180_000,
+    });
+    cleanups.push(() => dfB.close());
+    await dfB.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
+    const dfBInternal = dfB as unknown as {
+      filterUnchangedPersistedHotBars: (...args: unknown[]) => Promise<unknown>;
+    };
+    const origFilter = dfBInternal.filterUnchangedPersistedHotBars.bind(dfB);
+    let pauseNextFilter = false;
+    dfBInternal.filterUnchangedPersistedHotBars = async (...args: unknown[]) => {
+      if (pauseNextFilter) {
+        pauseNextFilter = false;
+        dedupStarted();
+        await new Promise<void>((r) => {
+          releaseDedup = r;
+        });
+      }
+      return origFilter(...args);
+    };
+    const acB = new AbortController();
+    const iterB = dfB.subscribeRealtime("BINANCE:BTC-USDT-PERP", "1m", {
+      signal: acB.signal,
+    })[Symbol.asyncIterator]();
+    await iterB.next();
+    const hotBeforeB = dfB.getHotStats().hotBarCount;
+    pauseNextFilter = true;
+    void iterB.next();
+    await dedupStartedP;
+    acB.abort();
+    await iterB.return?.();
+    releaseDedup();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(dfB.getHotStats().hotBarCount).toBe(hotBeforeB);
+  });
+
+  it("keeps [A, B] together and isolates C into its own batch when C arrives out-of-order across windows while B is buffered behind a non-match", async () => {
+    const dir = makeTempDir();
+    const nowTs = 1_700_000_000_000;
+    const pushByInst = new Map<string, (tsEvent: number, close: string, availOffset: number) => void>();
+    const feed = new FixtureMarketFeed({ bars: [] });
+    feed.fetchHistoricalBars = async () => [];
+    feed.streamBars = async function* (inst, tf, signal) {
+      const queue: Array<{ tsEvent: number; close: string; availOffset: number }> = [];
+      let wake: (() => void) | null = null;
+      pushByInst.set(inst.instrumentId, (tsEvent, close, availOffset) => {
+        queue.push({ tsEvent, close, availOffset });
+        wake?.();
+        wake = null;
+      });
+      const onAbort = () => {
+        wake?.();
+        wake = null;
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        while (!signal?.aborted) {
+          if (queue.length === 0) {
+            await new Promise<void>((r) => {
+              wake = r;
+            });
+            continue;
+          }
+          const item = queue.shift()!;
+          yield {
+            instrumentId: inst.instrumentId,
+            timeframe: tf,
+            tsEvent: item.tsEvent,
+            tsAvailable: item.tsEvent + item.availOffset,
+            isBarClosed: true,
+            bar: {
+              instrumentId: inst.instrumentId,
+              timeframe: tf,
+              tsEvent: item.tsEvent,
+              tsAvailable: item.tsEvent + item.availOffset,
+              open: assertDecimalStr("98"),
+              high: assertDecimalStr(item.close),
+              low: assertDecimalStr("97"),
+              close: assertDecimalStr(item.close),
+              volume: assertDecimalStr("1"),
+              isClosed: true,
+            },
+          };
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const df = new TalariaDataFoundation({ dataDir: dir, feed, now: () => nowTs });
+    cleanups.push(() => df.close());
+    df.registerInstrument({
+      instrumentId: "OKX:SOL-USDT-PERP",
+      venue: "okx",
+      symbol: "SOL/USDT:USDT",
+      baseAsset: "SOL",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.01"),
+      qtyStep: assertDecimalStr("0.1"),
+      priceScale: 2,
+      qtyScale: 1,
+      active: true,
+    });
+    const origFreeze = df.freezeEvidenceSnapshot.bind(df);
+    let slowFirst = true;
+    df.freezeEvidenceSnapshot = async (opts, reason, fOpts) => {
+      if (slowFirst) {
+        slowFirst = false;
+        await new Promise((r) => setTimeout(r, 110));
+      }
+      return origFreeze(opts, reason, fOpts);
+    };
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => nowTs,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+    const batches: WatchlistAlertBatchEvent[] = [];
+    core.eventStream.subscribe((e) => {
+      if (e.type === "watchlist_alert.triggered") batches.push(e.batch);
+    });
+
+    await core.upsertWatchlist({
+      watchlistId: "wl-3sym",
+      name: "Three Symbols",
+      source: "HUMAN",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP", "OKX:SOL-USDT-PERP"],
+      createdTs: nowTs,
+      updatedTs: nowTs,
+      active: true,
+    });
+    await core.upsertWatchlistAlertRule({
+      watchlistAlertId: "walert-3sym",
+      name: "Cross 100",
+      source: "HUMAN",
+      target: { kind: "watchlist", watchlistId: "wl-3sym" },
+      timeframe: "1m",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+      enabled: true,
+      status: "active",
+      perInstrumentCooldownMs: 0,
+      batchWindowMs: 50,
+      rateLimitWindowMs: 180_000,
+      maxTriggersPerWindow: 5,
+      createdTs: nowTs,
+      updatedTs: nowTs,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const pushBtc = pushByInst.get("BINANCE:BTC-USDT-PERP")!;
+    const pushEth = pushByInst.get("BINANCE:ETH-USDT-PERP")!;
+    pushBtc(nowTs - 60_000, "98", 60_000);
+    pushEth(nowTs - 60_000, "98", 60_000);
+    await core.processMarketTick({
+      instrumentId: "OKX:SOL-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: nowTs - 60_000,
+      tsAvailable: nowTs,
+      isBarClosed: true,
+      bar: {
+        instrumentId: "OKX:SOL-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: nowTs - 60_000,
+        tsAvailable: nowTs,
+        open: assertDecimalStr("98"),
+        high: assertDecimalStr("99"),
+        low: assertDecimalStr("97"),
+        close: assertDecimalStr("98"),
+        volume: assertDecimalStr("1"),
+        isClosed: true,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // A (BTC, +0ms) freezes 110ms; B (ETH) pushes non-match (+10ms) then match (+25ms);
+    // C (SOL, +90ms) enters Core ahead of B's +25ms match and MUST NOT split [A, B].
+    pushBtc(nowTs, "104", 60_000);
+    await new Promise((r) => setTimeout(r, 10));
+    pushEth(nowTs, "99", 60_010);
+    await new Promise((r) => setTimeout(r, 15));
+    pushEth(nowTs + 60_000, "104", 25);
+    const solP = core.processMarketTick({
+      instrumentId: "OKX:SOL-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: nowTs,
+      tsAvailable: nowTs + 60_090,
+      isBarClosed: true,
+      bar: {
+        instrumentId: "OKX:SOL-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: nowTs,
+        tsAvailable: nowTs + 60_090,
+        open: assertDecimalStr("98"),
+        high: assertDecimalStr("105"),
+        low: assertDecimalStr("97"),
+        close: assertDecimalStr("104"),
+        volume: assertDecimalStr("1"),
+        isClosed: true,
+      },
+    });
+    await solP;
+    await new Promise((r) => setTimeout(r, 200));
+    expect(batches).toHaveLength(2);
+    const grouped = batches
+      .map((b) => b.hits.map((h) => h.instrumentId).sort().join(","))
+      .sort();
+    expect(grouped).toEqual([
+      "BINANCE:BTC-USDT-PERP,BINANCE:ETH-USDT-PERP",
+      "OKX:SOL-USDT-PERP",
     ]);
   });
 });
