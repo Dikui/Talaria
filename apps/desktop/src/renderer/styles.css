@@ -8580,6 +8580,29 @@ html[data-workbench-theme="light"] #root {
   color: var(--talaria-fg);
 }
 
+.agent-session-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+  color: var(--talaria-muted);
+}
+
+.agent-session-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.agent-session-meta-value {
+  color: var(--talaria-fg);
+  font-weight: 500;
+}
+
 .agent-step-form {
   display: flex;
   flex-wrap: wrap;

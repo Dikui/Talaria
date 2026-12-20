@@ -21,6 +21,11 @@ import { LedgerJournalWorkspace } from "../src/renderer/components/LedgerJournal
 import { ProposalDraftInboxPanel } from "../src/renderer/components/ProposalDraftInboxPanel.js";
 import { WakeupCollabBar } from "../src/renderer/components/WakeupCollabBar.js";
 import { WorkbenchContext, type WorkbenchContextValue } from "../src/renderer/context/WorkbenchContext.js";
+import {
+  formatLocalMinuteLabel,
+  formatLocalTimeSeconds,
+  formatLocalTimestamp,
+} from "../src/renderer/lib/format.js";
 import type { TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
 import { getWorkbenchMessages } from "../src/renderer/lib/i18n.js";
 
@@ -1274,6 +1279,29 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
       );
 
       await screen.findByTestId("agent-ab-table");
+      const sessionSelect = screen.getByTestId("agent-session-select");
+      const firstOptionText = within(sessionSelect).getAllByRole("option")[0]?.textContent ?? "";
+      expect(firstOptionText).toContain(formatLocalMinuteLabel(session.createdTs));
+      expect(firstOptionText).toContain(session.timeframe);
+      expect(firstOptionText).toContain("内置随机");
+      expect(firstOptionText).toContain("已完成");
+      expect(firstOptionText).toContain(session.sessionId);
+
+      const metaText = screen.getByTestId("agent-session-meta").textContent ?? "";
+      for (const expectedMeta of [
+        "会话",
+        "标的",
+        "测试时间",
+        "回测区间 (UTC)",
+        session.sessionId,
+        session.instrumentId,
+        formatLocalTimestamp(session.createdTs),
+      ]) {
+        expect(metaText).toContain(expectedMeta);
+      }
+      expect(metaText).not.toContain("Tested At");
+      expect(metaText).not.toContain("Replay Window");
+
       const bannerText = screen.getByTestId("agent-lab-banner").textContent ?? "";
       expect(bannerText).not.toContain("built_in_stochastic");
       expect(bannerText).not.toContain("completed");
@@ -1340,6 +1368,8 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
       fireEvent.click(screen.getByTestId("agent-export-traces-md"));
       expect(capturedBlobs).toHaveLength(1);
       expect(capturedBlobs[0]).toContain("# 智能体回放决策轨迹：ar-zh-1");
+      expect(capturedBlobs[0]).toContain("测试时间");
+      expect(capturedBlobs[0]).toContain("回测区间 (UTC)");
       expect(capturedBlobs[0]).toContain("风控拒绝");
       expect(capturedBlobs[0]).not.toContain("RISK_DENIED");
       expect(capturedBlobs[0]).not.toContain("built_in_stochastic");
@@ -1702,5 +1732,150 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
     expect(screen.getByTestId("audit-matrix-row-dense-1")).toBeTruthy();
     expect(screen.getByTestId("audit-matrix-row-dense-45")).toBeTruthy();
     expect(screen.getByTestId("audit-conclusion-detail").textContent).toContain(longText);
+  });
+
+  it("formats AgentReplayLabView session dropdown and metadata bar for same-day, cross-day, incomplete sessions, and UTC windows under en locale", async () => {
+    const baseCreated = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const sameDayCompleted = baseCreated + 305_000;
+    const crossDayCompleted = baseCreated + 2 * 86_400_000 + 65_000;
+    const multiDayStart = Date.UTC(2026, 8, 27, 0, 0, 0);
+    const multiDayEnd = Date.UTC(2026, 11, 20, 8, 0, 0);
+    const sameDayWindowStart = Date.UTC(2026, 11, 19, 1, 0, 0);
+    const sameDayWindowEnd = Date.UTC(2026, 11, 19, 13, 30, 0);
+
+    const makeSummary = (
+      sessionId: string,
+      overrides: Partial<{
+        startTs: number;
+        endTs: number;
+        createdTs: number;
+        completedTs?: number;
+        medianReturnPct?: ReturnType<typeof assertDecimalStr>;
+        status: AgentReplaySessionRecord["status"];
+      }>,
+    ) => ({
+      sessionId,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "4h" as const,
+      startTs: overrides.startTs ?? multiDayStart,
+      endTs: overrides.endTs ?? multiDayEnd,
+      driverMode: "external_mcp" as const,
+      status: overrides.status ?? ("completed" as const),
+      progress: {
+        currentRunIndex: 0,
+        totalRuns: 1,
+        wakeupsProcessed: 4,
+        barsProcessed: 10,
+        totalBars: 10,
+        percent: overrides.status === "running" ? 50 : 100,
+      },
+      createdTs: overrides.createdTs ?? baseCreated,
+      ...(overrides.completedTs !== undefined ? { completedTs: overrides.completedTs } : {}),
+      anonymized: true,
+      plannedRuns: 1,
+      completedRuns: overrides.status === "running" ? 0 : 1,
+      ...(overrides.medianReturnPct !== undefined
+        ? { medianReturnPct: overrides.medianReturnPct }
+        : {}),
+    });
+
+    const makeRecord = (summary: ReturnType<typeof makeSummary>): AgentReplaySessionRecord => ({
+      ...summary,
+      request: {
+        instrumentId: summary.instrumentId,
+        timeframe: summary.timeframe,
+        startTs: summary.startTs,
+        endTs: summary.endTs,
+        warmupBars: 5,
+        driverMode: summary.driverMode,
+        triggerMode: "hybrid",
+        decisionStrideBars: 4,
+        runs: 1,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      },
+      pendingWakeup: null,
+      runs: [],
+      activeRunTraces: [],
+    });
+
+    const sameDaySummary = makeSummary("ar-same-day", {
+      completedTs: sameDayCompleted,
+      medianReturnPct: assertDecimalStr("-1.2945"),
+    });
+    const crossDaySummary = makeSummary("ar-cross-day", {
+      completedTs: crossDayCompleted,
+      medianReturnPct: assertDecimalStr("2.3538"),
+      startTs: sameDayWindowStart,
+      endTs: sameDayWindowEnd,
+    });
+    const runningSummary = makeSummary("ar-running", {
+      status: "running",
+      startTs: sameDayWindowStart,
+      endTs: sameDayWindowEnd,
+    });
+
+    const recordsById = new Map<string, AgentReplaySessionRecord>([
+      [sameDaySummary.sessionId, makeRecord(sameDaySummary)],
+      [crossDaySummary.sessionId, makeRecord(crossDaySummary)],
+      [runningSummary.sessionId, makeRecord(runningSummary)],
+    ]);
+
+    render(
+      <WorkbenchContext.Provider
+        value={makeBaseContext({
+          locale: "en",
+          messages: getWorkbenchMessages("en"),
+          listAgentReplaySessions: vi.fn(async () => [
+            sameDaySummary,
+            crossDaySummary,
+            runningSummary,
+          ]),
+          getAgentReplaySession: vi.fn(async (id: string) => recordsById.get(id)!),
+        })}
+      >
+        <AgentReplayLabView />
+      </WorkbenchContext.Provider>,
+    );
+
+    const meta = await screen.findByTestId("agent-session-meta");
+    const select = screen.getByTestId("agent-session-select");
+    const options = within(select).getAllByRole("option");
+    expect(options).toHaveLength(3);
+    expect(options[0]?.textContent).toContain("-1.29%");
+    expect(options[1]?.textContent).toContain("+2.35%");
+    expect(options[2]?.textContent).not.toContain("%");
+
+    // English labels + same-day completion shorthand + multi-day UTC window
+    const sameDayText = meta.textContent ?? "";
+    expect(sameDayText).toContain("Session");
+    expect(sameDayText).toContain("Instrument");
+    expect(sameDayText).toContain("Tested At");
+    expect(sameDayText).toContain("Replay Window (UTC)");
+    expect(sameDayText).toContain(
+      `${formatLocalTimestamp(baseCreated)} → ${formatLocalTimeSeconds(sameDayCompleted)}`,
+    );
+    expect(sameDayText).toContain("2026-09-27 ~ 2026-12-20");
+
+    // Switch to cross-day completed session with same-day UTC window
+    fireEvent.change(select, { target: { value: crossDaySummary.sessionId } });
+    await within(meta).findByText(crossDaySummary.sessionId);
+    const crossDayText = meta.textContent ?? "";
+    expect(crossDayText).toContain(
+      `${formatLocalTimestamp(baseCreated)} → ${formatLocalTimestamp(crossDayCompleted)}`,
+    );
+    expect(crossDayText).toContain("2026-12-19 01:00 ~ 2026-12-19 13:30");
+
+    // Switch to incomplete session (no completedTs)
+    fireEvent.change(select, { target: { value: runningSummary.sessionId } });
+    await within(meta).findByText(runningSummary.sessionId);
+    const runningText = meta.textContent ?? "";
+    expect(runningText).toContain(formatLocalTimestamp(baseCreated));
+    expect(runningText).not.toContain("→");
   });
 });

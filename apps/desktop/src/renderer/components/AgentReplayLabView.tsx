@@ -20,6 +20,8 @@ import { useWorkbench } from "../context/WorkbenchContext.js";
 import {
   formatDisplayPrice,
   formatLocalDateTimeMinute,
+  formatLocalMinuteLabel,
+  formatLocalTimeSeconds,
   formatLocalTimestamp,
   formatReadableDecimal,
   formatSignedReadableDecimal,
@@ -54,6 +56,55 @@ function parseUtcDateEndTs(dateStr: string): number | null {
   const [y, m, d] = dateStr.split("-").map(Number);
   const ts = Date.UTC(y!, m! - 1, d!, 23, 59, 59, 999);
   return Number.isFinite(ts) ? ts : null;
+}
+
+function toUtcDateTimeMinute(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "—";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toISOString().slice(0, 16).replace("T", " ");
+}
+
+function formatReplayWindowUtc(startTs: number, endTs: number): string {
+  if (!Number.isFinite(startTs) || startTs <= 0 || !Number.isFinite(endTs) || endTs <= 0) {
+    return "—";
+  }
+  const startDay = toUtcDateString(startTs);
+  const endDay = toUtcDateString(endTs);
+  if (startDay === endDay) {
+    return `${toUtcDateTimeMinute(startTs)} ~ ${toUtcDateTimeMinute(endTs)}`;
+  }
+  return `${startDay} ~ ${endDay}`;
+}
+
+function formatSessionTestTimeRange(createdTs: number, completedTs?: number): string {
+  const created = formatLocalTimestamp(createdTs);
+  if (created === "—") return "—";
+  if (completedTs !== undefined && Number.isFinite(completedTs) && completedTs > 0) {
+    const completed = formatLocalTimestamp(completedTs);
+    if (completed !== "—") {
+      return completed.slice(0, 10) === created.slice(0, 10)
+        ? `${created} → ${formatLocalTimeSeconds(completedTs)}`
+        : `${created} → ${completed}`;
+    }
+  }
+  return created;
+}
+
+function formatSessionOptionLabel(
+  s: AgentReplaySessionSummary,
+  driverLabel: string,
+  statusLabel: string,
+): string {
+  const parts: string[] = [];
+  const shortCreated = formatLocalMinuteLabel(s.createdTs);
+  if (shortCreated !== "—") parts.push(shortCreated);
+  parts.push(s.timeframe);
+  if (s.medianReturnPct !== undefined) {
+    parts.push(`${formatSignedReadableDecimal(s.medianReturnPct, 2)}%`);
+  }
+  parts.push(driverLabel, statusLabel, s.sessionId);
+  return parts.join(" · ");
 }
 
 function DistributionSpreadSvg(props: {
@@ -517,6 +568,11 @@ export function AgentReplayLabView() {
                 <select
                   className="compact-input"
                   data-testid="agent-session-select"
+                  title={
+                    activeSession
+                      ? `${activeSession.sessionId} · ${activeSession.instrumentId} (${activeSession.timeframe}) · ${formatSessionTestTimeRange(activeSession.createdTs, activeSession.completedTs)}`
+                      : undefined
+                  }
                   value={activeSession?.sessionId ?? ""}
                   onChange={(e) => {
                     const id = e.target.value;
@@ -529,7 +585,11 @@ export function AgentReplayLabView() {
                 >
                   {sessions.map((s) => (
                     <option key={s.sessionId} value={s.sessionId}>
-                      {s.sessionId} ({ar.driverModeShort[s.driverMode]} · {ar.sessionStatuses[s.status]})
+                      {formatSessionOptionLabel(
+                        s,
+                        ar.driverModeShort[s.driverMode],
+                        ar.sessionStatuses[s.status],
+                      )}
                     </option>
                   ))}
                 </select>
@@ -1105,6 +1165,39 @@ export function AgentReplayLabView() {
             </div>
           )}
 
+          {activeSession && (
+            <div className="agent-session-meta-bar mono-small" data-testid="agent-session-meta">
+              <span className="agent-session-meta-item">
+                <span>{ar.sessionMeta.session}:</span>
+                <strong className="agent-session-meta-value">{activeSession.sessionId}</strong>
+              </span>
+              <span className="agent-session-meta-item">
+                <span>{ar.sessionMeta.instrument}:</span>
+                <strong className="agent-session-meta-value">
+                  {activeSession.instrumentId} · {activeSession.timeframe}
+                </strong>
+              </span>
+              <span
+                className="agent-session-meta-item"
+                title={formatSessionTestTimeRange(activeSession.createdTs, activeSession.completedTs)}
+              >
+                <span>{ar.sessionMeta.testedAt}:</span>
+                <strong className="agent-session-meta-value">
+                  {formatSessionTestTimeRange(activeSession.createdTs, activeSession.completedTs)}
+                </strong>
+              </span>
+              <span
+                className="agent-session-meta-item"
+                title={`${toUtcDateTimeMinute(activeSession.startTs)} ~ ${toUtcDateTimeMinute(activeSession.endTs)} UTC`}
+              >
+                <span>{ar.sessionMeta.replayWindow}:</span>
+                <strong className="agent-session-meta-value">
+                  {formatReplayWindowUtc(activeSession.startTs, activeSession.endTs)}
+                </strong>
+              </span>
+            </div>
+          )}
+
           <div className="badge-row" role="tablist">
             <button
               type="button"
@@ -1388,6 +1481,8 @@ export function AgentReplayLabView() {
                           const lines = [
                             ar.exportMdTitle(activeSession.sessionId),
                             `- ${ar.exportMdInstrument}: ${activeSession.instrumentId} (${activeSession.timeframe})`,
+                            `- ${ar.sessionMeta.testedAt}: ${formatSessionTestTimeRange(activeSession.createdTs, activeSession.completedTs)}`,
+                            `- ${ar.sessionMeta.replayWindow}: ${formatReplayWindowUtc(activeSession.startTs, activeSession.endTs)}`,
                             `- ${ar.exportMdDriver}: ${ar.driverModeShort[activeSession.driverMode]} · ${ar.exportMdStatus}: ${ar.sessionStatuses[activeSession.status]}`,
                             ...(activeSession.monteCarlo
                               ? [
@@ -1423,6 +1518,10 @@ export function AgentReplayLabView() {
                                 timeframe: activeSession.timeframe,
                                 driverMode: activeSession.driverMode,
                                 status: activeSession.status,
+                                createdTs: activeSession.createdTs,
+                                completedTs: activeSession.completedTs,
+                                startTs: activeSession.startTs,
+                                endTs: activeSession.endTs,
                                 monteCarlo: activeSession.monteCarlo,
                                 traces: activeTraces,
                               },

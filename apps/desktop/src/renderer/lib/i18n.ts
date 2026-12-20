@@ -1053,6 +1053,12 @@ export interface WorkbenchMessages {
         readonly clean: string;
         readonly htf: string;
       };
+      readonly sessionMeta: {
+        readonly session: string;
+        readonly instrument: string;
+        readonly testedAt: string;
+        readonly replayWindow: string;
+      };
       readonly driverModeShort: Record<AgentReplayDriverMode, string>;
       readonly sessionStatuses: Record<AgentReplaySessionStatus, string>;
       readonly entryTypes: Record<EntryOrderType, string>;
@@ -2919,6 +2925,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
         regime: "市场气候",
         clean: "纯净度",
         htf: "大周期",
+      },
+      sessionMeta: {
+        session: "会话",
+        instrument: "标的",
+        testedAt: "测试时间",
+        replayWindow: "回测区间 (UTC)",
       },
       driverModeShort: {
         built_in_stochastic: "内置随机",
@@ -4989,6 +5001,12 @@ const EN_MESSAGES: WorkbenchMessages = {
         regime: "Regime",
         clean: "Clean",
         htf: "HTF",
+      },
+      sessionMeta: {
+        session: "Session",
+        instrument: "Instrument",
+        testedAt: "Tested At",
+        replayWindow: "Replay Window (UTC)",
       },
       driverModeShort: {
         built_in_stochastic: "Stochastic",
