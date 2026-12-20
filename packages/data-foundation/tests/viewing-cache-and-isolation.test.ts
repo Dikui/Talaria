@@ -932,7 +932,7 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       instrumentId: string;
       timeframe: Timeframe;
       bars: readonly BarRecord[];
-      reason: "gap_heal" | "catchup";
+      reason: "gap_heal" | "catchup" | "warmup";
     }> = [];
     const unsubscribe = foundation.onBarsBackfilled((ev) => backfilledEvents.push(ev));
 
@@ -1843,9 +1843,9 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       .get(targetId) as { cnt: number };
     vcDb.close();
     expect(count1m.cnt).toBeLessThanOrEqual(1_000);
-    expect(count1h.cnt).toBeLessThanOrEqual(225);
-    expect(count1d.cnt).toBeLessThanOrEqual(225);
-    expect(count1w.cnt).toBeLessThanOrEqual(85);
+    expect(count1h.cnt).toBeLessThanOrEqual(315);
+    expect(count1d.cnt).toBeLessThanOrEqual(315);
+    expect(count1w.cnt).toBeLessThanOrEqual(315);
 
     await foundation.close();
   });

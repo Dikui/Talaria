@@ -1,15 +1,17 @@
 import { evaluateIndicatorOperatorFromStrings } from "@talaria/classic-indicators";
 import {
   resolveAlertSource,
-  type AlertRule,
+  type AlertCondition,
   type DataFoundationPort,
   type DecimalStr,
   type IndicatorAlertCondition,
   type IndicatorOperand,
   type MarketTickEvent,
+  type OutputSource,
   type PointInTimeView,
   type SnapshotPluginContextEntry,
   type Timeframe,
+  type WatchlistAlertCondition,
 } from "@talaria/types";
 import {
   createPluginReadonlyContext,
@@ -19,6 +21,12 @@ import {
 } from "@talaria/plugin-sdk";
 import { isClassicPlugin } from "./classic-adapter.js";
 import type { PluginRegistry } from "./plugin-registry.js";
+
+export interface IndicatorEvaluatableRule {
+  readonly alertId: string;
+  readonly condition: AlertCondition | WatchlistAlertCondition;
+  readonly source?: OutputSource;
+}
 
 export interface IndicatorRuleEvaluationMatch {
   readonly matched: boolean;
@@ -34,6 +42,7 @@ export type AttachExtraTimeframeBarsFn = (
   limitBars: number,
   extraTimeframesSet: ReadonlySet<Timeframe>,
   strictCutoff?: boolean,
+  localOnly?: boolean,
 ) => Promise<PointInTimeView>;
 
 function stableJsonKey(value: unknown): string {
@@ -83,16 +92,17 @@ interface ValidatedSeriesSpec {
  * Never reads `CoreStateStore` plugin/chart configs so UI edits never affect active alert rules.
  */
 export async function evaluateIndicatorAlertRules(input: {
-  readonly rules: readonly AlertRule[];
+  readonly rules: readonly IndicatorEvaluatableRule[];
   readonly tick: MarketTickEvent;
   readonly registry: PluginRegistry;
   readonly dataFoundation: DataFoundationPort;
   readonly attachExtraTimeframeBars: AttachExtraTimeframeBarsFn;
   readonly defaultLimitBars: number;
+  readonly localOnly?: boolean;
 }): Promise<ReadonlyMap<string, IndicatorRuleEvaluationMatch>> {
   const results = new Map<string, IndicatorRuleEvaluationMatch>();
   const indicatorRules = input.rules.filter(
-    (rule): rule is AlertRule & { readonly condition: IndicatorAlertCondition } =>
+    (rule): rule is IndicatorEvaluatableRule & { readonly condition: IndicatorAlertCondition } =>
       rule.condition.kind === "indicator_condition",
   );
 
@@ -159,6 +169,7 @@ export async function evaluateIndicatorAlertRules(input: {
     limitBars: input.defaultLimitBars,
     includeDerivatives: needDerivatives,
     strictCutoff: true,
+    ...(input.localOnly ? { localOnly: true } : {}),
   });
 
   // If the closed tick bar has not yet been mirrored into a test fake's store,
@@ -180,6 +191,7 @@ export async function evaluateIndicatorAlertRules(input: {
     input.defaultLimitBars,
     extraTimeframesSet,
     true,
+    input.localOnly,
   );
   const ctx = createPluginReadonlyContext(view);
 
@@ -244,7 +256,7 @@ export async function evaluateIndicatorAlertRules(input: {
   const buildTriggeredEntry = (
     operand: IndicatorOperand,
     instanceId: string,
-    rule: AlertRule,
+    rule: IndicatorEvaluatableRule,
   ): SnapshotPluginContextEntry | null => {
     if (operand.kind !== "series") return null;
     const key = seriesInstanceCacheKey(operand.pluginId, operand.params);

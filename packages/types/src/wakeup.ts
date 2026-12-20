@@ -62,6 +62,17 @@ export const WakeupAnchorSchema = z.discriminatedUnion("kind", [
 
 export type WakeupAnchor = z.infer<typeof WakeupAnchorSchema>;
 
+export const WakeupBatchHitSchema = z.object({
+  triggerId: z.string().min(1),
+  instrumentId: z.string().min(1),
+  snapshotId: z.string().min(1),
+  triggerPrice: DecimalStrSchema,
+  tsTriggered: z.number().int().nonnegative(),
+  message: z.string().min(1),
+});
+
+export type WakeupBatchHit = z.infer<typeof WakeupBatchHitSchema>;
+
 export const WakeupEventSchema = z.object({
   wakeupId: z.string().min(1),
   seq: z.number().int().positive().optional(),
@@ -76,6 +87,10 @@ export const WakeupEventSchema = z.object({
   status: WakeupStatusSchema,
   alertId: z.string().min(1).optional(),
   triggerId: z.string().min(1).optional(),
+  watchlistAlertId: z.string().min(1).optional(),
+  batchId: z.string().min(1).optional(),
+  batchHits: z.array(WakeupBatchHitSchema).min(1).optional(),
+  suppressedCount: z.number().int().nonnegative().optional(),
   createdTs: z.number().int().nonnegative(),
   updatedTs: z.number().int().nonnegative(),
   readTs: z.number().int().nonnegative().optional(),

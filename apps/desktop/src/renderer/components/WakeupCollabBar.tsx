@@ -104,6 +104,14 @@ export function buildWakeupClipboardPacket(
       `快照: ${wakeup.snapshotId}`,
       `截断时间: ${new Date(wakeup.cutoffTs).toISOString()}`,
       ...(localizedNote ? [`备注: ${localizedNote}`] : []),
+      ...(wakeup.batchHits && wakeup.batchHits.length > 0
+        ? [
+            `批量命中 (${wakeup.batchHits.length}):`,
+            ...wakeup.batchHits.map(
+              (h) => `  - ${h.instrumentId} @ ${h.triggerPrice} -> ${h.snapshotId}`,
+            ),
+          ]
+        : []),
     ];
     return lines.join("\n");
   }
@@ -117,6 +125,14 @@ export function buildWakeupClipboardPacket(
     `Snapshot: ${wakeup.snapshotId}`,
     `Cutoff: ${new Date(wakeup.cutoffTs).toISOString()}`,
     ...(wakeup.note ? [`Note: ${wakeup.note}`] : []),
+    ...(wakeup.batchHits && wakeup.batchHits.length > 0
+      ? [
+          `Batch Hits (${wakeup.batchHits.length}):`,
+          ...wakeup.batchHits.map(
+            (h) => `  - ${h.instrumentId} @ ${h.triggerPrice} -> ${h.snapshotId}`,
+          ),
+        ]
+      : []),
   ];
   return lines.join("\n");
 }
@@ -461,6 +477,19 @@ export function WakeupCollabBar({
                 <span className="wakeup-focus-anchor">
                   {localizeWakeupMessage(activeWakeup.anchor.label, locale, pluginHelpers)}
                 </span>
+                {activeWakeup.batchHits && activeWakeup.batchHits.length > 1 && (
+                  <span
+                    className="wakeup-batch-badge"
+                    data-testid="wakeup-focus-batch-badge"
+                  >
+                    {t.batchWakeupBadge(activeWakeup.batchHits.length)}
+                  </span>
+                )}
+                {activeWakeup.suppressedCount !== undefined && activeWakeup.suppressedCount > 0 && (
+                  <span className="wakeup-suppressed-badge">
+                    {t.suppressedWakeupBadge(activeWakeup.suppressedCount)}
+                  </span>
+                )}
               </>
             ) : (
               <span className="wakeup-focus-idle">{t.focusIdle}</span>
@@ -612,6 +641,34 @@ export function WakeupCollabBar({
                       <p className="wakeup-history-note wakeup-long-text">
                         {localizeWakeupMessage(item.note, locale, pluginHelpers)}
                       </p>
+                    )}
+                    {item.batchHits && item.batchHits.length > 0 && (
+                      <div
+                        className="wakeup-batch-hits"
+                        data-testid={`wakeup-batch-hits-${item.wakeupId}`}
+                      >
+                        {item.batchHits.length > 1 && (
+                          <span className="wakeup-batch-badge">
+                            {t.batchWakeupBadge(item.batchHits.length)}
+                          </span>
+                        )}
+                        {item.suppressedCount !== undefined && item.suppressedCount > 0 && (
+                          <span className="wakeup-suppressed-badge">
+                            {t.suppressedWakeupBadge(item.suppressedCount)}
+                          </span>
+                        )}
+                        {item.batchHits.map((hit) => (
+                          <button
+                            key={hit.triggerId}
+                            type="button"
+                            className="snapshot-link-btn wakeup-batch-hit-chip"
+                            data-testid={`wakeup-batch-hit-${hit.snapshotId}`}
+                            onClick={() => void onInspectSnapshot?.(hit.snapshotId)}
+                          >
+                            {hit.instrumentId} @ {hit.triggerPrice}
+                          </button>
+                        ))}
+                      </div>
                     )}
                     {item.resultSummary && (
                       <div

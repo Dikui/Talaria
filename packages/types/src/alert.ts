@@ -129,3 +129,114 @@ export const AlertTriggerEventSchema = z.object({
 });
 
 export type AlertTriggerEvent = z.infer<typeof AlertTriggerEventSchema>;
+
+export const WATCHLIST_ALERT_TARGET_KINDS = [
+  "watchlist",
+  "dynamic_candidate_pool",
+] as const;
+
+export const WatchlistAlertTargetKindSchema = z.enum(WATCHLIST_ALERT_TARGET_KINDS);
+export type WatchlistAlertTargetKind = z.infer<typeof WatchlistAlertTargetKindSchema>;
+
+export const WatchlistAlertTargetSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("watchlist"),
+    watchlistId: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("dynamic_candidate_pool"),
+  }),
+]);
+
+export type WatchlistAlertTarget = z.infer<typeof WatchlistAlertTargetSchema>;
+
+export const WatchlistAlertConditionSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("price_cross_above"),
+    threshold: DecimalStrSchema,
+  }),
+  z.object({
+    kind: z.literal("price_cross_below"),
+    threshold: DecimalStrSchema,
+  }),
+  z.object({
+    kind: z.literal("plugin_signal"),
+    pluginId: z.string().min(1),
+    signalName: z.string().min(1),
+  }),
+  IndicatorAlertConditionSchema,
+]);
+
+export type WatchlistAlertCondition = z.infer<typeof WatchlistAlertConditionSchema>;
+
+export const DEFAULT_WATCHLIST_ALERT_COOLDOWN_MS = 900_000;
+export const DEFAULT_WATCHLIST_ALERT_BATCH_WINDOW_MS = 10_000;
+export const DEFAULT_WATCHLIST_ALERT_RATE_LIMIT_WINDOW_MS = 180_000;
+export const DEFAULT_WATCHLIST_ALERT_MAX_TRIGGERS_PER_WINDOW = 30;
+
+export const WatchlistAlertRuleSchema = z.object({
+  watchlistAlertId: z.string().min(1),
+  name: z.string().min(1),
+  target: WatchlistAlertTargetSchema,
+  timeframe: TimeframeSchema,
+  condition: WatchlistAlertConditionSchema,
+  source: OutputSourceSchema.optional(),
+  status: AlertRuleStatusSchema.optional(),
+  enabled: z.boolean(),
+  perInstrumentCooldownMs: z.number().int().nonnegative(),
+  batchWindowMs: z.number().int().nonnegative(),
+  rateLimitWindowMs: z.number().int().positive(),
+  maxTriggersPerWindow: z.number().int().positive(),
+  actorId: z.string().min(1).optional(),
+  snapshotId: z.string().min(1).optional(),
+  traceRef: z.string().min(1).optional(),
+  createdTs: z.number().int().nonnegative(),
+  updatedTs: z.number().int().nonnegative(),
+});
+
+export type WatchlistAlertRule = z.infer<typeof WatchlistAlertRuleSchema>;
+
+export function resolveWatchlistAlertSource(
+  rule: Pick<WatchlistAlertRule, "source">,
+): OutputSource {
+  return rule.source ?? "HUMAN";
+}
+
+export function resolveWatchlistAlertStatus(
+  rule: Pick<WatchlistAlertRule, "status" | "enabled">,
+): AlertRuleStatus {
+  if (rule.status !== undefined) {
+    return rule.status;
+  }
+  return rule.enabled ? "active" : "paused";
+}
+
+export const WatchlistAlertHitSchema = z.object({
+  triggerId: z.string().min(1),
+  instrumentId: z.string().min(1),
+  snapshotId: z.string().min(1),
+  triggerPrice: DecimalStrSchema,
+  tsTriggered: z.number().int().nonnegative(),
+  message: z.string().min(1),
+  pluginId: z.string().min(1).optional(),
+  triggerBar: BarRecordSchema.optional(),
+  prevClose: DecimalStrSchema.optional(),
+});
+
+export type WatchlistAlertHit = z.infer<typeof WatchlistAlertHitSchema>;
+
+export const WatchlistAlertBatchEventSchema = z.object({
+  batchId: z.string().min(1),
+  watchlistAlertId: z.string().min(1),
+  watchlistAlertName: z.string().min(1),
+  target: WatchlistAlertTargetSchema,
+  timeframe: TimeframeSchema,
+  source: OutputSourceSchema,
+  windowStartedTs: z.number().int().nonnegative(),
+  windowEndedTs: z.number().int().nonnegative(),
+  hits: z.array(WatchlistAlertHitSchema).min(1),
+  suppressedCount: z.number().int().nonnegative(),
+  summaryMessage: z.string().min(1),
+});
+
+export type WatchlistAlertBatchEvent = z.infer<typeof WatchlistAlertBatchEventSchema>;

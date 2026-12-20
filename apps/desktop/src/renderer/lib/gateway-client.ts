@@ -32,6 +32,7 @@ import type {
   DerivativeKind,
   DerivativeRecord,
   DownloadJob,
+  DynamicCandidatePool,
   EvidenceSnapshot,
   ExecutionFill,
   ExecutionIntervention,
@@ -47,6 +48,7 @@ import type {
   LocalDatasetSummary,
   MarketBriefing,
   MarketDataRefreshResult,
+  MarketTickerSnapshot,
   NotificationRoutingState,
   ObservationWatchlist,
   OutputSource,
@@ -66,6 +68,7 @@ import type {
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
+  ScannerConfig,
   SetWebhookConfigInput,
   SizingDecision,
   SizingPreviewRequest,
@@ -87,6 +90,7 @@ import type {
   TriggerWakeupInput,
   TriggerWakeupResult,
   UpdateDesktopNotificationConfigInput,
+  UpdateScannerConfigInput,
   UpdateWakeupStatusInput,
   UpsertNotificationReceiverInput,
   VenueDataCapability,
@@ -96,6 +100,11 @@ import type {
   WakeupFocusState,
   WakeupSource,
   WakeupStatus,
+  WatchlistAlertBatchEvent,
+  WatchlistAlertCondition,
+  WatchlistAlertRule,
+  WatchlistAlertTarget,
+  WatchlistAlertTargetKind,
   WebhookState,
 } from "@talaria/types";
 import type { TalariaConnectionConfig } from "../../shared/bridge.js";
@@ -359,6 +368,27 @@ export interface PatchWatchlistPayload {
   readonly snapshotId?: string;
 }
 
+export interface WatchlistAlertFilterInput {
+  readonly outputSources?: readonly OutputSource[];
+  readonly statuses?: readonly AlertRuleStatus[];
+  readonly includeDeactivated?: boolean;
+  readonly targetKind?: WatchlistAlertTargetKind;
+  readonly watchlistId?: string;
+}
+
+export interface UpsertWatchlistAlertPayload {
+  readonly watchlistAlertId?: string;
+  readonly name: string;
+  readonly target: WatchlistAlertTarget;
+  readonly timeframe: Timeframe;
+  readonly condition: WatchlistAlertCondition;
+  readonly perInstrumentCooldownMs?: number;
+  readonly batchWindowMs?: number;
+  readonly rateLimitWindowMs?: number;
+  readonly maxTriggersPerWindow?: number;
+  readonly status?: "active" | "paused";
+}
+
 export interface CleanupAiOutputsResponse {
   readonly overlays: readonly ChartOverlay[];
   readonly briefings: readonly MarketBriefing[];
@@ -577,6 +607,33 @@ export interface TalariaGatewayClient {
   upsertWatchlist?(input: UpsertWatchlistPayload): Promise<ObservationWatchlist>;
   patchWatchlist?(watchlistId: string, patch: PatchWatchlistPayload): Promise<ObservationWatchlist>;
   deactivateWatchlist?(watchlistId: string): Promise<ObservationWatchlist>;
+  getMarketScanner?(): Promise<{
+    readonly config: ScannerConfig;
+    readonly pool: DynamicCandidatePool;
+  }>;
+  updateScannerConfig?(patch: UpdateScannerConfigInput): Promise<{
+    readonly config: ScannerConfig;
+    readonly pool: DynamicCandidatePool;
+  }>;
+  refreshMarketScanner?(): Promise<DynamicCandidatePool>;
+  getMarketTickers?(
+    venue?: string,
+    limit?: number,
+  ): Promise<readonly MarketTickerSnapshot[]>;
+  listWatchlistAlertRules?(
+    filter?: WatchlistAlertFilterInput,
+  ): Promise<readonly WatchlistAlertRule[]>;
+  listWatchlistAlertBatches?(
+    limit?: number,
+    watchlistAlertId?: string,
+  ): Promise<readonly WatchlistAlertBatchEvent[]>;
+  upsertWatchlistAlertRule?(input: UpsertWatchlistAlertPayload): Promise<WatchlistAlertRule>;
+  pauseWatchlistAlertRule?(watchlistAlertId: string): Promise<WatchlistAlertRule>;
+  resumeWatchlistAlertRule?(watchlistAlertId: string): Promise<WatchlistAlertRule>;
+  deactivateWatchlistAlertRule?(watchlistAlertId: string): Promise<{
+    readonly deleted: boolean;
+    readonly watchlistAlert: WatchlistAlertRule;
+  }>;
   submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;
   listResearchJobs?(limit?: number): Promise<readonly ResearchScanJobSummary[]>;
   getResearchJob?(jobId: string): Promise<ResearchScanJobRecord>;
@@ -1386,6 +1443,102 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     return this.requestJson(`/api/watchlists/${encodeURIComponent(watchlistId)}`, {
       method: "DELETE",
     });
+  }
+
+  getMarketScanner(): Promise<{
+    readonly config: ScannerConfig;
+    readonly pool: DynamicCandidatePool;
+  }> {
+    return this.requestJson("/api/scanner");
+  }
+
+  updateScannerConfig(patch: UpdateScannerConfigInput): Promise<{
+    readonly config: ScannerConfig;
+    readonly pool: DynamicCandidatePool;
+  }> {
+    return this.requestJson("/api/scanner/config", {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    });
+  }
+
+  refreshMarketScanner(): Promise<DynamicCandidatePool> {
+    return this.requestJson("/api/scanner/refresh", {
+      method: "POST",
+    });
+  }
+
+  getMarketTickers(venue?: string, limit?: number): Promise<readonly MarketTickerSnapshot[]> {
+    const params = new URLSearchParams();
+    if (venue) params.set("venue", venue);
+    if (limit !== undefined) params.set("limit", String(limit));
+    const qs = params.toString();
+    return this.requestJson(`/api/scanner/tickers${qs ? `?${qs}` : ""}`);
+  }
+
+  listWatchlistAlertRules(
+    filter?: WatchlistAlertFilterInput,
+  ): Promise<readonly WatchlistAlertRule[]> {
+    const params = new URLSearchParams();
+    if (filter?.outputSources && filter.outputSources.length > 0) {
+      params.set("outputSources", filter.outputSources.join(","));
+    }
+    if (filter?.statuses && filter.statuses.length > 0) {
+      params.set("statuses", filter.statuses.join(","));
+    }
+    if (filter?.includeDeactivated) {
+      params.set("includeDeactivated", "true");
+    }
+    if (filter?.targetKind) {
+      params.set("targetKind", filter.targetKind);
+    }
+    if (filter?.watchlistId) {
+      params.set("watchlistId", filter.watchlistId);
+    }
+    const qs = params.toString();
+    return this.requestJson(`/api/watchlist-alerts${qs ? `?${qs}` : ""}`);
+  }
+
+  listWatchlistAlertBatches(
+    limit = 50,
+    watchlistAlertId?: string,
+  ): Promise<readonly WatchlistAlertBatchEvent[]> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (watchlistAlertId) {
+      params.set("watchlistAlertId", watchlistAlertId);
+    }
+    return this.requestJson(`/api/watchlist-alerts/batches?${params.toString()}`);
+  }
+
+  upsertWatchlistAlertRule(input: UpsertWatchlistAlertPayload): Promise<WatchlistAlertRule> {
+    return this.requestJson("/api/watchlist-alerts", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+  }
+
+  pauseWatchlistAlertRule(watchlistAlertId: string): Promise<WatchlistAlertRule> {
+    return this.requestJson(
+      `/api/watchlist-alerts/${encodeURIComponent(watchlistAlertId)}/pause`,
+      { method: "POST" },
+    );
+  }
+
+  resumeWatchlistAlertRule(watchlistAlertId: string): Promise<WatchlistAlertRule> {
+    return this.requestJson(
+      `/api/watchlist-alerts/${encodeURIComponent(watchlistAlertId)}/resume`,
+      { method: "POST" },
+    );
+  }
+
+  deactivateWatchlistAlertRule(watchlistAlertId: string): Promise<{
+    readonly deleted: boolean;
+    readonly watchlistAlert: WatchlistAlertRule;
+  }> {
+    return this.requestJson(
+      `/api/watchlist-alerts/${encodeURIComponent(watchlistAlertId)}`,
+      { method: "DELETE" },
+    );
   }
 
   submitResearchJob(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord> {

@@ -626,4 +626,44 @@ describe("i18n consistency regressions", () => {
     expect(JSON.stringify(enMenu)).toContain("File");
     expect(JSON.stringify(enMenu)).not.toMatch(CJK_RE);
   });
+
+  it("localizes opportunity board reason enums and watchlist alert labels in both zh-CN and en", () => {
+    const zh = getWorkbenchMessages("zh-CN");
+    const en = getWorkbenchMessages("en");
+    for (const reason of [
+      "top_volume",
+      "price_mover",
+      "extreme_funding",
+      "volume_spike",
+      "oi_mover",
+    ] as const) {
+      expect(zh.watchlist.reasonLabels[reason]).toMatch(CJK_RE);
+      expect(en.watchlist.reasonLabels[reason]).not.toMatch(CJK_RE);
+      expect(en.watchlist.reasonLabels[reason]).not.toBe(reason);
+    }
+    expect(zh.watchlistAlerts.targetDynamicPool).toMatch(CJK_RE);
+    expect(en.watchlistAlerts.targetDynamicPool).not.toMatch(CJK_RE);
+    expect(zh.watchlist.viewingCacheBadge).toMatch(CJK_RE);
+    expect(en.watchlist.viewingCacheBadge).not.toMatch(CJK_RE);
+    expect(zh.watchlist.permanentArchiveBadge).toMatch(CJK_RE);
+    expect(en.watchlist.permanentArchiveBadge).not.toMatch(CJK_RE);
+    expect(zh.wakeup.batchWakeupBadge(3)).toMatch(CJK_RE);
+    expect(en.wakeup.batchWakeupBadge(3)).not.toMatch(CJK_RE);
+
+    const singleZh = localizeWakeupMessage(
+      "BINANCE:BTC-USDT-PERP: Price crossed above 100 (close=101)",
+      "zh-CN",
+    );
+    expect(singleZh).toContain("BINANCE:BTC-USDT-PERP");
+    expect(singleZh).not.toContain("Price crossed above");
+
+    const overflowBatchZh = localizeWakeupMessage(
+      "Pool Alert matched 8 instruments (A, B, C, D, E +3 more) (2 suppressed)",
+      "zh-CN",
+    );
+    expect(overflowBatchZh).toContain("Pool Alert");
+    expect(overflowBatchZh).toContain("等另 3 个");
+    expect(overflowBatchZh).toContain("已抑制 2 次");
+    expect(overflowBatchZh).not.toContain("more");
+  });
 });

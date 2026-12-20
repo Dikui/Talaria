@@ -26,6 +26,7 @@ import {
   TimeframeSchema,
   WakeupSourceSchema,
   WakeupStatusSchema,
+  WatchlistAlertTargetKindSchema,
   type AlertRuleStatus,
   type AgentReplayDecisionInput,
   type AgentReplayRequest,
@@ -58,6 +59,7 @@ import {
   type SnapshotPluginContextEntry,
   type SnapshotReason,
   type SubAccountConfig,
+  type UpdateScannerConfigInput,
   type SyncLocalDatasetsInput,
   type SystemTradingMode,
   type TestNotificationReceiverInput,
@@ -68,6 +70,7 @@ import {
   type UpsertNotificationReceiverInput,
   type WakeupSource,
   type WakeupStatus,
+  type WatchlistAlertTargetKind,
 } from "@talaria/types";
 import { createMcpServer } from "./mcp-server.js";
 import {
@@ -77,6 +80,7 @@ import {
   type GatewayHistoricalScanRequest,
   type GetAggregatedContextInput,
   type PatchAlertRuleInput,
+  type PatchWatchlistAlertRuleInput,
   type PatchWatchlistInput,
   type PermissionGateway,
   type PublishBriefingInput,
@@ -1605,6 +1609,36 @@ export class GatewayServer {
         return;
       }
 
+      if (method === "GET" && pathname === "/api/scanner") {
+        const result = await this.gateway.getMarketScanner(ctx);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if ((method === "PATCH" || method === "POST") && pathname === "/api/scanner/config") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as UpdateScannerConfigInput;
+        const result = await this.gateway.updateScannerConfig(ctx, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/scanner/refresh") {
+        const pool = await this.gateway.refreshMarketScanner(ctx);
+        sendJson(res, 200, pool);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/scanner/tickers") {
+        const venue = url.searchParams.get("venue") ?? undefined;
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
+        const tickers = await this.gateway.getMarketTickers(ctx, {
+          ...(venue ? { venue } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        sendJson(res, 200, tickers);
+        return;
+      }
+
       if (method === "GET" && pathname === "/api/watchlists") {
         const outputSources = parseListParam<OutputSource>(
           url.searchParams.get("outputSources"),
@@ -2118,6 +2152,118 @@ export class GatewayServer {
         const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 100;
         const triggers = await this.gateway.listAlertTriggers(ctx, limit);
         sendJson(res, 200, triggers);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/watchlist-alerts/batches") {
+        const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit") ?? 100;
+        const watchlistAlertId = url.searchParams.get("watchlistAlertId") ?? undefined;
+        const batches = await this.gateway.listWatchlistAlertBatches(ctx, limit, watchlistAlertId);
+        sendJson(res, 200, batches);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/watchlist-alerts") {
+        const outputSources = parseListParam<OutputSource>(
+          url.searchParams.get("outputSources"),
+          "outputSources",
+          OutputSourceSchema,
+        );
+        const statuses = parseListParam<AlertRuleStatus>(
+          url.searchParams.get("statuses"),
+          "statuses",
+          AlertRuleStatusSchema,
+        );
+        const includeDeactivated = url.searchParams.get("includeDeactivated") === "true";
+        const targetKindRaw = url.searchParams.get("targetKind");
+        let targetKind: WatchlistAlertTargetKind | undefined;
+        if (targetKindRaw !== null && targetKindRaw !== "") {
+          const parsedTargetKind = WatchlistAlertTargetKindSchema.safeParse(targetKindRaw);
+          if (!parsedTargetKind.success) {
+            throw new GatewayError(
+              "BAD_REQUEST",
+              400,
+              `Invalid targetKind: ${targetKindRaw}`,
+            );
+          }
+          targetKind = parsedTargetKind.data;
+        }
+        const watchlistId = url.searchParams.get("watchlistId") ?? undefined;
+        const rules = await this.gateway.listWatchlistAlertRules(ctx, {
+          ...(outputSources ? { outputSources } : {}),
+          ...(statuses ? { statuses } : {}),
+          ...(includeDeactivated ? { includeDeactivated } : {}),
+          ...(targetKind ? { targetKind } : {}),
+          ...(watchlistId ? { watchlistId } : {}),
+        });
+        sendJson(res, 200, rules);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/watchlist-alerts") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as Parameters<
+          PermissionGateway["upsertWatchlistAlertRule"]
+        >[1];
+        const saved = await this.gateway.upsertWatchlistAlertRule(ctx, body);
+        sendJson(res, 201, saved);
+        return;
+      }
+
+      const watchlistAlertActionMatch =
+        /^\/api\/watchlist-alerts\/([^/]+)\/(pause|resume|deactivate)$/.exec(pathname);
+      if (method === "POST" && watchlistAlertActionMatch) {
+        const watchlistAlertId = decodePathParam(watchlistAlertActionMatch[1]!);
+        const action = watchlistAlertActionMatch[2]!;
+        const updated =
+          action === "pause"
+            ? await this.gateway.pauseWatchlistAlertRule(ctx, watchlistAlertId)
+            : action === "resume"
+              ? await this.gateway.resumeWatchlistAlertRule(ctx, watchlistAlertId)
+              : await this.gateway.deactivateWatchlistAlertRule(ctx, watchlistAlertId);
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "PATCH" && pathname.startsWith("/api/watchlist-alerts/")) {
+        const watchlistAlertId = decodePathParam(pathname.slice("/api/watchlist-alerts/".length));
+        const body = (await readJsonObject(
+          req,
+          this.maxBodyBytes,
+        )) as unknown as PatchWatchlistAlertRuleInput;
+        const updated = await this.gateway.patchWatchlistAlertRule(ctx, watchlistAlertId, body);
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === "PUT" && pathname.startsWith("/api/watchlist-alerts/")) {
+        const watchlistAlertId = decodePathParam(pathname.slice("/api/watchlist-alerts/".length));
+        const body = await readJsonObject(req, this.maxBodyBytes);
+        if (
+          typeof body.name === "string" &&
+          typeof body.timeframe === "string" &&
+          body.target !== undefined &&
+          body.condition !== undefined
+        ) {
+          const saved = await this.gateway.upsertWatchlistAlertRule(ctx, {
+            ...(body as unknown as Parameters<PermissionGateway["upsertWatchlistAlertRule"]>[1]),
+            watchlistAlertId,
+          });
+          sendJson(res, 200, saved);
+        } else {
+          const updated = await this.gateway.patchWatchlistAlertRule(
+            ctx,
+            watchlistAlertId,
+            body as unknown as PatchWatchlistAlertRuleInput,
+          );
+          sendJson(res, 200, updated);
+        }
+        return;
+      }
+
+      if (method === "DELETE" && pathname.startsWith("/api/watchlist-alerts/")) {
+        const watchlistAlertId = decodePathParam(pathname.slice("/api/watchlist-alerts/".length));
+        const updated = await this.gateway.deactivateWatchlistAlertRule(ctx, watchlistAlertId);
+        sendJson(res, 200, { deleted: true, watchlistAlert: updated });
         return;
       }
 

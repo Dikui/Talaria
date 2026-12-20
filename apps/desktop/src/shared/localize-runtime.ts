@@ -262,6 +262,39 @@ export function localizeWakeupMessage(
       : `[System Mode] ${actor} transitioned ${prev} -> ${next}: ${reason}`;
   }
 
+  const batchMatch =
+    /^(.+?)\s+matched\s+(\d+)\s+instruments\s+\(([^)]+)\)(?:\s+\((\d+)\s+suppressed\))?$/.exec(
+      text,
+    );
+  if (batchMatch) {
+    const ruleName = batchMatch[1]!;
+    const count = batchMatch[2]!;
+    const symbols = batchMatch[3]!;
+    const suppressed = batchMatch[4];
+    if (isZh) {
+      const zhSymbols = symbols.replace(/\s+\+(\d+)\s+more$/, " 等另 $1 个");
+      const supText = suppressed ? `（已抑制 ${suppressed} 次）` : "";
+      return `${ruleName}：批量命中 ${count} 个标的（${zhSymbols}）${supText}`;
+    }
+    return text;
+  }
+
+  const singlePrefixedMatch =
+    /^([A-Z0-9_-]+:[A-Z0-9._-]+):\s+(.+?)(?:\s+\((\d+)\s+suppressed\))?$/.exec(text);
+  if (singlePrefixedMatch) {
+    const inst = singlePrefixedMatch[1]!;
+    const inner = singlePrefixedMatch[2]!;
+    const suppressed = singlePrefixedMatch[3];
+    const localizedInner = localizeAlertTriggerMessage(inner, locale, helpers);
+    if (localizedInner !== inner || suppressed !== undefined) {
+      if (isZh) {
+        const supText = suppressed ? `（已抑制 ${suppressed} 次）` : "";
+        return `${inst}：${localizedInner}${supText}`;
+      }
+      return text;
+    }
+  }
+
   return text;
 }
 

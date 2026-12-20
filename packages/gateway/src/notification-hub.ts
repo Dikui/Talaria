@@ -14,6 +14,8 @@ import {
   WebhookNotificationReceiverSchema,
   resolveAlertSource,
   resolveAlertStatus,
+  resolveWatchlistAlertSource,
+  resolveWatchlistAlertStatus,
   type AnomalySeverity,
   type CoreEvent,
   type DesktopNotificationConfig,
@@ -52,9 +54,11 @@ const SEVERITY_RANK: Readonly<Record<AnomalySeverity, number>> = {
 
 const HANDLED_NOTIFICATION_EVENT_TYPES = new Set<CoreEvent["type"]>([
   "alert.triggered",
+  "watchlist_alert.triggered",
   "overlay.updated",
   "briefing.updated",
   "alert.updated",
+  "watchlist_alert.updated",
   "wakeup.updated",
   "plugin.reloaded",
   "system.anomaly",
@@ -424,9 +428,11 @@ export class NotificationHub {
   private readonly onDeliveryAudit?: (delivery: NotificationDeliveryRecord) => void;
 
   private readonly seenTriggerIds = new Set<string>();
+  private readonly seenWatchlistBatchIds = new Set<string>();
   private readonly seenOverlayIds = new Set<string>();
   private readonly seenBriefingIds = new Set<string>();
   private readonly seenAlertIds = new Set<string>();
+  private readonly seenWatchlistAlertIds = new Set<string>();
   private readonly seenCompletedWakeupIds = new Set<string>();
   private readonly seenPluginReloadKeys = new Set<string>();
   private readonly seenExecutionRoundTransitions = new Set<string>();
@@ -760,6 +766,35 @@ export class NotificationHub {
       return;
     }
 
+    if (event.type === "watchlist_alert.triggered") {
+      const batch = event.batch;
+      if (!addBoundedId(this.seenWatchlistBatchIds, batch.batchId)) {
+        return;
+      }
+      const subscribed = receivers.filter((r) => r.domains.includes("trading_alerts"));
+      const primary = batch.hits[0]!;
+      const title =
+        batch.hits.length === 1
+          ? `Watchlist Alert · ${primary.instrumentId}`
+          : `Watchlist Alert Batch · ${batch.hits.length} symbols`;
+      const message =
+        batch.hits.length === 1
+          ? `${batch.watchlistAlertName}: ${primary.message} (${batch.timeframe} @ ${primary.triggerPrice})`
+          : batch.summaryMessage;
+      for (const receiver of subscribed) {
+        this.scheduleDispatch(receiver, "trading_alerts", event.type, {
+          schema: "talaria.notification.v1",
+          domain: "trading_alerts",
+          eventType: event.type,
+          tsUtc: event.tsUtc,
+          title,
+          message,
+          data: batch,
+        });
+      }
+      return;
+    }
+
     if (event.type === "overlay.updated") {
       const ov = event.overlay;
       const isNew = addBoundedId(this.seenOverlayIds, ov.overlayId);
@@ -821,6 +856,36 @@ export class NotificationHub {
           eventType: event.type,
           tsUtc: event.tsUtc,
           title: `New AI Alert · ${rule.instrumentId}`,
+          message: `${rule.name} (${rule.timeframe})`,
+          data: rule,
+        });
+      }
+      return;
+    }
+
+    if (event.type === "watchlist_alert.updated") {
+      const rule = event.watchlistAlert;
+      const isNew = addBoundedId(this.seenWatchlistAlertIds, rule.watchlistAlertId);
+      if (
+        !isNew ||
+        resolveWatchlistAlertSource(rule) !== "AI" ||
+        resolveWatchlistAlertStatus(rule) !== "active" ||
+        rule.createdTs !== rule.updatedTs
+      ) {
+        return;
+      }
+      const targetLabel =
+        rule.target.kind === "dynamic_candidate_pool"
+          ? "Dynamic Candidate Pool"
+          : `Watchlist ${rule.target.watchlistId}`;
+      const subscribed = receivers.filter((r) => r.domains.includes("ai_updates"));
+      for (const receiver of subscribed) {
+        this.scheduleDispatch(receiver, "ai_updates", event.type, {
+          schema: "talaria.notification.v1",
+          domain: "ai_updates",
+          eventType: event.type,
+          tsUtc: event.tsUtc,
+          title: `New AI Watchlist Alert · ${targetLabel}`,
           message: `${rule.name} (${rule.timeframe})`,
           data: rule,
         });

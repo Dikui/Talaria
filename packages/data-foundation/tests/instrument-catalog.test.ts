@@ -11,6 +11,7 @@ import { assertDecimalStr } from "@talaria/types";
 import {
   BINANCE_EXCHANGE_MARKETS,
   CcxtBinanceUsdmFeed,
+  CcxtOkxFeed,
   DEFAULT_BINANCE_PERP_BRACKETS,
   DEFAULT_INSTRUMENTS,
   DEFAULT_VENUES,
@@ -385,5 +386,116 @@ describe("InstrumentCatalog (Seam 1)", () => {
     const second = await bannedFeed.discoverInstruments("binance");
     expect(second.some((m) => m.instrumentId === "BINANCE:BTC-USDT-PERP")).toBe(true);
     expect(fapiCalls).toHaveLength(1);
+  });
+
+  it("rejects Binance markets missing positive filter steps despite precision fields and OKX SWAP missing positive ctVal", async () => {
+    const binanceFeed = new CcxtBinanceUsdmFeed({
+      fetchFn: async (url) => {
+        if (url.startsWith("https://fapi.binance.com/fapi/v1/exchangeInfo")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                symbols: [
+                  {
+                    contractType: "PERPETUAL",
+                    quoteAsset: "USDT",
+                    baseAsset: "NOPREC",
+                    status: "TRADING",
+                    pricePrecision: 3,
+                    quantityPrecision: 3,
+                    filters: [],
+                  },
+                  {
+                    contractType: "PERPETUAL",
+                    quoteAsset: "USDT",
+                    baseAsset: "ZERO",
+                    status: "TRADING",
+                    pricePrecision: 2,
+                    quantityPrecision: 2,
+                    filters: [
+                      { filterType: "PRICE_FILTER", tickSize: "0" },
+                      { filterType: "LOT_SIZE", stepSize: "0.01" },
+                    ],
+                  },
+                  {
+                    contractType: "PERPETUAL",
+                    quoteAsset: "USDT",
+                    baseAsset: "GOOD",
+                    status: "TRADING",
+                    filters: [
+                      { filterType: "PRICE_FILTER", tickSize: "0.1" },
+                      { filterType: "LOT_SIZE", stepSize: "0.01" },
+                    ],
+                  },
+                ],
+              };
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { symbols: [] };
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+    const binanceDiscovered = await binanceFeed.discoverInstruments("binance");
+    expect(
+      binanceDiscovered.filter((m) => m.contractType === "perpetual").map((m) => m.instrumentId),
+    ).toEqual(["BINANCE:GOOD-USDT-PERP"]);
+
+    const okxFeed = new CcxtOkxFeed({
+      fetchFn: async (url) => {
+        if (url.includes("instType=SWAP")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                code: "0",
+                data: [
+                  { instId: "NOCT-USDT-SWAP", state: "live", settleCcy: "USDT", tickSz: "0.01", lotSz: "1" },
+                  { instId: "ZEROCT-USDT-SWAP", state: "live", settleCcy: "USDT", tickSz: "0.01", lotSz: "1", ctVal: "0" },
+                  { instId: "GOOD-USDT-SWAP", state: "live", settleCcy: "USDT", tickSz: "0.01", lotSz: "1", ctVal: "10" },
+                ],
+              };
+            },
+            async text() {
+              return "";
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { code: "0", data: [] };
+          },
+          async text() {
+            return "";
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+    const okxDiscovered = await okxFeed.discoverInstruments("okx");
+    expect(
+      okxDiscovered.filter((m) => m.contractType === "perpetual").map((m) => m.instrumentId),
+    ).toEqual(["OKX:GOOD-USDT-PERP"]);
   });
 });

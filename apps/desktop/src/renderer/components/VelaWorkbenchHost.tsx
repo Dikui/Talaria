@@ -558,7 +558,10 @@ export function VelaWorkbenchHost({
       effectiveDrafts.filter((d) => d.status === "PENDING_REVIEW").length +
       (workbenchCtx?.aiUnreadCount ?? 0);
     const alerts = workbenchCtx?.alerts ?? [];
-    const activeAlertCount = alerts.filter((a) => a.enabled).length;
+    const watchlistAlerts = workbenchCtx?.watchlistAlerts ?? [];
+    const activeAlertCount =
+      alerts.filter((a) => a.enabled).length +
+      watchlistAlerts.filter((r) => r.status !== "deactivated" && r.enabled).length;
     const bars = workbenchCtx?.bars ?? [];
     const latestPrice =
       workbenchCtx?.latestDerivatives?.mark_price?.value ??
@@ -578,7 +581,9 @@ export function VelaWorkbenchHost({
       systemMode: workbenchCtx?.systemMode ?? "ANALYSIS_ONLY",
       pendingDraftCount,
       activeAlertCount,
-      triggerCount: workbenchCtx?.triggers.length ?? 0,
+      triggerCount:
+        (workbenchCtx?.triggers.length ?? 0) +
+        (workbenchCtx?.watchlistAlertBatches?.length ?? 0),
       snapshotCount: workbenchCtx?.snapshots?.length ?? 0,
       auditCount: workbenchCtx?.audits.length ?? 0,
       plugins: effectivePlugins,
@@ -1291,7 +1296,7 @@ export function VelaWorkbenchHost({
         if (snapshotReplayStateRef.current.active) return;
         const cell = ws?.active ?? ws?.cells()[0];
         if (!cell) return;
-        const targetInstrumentId = options?.instrumentId ?? cell.symbol;
+        const targetInstrumentId = options?.instrumentId?.trim() || cell.symbol;
         const currentTf = velaTimeframeToTalaria(cell.timeframe) ?? initialConfigRef.current.initialTimeframe;
         const targetTimeframe = options?.timeframe ?? currentTf;
         if (targetInstrumentId && targetInstrumentId !== cell.symbol && typeof cell.setSymbol === "function") {

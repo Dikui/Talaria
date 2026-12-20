@@ -325,7 +325,7 @@ export interface TalariaGatewayProviderOptions {
   readonly onBackfillNeedsReload?: (info: {
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
-    readonly reason: "gap_heal" | "catchup";
+    readonly reason: "gap_heal" | "catchup" | "warmup";
     readonly barCount: number;
   }) => void;
 }
@@ -1030,7 +1030,7 @@ export interface CreateTalariaProvidersOptions {
     readonly venue: string;
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
-    readonly reason: "gap_heal" | "catchup";
+    readonly reason: "gap_heal" | "catchup" | "warmup";
     readonly barCount: number;
   }) => void;
 }

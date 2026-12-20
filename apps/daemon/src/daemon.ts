@@ -120,6 +120,8 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     registerInstrument: () => forbidWrite("registerInstrument"),
     subscribeRealtime: () => forbidWrite("subscribeRealtime"),
     subscribeDerivatives: () => forbidWrite("subscribeDerivatives"),
+    subscribeMarketTickers: () => forbidWrite("subscribeMarketTickers"),
+    getLatestMarketTickers: (venue) => dataFoundation.getLatestMarketTickers(venue),
     getLatestDerivatives: (id) => dataFoundation.getLatestDerivatives(id),
     getFeedStatuses: () => dataFoundation.getFeedStatuses(),
     getFeedMode: () => dataFoundation.getFeedMode(),
@@ -139,6 +141,8 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     clearViewingCache: () => forbidWrite("clearViewingCache"),
     deleteArchivedDataset: () => forbidWrite("deleteArchivedDataset"),
     ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
+    warmupViewingHistory: () => forbidWrite("warmupViewingHistory"),
+    ingestSynthesizedClosedBar: () => forbidWrite("ingestSynthesizedClosedBar"),
     refreshMarketData: () => forbidWrite("refreshMarketData"),
     queryPit: (opts) => shadow.queryPit(opts),
     queryHistoricalRange: (opts) =>
@@ -270,6 +274,7 @@ export async function startTalariaDaemon(
     dbPath: path.join(dataDir, "core_state.sqlite"),
     healthReporter: healthMonitor,
     healthReader: healthMonitor,
+    enableMarketScanner: true,
     execution: {
       enabled: true,
       ledgerDbPath: path.join(dataDir, "execution_ledger.sqlite"),

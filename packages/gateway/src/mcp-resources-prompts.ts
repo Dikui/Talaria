@@ -21,7 +21,9 @@ export const MCP_RESOURCE_URIS = [
   "talaria://downloads",
   "talaria://datasets",
   "talaria://alerts",
+  "talaria://watchlist-alerts",
   "talaria://watchlists",
+  "talaria://scanner/pool",
   "talaria://plugins",
 ] as const;
 
@@ -105,6 +107,17 @@ function affectedResourceUrisForEvent(event: CoreEvent): readonly string[] {
       ];
     case "watchlist.updated":
       return ["talaria://watchlists"];
+    case "watchlist_alert.updated":
+      return ["talaria://watchlist-alerts"];
+    case "watchlist_alert.triggered":
+      return [
+        "talaria://watchlist-alerts",
+        "talaria://snapshots",
+        ...event.batch.hits.map((h) => `talaria://snapshots/${h.snapshotId}`),
+      ];
+    case "scanner.pool_updated":
+    case "scanner.config_updated":
+      return ["talaria://scanner/pool"];
     case "plugin.reloaded":
       return ["talaria://plugins"];
     case "streams.pinned_updated":
@@ -194,6 +207,18 @@ export function registerMcpResourcesAndPrompts(
   );
 
   server.registerResource(
+    "scanner-pool",
+    "talaria://scanner/pool",
+    {
+      title: "Market Scanner & Dynamic Candidate Pool",
+      description:
+        "Current L0 Market Scanner configuration and Dynamic Candidate Pool across enabled perpetual venues.",
+      mimeType: "application/json",
+    },
+    async (uri) => jsonResource(uri, await gateway.getMarketScanner(ctxFor())),
+  );
+
+  server.registerResource(
     "instruments",
     "talaria://instruments",
     {
@@ -275,6 +300,25 @@ export function registerMcpResourcesAndPrompts(
       mimeType: "application/json",
     },
     async (uri) => jsonResource(uri, await gateway.listAlertRules(ctxFor())),
+  );
+
+  server.registerResource(
+    "watchlist-alerts",
+    "talaria://watchlist-alerts",
+    {
+      title: "Watchlist Alert Rules & Recent Batches",
+      description:
+        "3-source (HUMAN/SCRIPT/AI) WatchlistAlertRules bound to watchlists or Dynamic Candidate Pool plus recent batched trigger history.",
+      mimeType: "application/json",
+    },
+    async (uri) => {
+      const ctx = ctxFor();
+      const [rules, batches] = await Promise.all([
+        gateway.listWatchlistAlertRules(ctx),
+        gateway.listWatchlistAlertBatches(ctx, 50),
+      ]);
+      return jsonResource(uri, { rules, batches });
+    },
   );
 
   server.registerResource(

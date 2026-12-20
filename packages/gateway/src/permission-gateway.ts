@@ -39,6 +39,7 @@ import {
   TimeframeSchema,
   TradePlanPayloadSchema,
   TriggerWakeupInputSchema,
+  UpdateScannerConfigInputSchema,
   UpdateWakeupStatusInputSchema,
   WakeupSourceSchema,
   WakeupStatusSchema,
@@ -89,6 +90,7 @@ import {
   type DerivativeKind,
   type DerivativeRecord,
   type DownloadJob,
+  type DynamicCandidatePool,
   type EvidenceSnapshot,
   type ExecutionFill,
   type ExecutionIntervention,
@@ -110,6 +112,7 @@ import {
   type LocalDatasetSummary,
   type MarketBriefing,
   type MarketDataRefreshResult,
+  type MarketTickerSnapshot,
   type NotificationRoutingState,
   type ObservationWatchlist,
   type OutputSource,
@@ -118,6 +121,8 @@ import {
   type PluginDescriptor,
   type PluginOrigin,
   type PluginSeriesRenderMeta,
+  type ScannerConfig,
+  type UpdateScannerConfigInput,
   type PluginValidationReport,
   type PointInTimeView,
   type PositionRound,
@@ -161,6 +166,8 @@ import {
   type WakeupFocusState,
   type WakeupSource,
   type WakeupStatus,
+  type WatchlistAlertBatchEvent,
+  type WatchlistAlertRule,
   type WebhookState,
 } from "@talaria/types";
 import {
@@ -179,6 +186,7 @@ import {
   type HumanOverlayEditPatch,
   type OverlayListFilter,
   type PluginReloadSummary,
+  type WatchlistAlertRuleListFilter,
   type WatchlistListFilter,
 } from "@talaria/core";
 import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
@@ -200,17 +208,24 @@ import {
   deactivateWatchlistForGateway,
   getWatchlistForGateway,
   listAlertRulesForGateway,
+  listWatchlistAlertBatchesForGateway,
+  listWatchlistAlertRulesForGateway,
   listWatchlistsForGateway,
   patchAlertRuleForGateway,
+  patchWatchlistAlertRuleForGateway,
   patchWatchlistForGateway,
   removePinnedCollectorsForGateway,
   setAlertRuleStatusForGateway,
+  setWatchlistAlertRuleStatusForGateway,
   upsertAlertRuleForGateway,
+  upsertWatchlistAlertRuleForGateway,
   upsertWatchlistForGateway,
   type AlertWatchlistHost,
   type PatchAlertRuleInput,
+  type PatchWatchlistAlertRuleInput,
   type PatchWatchlistInput,
   type UpsertAlertRuleInput,
+  type UpsertWatchlistAlertRuleInput,
   type UpsertWatchlistInput,
 } from "./alert-watchlist-service.js";
 import { authorizeAction } from "./authz.js";
@@ -331,6 +346,7 @@ export type {
   CoverageReport,
   GetAggregatedContextInput,
   PatchAlertRuleInput,
+  PatchWatchlistAlertRuleInput,
   PatchWatchlistInput,
   PluginDescriptor,
   QueryMarketDataInput,
@@ -341,6 +357,7 @@ export type {
   ScreenInstrumentsInput,
   ScreenInstrumentsResult,
   UpsertAlertRuleInput,
+  UpsertWatchlistAlertRuleInput,
   UpsertWatchlistInput,
 };
 
@@ -806,6 +823,8 @@ export class PermissionGateway {
     this.gatewayEventStream = new GatewayEventStream(this.core.eventStream, (event) => {
       if (event.type === "alert.triggered") {
         this.wakeupHub.handleAlertTriggered(event.trigger);
+      } else if (event.type === "watchlist_alert.triggered") {
+        this.wakeupHub.handleWatchlistAlertBatch(event.batch);
       } else if (event.type === "execution.round_updated") {
         this.handleExecutionRoundEventForWakeup(event.round, event.tsUtc);
       } else if (event.type === "system.mode_changed") {
@@ -1444,6 +1463,12 @@ export class PermissionGateway {
       try {
         const discovered = await this.dataFoundation.discoverVenueInstruments(venue);
         target = discovered.find((inst) => inst.instrumentId === instrumentId);
+        if (!target) {
+          const refreshed = await this.dataFoundation.discoverVenueInstruments(venue, {
+            refreshFromExchange: true,
+          });
+          target = refreshed.find((inst) => inst.instrumentId === instrumentId);
+        }
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, msg);
@@ -3340,11 +3365,144 @@ export class PermissionGateway {
     return this.deactivateAlertRule(ctx, alertId);
   }
 
+  async listWatchlistAlertRules(
+    ctx: GatewayCallerContext,
+    filter?: WatchlistAlertRuleListFilter,
+  ): Promise<readonly WatchlistAlertRule[]> {
+    return listWatchlistAlertRulesForGateway(this.getAlertWatchlistHost(), ctx, filter);
+  }
+
+  async listWatchlistAlertBatches(
+    ctx: GatewayCallerContext,
+    limit = 100,
+    watchlistAlertId?: string,
+  ): Promise<readonly WatchlistAlertBatchEvent[]> {
+    return listWatchlistAlertBatchesForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      limit,
+      watchlistAlertId,
+    );
+  }
+
+  async upsertWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    rule: WatchlistAlertRule | UpsertWatchlistAlertRuleInput,
+  ): Promise<WatchlistAlertRule> {
+    return upsertWatchlistAlertRuleForGateway(this.getAlertWatchlistHost(), ctx, rule);
+  }
+
+  async patchWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    watchlistAlertId: string,
+    patch: PatchWatchlistAlertRuleInput,
+  ): Promise<WatchlistAlertRule> {
+    return patchWatchlistAlertRuleForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      watchlistAlertId,
+      patch,
+    );
+  }
+
+  async pauseWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    watchlistAlertId: string,
+  ): Promise<WatchlistAlertRule> {
+    return setWatchlistAlertRuleStatusForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      watchlistAlertId,
+      "paused",
+    );
+  }
+
+  async resumeWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    watchlistAlertId: string,
+  ): Promise<WatchlistAlertRule> {
+    return setWatchlistAlertRuleStatusForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      watchlistAlertId,
+      "active",
+    );
+  }
+
+  async deactivateWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    watchlistAlertId: string,
+  ): Promise<WatchlistAlertRule> {
+    return setWatchlistAlertRuleStatusForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      watchlistAlertId,
+      "deactivated",
+    );
+  }
+
   async listWatchlists(
     ctx: GatewayCallerContext,
     filter?: WatchlistListFilter,
   ): Promise<readonly ObservationWatchlist[]> {
     return listWatchlistsForGateway(this.getAlertWatchlistHost(), ctx, filter);
+  }
+
+  async getMarketScanner(
+    ctx: GatewayCallerContext,
+  ): Promise<{ readonly config: ScannerConfig; readonly pool: DynamicCandidatePool }> {
+    this.authorizeOrThrow(ctx, "core.read", "scanner:pool");
+    return {
+      config: this.core.getScannerConfig(),
+      pool: this.core.getDynamicCandidatePool(),
+    };
+  }
+
+  async updateScannerConfig(
+    ctx: GatewayCallerContext,
+    input: UpdateScannerConfigInput,
+  ): Promise<{ readonly config: ScannerConfig; readonly pool: DynamicCandidatePool }> {
+    this.authorizeOrThrow(ctx, "watchlist.write", "scanner:config", null, true);
+    const parsed = UpdateScannerConfigInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "watchlist.write", "scanner:config", "BAD_REQUEST", 400, parsed.error.message);
+    }
+    const actor = ctx.reportedActor ?? ctx.actorId;
+    const result = this.core.updateScannerConfig(parsed.data, actor);
+    this.recordAudit(
+      ctx,
+      "watchlist.write",
+      "scanner:config",
+      "ALLOW",
+      `Updated scanner config (enabled=${result.config.enabled}, venues=${result.config.venues.join(",")}, maxPool=${result.config.maxPoolSize})`,
+    );
+    return result;
+  }
+
+  async refreshMarketScanner(ctx: GatewayCallerContext): Promise<DynamicCandidatePool> {
+    this.authorizeOrThrow(ctx, "watchlist.write", "scanner:refresh", null, true);
+    const pool = this.core.refreshMarketScannerNow();
+    this.recordAudit(
+      ctx,
+      "watchlist.write",
+      "scanner:refresh",
+      "ALLOW",
+      `Refreshed market scanner pool (${pool.entries.length} entries)`,
+    );
+    return pool;
+  }
+
+  async getMarketTickers(
+    ctx: GatewayCallerContext,
+    filter?: { readonly venue?: string; readonly limit?: number },
+  ): Promise<readonly MarketTickerSnapshot[]> {
+    this.authorizeOrThrow(ctx, "core.read", "scanner:tickers");
+    const venue = filter?.venue?.trim().toLowerCase() || undefined;
+    const list = this.core.getMarketTickers(venue);
+    if (filter?.limit !== undefined && Number.isFinite(filter.limit) && filter.limit > 0) {
+      return list.slice(0, Math.floor(filter.limit));
+    }
+    return list;
   }
 
   async getWatchlist(

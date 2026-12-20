@@ -5,6 +5,7 @@ import type {
   HealthReporter,
   Instrument,
   MarketTickEvent,
+  MarketTickerSnapshot,
   Timeframe,
 } from "@talaria/types";
 import { BINANCE_VENUE, OKX_VENUE } from "./catalog.js";
@@ -115,6 +116,27 @@ export class MultiVenueMarketFeed implements MarketFeed {
 
   discoverInstruments(venue: string): Promise<readonly Instrument[]> {
     return this.feedForVenue(venue).discoverInstruments?.(venue) ?? Promise.resolve([]);
+  }
+
+  fetchMarketTickerSnapshots(
+    venue: string,
+    signal?: AbortSignal,
+  ): Promise<readonly MarketTickerSnapshot[]> {
+    return (
+      this.feedForVenue(venue).fetchMarketTickerSnapshots?.(venue, signal) ??
+      Promise.resolve([])
+    );
+  }
+
+  streamMarketTickers(
+    venue: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<readonly MarketTickerSnapshot[]> {
+    const target = this.feedForVenue(venue);
+    if (!target.streamMarketTickers) {
+      return (async function* () {})();
+    }
+    return target.streamMarketTickers(venue, signal);
   }
 
   async close(): Promise<void> {

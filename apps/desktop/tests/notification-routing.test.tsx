@@ -855,4 +855,86 @@ describe("3-domain desktop notification routing", () => {
     fireEvent.click(screen.getByTestId("alerts-health-paused-open-health"));
     expect(openHealthSpy).toHaveBeenCalledWith(true);
   });
+
+  it("maps single-hit and multi-hit watchlist_alert.triggered events in zh-CN and en with batch dedup", () => {
+    const dedup = createNotificationDedupState();
+    const singleEvent: CoreEvent = {
+      type: "watchlist_alert.triggered",
+      tsUtc: 1_700_000_010_000,
+      batch: {
+        batchId: "wbatch-1",
+        watchlistAlertId: "walert-1",
+        watchlistAlertName: "Breakout",
+        target: { kind: "watchlist", watchlistId: "wl-1" },
+        timeframe: "15m",
+        source: "HUMAN",
+        windowStartedTs: 1_700_000_000_000,
+        windowEndedTs: 1_700_000_010_000,
+        suppressedCount: 2,
+        summaryMessage: "BINANCE:BTC-USDT-PERP: Price crossed above 100 (2 suppressed)",
+        hits: [
+          {
+            triggerId: "wtrig-1",
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            snapshotId: "snap-1",
+            triggerPrice: assertDecimalStr("101"),
+            tsTriggered: 1_700_000_001_000,
+            message: "Price crossed above 100",
+          },
+        ],
+      },
+    };
+    const zhSingle = buildDesktopNotificationPayload(singleEvent, "zh-CN", dedup);
+    expect(zhSingle?.domain).toBe("trading_alerts");
+    expect(zhSingle?.title).toContain("BINANCE:BTC-USDT-PERP");
+    expect(zhSingle?.body).toContain("已抑制 2 次");
+    expect(buildDesktopNotificationPayload(singleEvent, "zh-CN", dedup)).toBeNull();
+
+    const multiEvent: CoreEvent = {
+      type: "watchlist_alert.triggered",
+      tsUtc: 1_700_000_020_000,
+      batch: {
+        batchId: "wbatch-2",
+        watchlistAlertId: "walert-1",
+        watchlistAlertName: "Breakout",
+        target: { kind: "dynamic_candidate_pool" },
+        timeframe: "15m",
+        source: "HUMAN",
+        windowStartedTs: 1_700_000_010_000,
+        windowEndedTs: 1_700_000_020_000,
+        suppressedCount: 3,
+        summaryMessage: "Breakout matched 2 instruments",
+        hits: [
+          {
+            triggerId: "wtrig-2",
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            snapshotId: "snap-2",
+            triggerPrice: assertDecimalStr("101"),
+            tsTriggered: 1_700_000_011_000,
+            message: "Price crossed above 100",
+          },
+          {
+            triggerId: "wtrig-3",
+            instrumentId: "OKX:SOL-USDT-PERP",
+            snapshotId: "snap-3",
+            triggerPrice: assertDecimalStr("201"),
+            tsTriggered: 1_700_000_013_000,
+            message: "Price crossed above 100",
+          },
+        ],
+      },
+    };
+    const enMulti = buildDesktopNotificationPayload(multiEvent, "en", dedup);
+    expect(enMulti?.domain).toBe("trading_alerts");
+    expect(enMulti?.title).toContain("2 symbols");
+    expect(enMulti?.body).toContain("3 suppressed");
+
+    const zhMulti = buildDesktopNotificationPayload(
+      multiEvent,
+      "zh-CN",
+      createNotificationDedupState(),
+    );
+    expect(zhMulti?.title).toContain("2 个标的");
+    expect(zhMulti?.body).toContain("已抑制 3 次");
+  });
 });

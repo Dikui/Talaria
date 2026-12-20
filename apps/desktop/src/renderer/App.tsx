@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
-  MAX_PINNED_COLLECTORS,
   NOOP_HEALTH_READER,
   OUTPUT_SOURCES,
   TIMEFRAMES,
@@ -36,6 +35,7 @@ import {
   type DerivativeRecord,
   type DesktopNotificationConfig,
   type DownloadJob,
+  type DynamicCandidatePool,
   type EvidenceSnapshot,
   type ExecutionIntervention,
   type ExecutionInterventionReceipt,
@@ -46,6 +46,7 @@ import {
   type LedgerTransfer,
   type LocalDatasetSummary,
   type MarketBriefing,
+  type MarketTickerSnapshot,
   type NotificationDomain,
   type ObservationWatchlist,
   type OutputSource,
@@ -58,6 +59,7 @@ import {
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
+  type ScannerConfig,
   type SetWebhookConfigInput,
   type SizingDecision,
   type SizingPreviewRequest,
@@ -74,12 +76,15 @@ import {
   type TradePlanPayload,
   type TriggerWakeupInput,
   type TriggerWakeupResult,
+  type UpdateScannerConfigInput,
   type UpdateWakeupStatusInput,
   type VenueDataCapability,
   type VenueDescriptor,
   type ViewingCacheStats,
   type WakeupEvent,
   type WakeupFocusState,
+  type WatchlistAlertBatchEvent,
+  type WatchlistAlertRule,
   type WebhookState,
 } from "@talaria/types";
 import type {
@@ -113,6 +118,7 @@ import {
   type PendingTrajectoryFocus,
   type PluginConfigToggleUpdate,
   type SnapshotReplayTriggerMeta,
+  type WatchlistAlertPrefill,
   type WorkbenchContextValue,
   type WorkbenchTheme,
   type StrategyLabMode,
@@ -140,6 +146,7 @@ import {
   type PluginDescriptor,
   type ReviewDraftOptions,
   type TalariaGatewayClient,
+  type UpsertWatchlistAlertPayload,
   type WsConnectionStatus,
 } from "./lib/gateway-client.js";
 import {
@@ -384,6 +391,238 @@ function pickLatestWebhookState(
   return next;
 }
 
+export interface VersionedSelectionState<T> {
+  readonly value: T | null;
+  readonly appliedSeq: number;
+}
+
+export function pickLatestScannerConfig(
+  prev: ScannerConfig | null,
+  next: ScannerConfig | null,
+  options?: { readonly incomingSeq?: number; readonly appliedSeq?: number },
+): ScannerConfig | null {
+  if (!next) return prev;
+  if (!prev) return next;
+  if (next.updatedTs > prev.updatedTs) return next;
+  if (next.updatedTs < prev.updatedTs) return prev;
+  if (
+    options?.incomingSeq !== undefined &&
+    options?.appliedSeq !== undefined &&
+    options.incomingSeq < options.appliedSeq
+  ) {
+    return prev;
+  }
+  return next;
+}
+
+export function pickLatestCandidatePool(
+  prev: DynamicCandidatePool | null,
+  next: DynamicCandidatePool | null,
+  options?: { readonly incomingSeq?: number; readonly appliedSeq?: number },
+): DynamicCandidatePool | null {
+  if (!next) return prev;
+  if (!prev) return next;
+  if (next.refreshedTs > prev.refreshedTs) return next;
+  if (next.refreshedTs < prev.refreshedTs) return prev;
+  if (next.config.updatedTs > prev.config.updatedTs) return next;
+  if (next.config.updatedTs < prev.config.updatedTs) return prev;
+  if (
+    options?.incomingSeq !== undefined &&
+    options?.appliedSeq !== undefined &&
+    options.incomingSeq < options.appliedSeq
+  ) {
+    return prev;
+  }
+  return next;
+}
+
+export function applyVersionedScannerConfig(
+  state: VersionedSelectionState<ScannerConfig>,
+  incoming: ScannerConfig | null,
+  incomingSeq: number,
+): VersionedSelectionState<ScannerConfig> {
+  if (!incoming) return state;
+  const picked = pickLatestScannerConfig(state.value, incoming, {
+    incomingSeq,
+    appliedSeq: state.appliedSeq,
+  });
+  if (picked === state.value) {
+    return state;
+  }
+  return {
+    value: picked,
+    appliedSeq: Math.max(state.appliedSeq, incomingSeq),
+  };
+}
+
+export function applyVersionedCandidatePool(
+  state: VersionedSelectionState<DynamicCandidatePool>,
+  incoming: DynamicCandidatePool | null,
+  incomingSeq: number,
+): VersionedSelectionState<DynamicCandidatePool> {
+  if (!incoming) return state;
+  const picked = pickLatestCandidatePool(state.value, incoming, {
+    incomingSeq,
+    appliedSeq: state.appliedSeq,
+  });
+  if (picked === state.value) {
+    return state;
+  }
+  return {
+    value: picked,
+    appliedSeq: Math.max(state.appliedSeq, incomingSeq),
+  };
+}
+
+export function upsertWatchlistAlertInList(
+  prev: readonly WatchlistAlertRule[],
+  rule: WatchlistAlertRule,
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly WatchlistAlertRule[] {
+  const deactivatedTs = deactivatedVersions?.get(rule.watchlistAlertId);
+  if (deactivatedTs !== undefined && rule.updatedTs <= deactivatedTs) {
+    return prev.filter((item) => item.watchlistAlertId !== rule.watchlistAlertId);
+  }
+  const existing = prev.find((item) => item.watchlistAlertId === rule.watchlistAlertId);
+  if (existing && existing.updatedTs > rule.updatedTs) {
+    return prev;
+  }
+  if (rule.status === "deactivated") {
+    return prev.filter((item) => item.watchlistAlertId !== rule.watchlistAlertId);
+  }
+  const idx = prev.findIndex((item) => item.watchlistAlertId === rule.watchlistAlertId);
+  if (idx >= 0) {
+    const next = [...prev];
+    next[idx] = rule;
+    return next;
+  }
+  return [rule, ...prev];
+}
+
+export function mergeWatchlistAlertsList(
+  prev: readonly WatchlistAlertRule[],
+  incoming: readonly WatchlistAlertRule[],
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly WatchlistAlertRule[] {
+  let next: readonly WatchlistAlertRule[] = prev;
+  for (const rule of incoming) {
+    next = upsertWatchlistAlertInList(next, rule, deactivatedVersions);
+  }
+  return next;
+}
+
+export function reconcileAuthoritativeWatchlistAlerts(
+  prev: readonly WatchlistAlertRule[],
+  incoming: readonly WatchlistAlertRule[],
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly WatchlistAlertRule[] {
+  const prevById = new Map<string, WatchlistAlertRule>();
+  for (const item of prev) {
+    prevById.set(item.watchlistAlertId, item);
+  }
+  const result: WatchlistAlertRule[] = [];
+  for (const rule of incoming) {
+    const deactivatedTs = deactivatedVersions?.get(rule.watchlistAlertId);
+    if (deactivatedTs !== undefined && rule.updatedTs <= deactivatedTs) {
+      continue;
+    }
+    const existing = prevById.get(rule.watchlistAlertId);
+    if (existing && existing.updatedTs > rule.updatedTs) {
+      if (existing.status !== "deactivated") {
+        result.push(existing);
+      }
+      continue;
+    }
+    if (rule.status !== "deactivated") {
+      result.push(rule);
+    }
+  }
+  return result;
+}
+
+export function upsertWatchlistInList(
+  prev: readonly ObservationWatchlist[],
+  watchlist: ObservationWatchlist,
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly ObservationWatchlist[] {
+  const deactivatedTs = deactivatedVersions?.get(watchlist.watchlistId);
+  if (deactivatedTs !== undefined && watchlist.updatedTs <= deactivatedTs) {
+    return prev.filter((item) => item.watchlistId !== watchlist.watchlistId);
+  }
+  const existing = prev.find((item) => item.watchlistId === watchlist.watchlistId);
+  if (existing && existing.updatedTs > watchlist.updatedTs) {
+    return prev;
+  }
+  if (!watchlist.active) {
+    return prev.filter((item) => item.watchlistId !== watchlist.watchlistId);
+  }
+  const idx = prev.findIndex((item) => item.watchlistId === watchlist.watchlistId);
+  if (idx >= 0) {
+    const next = [...prev];
+    next[idx] = watchlist;
+    return next;
+  }
+  return [watchlist, ...prev];
+}
+
+export function mergeWatchlistsList(
+  prev: readonly ObservationWatchlist[],
+  incoming: readonly ObservationWatchlist[],
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly ObservationWatchlist[] {
+  let next: readonly ObservationWatchlist[] = prev;
+  for (const watchlist of incoming) {
+    next = upsertWatchlistInList(next, watchlist, deactivatedVersions);
+  }
+  return next;
+}
+
+export function reconcileAuthoritativeWatchlists(
+  prev: readonly ObservationWatchlist[],
+  incoming: readonly ObservationWatchlist[],
+  deactivatedVersions?: ReadonlyMap<string, number>,
+): readonly ObservationWatchlist[] {
+  const prevById = new Map<string, ObservationWatchlist>();
+  for (const item of prev) {
+    prevById.set(item.watchlistId, item);
+  }
+  const result: ObservationWatchlist[] = [];
+  for (const wl of incoming) {
+    const deactivatedTs = deactivatedVersions?.get(wl.watchlistId);
+    if (deactivatedTs !== undefined && wl.updatedTs <= deactivatedTs) {
+      continue;
+    }
+    const existing = prevById.get(wl.watchlistId);
+    if (existing && existing.updatedTs > wl.updatedTs) {
+      if (existing.active) {
+        result.push(existing);
+      }
+      continue;
+    }
+    if (wl.active) {
+      result.push(wl);
+    }
+  }
+  return result;
+}
+
+export function mergeWatchlistAlertBatches(
+  prev: readonly WatchlistAlertBatchEvent[],
+  incoming: readonly WatchlistAlertBatchEvent[],
+  limit = 50,
+): readonly WatchlistAlertBatchEvent[] {
+  const byId = new Map<string, WatchlistAlertBatchEvent>();
+  for (const batch of prev) {
+    byId.set(batch.batchId, batch);
+  }
+  for (const batch of incoming) {
+    byId.set(batch.batchId, batch);
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => b.windowEndedTs - a.windowEndedTs || b.batchId.localeCompare(a.batchId))
+    .slice(0, Math.max(1, limit));
+}
+
 function mergeOverlays(
   persisted: readonly ChartOverlay[],
   projected: readonly ChartOverlay[],
@@ -603,6 +842,8 @@ export function App({
 
   const [pinnedCollectors, setPinnedCollectors] = useState<readonly string[]>([]);
   const [watchlists, setWatchlists] = useState<readonly ObservationWatchlist[]>([]);
+  const watchlistsVersionRef = useRef<number>(0);
+  const deactivatedWatchlistVersionsRef = useRef<Map<string, number>>(new Map());
   const [feedStatuses, setFeedStatuses] = useState<readonly FeedStreamStatus[]>([]);
   const [downloadJobs, setDownloadJobs] = useState<readonly DownloadJob[]>([]);
   const [localDatasets, setLocalDatasets] = useState<readonly LocalDatasetSummary[]>([]);
@@ -644,6 +885,62 @@ export function App({
   const [indicatorAlertPrefill, setIndicatorAlertPrefill] =
     useState<IndicatorAlertPrefill | null>(null);
   const indicatorAlertPrefillSeqRef = useRef<number>(0);
+  const [scannerConfig, setScannerConfig] = useState<ScannerConfig | null>(null);
+  const scannerConfigStateRef = useRef<VersionedSelectionState<ScannerConfig>>({
+    value: null,
+    appliedSeq: 0,
+  });
+  const scannerConfigReqSeqRef = useRef<number>(0);
+  const [candidatePool, setCandidatePool] = useState<DynamicCandidatePool | null>(null);
+  const candidatePoolStateRef = useRef<VersionedSelectionState<DynamicCandidatePool>>({
+    value: null,
+    appliedSeq: 0,
+  });
+  const candidatePoolReqSeqRef = useRef<number>(0);
+  const [marketTickers, setMarketTickers] = useState<readonly MarketTickerSnapshot[]>([]);
+  const [watchlistAlerts, setWatchlistAlerts] = useState<readonly WatchlistAlertRule[]>([]);
+  const watchlistAlertsVersionRef = useRef<number>(0);
+  const deactivatedWatchlistAlertVersionsRef = useRef<Map<string, number>>(new Map());
+  const marketTickersReqSeqRef = useRef<number>(0);
+  const marketTickersAppliedSeqRef = useRef<number>(0);
+  const commitScannerConfig = useCallback(
+    (incoming: ScannerConfig | null, incomingSeq?: number): void => {
+      if (!incoming) return;
+      const prevState = scannerConfigStateRef.current;
+      const nextState = applyVersionedScannerConfig(
+        prevState,
+        incoming,
+        incomingSeq ?? prevState.appliedSeq,
+      );
+      if (nextState !== prevState) {
+        scannerConfigStateRef.current = nextState;
+        setScannerConfig(nextState.value);
+      }
+    },
+    [],
+  );
+  const commitCandidatePool = useCallback(
+    (incoming: DynamicCandidatePool | null, incomingSeq?: number): void => {
+      if (!incoming) return;
+      const prevState = candidatePoolStateRef.current;
+      const nextState = applyVersionedCandidatePool(
+        prevState,
+        incoming,
+        incomingSeq ?? prevState.appliedSeq,
+      );
+      if (nextState !== prevState) {
+        candidatePoolStateRef.current = nextState;
+        setCandidatePool(nextState.value);
+      }
+    },
+    [],
+  );
+  const [watchlistAlertBatches, setWatchlistAlertBatches] = useState<
+    readonly WatchlistAlertBatchEvent[]
+  >([]);
+  const [watchlistAlertPrefill, setWatchlistAlertPrefill] =
+    useState<WatchlistAlertPrefill | null>(null);
+  const watchlistAlertPrefillSeqRef = useRef<number>(0);
   const chartIndicatorInstancesGetterRef = useRef<
     (() => readonly PluginInstanceDescriptor[]) | null
   >(null);
@@ -1232,6 +1529,11 @@ export function App({
 
     try {
       const cutoffTs = Date.now();
+      const initAlertsGen = watchlistAlertsVersionRef.current;
+      const initWatchlistsGen = watchlistsVersionRef.current;
+      const initTickerSeq = ++marketTickersReqSeqRef.current;
+      const initScannerConfigSeq = ++scannerConfigReqSeqRef.current;
+      const initCandidatePoolSeq = ++candidatePoolReqSeqRef.current;
 
       // Fire slow analytical/dataset queries in parallel without blocking lightweight bootstrap metadata.
       const barsPromise = gatewayClient.queryBars(
@@ -1291,6 +1593,10 @@ export function App({
         notifRoutingStateRes,
         conclusionPageRes,
         sysModeIntervalsRes,
+        scannerStateRes,
+        marketTickerList,
+        watchlistAlertList,
+        watchlistBatchList,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listVenueCapabilities
@@ -1332,8 +1638,8 @@ export function App({
           ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
           : Promise.resolve({ instrumentIds: [] as readonly string[] }),
         gatewayClient.listWatchlists
-          ? gatewayClient.listWatchlists().catch(() => [] as readonly ObservationWatchlist[])
-          : Promise.resolve([] as readonly ObservationWatchlist[]),
+          ? gatewayClient.listWatchlists().catch(() => null as readonly ObservationWatchlist[] | null)
+          : Promise.resolve(null as readonly ObservationWatchlist[] | null),
         gatewayClient.getActiveWakeupFocus
           ? gatewayClient.getActiveWakeupFocus(false).catch(() => ({
               status: "IDLE" as const,
@@ -1368,6 +1674,20 @@ export function App({
         gatewayClient.getSystemModeIntervals
           ? gatewayClient.getSystemModeIntervals().catch(() => null)
           : Promise.resolve(null),
+        gatewayClient.getMarketScanner
+          ? gatewayClient.getMarketScanner().catch(() => null)
+          : Promise.resolve(null),
+        gatewayClient.getMarketTickers
+          ? gatewayClient.getMarketTickers().catch(() => null as readonly MarketTickerSnapshot[] | null)
+          : Promise.resolve(null as readonly MarketTickerSnapshot[] | null),
+        gatewayClient.listWatchlistAlertRules
+          ? gatewayClient.listWatchlistAlertRules().catch(() => null as readonly WatchlistAlertRule[] | null)
+          : Promise.resolve(null as readonly WatchlistAlertRule[] | null),
+        gatewayClient.listWatchlistAlertBatches
+          ? gatewayClient
+              .listWatchlistAlertBatches(50)
+              .catch(() => null as readonly WatchlistAlertBatchEvent[] | null)
+          : Promise.resolve(null as readonly WatchlistAlertBatchEvent[] | null),
       ]);
       if (reqSeq !== marketReqSeqRef.current) {
         return;
@@ -1383,7 +1703,57 @@ export function App({
         setInstrumentId(instrumentList[0]!.instrumentId);
       }
       setPinnedCollectors(pinnedState.instrumentIds);
-      setWatchlists(watchlistList);
+      if (watchlistList !== null) {
+        if (watchlistsVersionRef.current === initWatchlistsGen) {
+          setWatchlists((prev) =>
+            reconcileAuthoritativeWatchlists(
+              prev,
+              watchlistList,
+              deactivatedWatchlistVersionsRef.current,
+            ),
+          );
+        } else {
+          setWatchlists((prev) =>
+            mergeWatchlistsList(
+              prev,
+              watchlistList,
+              deactivatedWatchlistVersionsRef.current,
+            ),
+          );
+        }
+      }
+      if (scannerStateRes) {
+        commitScannerConfig(scannerStateRes.config, initScannerConfigSeq);
+        commitCandidatePool(scannerStateRes.pool, initCandidatePoolSeq);
+      }
+      if (marketTickerList !== null && initTickerSeq >= marketTickersAppliedSeqRef.current) {
+        marketTickersAppliedSeqRef.current = initTickerSeq;
+        setMarketTickers(marketTickerList);
+      }
+      if (watchlistAlertList !== null) {
+        if (watchlistAlertsVersionRef.current === initAlertsGen) {
+          setWatchlistAlerts((prev) =>
+            reconcileAuthoritativeWatchlistAlerts(
+              prev,
+              watchlistAlertList,
+              deactivatedWatchlistAlertVersionsRef.current,
+            ),
+          );
+        } else {
+          setWatchlistAlerts((prev) =>
+            mergeWatchlistAlertsList(
+              prev,
+              watchlistAlertList,
+              deactivatedWatchlistAlertVersionsRef.current,
+            ),
+          );
+        }
+      }
+      if (watchlistBatchList !== null) {
+        setWatchlistAlertBatches((prev) =>
+          mergeWatchlistAlertBatches(prev, watchlistBatchList, 50),
+        );
+      }
       setWakeupFocus(wakeupFocusRes);
       setRecentWakeups(wakeupListRes);
       setWebhookState((prev) => pickLatestWebhookState(prev, webhookStateRes));
@@ -1613,18 +1983,55 @@ export function App({
         } else if (event.type === "streams.pinned_updated") {
           setPinnedCollectors(event.instrumentIds);
         } else if (event.type === "watchlist.updated") {
-          setWatchlists((prev) => {
-            if (!event.watchlist.active) {
-              return prev.filter((wl) => wl.watchlistId !== event.watchlist.watchlistId);
+          watchlistsVersionRef.current += 1;
+          const wl = event.watchlist;
+          if (!wl.active) {
+            const prevTs = deactivatedWatchlistVersionsRef.current.get(wl.watchlistId);
+            if (prevTs === undefined || wl.updatedTs > prevTs) {
+              deactivatedWatchlistVersionsRef.current.set(wl.watchlistId, wl.updatedTs);
             }
-            const idx = prev.findIndex((wl) => wl.watchlistId === event.watchlist.watchlistId);
-            if (idx >= 0) {
-              const next = [...prev];
-              next[idx] = event.watchlist;
-              return next;
+          }
+          setWatchlists((prev) =>
+            upsertWatchlistInList(prev, wl, deactivatedWatchlistVersionsRef.current),
+          );
+        } else if (event.type === "scanner.pool_updated") {
+          commitCandidatePool(event.pool);
+          if (gatewayClient.getMarketTickers) {
+            const tickerSeq = ++marketTickersReqSeqRef.current;
+            void gatewayClient
+              .getMarketTickers()
+              .then((list) => {
+                if (tickerSeq >= marketTickersAppliedSeqRef.current) {
+                  marketTickersAppliedSeqRef.current = tickerSeq;
+                  setMarketTickers(list);
+                }
+              })
+              .catch(() => {});
+          }
+        } else if (event.type === "scanner.config_updated") {
+          commitScannerConfig(event.config);
+        } else if (event.type === "watchlist_alert.updated") {
+          watchlistAlertsVersionRef.current += 1;
+          const rule = event.watchlistAlert;
+          if (rule.status === "deactivated") {
+            const prevTs = deactivatedWatchlistAlertVersionsRef.current.get(rule.watchlistAlertId);
+            if (prevTs === undefined || rule.updatedTs > prevTs) {
+              deactivatedWatchlistAlertVersionsRef.current.set(
+                rule.watchlistAlertId,
+                rule.updatedTs,
+              );
             }
-            return [event.watchlist, ...prev];
-          });
+          }
+          setWatchlistAlerts((prev) =>
+            upsertWatchlistAlertInList(prev, rule, deactivatedWatchlistAlertVersionsRef.current),
+          );
+        } else if (event.type === "watchlist_alert.triggered") {
+          setWatchlistAlertBatches((prev) =>
+            mergeWatchlistAlertBatches(prev, [event.batch], 50),
+          );
+          if (gatewayClient.listSnapshots) {
+            void gatewayClient.listSnapshots({ limit: 50 }).then(setSnapshots).catch(() => {});
+          }
         } else if (event.type === "feed.status") {
           setFeedStatuses((prev) => {
             const idx = prev.findIndex((s) => s.streamKey === event.status.streamKey);
@@ -2016,14 +2423,20 @@ export function App({
     );
   }, []);
 
-  const runMutation = useCallback(async (action: () => Promise<void>) => {
-    setErrorBanner(null);
-    try {
-      await action();
-    } catch (error) {
-      setErrorBanner(error instanceof Error ? error.message : String(error));
-    }
-  }, []);
+  const runMutation = useCallback(
+    async (action: () => Promise<void>, options?: { readonly rethrow?: boolean }) => {
+      setErrorBanner(null);
+      try {
+        await action();
+      } catch (error) {
+        setErrorBanner(error instanceof Error ? error.message : String(error));
+        if (options?.rethrow) {
+          throw error;
+        }
+      }
+    },
+    [],
+  );
 
   const refreshPluginAndChartState = useCallback(async () => {
     const market = activeMarketRef.current;
@@ -2854,7 +3267,8 @@ export function App({
   );
 
   const selectInstrumentFromVenue = useCallback(
-    async (venue: string, nextInstrumentId: string) => {
+    async (venue: string, nextInstrumentId: string): Promise<string | void> => {
+      let selectedId: string | undefined;
       await runMutation(async () => {
         const selected = await gatewayClient.selectVenueInstrument(venue, nextInstrumentId);
         const [instrumentList, auditList] = await Promise.all([
@@ -2864,7 +3278,9 @@ export function App({
         setInstruments(instrumentList);
         setAudits(auditList);
         setInstrumentId(selected.instrumentId);
+        selectedId = selected.instrumentId;
       });
+      return selectedId;
     },
     [gatewayClient, runMutation, setInstrumentId],
   );
@@ -2988,49 +3404,17 @@ export function App({
   );
 
   const upsertWatchlistState = useCallback((saved: ObservationWatchlist) => {
-    setWatchlists((prev) => {
-      if (!saved.active) {
-        return prev.filter((wl) => wl.watchlistId !== saved.watchlistId);
+    watchlistsVersionRef.current += 1;
+    if (!saved.active) {
+      const prevTs = deactivatedWatchlistVersionsRef.current.get(saved.watchlistId);
+      if (prevTs === undefined || saved.updatedTs > prevTs) {
+        deactivatedWatchlistVersionsRef.current.set(saved.watchlistId, saved.updatedTs);
       }
-      const idx = prev.findIndex((wl) => wl.watchlistId === saved.watchlistId);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = saved;
-        return next;
-      }
-      return [saved, ...prev];
-    });
+    }
+    setWatchlists((prev) =>
+      upsertWatchlistInList(prev, saved, deactivatedWatchlistVersionsRef.current),
+    );
   }, []);
-
-  const autoPinPerpetualsIfSpace = useCallback(
-    async (candidateIds: readonly string[]) => {
-      if (candidateIds.length === 0) return;
-      const availableSlots = MAX_PINNED_COLLECTORS - pinnedCollectors.length;
-      if (availableSlots <= 0) return;
-      const toPin: string[] = [];
-      for (const candidateId of candidateIds) {
-        if (pinnedCollectors.includes(candidateId) || toPin.includes(candidateId)) continue;
-        const inst = instruments.find((i) => i.instrumentId === candidateId);
-        if (inst?.contractType === "perpetual") {
-          toPin.push(candidateId);
-          if (toPin.length >= availableSlots) break;
-        }
-      }
-      if (toPin.length === 0) return;
-      try {
-        if (gatewayClient.addPinnedCollectors) {
-          const res = await gatewayClient.addPinnedCollectors(toPin);
-          setPinnedCollectors(res.instrumentIds);
-        } else if (gatewayClient.setPinnedCollectors) {
-          const res = await gatewayClient.setPinnedCollectors([...pinnedCollectors, ...toPin]);
-          setPinnedCollectors(res.instrumentIds);
-        }
-      } catch {
-        // Auto-pin is best-effort; watchlist update still stands.
-      }
-    },
-    [gatewayClient, instruments, pinnedCollectors],
-  );
 
   const toggleWatchInstrument = useCallback(
     async (targetInstrumentId: string) => {
@@ -3060,12 +3444,11 @@ export function App({
                 instrumentIds: [normalized],
               });
           upsertWatchlistState(saved);
-          await autoPinPerpetualsIfSpace([normalized]);
         }
         setAudits(await gatewayClient.listAuditRecords(20));
       });
     },
-    [autoPinPerpetualsIfSpace, gatewayClient, locale, runMutation, upsertWatchlistState, watchlists],
+    [gatewayClient, locale, runMutation, upsertWatchlistState, watchlists],
   );
 
   const createHumanWatchlist = useCallback(
@@ -3082,12 +3465,11 @@ export function App({
           instrumentIds: [...instrumentIds],
         });
         upsertWatchlistState(created);
-        await autoPinPerpetualsIfSpace(created.instrumentIds);
         setAudits(await gatewayClient.listAuditRecords(20));
       });
       return created;
     },
-    [autoPinPerpetualsIfSpace, gatewayClient, runMutation, upsertWatchlistState],
+    [gatewayClient, runMutation, upsertWatchlistState],
   );
 
   const updateHumanWatchlist = useCallback(
@@ -3100,14 +3482,11 @@ export function App({
       await runMutation(async () => {
         updated = await gatewayClient.patchWatchlist!(watchlistId, patch);
         upsertWatchlistState(updated);
-        if (patch.addInstrumentIds && patch.addInstrumentIds.length > 0) {
-          await autoPinPerpetualsIfSpace(patch.addInstrumentIds);
-        }
         setAudits(await gatewayClient.listAuditRecords(20));
       });
       return updated;
     },
-    [autoPinPerpetualsIfSpace, gatewayClient, runMutation, upsertWatchlistState],
+    [gatewayClient, runMutation, upsertWatchlistState],
   );
 
   const deactivateHumanWatchlist = useCallback(
@@ -3121,6 +3500,170 @@ export function App({
     },
     [gatewayClient, runMutation, upsertWatchlistState],
   );
+
+  const updateScannerConfig = useCallback(
+    async (patch: UpdateScannerConfigInput): Promise<void> => {
+      if (!gatewayClient.updateScannerConfig) return;
+      await runMutation(
+        async () => {
+          const configSeq = ++scannerConfigReqSeqRef.current;
+          const poolSeq = ++candidatePoolReqSeqRef.current;
+          const res = await gatewayClient.updateScannerConfig!(patch);
+          commitScannerConfig(res.config, configSeq);
+          commitCandidatePool(res.pool, poolSeq);
+        },
+        { rethrow: true },
+      );
+      void Promise.allSettled([
+        gatewayClient.getMarketTickers
+          ? (() => {
+              const tickerSeq = ++marketTickersReqSeqRef.current;
+              return gatewayClient.getMarketTickers().then((list) => {
+                if (tickerSeq >= marketTickersAppliedSeqRef.current) {
+                  marketTickersAppliedSeqRef.current = tickerSeq;
+                  setMarketTickers(list);
+                }
+              });
+            })()
+          : Promise.resolve(),
+        gatewayClient.listAuditRecords(20).then(setAudits),
+      ]);
+    },
+    [commitCandidatePool, commitScannerConfig, gatewayClient, runMutation],
+  );
+
+  const refreshMarketScanner = useCallback(async (): Promise<void> => {
+    if (!gatewayClient.refreshMarketScanner) return;
+    await runMutation(async () => {
+      const poolSeq = ++candidatePoolReqSeqRef.current;
+      const pool = await gatewayClient.refreshMarketScanner!();
+      commitCandidatePool(pool, poolSeq);
+      if (gatewayClient.getMarketTickers) {
+        const tickerSeq = ++marketTickersReqSeqRef.current;
+        const list = await gatewayClient.getMarketTickers();
+        if (tickerSeq >= marketTickersAppliedSeqRef.current) {
+          marketTickersAppliedSeqRef.current = tickerSeq;
+          setMarketTickers(list);
+        }
+      }
+      setAudits(await gatewayClient.listAuditRecords(20));
+    });
+  }, [commitCandidatePool, gatewayClient, runMutation]);
+
+  const applyWatchlistAlertMutationResult = useCallback((rule: WatchlistAlertRule): number => {
+    watchlistAlertsVersionRef.current += 1;
+    if (rule.status === "deactivated") {
+      const prevTs = deactivatedWatchlistAlertVersionsRef.current.get(rule.watchlistAlertId);
+      if (prevTs === undefined || rule.updatedTs > prevTs) {
+        deactivatedWatchlistAlertVersionsRef.current.set(rule.watchlistAlertId, rule.updatedTs);
+      }
+    }
+    setWatchlistAlerts((prev) =>
+      upsertWatchlistAlertInList(prev, rule, deactivatedWatchlistAlertVersionsRef.current),
+    );
+    return watchlistAlertsVersionRef.current;
+  }, []);
+
+  const refreshWatchlistAlertsAndAudits = useCallback(
+    (refreshGen: number) => {
+      void Promise.allSettled([
+        gatewayClient.listWatchlistAlertRules
+          ? gatewayClient.listWatchlistAlertRules().then((rules) => {
+              if (watchlistAlertsVersionRef.current === refreshGen) {
+                setWatchlistAlerts((prev) =>
+                  reconcileAuthoritativeWatchlistAlerts(
+                    prev,
+                    rules,
+                    deactivatedWatchlistAlertVersionsRef.current,
+                  ),
+                );
+              }
+            })
+          : Promise.resolve(),
+        gatewayClient.listAuditRecords(20).then(setAudits),
+      ]);
+    },
+    [gatewayClient],
+  );
+
+  const createWatchlistAlertRule = useCallback(
+    async (input: UpsertWatchlistAlertPayload): Promise<void> => {
+      if (!gatewayClient.upsertWatchlistAlertRule) return;
+      let refreshGen: number | null = null;
+      await runMutation(
+        async () => {
+          const created = await gatewayClient.upsertWatchlistAlertRule!(input);
+          refreshGen = applyWatchlistAlertMutationResult(created);
+        },
+        { rethrow: true },
+      );
+      if (refreshGen !== null) {
+        refreshWatchlistAlertsAndAudits(refreshGen);
+      }
+    },
+    [applyWatchlistAlertMutationResult, gatewayClient, refreshWatchlistAlertsAndAudits, runMutation],
+  );
+
+  const pauseWatchlistAlertRule = useCallback(
+    async (watchlistAlertId: string): Promise<void> => {
+      if (!gatewayClient.pauseWatchlistAlertRule) return;
+      let refreshGen: number | null = null;
+      await runMutation(async () => {
+        const updated = await gatewayClient.pauseWatchlistAlertRule!(watchlistAlertId);
+        refreshGen = applyWatchlistAlertMutationResult(updated);
+      });
+      if (refreshGen !== null) {
+        refreshWatchlistAlertsAndAudits(refreshGen);
+      }
+    },
+    [applyWatchlistAlertMutationResult, gatewayClient, refreshWatchlistAlertsAndAudits, runMutation],
+  );
+
+  const resumeWatchlistAlertRule = useCallback(
+    async (watchlistAlertId: string): Promise<void> => {
+      if (!gatewayClient.resumeWatchlistAlertRule) return;
+      let refreshGen: number | null = null;
+      await runMutation(async () => {
+        const updated = await gatewayClient.resumeWatchlistAlertRule!(watchlistAlertId);
+        refreshGen = applyWatchlistAlertMutationResult(updated);
+      });
+      if (refreshGen !== null) {
+        refreshWatchlistAlertsAndAudits(refreshGen);
+      }
+    },
+    [applyWatchlistAlertMutationResult, gatewayClient, refreshWatchlistAlertsAndAudits, runMutation],
+  );
+
+  const deactivateWatchlistAlertRule = useCallback(
+    async (watchlistAlertId: string): Promise<void> => {
+      if (!gatewayClient.deactivateWatchlistAlertRule) return;
+      let refreshGen: number | null = null;
+      await runMutation(async () => {
+        const res = await gatewayClient.deactivateWatchlistAlertRule!(watchlistAlertId);
+        refreshGen = applyWatchlistAlertMutationResult(res.watchlistAlert);
+      });
+      if (refreshGen !== null) {
+        refreshWatchlistAlertsAndAudits(refreshGen);
+      }
+    },
+    [applyWatchlistAlertMutationResult, gatewayClient, refreshWatchlistAlertsAndAudits, runMutation],
+  );
+
+  const openWatchlistAlertComposer = useCallback(
+    (prefill: Omit<WatchlistAlertPrefill, "nonce">) => {
+      watchlistAlertPrefillSeqRef.current += 1;
+      setWatchlistAlertPrefill({
+        ...prefill,
+        nonce: watchlistAlertPrefillSeqRef.current,
+      });
+      panelNavigatorRef.current?.("alerts");
+    },
+    [],
+  );
+
+  const clearWatchlistAlertPrefill = useCallback(() => {
+    setWatchlistAlertPrefill(null);
+  }, []);
 
   const loadMoreHistory = useCallback(
     async (explicitBeforeTs?: number) => {
@@ -3461,7 +4004,7 @@ export function App({
         await navigatorRef.current(targetTs, options);
         return;
       }
-      const targetInstrumentId = options?.instrumentId ?? activeMarketRef.current.instrumentId;
+      const targetInstrumentId = options?.instrumentId?.trim() || activeMarketRef.current.instrumentId;
       const targetTimeframe = options?.timeframe ?? activeMarketRef.current.timeframe;
       if (
         targetInstrumentId !== activeMarketRef.current.instrumentId ||
@@ -3595,23 +4138,24 @@ export function App({
         }
         return;
       }
-      if (target.ts !== undefined) {
+      const targetInstrument = target.instrumentId.trim();
+      if (targetInstrument.length > 0 && target.ts !== undefined) {
         await navigateToTimestamp(target.ts, {
-          instrumentId: target.instrumentId,
+          instrumentId: targetInstrument,
           ...(target.timeframe !== undefined ? { timeframe: target.timeframe } : {}),
         });
-      } else {
+      } else if (targetInstrument.length > 0) {
         const targetTimeframe = target.timeframe ?? activeMarketRef.current.timeframe;
         if (
-          target.instrumentId !== activeMarketRef.current.instrumentId ||
+          targetInstrument !== activeMarketRef.current.instrumentId ||
           targetTimeframe !== activeMarketRef.current.timeframe
         ) {
-          const instrumentChanged = target.instrumentId !== activeMarketRef.current.instrumentId;
-          const next = { instrumentId: target.instrumentId, timeframe: targetTimeframe };
+          const instrumentChanged = targetInstrument !== activeMarketRef.current.instrumentId;
+          const next = { instrumentId: targetInstrument, timeframe: targetTimeframe };
           activeMarketRef.current = next;
           setActiveMarket(next);
           if (instrumentChanged) {
-            void syncFocusedInstrumentMeta(target.instrumentId);
+            void syncFocusedInstrumentMeta(targetInstrument);
           }
         }
       }
@@ -3935,6 +4479,12 @@ export function App({
     derivatives: focusedEffectiveDerivatives,
     pinnedCollectors,
     watchlists,
+    scannerConfig,
+    candidatePool,
+    marketTickers,
+    watchlistAlerts,
+    watchlistAlertBatches,
+    watchlistAlertPrefill,
     feedStatuses,
     downloadJobs,
     localDatasets,
@@ -4014,6 +4564,14 @@ export function App({
     createHumanWatchlist,
     updateHumanWatchlist,
     deactivateHumanWatchlist,
+    updateScannerConfig,
+    refreshMarketScanner,
+    createWatchlistAlertRule,
+    pauseWatchlistAlertRule,
+    resumeWatchlistAlertRule,
+    deactivateWatchlistAlertRule,
+    openWatchlistAlertComposer,
+    clearWatchlistAlertPrefill,
     refreshAll,
     loadMoreHistory,
     submitResearchJob,

@@ -372,12 +372,12 @@ export class ViewingCacheStore {
   getBarRetentionSpanMs(timeframe: Timeframe): number {
     const baseMs = this.maxRetentionDays * DAY_MS;
     if (timeframe === "1M") {
-      return Math.max(baseMs, 28 * 31 * DAY_MS);
+      return Math.max(baseMs, 310 * 31 * DAY_MS);
     }
     if (timeframe === "1w") {
-      return Math.max(baseMs, 80 * 7 * DAY_MS);
+      return Math.max(baseMs, 310 * 7 * DAY_MS);
     }
-    return Math.max(baseMs, 220 * timeframeToMs(timeframe));
+    return Math.max(baseMs, 310 * timeframeToMs(timeframe));
   }
 
   private evictBarsForTimeframe(

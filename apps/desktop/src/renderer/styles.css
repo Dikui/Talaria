@@ -8696,6 +8696,7 @@ html[data-workbench-theme="light"] #root {
 
 .watchlist-toolbar-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -8704,6 +8705,7 @@ html[data-workbench-theme="light"] #root {
 
 .watchlist-source-tabs {
   display: inline-flex;
+  flex-shrink: 0;
   border: 1px solid var(--talaria-border);
   border-radius: 6px;
   overflow: hidden;
@@ -8715,6 +8717,8 @@ html[data-workbench-theme="light"] #root {
   color: var(--talaria-muted);
   padding: 3px 7px;
   font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -8752,6 +8756,23 @@ html[data-workbench-theme="light"] #root {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.watchlist-active-meta .wrap-anywhere {
+  min-width: 0;
+}
+
+.watchlist-alert-submit-btn {
+  align-self: flex-start;
+}
+
+.scanner-disabled-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 
 .watchlist-search-wrap {
@@ -8791,6 +8812,452 @@ html[data-workbench-theme="light"] #root {
 
 .watchlist-search-item:last-child {
   border-bottom: none;
+}
+
+/* Tiered Market Monitoring: Opportunity Board, Archive Boundaries, Watchlist Alerts & Batch Wakeups */
+.watchlist-view-tabs,
+.alerts-mode-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.watchlist-view-tab,
+.alerts-mode-tab {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border: 1px solid var(--talaria-border);
+  border-radius: 6px;
+  background: var(--talaria-surface);
+  color: var(--talaria-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.watchlist-view-tab.is-active,
+.alerts-mode-tab.is-active {
+  background: var(--talaria-accent);
+  border-color: var(--talaria-accent);
+  color: var(--talaria-accent-fg);
+  font-weight: 600;
+}
+
+.watchlist-view-tab-label {
+  overflow-wrap: anywhere;
+}
+
+.watchlist-view-tab-count {
+  font-size: 10px;
+  opacity: 0.85;
+}
+
+.watchlist-subview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.storage-boundary-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--talaria-border);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.storage-boundary-banner.is-temp {
+  background: rgba(56, 189, 248, 0.08);
+  border-color: rgba(56, 189, 248, 0.28);
+}
+
+.theme-light .storage-boundary-banner.is-temp {
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.28);
+}
+
+.storage-boundary-banner.is-archive {
+  background: rgba(245, 158, 11, 0.09);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.storage-boundary-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.storage-boundary-badge.is-temp {
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+}
+
+.theme-light .storage-boundary-badge.is-temp {
+  background: rgba(2, 132, 199, 0.14);
+  color: #0369a1;
+}
+
+.storage-boundary-badge.is-archive {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+}
+
+.theme-light .storage-boundary-badge.is-archive {
+  background: rgba(217, 119, 6, 0.15);
+  color: #92400e;
+}
+
+.storage-boundary-text {
+  color: var(--talaria-muted);
+  flex: 1 1 140px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.scanner-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.scanner-status-meta,
+.scanner-toolbar-actions,
+.watchlist-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.scanner-config-form,
+.watchlist-alert-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--talaria-border);
+  border-radius: 6px;
+  background: var(--talaria-card);
+  min-width: 0;
+}
+
+.scanner-config-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--talaria-fg);
+  cursor: pointer;
+}
+
+.scanner-config-venues {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.scanner-venue-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.scanner-config-grid,
+.watchlist-alert-antispam-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 6px;
+}
+
+.watchlist-alert-form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 6px;
+}
+
+.scanner-config-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  color: var(--talaria-muted);
+  min-width: 0;
+}
+
+.scanner-config-field .compact-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.scanner-config-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.opportunity-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.opportunity-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--talaria-border);
+  border-radius: 6px;
+  background: var(--talaria-surface);
+  min-width: 0;
+}
+
+.opportunity-row.is-active {
+  border-color: var(--talaria-accent);
+}
+
+.opportunity-row-jump {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--talaria-fg);
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.opportunity-row-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.opportunity-rank {
+  font-size: 10px;
+  color: var(--talaria-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.opportunity-venue-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--talaria-border);
+  background: var(--talaria-card);
+  color: var(--talaria-muted);
+}
+
+.opportunity-price {
+  margin-left: auto;
+  color: var(--talaria-fg);
+  font-variant-numeric: tabular-nums;
+}
+
+.opportunity-pct {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.opportunity-pct.is-up {
+  color: var(--talaria-up);
+}
+
+.opportunity-pct.is-down {
+  color: var(--talaria-down);
+}
+
+.opportunity-pct.is-flat {
+  color: var(--talaria-muted);
+}
+
+.opportunity-reasons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.opportunity-reason-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 500;
+  background: var(--talaria-card);
+  border: 1px solid var(--talaria-border);
+  color: var(--talaria-fg);
+  overflow-wrap: anywhere;
+}
+
+.opportunity-reason-pill.reason-extreme_funding {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.4);
+  color: #fbbf24;
+}
+
+.theme-light .opportunity-reason-pill.reason-extreme_funding {
+  background: rgba(217, 119, 6, 0.12);
+  color: #92400e;
+}
+
+.opportunity-reason-pill.reason-price_mover {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.35);
+  color: #6ee7b7;
+}
+
+.theme-light .opportunity-reason-pill.reason-price_mover {
+  background: rgba(5, 150, 105, 0.12);
+  color: #065f46;
+}
+
+.opportunity-reason-pill.reason-volume_spike,
+.opportunity-reason-pill.reason-oi_mover {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+  color: #7dd3fc;
+}
+
+.theme-light .opportunity-reason-pill.reason-volume_spike,
+.theme-light .opportunity-reason-pill.reason-oi_mover {
+  background: rgba(2, 132, 199, 0.12);
+  color: #0369a1;
+}
+
+.opportunity-watch-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.opportunity-watch-btn.is-watched {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #f59e0b;
+}
+
+.theme-light .opportunity-watch-btn.is-watched {
+  color: #b45309;
+}
+
+.watchlist-row-ticker {
+  white-space: nowrap;
+  color: var(--talaria-fg);
+}
+
+.watchlist-alerts-section,
+.watchlist-alert-batches-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.watchlist-alert-batches-section {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--talaria-border);
+}
+
+.watchlist-batch-hit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.watchlist-batch-hit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: var(--talaria-card);
+  border: 1px solid var(--talaria-border);
+  min-width: 0;
+}
+
+.watchlist-batch-hit-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.wakeup-batch-hits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.wakeup-batch-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(56, 189, 248, 0.2);
+  color: #7dd3fc;
+}
+
+.theme-light .wakeup-batch-badge {
+  background: rgba(2, 132, 199, 0.14);
+  color: #0369a1;
+}
+
+.wakeup-suppressed-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+}
+
+.theme-light .wakeup-suppressed-badge {
+  background: rgba(217, 119, 6, 0.14);
+  color: #92400e;
+}
+
+.wakeup-batch-hit-chip {
+  font-size: 10px;
+  padding: 1px 6px;
 }
 
 .watchlist-search-item:hover {

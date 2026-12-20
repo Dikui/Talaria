@@ -51,6 +51,7 @@ import type {
   ViewingCacheStats,
 } from "./market.js";
 import type { ChartOverlay, MarketBriefing, OutputSource, PluginConfig } from "./overlay.js";
+import type { MarketTickerSnapshot } from "./scanner.js";
 import type { ObservationWatchlist } from "./watchlist.js";
 import type {
   EvidenceSnapshot,
@@ -78,6 +79,29 @@ export interface MarketDataRefreshResult {
   readonly degraded: boolean;
 }
 
+export interface AbortSignalLike {
+  readonly aborted: boolean;
+  addEventListener?(
+    type: "abort",
+    listener: () => void,
+    options?: { readonly once?: boolean },
+  ): void;
+  removeEventListener?(type: "abort", listener: () => void): void;
+}
+
+export interface RealtimeSubscriptionOptions {
+  readonly persistTarget?: "auto" | "viewing";
+  readonly healPreSubscriptionGap?: boolean;
+  readonly healDerivatives?: boolean;
+  readonly signal?: AbortSignalLike;
+  readonly onTickBuffered?: (tick: MarketTickEvent) => void;
+  readonly onTickDiscarded?: (tick: MarketTickEvent) => void;
+}
+
+export interface DerivativeSubscriptionOptions {
+  readonly persistTarget?: "auto" | "viewing";
+}
+
 export interface DataFoundationPort {
   readonly instruments: InstrumentCatalog;
   listVenues?(): readonly VenueDescriptor[];
@@ -92,12 +116,41 @@ export interface DataFoundationPort {
     },
   ): Promise<readonly Instrument[]>;
   registerInstrument?(instrument: Instrument): Instrument;
-  subscribeRealtime(instrumentId: string, timeframe: Timeframe): AsyncIterable<MarketTickEvent>;
+  subscribeRealtime(
+    instrumentId: string,
+    timeframe: Timeframe,
+    options?: RealtimeSubscriptionOptions,
+  ): AsyncIterable<MarketTickEvent>;
   subscribeDerivatives?(
     instrumentId: string,
     kinds?: readonly DerivativeKind[],
-    signal?: { readonly aborted: boolean },
+    signal?: AbortSignalLike,
+    options?: DerivativeSubscriptionOptions,
   ): AsyncIterable<DerivativeRecord>;
+  subscribeMarketTickers?(
+    venues?: readonly string[],
+    signal?: { readonly aborted: boolean },
+  ): AsyncIterable<readonly MarketTickerSnapshot[]>;
+  getLatestMarketTickers?(
+    venue?: string,
+  ): readonly MarketTickerSnapshot[];
+  onMarketTickersUpdated?(
+    listener: (snapshots: readonly MarketTickerSnapshot[]) => void,
+  ): () => void;
+  /**
+   * Lightly warms recent bars strictly into `Viewing Cache`.
+   * Implementations must NEVER promote the instrument into `Archived Dataset`.
+   */
+  warmupViewingHistory?(
+    instrumentId: string,
+    timeframe: Timeframe,
+    limitBars?: number,
+  ): Promise<number>;
+  /**
+   * Persists a locally synthesized closed bar strictly into `Viewing Cache`.
+   * Must NEVER write to hot store or promote an instrument into `Archived Dataset`.
+   */
+  ingestSynthesizedClosedBar?(bar: BarRecord): void;
   getLatestDerivatives?(
     instrumentId: string,
   ): Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
@@ -110,7 +163,7 @@ export interface DataFoundationPort {
       readonly instrumentId: string;
       readonly timeframe: Timeframe;
       readonly bars: readonly BarRecord[];
-      readonly reason: "gap_heal" | "catchup";
+      readonly reason: "gap_heal" | "catchup" | "warmup";
     }) => void,
   ): () => void;
   onDerivativesBackfilled?(

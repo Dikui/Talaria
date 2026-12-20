@@ -39,6 +39,7 @@ import {
   PluginSignalDirectionSchema,
   PrincipalSchema,
   ResearchScanParameterSetSchema,
+  ScannerVenueSchema,
   SizingModeSchema,
   SnapshotPluginContextEntrySchema,
   SnapshotReasonSchema,
@@ -48,6 +49,9 @@ import {
   TrailingStopConfigSchema,
   WakeupSourceSchema,
   WakeupStatusSchema,
+  WatchlistAlertConditionSchema,
+  WatchlistAlertTargetKindSchema,
+  WatchlistAlertTargetSchema,
   resolveDownloadJobSource,
   type AgentReplaySessionRecord,
 } from "@talaria/types";
@@ -92,8 +96,14 @@ export const MCP_TOOL_NAMES = [
   "list_alerts",
   "upsert_alert",
   "control_alert",
+  "list_watchlist_alerts",
+  "upsert_watchlist_alert",
+  "control_watchlist_alert",
   "list_watchlists",
   "update_watchlist",
+  "get_market_scanner",
+  "update_scanner_config",
+  "get_market_tickers",
   "manage_pinned_collectors",
   "run_historical_scan",
   "submit_research_scan_job",
@@ -1087,6 +1097,104 @@ export function createMcpServer(
   );
 
   server.registerTool(
+    "list_watchlist_alerts",
+    {
+      description:
+        "List WatchlistAlertRules bound to watchlists or the Dynamic Candidate Pool across HUMAN, SCRIPT, and AI sources.",
+      inputSchema: {
+        outputSources: z.array(OutputSourceSchema).optional(),
+        statuses: z.array(AlertRuleStatusSchema).optional(),
+        includeDeactivated: z.boolean().optional(),
+        targetKind: WatchlistAlertTargetKindSchema.optional(),
+        watchlistId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.listWatchlistAlertRules(ctxFor(), {
+          ...(args.outputSources !== undefined ? { outputSources: args.outputSources } : {}),
+          ...(args.statuses !== undefined ? { statuses: args.statuses } : {}),
+          ...(args.includeDeactivated !== undefined
+            ? { includeDeactivated: args.includeDeactivated }
+            : {}),
+          ...(args.targetKind !== undefined ? { targetKind: args.targetKind } : {}),
+          ...(args.watchlistId !== undefined ? { watchlistId: args.watchlistId } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "upsert_watchlist_alert",
+    {
+      description:
+        "Create or modify an AI-sourced WatchlistAlertRule targeting an ObservationWatchlist or the Dynamic Candidate Pool (uses Viewing Cache only; never promotes symbols to Archived Dataset).",
+      inputSchema: {
+        watchlistAlertId: z.string().min(1).optional(),
+        name: z.string().min(1),
+        target: WatchlistAlertTargetSchema,
+        timeframe: TimeframeSchema,
+        condition: WatchlistAlertConditionSchema,
+        status: z.enum(["active", "paused"]).optional(),
+        perInstrumentCooldownMs: z.number().int().nonnegative().optional(),
+        batchWindowMs: z.number().int().nonnegative().optional(),
+        rateLimitWindowMs: z.number().int().positive().optional(),
+        maxTriggersPerWindow: z.number().int().positive().optional(),
+        snapshotId: z.string().min(1).optional(),
+        traceRef: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.upsertWatchlistAlertRule(ctxFor(), {
+          ...(args.watchlistAlertId !== undefined
+            ? { watchlistAlertId: args.watchlistAlertId }
+            : {}),
+          name: args.name,
+          target: args.target,
+          timeframe: args.timeframe,
+          condition: args.condition,
+          source: "AI",
+          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.perInstrumentCooldownMs !== undefined
+            ? { perInstrumentCooldownMs: args.perInstrumentCooldownMs }
+            : {}),
+          ...(args.batchWindowMs !== undefined ? { batchWindowMs: args.batchWindowMs } : {}),
+          ...(args.rateLimitWindowMs !== undefined
+            ? { rateLimitWindowMs: args.rateLimitWindowMs }
+            : {}),
+          ...(args.maxTriggersPerWindow !== undefined
+            ? { maxTriggersPerWindow: args.maxTriggersPerWindow }
+            : {}),
+          ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
+          ...(args.traceRef !== undefined ? { traceRef: args.traceRef } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "control_watchlist_alert",
+    {
+      description:
+        "Pause, resume, or soft-deactivate an AI-sourced WatchlistAlertRule (rejects HUMAN or SCRIPT rules with FORBIDDEN).",
+      inputSchema: {
+        watchlistAlertId: z.string().min(1),
+        action: z.enum(["pause", "resume", "deactivate"]),
+      },
+    },
+    async (args) =>
+      runTool(() => {
+        const ctx = ctxFor();
+        if (args.action === "pause") {
+          return gateway.pauseWatchlistAlertRule(ctx, args.watchlistAlertId);
+        }
+        if (args.action === "resume") {
+          return gateway.resumeWatchlistAlertRule(ctx, args.watchlistAlertId);
+        }
+        return gateway.deactivateWatchlistAlertRule(ctx, args.watchlistAlertId);
+      }),
+  );
+
+  server.registerTool(
     "list_watchlists",
     {
       description:
@@ -1174,6 +1282,55 @@ export function createMcpServer(
           ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
         });
       }),
+  );
+
+  server.registerTool(
+    "get_market_scanner",
+    {
+      description:
+        "Read the current L0 Market Scanner configuration and Dynamic Candidate Pool (silent perpetual opportunity board; does not trigger alerts or archive data).",
+      inputSchema: {},
+    },
+    async () => runTool(() => gateway.getMarketScanner(ctxFor())),
+  );
+
+  server.registerTool(
+    "update_scanner_config",
+    {
+      description:
+        "Update L0 Market Scanner configuration (venues, refreshIntervalMs, topVolumeCount, anomalyCount, maxPoolSize, min thresholds) and refresh the candidate pool immediately.",
+      inputSchema: {
+        enabled: z.boolean().optional(),
+        venues: z.array(ScannerVenueSchema).min(1).optional(),
+        refreshIntervalMs: z.number().int().min(10_000).max(3_600_000).optional(),
+        topVolumeCount: z.number().int().min(0).max(100).optional(),
+        anomalyCount: z.number().int().min(0).max(100).optional(),
+        maxPoolSize: z.number().int().min(1).max(200).optional(),
+        minQuoteVolume24h: DecimalStrSchema.optional(),
+        minAbsPriceChangePct24h: DecimalStrSchema.optional(),
+        minAbsFundingRate: DecimalStrSchema.optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.updateScannerConfig(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "get_market_tickers",
+    {
+      description:
+        "Read latest in-memory L0 perpetual MarketTickerSnapshots across enabled venues.",
+      inputSchema: {
+        venue: z.string().min(1).optional(),
+        limit: z.number().int().positive().max(500).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.getMarketTickers(ctxFor(), {
+          ...(args.venue !== undefined ? { venue: args.venue } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        }),
+      ),
   );
 
   server.registerTool(

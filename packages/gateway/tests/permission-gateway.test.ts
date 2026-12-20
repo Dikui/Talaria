@@ -964,7 +964,7 @@ describe("PermissionGateway", () => {
     expect(readBackSnap?.sha256).toBe(snap.sha256);
     expect(readBackSnap?.view?.bars).toHaveLength(1);
 
-    // 4. Re-view SOL & ETH, then promote SOL via AlertRule and ETH via PinnedCollector
+    // 4. Re-view SOL & ETH; per ADR-0016 alert_rule does NOT auto-promote, only explicit archive or PinnedCollector does
     await gateway.setFocusedStreams(HUMAN_CTX, {
       targets: [
         { instrumentId: solInst.instrumentId, timeframe: "1m" },
@@ -982,8 +982,11 @@ describe("PermissionGateway", () => {
       createdTs: nowTs,
       updatedTs: nowTs,
     });
-    expect(dataFoundation.isArchivedInstrument(solInst.instrumentId)).toBe(true);
+    expect(dataFoundation.isArchivedInstrument(solInst.instrumentId)).toBe(false);
     expect(dataFoundation.isArchivedInstrument(ethInst.instrumentId)).toBe(false);
+
+    await dataFoundation.promoteToArchivedDataset(solInst.instrumentId, "manual_ingest");
+    expect(dataFoundation.isArchivedInstrument(solInst.instrumentId)).toBe(true);
 
     await gateway.setPinnedCollectors(HUMAN_CTX, {
       instrumentIds: [ethInst.instrumentId],
