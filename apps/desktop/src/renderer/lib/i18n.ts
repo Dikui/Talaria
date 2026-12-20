@@ -1464,6 +1464,21 @@ export interface WorkbenchMessages {
     readonly freezeSnapshotLabel: string;
     readonly freezeSnapshotDisabledTooltip: string;
     readonly wakeupSummaryOpenCollab: (count: number) => string;
+    readonly moreDownloads: string;
+    readonly moreFullscreen: string;
+    readonly moreExitFullscreen: string;
+    readonly moreWatch: string;
+    readonly moreUnwatch: string;
+    readonly moreFreezeSnapshot: string;
+  };
+  readonly floatingMiniBar: {
+    readonly ariaLabel: string;
+    readonly wakeupBtn: string;
+    readonly wakeupAria: string;
+    readonly wakeupDisabledTooltip: string;
+    readonly alertsAria: (count: number) => string;
+    readonly exitFullscreenBtn: string;
+    readonly exitFullscreenAria: string;
   };
   readonly collabPanel: {
     readonly panelTitle: string;
@@ -3672,6 +3687,22 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     freezeSnapshotLabel: "冻结证据快照",
     freezeSnapshotDisabledTooltip: "快照回放只读模式下不可冻结新快照",
     wakeupSummaryOpenCollab: (count) => `全部 ${count} 条 / Webhook → 协同面板`,
+    moreDownloads: "历史数据下载",
+    moreFullscreen: "图表全屏",
+    moreExitFullscreen: "退出全屏",
+    moreWatch: "关注当前品种",
+    moreUnwatch: "取消关注",
+    moreFreezeSnapshot: "冻结证据快照",
+  },
+  floatingMiniBar: {
+    ariaLabel: "浮动快捷操作条",
+    wakeupBtn: "唤醒",
+    wakeupAria: "唤醒 AI 分析",
+    wakeupDisabledTooltip: "快照回放只读模式下不可唤醒 AI",
+    alertsAria: (count) =>
+      count > 0 ? `预警与审计（${count} 条未读）` : "打开预警与审计",
+    exitFullscreenBtn: "退出全屏",
+    exitFullscreenAria: "退出图表全屏",
   },
   collabPanel: {
     panelTitle: "协同",
@@ -5929,6 +5960,22 @@ const EN_MESSAGES: WorkbenchMessages = {
     freezeSnapshotLabel: "Freeze Evidence Snapshot",
     freezeSnapshotDisabledTooltip: "Cannot freeze snapshot during read-only snapshot replay",
     wakeupSummaryOpenCollab: (count) => `All ${count} / Webhook → Collab`,
+    moreDownloads: "Data Downloads",
+    moreFullscreen: "Full Screen",
+    moreExitFullscreen: "Exit Full Screen",
+    moreWatch: "Watch Instrument",
+    moreUnwatch: "Unwatch Instrument",
+    moreFreezeSnapshot: "Freeze Evidence Snapshot",
+  },
+  floatingMiniBar: {
+    ariaLabel: "Floating quick actions",
+    wakeupBtn: "Wake AI",
+    wakeupAria: "Wake AI analysis",
+    wakeupDisabledTooltip: "Cannot wake AI during read-only snapshot replay",
+    alertsAria: (count) =>
+      count > 0 ? `Alerts & Audit (${count} unread)` : "Open Alerts & Audit",
+    exitFullscreenBtn: "Exit Full Screen",
+    exitFullscreenAria: "Exit chart full screen",
   },
   collabPanel: {
     panelTitle: "Collaboration",
