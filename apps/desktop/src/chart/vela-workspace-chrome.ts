@@ -60,6 +60,7 @@ export const TALARIA_SIDE_PANEL_IDS = {
   research: "talaria.research",
   microstructure: "talaria.microstructure",
   execution: "talaria.execution",
+  collab: "talaria.panel.collab",
 } as const;
 
 export const TALARIA_ACTION_IDS = {
@@ -95,6 +96,7 @@ export interface TalariaChromePortals {
   readonly research: HTMLElement | null;
   readonly microstructure: HTMLElement | null;
   readonly execution: HTMLElement | null;
+  readonly collab: HTMLElement | null;
   readonly alertsDockBody: HTMLElement | null;
   readonly trajectorySlot?: HTMLElement | null;
   readonly wakeupSlot?: HTMLElement | null;
@@ -126,6 +128,7 @@ export interface TalariaChromeSnapshot {
   readonly inSnapshotReplay: boolean;
   readonly freezingSnapshot: boolean;
   readonly activeRoundCount?: number;
+  readonly pendingWakeupCount?: number;
   readonly watchedInstrumentIds?: readonly string[];
   readonly isCurrentInstrumentWatched?: boolean;
   readonly activeSourceCount?: number;
@@ -333,6 +336,7 @@ const EMPTY_PORTALS: TalariaChromePortals = {
   research: null,
   microstructure: null,
   execution: null,
+  collab: null,
   alertsDockBody: null,
   trajectorySlot: null,
   wakeupSlot: null,
@@ -350,6 +354,7 @@ const MSG_PANEL_DRAFTS = msg("talaria.panel.drafts", "AI Drafts");
 const MSG_PANEL_RESEARCH = msg("talaria.panel.research", "Research");
 const MSG_PANEL_MICROSTRUCTURE = msg("talaria.panel.microstructure", "Perp Derivatives");
 const MSG_PANEL_EXECUTION = msg("talaria.panel.execution", "Execution & Account");
+const MSG_PANEL_COLLAB = msg("talaria.panel.collab", "Collaboration");
 const MSG_ACTION_INDICATORS = msg("talaria.action.indicators", "Indicators & Plugins");
 const MSG_ACTION_LAYERS = msg("talaria.action.layers", "Layers");
 const MSG_ACTION_REPLAY = msg("talaria.action.replay", "Replay");
@@ -423,6 +428,7 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.panel.research": "Offline Research",
     "talaria.panel.microstructure": "Perp Derivatives",
     "talaria.panel.execution": "Execution & Account",
+    "talaria.panel.collab": "Collaboration",
     "talaria.action.indicators": "Indicators & Plugins",
     "talaria.action.layers": "Layers",
     "talaria.action.replay": "Replay",
@@ -449,6 +455,7 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.panel.research": "离线历史研究",
     "talaria.panel.microstructure": "永续衍生品明细",
     "talaria.panel.execution": "交易执行与账本",
+    "talaria.panel.collab": "协同",
     "talaria.action.indicators": "指标与插件",
     "talaria.action.layers": "图层",
     "talaria.action.replay": "回放",
@@ -502,6 +509,12 @@ function ensureIconsAndLocales(): void {
   registerIcon(
     "talaria-execution",
     wrapSvg('<path d="M3 13V7h3v6H3z"/><path d="M7 13V3h3v10H7z"/><path d="M11 13V9h3v4h-3z"/>'),
+  );
+  registerIcon(
+    "talaria-collab",
+    wrapSvg(
+      '<path d="M8 1.8l1.6 4.1 4.1 1.6-4.1 1.6L8 13.2l-1.6-4.1L2.3 7.5l4.1-1.6z"/>',
+    ),
   );
   registerIcon(
     "talaria-downloads",
@@ -636,6 +649,8 @@ export function getTalariaSidePanelTitle(panelId: string, locale: WorkbenchLocal
       return isZh ? "永续衍生品明细" : "Perp Derivatives";
     case TALARIA_SIDE_PANEL_IDS.execution:
       return isZh ? "交易执行与账本" : "Execution & Account";
+    case TALARIA_SIDE_PANEL_IDS.collab:
+      return isZh ? "协同" : "Collaboration";
     default:
       return panelId;
   }
@@ -933,6 +948,8 @@ function syncSidebarBadge(state: ChromeHostState): void {
   state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.drafts, count > 0 ? count : null);
   const activeRounds = state.snapshot.activeRoundCount ?? 0;
   state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.execution, activeRounds > 0 ? activeRounds : null);
+  const pendingWakeups = state.snapshot.pendingWakeupCount ?? 0;
+  state.sidebarCtl?.setBadge(TALARIA_SIDE_PANEL_IDS.collab, pendingWakeups > 0 ? pendingWakeups : null);
 }
 
 function ensureActionCaret(btn: HTMLButtonElement): void {
@@ -2633,11 +2650,12 @@ function ensureIndicatorsDialog(state: ChromeHostState, ctx: WidgetContext): Ind
 
 function registerPortalSidePanel(
   id: string,
-  portalKey: "watchlist" | "drafts" | "research" | "microstructure" | "execution",
+  portalKey: "watchlist" | "drafts" | "research" | "microstructure" | "execution" | "collab",
   title: ReturnType<typeof msg>,
   icon: string,
   order: number,
   width: number,
+  options?: { readonly overlay?: boolean },
 ): void {
   registerSidePanel({
     id,
@@ -2648,7 +2666,7 @@ function registerPortalSidePanel(
     resizable: true,
     minWidth: 280,
     maxWidth: 640,
-    overlay: true,
+    overlay: options?.overlay ?? true,
     maximizable: true,
     mount: (ctx, body) => {
       const state = getOrCreateHostState(ctx.host);
@@ -2841,6 +2859,15 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
     "talaria-execution",
     60,
     380,
+  );
+  registerPortalSidePanel(
+    TALARIA_SIDE_PANEL_IDS.collab,
+    "collab",
+    MSG_PANEL_COLLAB,
+    "talaria-collab",
+    70,
+    340,
+    { overlay: false },
   );
 
   registerWidgetAction({

@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type {
+  AnalysisConclusion,
   AnalysisMode,
   ExecutionAccountMode,
-  SetWebhookConfigInput,
   Timeframe,
   TriggerWakeupInput,
   TriggerWakeupResult,
-  UpdateWakeupStatusInput,
   WakeupEvent,
   WakeupFocusState,
   WebhookState,
@@ -30,7 +29,6 @@ import {
   localizeWakeupMessage,
   type WorkbenchLocale,
 } from "../lib/i18n.js";
-import { WebhookConfigSection } from "./WebhookConfigSection.js";
 
 export interface WakeupFeedback {
   readonly tone: "ok" | "offline" | "error";
@@ -124,9 +122,14 @@ export interface WakeupHistoryListProps {
   readonly locale: WorkbenchLocale;
   readonly wakeups: readonly WakeupEvent[];
   readonly activeWakeup: WakeupEvent | null;
+  readonly conclusions?: readonly AnalysisConclusion[];
   readonly onClearFocus?: () => Promise<void> | void;
   readonly onMarkCompleted?: (wakeupId: string) => Promise<void> | void;
   readonly onInspectSnapshot?: (snapshotId: string) => Promise<void> | void;
+  readonly onViewConclusion?: (conclusionId: string) => void;
+  readonly inspectSnapshotLabel?: string;
+  readonly completeLabel?: string;
+  readonly fullHeight?: boolean;
   readonly plugins?: readonly PluginDescriptor[];
 }
 
@@ -134,16 +137,29 @@ export function WakeupHistoryList({
   locale,
   wakeups,
   activeWakeup,
+  conclusions,
   onClearFocus,
   onMarkCompleted,
   onInspectSnapshot,
+  onViewConclusion,
+  inspectSnapshotLabel,
+  completeLabel,
+  fullHeight = false,
   plugins,
 }: WakeupHistoryListProps) {
-  const t = getWorkbenchMessages(locale).wakeup;
+  const messages = getWorkbenchMessages(locale);
+  const t = messages.wakeup;
+  const cp = messages.collabPanel;
   const pluginHelpers = makePluginHelpers(locale, plugins);
+  const conclusionById = new Map(
+    (conclusions ?? []).map((item) => [item.conclusionId, item]),
+  );
 
   return (
-    <div className="wakeup-drawer-panel wakeup-history-panel" data-testid="wakeup-history-panel">
+    <div
+      className={`wakeup-drawer-panel wakeup-history-panel${fullHeight ? " is-full-height" : ""}`}
+      data-testid="wakeup-history-panel"
+    >
       <div className="wakeup-history-head">
         <strong>{t.historyTitle}</strong>
         {activeWakeup && onClearFocus && (
@@ -163,85 +179,104 @@ export function WakeupHistoryList({
         </div>
       ) : (
         <div className="wakeup-history-list">
-          {wakeups.map((item) => (
-            <div
-              key={item.wakeupId}
-              className={`wakeup-history-item is-${item.status.toLowerCase()}`}
-              data-testid={`wakeup-item-${item.wakeupId}`}
-            >
-              <div className="wakeup-history-item-meta">
-                <span className={`wakeup-source-tag is-${item.source.toLowerCase()}`}>
-                  {t.sourceLabels[item.source]}
-                </span>
-                <span className="wakeup-lifecycle-tag">{t.statusLabels[item.status]}</span>
-                <span className="wakeup-mode-tag">
-                  {localizeAnalysisMode(item.analysisMode, locale)}
-                </span>
-                <span className="mono-small">{item.instrumentId}</span>
-                <span className="mono-small">{item.timeframe}</span>
-                <span className="wakeup-history-ts">
-                  {formatLocalDateTimeMinute(item.createdTs)}
-                </span>
+          {wakeups.map((item) => {
+            const matchedConclusion = item.conclusionId
+              ? conclusionById.get(item.conclusionId)
+              : undefined;
+            const summaryText =
+              item.resultSummary ??
+              matchedConclusion?.summary ??
+              matchedConclusion?.title;
+            return (
+              <div
+                key={item.wakeupId}
+                className={`wakeup-history-item is-${item.status.toLowerCase()}`}
+                data-testid={`wakeup-item-${item.wakeupId}`}
+              >
+                <div className="wakeup-history-item-meta">
+                  <span className={`wakeup-source-tag is-${item.source.toLowerCase()}`}>
+                    {t.sourceLabels[item.source]}
+                  </span>
+                  <span className="wakeup-lifecycle-tag">{t.statusLabels[item.status]}</span>
+                  <span className="wakeup-mode-tag">
+                    {localizeAnalysisMode(item.analysisMode, locale)}
+                  </span>
+                  <span className="mono-small">{item.instrumentId}</span>
+                  <span className="mono-small">{item.timeframe}</span>
+                  <span className="wakeup-history-ts">
+                    {formatLocalDateTimeMinute(item.createdTs)}
+                  </span>
+                </div>
+                <div className="wakeup-history-item-body">
+                  <span className="wakeup-long-text">
+                    {localizeWakeupMessage(item.anchor.label, locale, pluginHelpers)}
+                  </span>
+                  {item.note && item.note !== item.anchor.label && (
+                    <p className="wakeup-history-note wakeup-long-text">
+                      {localizeWakeupMessage(item.note, locale, pluginHelpers)}
+                    </p>
+                  )}
+                  {summaryText && (
+                    <div
+                      className="wakeup-history-summary"
+                      data-testid={`wakeup-summary-${item.wakeupId}`}
+                    >
+                      <strong className="wakeup-history-summary-label">
+                        {t.resultSummaryLabel}:
+                      </strong>{" "}
+                      <span className="wakeup-long-text">{summaryText}</span>
+                    </div>
+                  )}
+                  {(item.closedWithoutConclusion || item.conclusionId) && (
+                    <div className="wakeup-history-item-meta">
+                      {item.closedWithoutConclusion && (
+                        <span
+                          className="kind-badge"
+                          data-testid={`wakeup-no-conclusion-${item.wakeupId}`}
+                        >
+                          {t.closedWithoutConclusionBadge}
+                        </span>
+                      )}
+                      {item.conclusionId && (
+                        <span className="mono-small">#{item.conclusionId}</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <div className="wakeup-history-item-actions">
+                  {item.conclusionId && onViewConclusion && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      data-testid={`wakeup-view-conclusion-btn-${item.wakeupId}`}
+                      onClick={() => onViewConclusion(item.conclusionId!)}
+                    >
+                      {cp.viewConclusionBtn}
+                    </button>
+                  )}
+                  {onInspectSnapshot && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      onClick={() => void onInspectSnapshot(item.snapshotId)}
+                    >
+                      {inspectSnapshotLabel ?? t.inspectSnapshotBtn}
+                    </button>
+                  )}
+                  {item.status !== "COMPLETED" && onMarkCompleted && (
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs"
+                      data-testid={`wakeup-complete-btn-${item.wakeupId}`}
+                      onClick={() => void onMarkCompleted(item.wakeupId)}
+                    >
+                      {completeLabel ?? t.markCompletedBtn}
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="wakeup-history-item-body">
-                <span className="wakeup-long-text">
-                  {localizeWakeupMessage(item.anchor.label, locale, pluginHelpers)}
-                </span>
-                {item.note && item.note !== item.anchor.label && (
-                  <p className="wakeup-history-note wakeup-long-text">
-                    {localizeWakeupMessage(item.note, locale, pluginHelpers)}
-                  </p>
-                )}
-                {item.resultSummary && (
-                  <div
-                    className="wakeup-history-summary"
-                    data-testid={`wakeup-summary-${item.wakeupId}`}
-                  >
-                    <strong className="wakeup-history-summary-label">
-                      {t.resultSummaryLabel}:
-                    </strong>{" "}
-                    <span className="wakeup-long-text">{item.resultSummary}</span>
-                  </div>
-                )}
-                {(item.closedWithoutConclusion || item.conclusionId) && (
-                  <div className="wakeup-history-item-meta">
-                    {item.closedWithoutConclusion && (
-                      <span
-                        className="kind-badge"
-                        data-testid={`wakeup-no-conclusion-${item.wakeupId}`}
-                      >
-                        {t.closedWithoutConclusionBadge}
-                      </span>
-                    )}
-                    {item.conclusionId && (
-                      <span className="mono-small">#{item.conclusionId}</span>
-                    )}
-                  </div>
-                )}
-              </div>
-              <div className="wakeup-history-item-actions">
-                {onInspectSnapshot && (
-                  <button
-                    type="button"
-                    className="btn-secondary btn-xs"
-                    onClick={() => void onInspectSnapshot(item.snapshotId)}
-                  >
-                    {t.inspectSnapshotBtn}
-                  </button>
-                )}
-                {item.status !== "COMPLETED" && onMarkCompleted && (
-                  <button
-                    type="button"
-                    className="btn-secondary btn-xs"
-                    data-testid={`wakeup-complete-btn-${item.wakeupId}`}
-                    onClick={() => void onMarkCompleted(item.wakeupId)}
-                  >
-                    {t.markCompletedBtn}
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>
@@ -459,7 +494,6 @@ export interface WakeupComposerPopoverProps {
   readonly disabled?: boolean;
   readonly gatewayClient: TalariaGatewayClient;
   readonly externalAgentActivity?: ExternalAgentActivitySummary | null;
-  readonly wakeupFocus?: WakeupFocusState;
   readonly recentWakeups?: readonly WakeupEvent[];
   readonly webhookState?: WebhookState | null;
   readonly onAnalysisModeChange: (mode: AnalysisMode) => void;
@@ -471,16 +505,9 @@ export interface WakeupComposerPopoverProps {
   readonly onClose: (restoreFocus: boolean) => void;
   readonly onSentOnline?: (wakeup: WakeupEvent, message: string) => void;
   readonly onWakeupStateUpdated?: (focus: WakeupFocusState, wakeup: WakeupEvent) => void;
-  readonly onWebhookStateChange?: (state: WebhookState) => void;
   readonly onTriggerWakeup?: (input: TriggerWakeupInput) => Promise<TriggerWakeupResult>;
-  readonly onClearFocus?: () => Promise<void>;
-  readonly onUpdateWakeupStatus?: (
-    wakeupId: string,
-    input: UpdateWakeupStatusInput,
-  ) => Promise<WakeupEvent>;
-  readonly onSetWebhookConfig?: (input: SetWebhookConfigInput) => Promise<WebhookState>;
   readonly onOpenConnectModal?: () => void;
-  readonly onInspectSnapshot?: (snapshotId: string) => Promise<void>;
+  readonly onOpenCollabPanel?: (tab: "wakeups" | "external-ai" | "webhook") => void;
   readonly plugins?: readonly PluginDescriptor[];
 }
 
@@ -500,7 +527,6 @@ export function WakeupComposerPopover({
   disabled = false,
   gatewayClient,
   externalAgentActivity,
-  wakeupFocus,
   recentWakeups,
   webhookState,
   onAnalysisModeChange,
@@ -512,34 +538,21 @@ export function WakeupComposerPopover({
   onClose,
   onSentOnline,
   onWakeupStateUpdated,
-  onWebhookStateChange,
   onTriggerWakeup,
-  onClearFocus,
-  onUpdateWakeupStatus,
-  onSetWebhookConfig,
   onOpenConnectModal,
-  onInspectSnapshot,
+  onOpenCollabPanel,
   plugins,
 }: WakeupComposerPopoverProps) {
   const t = getWorkbenchMessages(locale).wakeup;
   const pluginHelpers = makePluginHelpers(locale, plugins);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const submittingRef = useRef<boolean>(false);
-  const [historyOpen, setHistoryOpen] = useState<boolean>(false);
-  const [webhookOpen, setWebhookOpen] = useState<boolean>(false);
-  const [localWebhookState, setLocalWebhookState] = useState<WebhookState | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const pickStartBtnRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveWakeups = recentWakeups ?? [];
-  const effectiveFocus = wakeupFocus ?? {
-    status: "IDLE" as const,
-    activeWakeup: null,
-    waitingCount: 0,
-  };
-  const effectiveWebhook = webhookState !== undefined ? webhookState : localWebhookState;
-  const webhookEnabled = effectiveWebhook?.config.enabled ?? false;
+  const webhookEnabled = webhookState?.config.enabled ?? false;
   const isExternalAiOnline =
     externalAgentActivity?.status === "online" &&
     (externalAgentActivity.activeClientCount ?? 0) > 0;
@@ -660,22 +673,6 @@ export function WakeupComposerPopover({
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
-    }
-  };
-
-  const handleMarkCompleted = async (wakeupId: string) => {
-    if (onUpdateWakeupStatus) {
-      await onUpdateWakeupStatus(wakeupId, {
-        status: "COMPLETED",
-        closeWithoutConclusion: true,
-      });
-      return;
-    }
-    if (gatewayClient.updateWakeupStatus) {
-      await gatewayClient.updateWakeupStatus(wakeupId, {
-        status: "COMPLETED",
-        closeWithoutConclusion: true,
-      });
     }
   };
 
@@ -876,9 +873,9 @@ export function WakeupComposerPopover({
                   type="button"
                   className="btn-secondary btn-xs"
                   data-testid="wakeup-toggle-webhook-from-guidance"
-                  onClick={() => setWebhookOpen(true)}
+                  onClick={() => onOpenCollabPanel?.("webhook")}
                 >
-                  {t.webhookBtn}
+                  {t.openCollabWebhookBtn}
                 </button>
                 {onOpenConnectModal && (
                   <button
@@ -940,11 +937,7 @@ export function WakeupComposerPopover({
             type="button"
             className={`btn-secondary btn-xs wakeup-webhook-btn${webhookEnabled ? " is-enabled" : ""}`}
             data-testid="wakeup-webhook-btn"
-            aria-expanded={webhookOpen}
-            onClick={() => {
-              setWebhookOpen((prev) => !prev);
-              setHistoryOpen(false);
-            }}
+            onClick={() => onOpenCollabPanel?.("webhook")}
           >
             <span>{t.webhookBtn}:</span>
             <strong data-testid="wakeup-webhook-status">
@@ -954,19 +947,15 @@ export function WakeupComposerPopover({
 
           <button
             type="button"
-            className={`btn-secondary btn-xs wakeup-history-btn${historyOpen ? " is-active" : ""}`}
-            data-testid="wakeup-history-toggle"
-            aria-expanded={historyOpen}
-            onClick={() => {
-              setHistoryOpen((prev) => !prev);
-              setWebhookOpen(false);
-            }}
+            className="btn-secondary btn-xs wakeup-history-btn"
+            data-testid="wakeup-open-collab-btn"
+            onClick={() => onOpenCollabPanel?.("wakeups")}
           >
-            {t.allRecordsBtn(effectiveWakeups.length)}
+            {t.openCollabRecordsBtn(effectiveWakeups.length)}
           </button>
         </div>
 
-        {!historyOpen && !webhookOpen && effectiveWakeups.length > 0 && (
+        {effectiveWakeups.length > 0 && (
           <div className="wakeup-recent-list" data-testid="wakeup-recent-summary">
             <span className="wakeup-recent-heading">{t.recentTitle}</span>
             {effectiveWakeups.slice(0, 3).map((item) => (
@@ -985,34 +974,6 @@ export function WakeupComposerPopover({
               </div>
             ))}
           </div>
-        )}
-
-        {webhookOpen && (
-          <div className="wakeup-drawer-panel" data-testid="wakeup-webhook-panel">
-            <WebhookConfigSection
-              locale={locale}
-              gatewayClient={gatewayClient}
-              webhookState={effectiveWebhook}
-              onWebhookStateChange={(next) => {
-                setLocalWebhookState(next);
-                onWebhookStateChange?.(next);
-              }}
-              onSaveWebhookConfig={onSetWebhookConfig}
-              compact
-            />
-          </div>
-        )}
-
-        {historyOpen && (
-          <WakeupHistoryList
-            locale={locale}
-            wakeups={effectiveWakeups}
-            activeWakeup={effectiveFocus.activeWakeup}
-            onClearFocus={onClearFocus}
-            onMarkCompleted={handleMarkCompleted}
-            onInspectSnapshot={onInspectSnapshot}
-            plugins={plugins}
-          />
         )}
       </div>
     </div>

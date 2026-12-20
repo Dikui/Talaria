@@ -760,7 +760,6 @@ export interface WorkbenchMessages {
     readonly activeBannerBadge: string;
     readonly activeBannerNoConclusion: string;
     readonly recentTitle: string;
-    readonly allRecordsBtn: (count: number) => string;
     readonly selectHint: string;
     readonly selectHintSingle: string;
     readonly selectHintRange: string;
@@ -812,6 +811,8 @@ export interface WorkbenchMessages {
     readonly barRangeTag: (count: number) => string;
     readonly overlayTag: string;
     readonly cutoffLabel: string;
+    readonly openCollabRecordsBtn: (count: number) => string;
+    readonly openCollabWebhookBtn: string;
   };
   readonly systemHealthUi: {
     readonly pillLabels: Readonly<Record<HealthState, string>>;
@@ -1462,6 +1463,28 @@ export interface WorkbenchMessages {
     readonly manageAiCloseAria: string;
     readonly freezeSnapshotLabel: string;
     readonly freezeSnapshotDisabledTooltip: string;
+    readonly wakeupSummaryOpenCollab: (count: number) => string;
+  };
+  readonly collabPanel: {
+    readonly panelTitle: string;
+    readonly tabsAria: string;
+    readonly tabWakeups: string;
+    readonly tabExternalAi: string;
+    readonly tabWebhook: string;
+    readonly viewConclusionBtn: string;
+    readonly inspectSnapshotBtn: string;
+    readonly archiveBtn: string;
+    readonly externalAiHeading: string;
+    readonly externalAiStatusOnline: string;
+    readonly externalAiStatusIdle: string;
+    readonly externalAiTotalLabel: string;
+    readonly externalAiMcpLabel: string;
+    readonly externalAiWsLabel: string;
+    readonly externalAiLatestActivity: string;
+    readonly externalAiNoActivity: string;
+    readonly externalAiOpenModalBtn: string;
+    readonly summaryFooterExternalAi: (total: number, mcp: number, ws: number) => string;
+    readonly summaryFooterWebhook: (status: string) => string;
   };
   readonly taskBanners: {
     readonly moreCount: (count: number) => string;
@@ -2692,7 +2715,6 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     activeBannerBadge: "当前唤醒",
     activeBannerNoConclusion: "无结论",
     recentTitle: "最近唤醒",
-    allRecordsBtn: (count) => `全部记录 (${count})`,
     selectHint: "切至单线/区间、Shift+拖拽或选中画线",
     selectHintSingle: "点击一根 K 线选中（Esc 取消）",
     selectHintRange: "拖拽或依次点两根 K 线（Esc 取消）",
@@ -2755,6 +2777,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     barRangeTag: (count) => `${count} 根区间`,
     overlayTag: "图表画线",
     cutoffLabel: "截断",
+    openCollabRecordsBtn: (count) => `全部 ${count} 条 → 协同面板`,
+    openCollabWebhookBtn: "Webhook 配置 → 协同面板",
   },
   systemHealthUi: {
     pillLabels: {
@@ -3647,6 +3671,28 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     manageAiCloseAria: "关闭管理 AI 输出弹窗",
     freezeSnapshotLabel: "冻结证据快照",
     freezeSnapshotDisabledTooltip: "快照回放只读模式下不可冻结新快照",
+    wakeupSummaryOpenCollab: (count) => `全部 ${count} 条 / Webhook → 协同面板`,
+  },
+  collabPanel: {
+    panelTitle: "协同",
+    tabsAria: "协同面板分页",
+    tabWakeups: "唤醒记录",
+    tabExternalAi: "外部 AI",
+    tabWebhook: "Webhook",
+    viewConclusionBtn: "看结论",
+    inspectSnapshotBtn: "查快照",
+    archiveBtn: "归档",
+    externalAiHeading: "外部 AI 接入摘要",
+    externalAiStatusOnline: "在线",
+    externalAiStatusIdle: "空闲",
+    externalAiTotalLabel: "活跃连接",
+    externalAiMcpLabel: "MCP",
+    externalAiWsLabel: "WS",
+    externalAiLatestActivity: "最近活动",
+    externalAiNoActivity: "暂无外部 AI 活动",
+    externalAiOpenModalBtn: "打开外部 AI 接入配置…",
+    summaryFooterExternalAi: (total, mcp, ws) => `外部 AI：${total}（MCP ${mcp} · WS ${ws}）`,
+    summaryFooterWebhook: (status) => `Webhook ${status}`,
   },
   taskBanners: {
     moreCount: (count) => `另有 ${count} 项`,
@@ -4919,7 +4965,6 @@ const EN_MESSAGES: WorkbenchMessages = {
     activeBannerBadge: "Active Wakeup",
     activeBannerNoConclusion: "No conclusion",
     recentTitle: "Recent Wakeups",
-    allRecordsBtn: (count) => `All records (${count})`,
     selectHint: "Switch to Bar/Range, Shift+drag, or select overlay",
     selectHintSingle: "Click a bar to select (Esc to cancel)",
     selectHintRange: "Drag or click 2 bars (Esc to cancel)",
@@ -4982,6 +5027,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     barRangeTag: (count) => `${count} Bars`,
     overlayTag: "Overlay",
     cutoffLabel: "Cutoff",
+    openCollabRecordsBtn: (count) => `All ${count} → Collab Panel`,
+    openCollabWebhookBtn: "Webhook config → Collab Panel",
   },
   systemHealthUi: {
     pillLabels: {
@@ -5881,6 +5928,28 @@ const EN_MESSAGES: WorkbenchMessages = {
     manageAiCloseAria: "Close Manage AI Outputs dialog",
     freezeSnapshotLabel: "Freeze Evidence Snapshot",
     freezeSnapshotDisabledTooltip: "Cannot freeze snapshot during read-only snapshot replay",
+    wakeupSummaryOpenCollab: (count) => `All ${count} / Webhook → Collab`,
+  },
+  collabPanel: {
+    panelTitle: "Collaboration",
+    tabsAria: "Collaboration panel tabs",
+    tabWakeups: "Wakeups",
+    tabExternalAi: "External AI",
+    tabWebhook: "Webhook",
+    viewConclusionBtn: "View Conclusion",
+    inspectSnapshotBtn: "Snapshot",
+    archiveBtn: "Archive",
+    externalAiHeading: "External AI Summary",
+    externalAiStatusOnline: "Online",
+    externalAiStatusIdle: "Idle",
+    externalAiTotalLabel: "Active Clients",
+    externalAiMcpLabel: "MCP",
+    externalAiWsLabel: "WS",
+    externalAiLatestActivity: "Latest Activity",
+    externalAiNoActivity: "No external AI activity yet",
+    externalAiOpenModalBtn: "Manage External AI Connection…",
+    summaryFooterExternalAi: (total, mcp, ws) => `External AI: ${total} (MCP ${mcp} · WS ${ws})`,
+    summaryFooterWebhook: (status) => `Webhook ${status}`,
   },
   taskBanners: {
     moreCount: (count) => `+${count} more`,

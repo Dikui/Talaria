@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { sidePanels } from "@talaria/vela/plugin";
 import { widgetActions } from "@talaria/vela/plugin";
 import { ensureTalariaWorkspaceChromeRegistered } from "../src/chart/vela-workspace-chrome.js";
 import { mountFakeVelaTopbar } from "./helpers/fake-vela-topbar.js";
@@ -203,7 +204,41 @@ function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
       };
       activeCellRef = cell;
       ensureTalariaWorkspaceChromeRegistered();
+      const panelsHost = document.createElement("div");
+      panelsHost.className = "vela-panels-host";
+      root.appendChild(panelsHost);
       const cleanupTopbar = mountFakeVelaTopbar(root, chart);
+      const panelDisposers: Array<() => void> = [];
+      for (const panel of sidePanels()) {
+        if (!panel.id.startsWith("talaria.")) continue;
+        const body = document.createElement("div");
+        body.dataset.panelId = panel.id;
+        panelsHost.appendChild(body);
+        const handle = panel.mount(
+          {
+            host: root,
+            chart: chart as never,
+            togglePanel: vi.fn(),
+            toast: vi.fn(),
+            openMenu: vi.fn(),
+            refreshActions: vi.fn(),
+            stateChanged: vi.fn(),
+            topbar: { isVisible: () => true, setVisible: vi.fn() },
+            panels: { list: () => [], openId: () => null, isMaximized: () => false, onDidChange: () => () => {} },
+            sidebar: { enabled: true, setBadge: vi.fn(), refresh: vi.fn(), isVisible: () => true, setVisible: vi.fn() },
+            fullscreen: { isOn: () => false, set: vi.fn(), onDidChange: () => () => {} },
+          } as never,
+          body,
+          {
+            slot: document.createElement("div"),
+            setTitle: vi.fn(),
+            maximized: false,
+            setMaximized: vi.fn(),
+            close: vi.fn(),
+          },
+        );
+        if (handle?.destroy) panelDisposers.push(() => handle.destroy?.());
+      }
 
       return {
         root,
@@ -237,6 +272,7 @@ function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
         applyState: vi.fn(),
         toast: vi.fn(),
         destroy: vi.fn(() => {
+          for (const d of panelDisposers) d();
           cleanupTopbar();
         }),
       };
@@ -797,10 +833,11 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       </WorkbenchContext.Provider>,
     );
 
-    // Open composer popover and expand Webhook section
+    // Open composer popover and jump to Webhook tab inside collab side panel
     fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
     fireEvent.click(screen.getByTestId("wakeup-webhook-btn"));
-    expect(screen.getByTestId("wakeup-webhook-panel")).toBeTruthy();
+    expect(screen.getByTestId("collab-tab-webhook").getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByTestId("collab-webhook-section")).toBeTruthy();
 
     // Enabling without URL shows validation error
     const toggles = screen.getAllByTestId("webhook-enabled-toggle");
@@ -910,7 +947,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       expect(popover.getAttribute("data-theme")).toBe(combo.theme);
       expect(popover.getAttribute("data-locale")).toBe(combo.locale);
 
-      fireEvent.click(screen.getByTestId("wakeup-history-toggle"));
+      fireEvent.click(screen.getByTestId("wakeup-open-collab-btn"));
+      expect(screen.getByTestId("collab-tab-wakeups").getAttribute("aria-selected")).toBe("true");
       if (combo.empty) {
         expect(screen.getByTestId("wakeup-empty-list")).toBeTruthy();
       } else {
