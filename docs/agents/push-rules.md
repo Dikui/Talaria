@@ -44,4 +44,5 @@ packages/types/src/research.ts  apiKey: z\.string\(\)\.optional\(\),$
 apps/desktop/tests/subaccount-switch-race.test.tsx  humanToken: "test-token",$
 apps/desktop/tests/system-mode-bands.test.ts  humanToken: "test-token",$
 apps/desktop/tests/agent-trajectory-trade.test.tsx  humanToken: "test-token",$
+packages/core/src/deterministic-core.ts  const token = (list\.shift\(\)!|this\.takeOrCreateQueuedTickToken\(tick\));$
 ```
