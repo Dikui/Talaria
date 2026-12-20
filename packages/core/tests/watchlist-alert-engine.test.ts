@@ -1772,4 +1772,171 @@ describe("WatchlistAlert engine", () => {
     expect(emEq).toHaveLength(4);
     expect(aggEq.getSuppressedCount("walert-widen-eq")).toBe(1);
   });
+
+  it("defers rate-limit pruning until after onFlushBatch persists so same-batch late hits cannot bypass the cap", () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      let nowTs = t0;
+      const dir = makeTempDir();
+      const store = new CoreStateStore({ dbPath: path.join(dir, "defer-prune.sqlite") });
+      cleanups.push(() => store.close());
+      const emitted: WatchlistAlertBatchEvent[] = [];
+      const agg = new WatchlistAlertAggregator({
+        now: () => nowTs,
+        minRetainedRateLimitEntries: 1,
+        onFlushBatch: (batch, remainingCarry) => {
+          store.recordWatchlistAlertBatch(batch, {
+            remainingSuppressedCarry: remainingCarry,
+            updatedTs: nowTs,
+          });
+          emitted.push(batch);
+        },
+        loadRateLimitHistory: (id, minExcl, maxIncl) =>
+          store.getWatchlistAlertTriggerTimestampsInRange(id, minExcl, maxIncl),
+      });
+      const rule = makeRule({
+        watchlistAlertId: "walert-defer-prune",
+        batchWindowMs: 10_000,
+        perInstrumentCooldownMs: 0,
+        rateLimitWindowMs: 60_000,
+        maxTriggersPerWindow: 1,
+      });
+      const mkHit = (id: string, inst: string, ts: number) => ({
+        triggerId: id,
+        instrumentId: inst,
+        snapshotId: `snap-${id}`,
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: ts,
+        message: id,
+      });
+
+      // Emit X@121s first and persist to SQLite
+      nowTs = t0 + 121_000;
+      const rX = agg.reserveHit(rule, "BINANCE:X-USDT-PERP", t0 + 121_000)!;
+      agg.commitHit(rX, rule, mkHit("x121", "BINANCE:X-USDT-PERP", t0 + 121_000));
+      nowTs = t0 + 131_000;
+      vi.advanceTimersByTime(10_000);
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]!.hits.map((h) => h.triggerId)).toEqual(["x121"]);
+
+      // Same late batch [0, 10s): A@0 wins quota and MUST NOT be pruned before B@1s is checked
+      const rA = agg.reserveHit(rule, "BINANCE:A-USDT-PERP", t0)!;
+      const rB = agg.reserveHit(rule, "BINANCE:B-USDT-PERP", t0 + 1_000)!;
+      agg.commitHit(rA, rule, mkHit("a0", "BINANCE:A-USDT-PERP", t0));
+      agg.commitHit(rB, rule, mkHit("b1", "BINANCE:B-USDT-PERP", t0 + 1_000));
+      vi.advanceTimersByTime(10_000);
+      expect(emitted).toHaveLength(2);
+      expect(emitted[1]!.hits.map((h) => h.triggerId)).toEqual(["a0"]);
+      expect(emitted[1]!.suppressedCount).toBe(1);
+
+      // Subsequent late C@2s after A@0 is persisted and pruned hydrates A@0 from SQLite and is suppressed
+      const rC = agg.reserveHit(rule, "BINANCE:C-USDT-PERP", t0 + 2_000)!;
+      agg.commitHit(rC, rule, mkHit("c2", "BINANCE:C-USDT-PERP", t0 + 2_000));
+      vi.advanceTimersByTime(10_000);
+      expect(emitted).toHaveLength(2);
+      expect(agg.getSuppressedCount("walert-defer-prune")).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("backs off the prune boundary when minRetainedRateLimitEntries lands inside equal timestamps", () => {
+    const t0 = 1_700_000_000_000;
+    const dir = makeTempDir();
+    const store = new CoreStateStore({ dbPath: path.join(dir, "eq-backoff.sqlite") });
+    cleanups.push(() => store.close());
+    const emitImm = (
+      agg: WatchlistAlertAggregator,
+      rule: WatchlistAlertRule,
+      id: string,
+      inst: string,
+      ts: number,
+    ) => {
+      const r = agg.reserveHit(rule, inst, ts)!;
+      return agg.commitHit(r, rule, {
+        triggerId: id,
+        instrumentId: inst,
+        snapshotId: `snap-${id}`,
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: ts,
+        message: id,
+      });
+    };
+
+    // Case 1: [0, 0, 121s] with minRetained=2 -> pruneCount backs off 1->0 (neither 0 pruned, loadCalls===0)
+    let loadCalls1 = 0;
+    const em1: WatchlistAlertBatchEvent[] = [];
+    const agg1 = new WatchlistAlertAggregator({
+      now: () => t0,
+      minRetainedRateLimitEntries: 2,
+      onFlushBatch: (batch, remainingCarry) => {
+        store.recordWatchlistAlertBatch(batch, {
+          remainingSuppressedCarry: remainingCarry,
+          updatedTs: t0,
+        });
+        em1.push(batch);
+      },
+      loadRateLimitHistory: (id, minExcl, maxIncl) => {
+        loadCalls1 += 1;
+        return store.getWatchlistAlertTriggerTimestampsInRange(id, minExcl, maxIncl);
+      },
+    });
+    const r1v1 = makeRule({
+      watchlistAlertId: "walert-eq-backoff-1",
+      batchWindowMs: 0,
+      perInstrumentCooldownMs: 0,
+      rateLimitWindowMs: 60_000,
+      maxTriggersPerWindow: 4,
+      updatedTs: 1_000,
+    });
+    const r1v2 = { ...r1v1, rateLimitWindowMs: 180_000, updatedTs: 2_000 };
+    emitImm(agg1, r1v1, "x0a", "BINANCE:X-USDT-PERP", t0);
+    emitImm(agg1, r1v1, "x0b", "BINANCE:Y-USDT-PERP", t0);
+    emitImm(agg1, r1v1, "z121", "BINANCE:Z-USDT-PERP", t0 + 121_000);
+    emitImm(agg1, r1v2, "a122", "BINANCE:A-USDT-PERP", t0 + 122_000);
+    expect(loadCalls1).toBe(0);
+    expect(em1.map((b) => b.hits[0]!.triggerId)).toEqual(["x0a", "x0b", "z121", "a122"]);
+    emitImm(agg1, r1v2, "b123", "BINANCE:B-USDT-PERP", t0 + 123_000);
+    expect(em1).toHaveLength(4);
+    expect(agg1.getSuppressedCount("walert-eq-backoff-1")).toBe(1);
+
+    // Case 2: [0, 1s, 1s, 121s] with minRetained=2 -> pruneCount backs off 2->1 (prunes only 0, keeps both 1s)
+    let loadCalls2 = 0;
+    const em2: WatchlistAlertBatchEvent[] = [];
+    const agg2 = new WatchlistAlertAggregator({
+      now: () => t0,
+      minRetainedRateLimitEntries: 2,
+      onFlushBatch: (batch, remainingCarry) => {
+        store.recordWatchlistAlertBatch(batch, {
+          remainingSuppressedCarry: remainingCarry,
+          updatedTs: t0,
+        });
+        em2.push(batch);
+      },
+      loadRateLimitHistory: (id, minExcl, maxIncl) => {
+        loadCalls2 += 1;
+        return store.getWatchlistAlertTriggerTimestampsInRange(id, minExcl, maxIncl);
+      },
+    });
+    const r2v1 = makeRule({
+      watchlistAlertId: "walert-eq-backoff-2",
+      batchWindowMs: 0,
+      perInstrumentCooldownMs: 0,
+      rateLimitWindowMs: 60_000,
+      maxTriggersPerWindow: 5,
+      updatedTs: 1_000,
+    });
+    const r2v2 = { ...r2v1, rateLimitWindowMs: 180_000, updatedTs: 2_000 };
+    emitImm(agg2, r2v1, "x0", "BINANCE:X-USDT-PERP", t0);
+    emitImm(agg2, r2v1, "x1a", "BINANCE:Y-USDT-PERP", t0 + 1_000);
+    emitImm(agg2, r2v1, "x1b", "BINANCE:W-USDT-PERP", t0 + 1_000);
+    emitImm(agg2, r2v1, "z121", "BINANCE:Z-USDT-PERP", t0 + 121_000);
+    emitImm(agg2, r2v2, "a122", "BINANCE:A-USDT-PERP", t0 + 122_000);
+    expect(loadCalls2).toBe(1);
+    expect(em2.map((b) => b.hits[0]!.triggerId)).toEqual(["x0", "x1a", "x1b", "z121", "a122"]);
+    emitImm(agg2, r2v2, "b123", "BINANCE:B-USDT-PERP", t0 + 123_000);
+    expect(em2).toHaveLength(5);
+    expect(agg2.getSuppressedCount("walert-eq-backoff-2")).toBe(1);
+  });
 });

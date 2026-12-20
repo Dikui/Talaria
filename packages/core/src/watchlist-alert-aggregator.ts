@@ -286,40 +286,49 @@ export class WatchlistAlertAggregator {
       }
     }
 
-    const maxTs = candidate[candidate.length - 1]!;
-    const minPendingTs = this.getMinPendingTsAcrossRule(ruleId);
-    const retentionAnchor = minPendingTs !== null ? Math.min(maxTs, minPendingTs) : maxTs;
-    const retainCutoff = retentionAnchor - Math.max(windowMs * 2, windowMs + 60_000);
-    const minRetained = this.explicitMinRetainedRateLimitEntries ?? Math.max(cap * 4, 4_096);
-    let pruneCount = 0;
-    while (
-      candidate.length - pruneCount > minRetained &&
-      candidate[pruneCount]! <= retainCutoff
-    ) {
-      pruneCount += 1;
-    }
-    while (
-      pruneCount > 0 &&
-      pruneCount < candidate.length &&
-      candidate[pruneCount - 1] === candidate[pruneCount]
-    ) {
-      pruneCount -= 1;
-    }
-    if (pruneCount > 0) {
-      const highestPruned = candidate[pruneCount - 1]!;
-      const prevWatermark = this.prunedRateLimitWatermarkByRule.get(ruleId);
-      if (prevWatermark === undefined || highestPruned > prevWatermark) {
-        this.prunedRateLimitWatermarkByRule.set(ruleId, highestPruned);
-      }
-      candidate.splice(0, pruneCount);
-    }
-
     this.rateWindowTimestampsByRule.set(ruleId, candidate);
     return true;
   }
 
+  private pruneRateLimitHistory(rule: WatchlistAlertRule): void {
+    const ruleId = rule.watchlistAlertId;
+    const history = this.rateWindowTimestampsByRule.get(ruleId);
+    if (!history || history.length === 0) {
+      return;
+    }
+    const windowMs = rule.rateLimitWindowMs;
+    const maxTs = history[history.length - 1]!;
+    const minPendingTs = this.getMinPendingTsAcrossRule(ruleId);
+    const retentionAnchor = minPendingTs !== null ? Math.min(maxTs, minPendingTs) : maxTs;
+    const retainCutoff = retentionAnchor - Math.max(windowMs * 2, windowMs + 60_000);
+    const minRetained =
+      this.explicitMinRetainedRateLimitEntries ?? Math.max(rule.maxTriggersPerWindow * 4, 4_096);
+    let pruneCount = 0;
+    while (history.length - pruneCount > minRetained && history[pruneCount]! <= retainCutoff) {
+      pruneCount += 1;
+    }
+    while (
+      pruneCount > 0 &&
+      pruneCount < history.length &&
+      history[pruneCount - 1] === history[pruneCount]
+    ) {
+      pruneCount -= 1;
+    }
+    if (pruneCount > 0) {
+      const highestPruned = history[pruneCount - 1]!;
+      const prevWatermark = this.prunedRateLimitWatermarkByRule.get(ruleId);
+      if (prevWatermark === undefined || highestPruned > prevWatermark) {
+        this.prunedRateLimitWatermarkByRule.set(ruleId, highestPruned);
+      }
+      history.splice(0, pruneCount);
+    }
+  }
+
   tryConsumeRateLimit(rule: WatchlistAlertRule, tsAvailable: number): boolean {
     const allowed = this.tryConsumeRateLimitDirect(rule, tsAvailable);
+    if (allowed && !this.loadRateLimitHistory) {
+      this.pruneRateLimitHistory(rule);
+    }
     if (!allowed) {
       const ruleId = rule.watchlistAlertId;
       this.carriedSuppressedByRule.set(
@@ -744,6 +753,7 @@ export class WatchlistAlertAggregator {
       });
       const remainingCarry = this.computePersistedSuppressed(buffer.watchlistAlertId);
       this.onFlushBatch(batch, remainingCarry);
+      this.pruneRateLimitHistory(front.rule);
       emitted.push(batch);
     }
 
