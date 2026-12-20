@@ -248,6 +248,26 @@ export interface VisibleRangeOptions {
     rightMargin?: boolean;
 }
 
+/** Read-only price-pane layout snapshot in plot-local CSS pixels. */
+export interface PricePaneViewportMetrics {
+    readonly width: number;
+    readonly height: number;
+    readonly toolbarGutter: number;
+    readonly rightAxisWidth: number;
+    readonly pricePaneTop: number;
+    readonly pricePaneHeight: number;
+    readonly volumeHeight: number;
+    readonly lastPrice: number | null;
+    readonly lastPriceY: number | null;
+    readonly lastPriceChipTop: number | null;
+    readonly lastPriceChipBottom: number | null;
+    readonly lastBarX: number | null;
+    readonly logScale: boolean;
+    readonly priceMin: number;
+    readonly priceMax: number;
+    readonly priceToY: (price: number) => number | null;
+}
+
 /** A user-initiated pane action reported by the renderer (hover buttons / double-clicks). */
 export type PaneAction =
     | { type: 'move'; paneId: string; dir: 'up' | 'down' }
@@ -530,6 +550,13 @@ export interface IChartRenderer {
      */
     panBy?(fraction: number): void;
     onViewportChange(cb: (range: VisibleRange) => void): Unsubscribe;
+
+    /**
+     * Optional read-only geometry snapshot of the price pane in plot-local CSS pixels,
+     * used by host overlays (e.g. clustered key-level labels) to align with actual screen
+     * coordinates and avoid the latest-price chip, volume bars, and right-edge candles.
+     */
+    getPricePaneMetrics?(): PricePaneViewportMetrics | null;
 
     /**
      * Export the current chart as a PNG data URL (optional — a renderer that can't

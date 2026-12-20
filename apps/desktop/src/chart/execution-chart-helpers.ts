@@ -14,6 +14,7 @@ import {
   localizeReplayExitReason,
   type WorkbenchLocale,
 } from "../renderer/lib/i18n.js";
+import { truncateAnnotationTitle } from "./annotation-label-layout.js";
 
 export interface PositionToolPlanCandidate {
   readonly direction: TradeDirection;
@@ -189,6 +190,14 @@ export function buildActiveRoundBarrierPriceLines(
   return lines;
 }
 
+const MAX_TRADE_REASON_CHARS = 13;
+
+function formatSignedQty(side: "buy" | "sell", qtyNum: number): string | null {
+  if (!Number.isFinite(qtyNum)) return null;
+  const magnitude = Number(Math.abs(qtyNum).toFixed(8));
+  return `${side === "buy" ? "+" : "-"}${magnitude}`;
+}
+
 /**
  * Projects BacktestReport closed round-trip trades into Vela native `TradeExecution[]` markers.
  */
@@ -205,23 +214,46 @@ export function projectBacktestReportToTradeExecutions(
     const exitPrice = Number(trade.exitPrice);
     const isLong = trade.side === "long";
     if (Number.isFinite(entryPrice) && entryPrice > 0) {
+      const entrySide: "buy" | "sell" = isLong ? "buy" : "sell";
+      const entryLabel = isZh
+        ? isLong
+          ? "回测做多"
+          : "回测做空"
+        : isLong
+          ? "BT LONG"
+          : "BT SHORT";
+      const signedQty = formatSignedQty(entrySide, qtyNum);
       markers.push({
         time: trade.entryTs,
         price: entryPrice,
-        side: isLong ? "buy" : "sell",
+        side: entrySide,
         kind: "entry",
-        label: isZh ? (isLong ? "回测做多" : "回测做空") : isLong ? "BT LONG" : "BT SHORT",
+        label: entryLabel,
+        tooltip: signedQty ? `${entryLabel} ${signedQty}` : entryLabel,
         ...(Number.isFinite(qtyNum) ? { qty: qtyNum } : {}),
         tradeId: trade.roundId,
       });
     }
     if (Number.isFinite(exitPrice) && exitPrice > 0) {
+      const exitSide: "buy" | "sell" = isLong ? "sell" : "buy";
+      const fullReason = t ? localizeReplayExitReason(t, trade.exitReason) : trade.exitReason;
+      const exitDir = isZh
+        ? isLong
+          ? "平多"
+          : "平空"
+        : isLong
+          ? "EXIT L"
+          : "EXIT S";
+      const signedQty = formatSignedQty(exitSide, qtyNum);
       markers.push({
         time: trade.exitTs,
         price: exitPrice,
-        side: isLong ? "sell" : "buy",
+        side: exitSide,
         kind: "exit",
-        label: t ? localizeReplayExitReason(t, trade.exitReason) : trade.exitReason,
+        label: truncateAnnotationTitle(fullReason, MAX_TRADE_REASON_CHARS),
+        tooltip: signedQty
+          ? `${exitDir} ${signedQty} · ${fullReason}`
+          : `${exitDir} · ${fullReason}`,
         ...(Number.isFinite(qtyNum) ? { qty: qtyNum } : {}),
         tradeId: trade.roundId,
       });

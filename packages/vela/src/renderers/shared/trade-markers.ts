@@ -190,10 +190,43 @@ export function tradesPriceHints(
     return { min, max, abovePx, belowPx };
 }
 
+export interface TradeMarkerHitBox {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    tooltip: string;
+}
+
+/** Return the hover tooltip of the topmost trade marker hit box covering (x, y), or null. */
+export function tradeMarkerTooltipAt(
+    hitBoxes: readonly TradeMarkerHitBox[],
+    x: number,
+    y: number,
+): string | null {
+    for (let i = hitBoxes.length - 1; i >= 0; i -= 1) {
+        const b = hitBoxes[i]!;
+        if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom) {
+            return b.tooltip;
+        }
+    }
+    return null;
+}
+
+function defaultTradeTooltip(exec: TradeExecution): string | null {
+    if (exec.tooltip) return exec.tooltip;
+    const parts: string[] = [];
+    if (exec.label) parts.push(exec.label);
+    const q = qtyText(exec);
+    if (q) parts.push(q);
+    return parts.length > 0 ? parts.join(' ') : null;
+}
+
 /**
  * Paint one indicator's executions. Coordinates are pane-relative: `yOf` must already
  * subtract the pane top (the chrome layer translates + clips per pane). `barHalfPx` is
  * half the bar BODY width — the fill-price ticks hug the bar's edges with it.
+ * When `hitBoxes` is supplied, records each painted marker unit's bounds for hover tooltips.
  */
 export function renderTradeMarkers(
     ctx: CanvasRenderingContext2D,
@@ -205,6 +238,7 @@ export function renderTradeMarkers(
     text: TradeMarkerTextStyle,
     width: number,
     barHalfPx: number,
+    hitBoxes?: TradeMarkerHitBox[],
 ): void {
     if (trades.length === 0) return;
     const lineH = lineHeightOf(text.fontSize);
@@ -230,6 +264,14 @@ export function renderTradeMarkers(
             drawArrowUp(ctx, x, y, unit.exec.kind === 'exit');
             drawFillTick(ctx, unit.exec.side, x, yOf(unit.exec.price), barHalfPx);
             drawTextLines(ctx, unit.lines, x, y + ARROW_H + TEXT_GAP + lineH / 2, lineH, text.color);
+            if (hitBoxes) {
+                const tooltip = defaultTradeTooltip(unit.exec);
+                if (tooltip) {
+                    const maxTextW = unit.lines.reduce((w, line) => Math.max(w, ctx.measureText(line).width), 0);
+                    const halfW = Math.max(ARROW_W / 2 + 2, maxTextW / 2 + 2);
+                    hitBoxes.push({ left: x - halfW, top: y - 2, right: x + halfW, bottom: y + unit.height + 2, tooltip });
+                }
+            }
             y += unit.height + UNIT_GAP;
         }
         y = yTop - BAR_GAP;
@@ -238,6 +280,14 @@ export function renderTradeMarkers(
             drawArrowDown(ctx, x, y, unit.exec.kind === 'exit');
             drawFillTick(ctx, unit.exec.side, x, yOf(unit.exec.price), barHalfPx);
             drawTextLines(ctx, unit.lines, x, y - ARROW_H - TEXT_GAP - lineH / 2, -lineH, text.color);
+            if (hitBoxes) {
+                const tooltip = defaultTradeTooltip(unit.exec);
+                if (tooltip) {
+                    const maxTextW = unit.lines.reduce((w, line) => Math.max(w, ctx.measureText(line).width), 0);
+                    const halfW = Math.max(ARROW_W / 2 + 2, maxTextW / 2 + 2);
+                    hitBoxes.push({ left: x - halfW, top: y - unit.height - 2, right: x + halfW, bottom: y + 2, tooltip });
+                }
+            }
             y -= unit.height + UNIT_GAP;
         }
     }

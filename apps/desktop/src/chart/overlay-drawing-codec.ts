@@ -107,6 +107,7 @@ export interface OverlayToDrawingOptions {
   readonly fallbackEndTs?: number;
   readonly zIndex?: number;
   readonly includeLabelText?: boolean;
+  readonly suppressInlineKeyLevelLabel?: boolean;
 }
 
 const DEFAULT_PRICE_SCALE = 8;
@@ -319,7 +320,8 @@ export function overlayToSerializedDrawing(
           ...(isFibExt ? { lineStyle: "dotted" as const } : {}),
           ...(isFibKey ? { lineWidth: 2 } : {}),
         },
-        ...(opts?.includeLabelText || overlay.source !== "HUMAN"
+        ...(opts?.includeLabelText ||
+        (!opts?.suppressInlineKeyLevelLabel && overlay.source !== "HUMAN")
           ? {
               text: {
                 value: overlay.title,

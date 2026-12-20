@@ -21,6 +21,8 @@ export interface TradeExecution {
     kind: 'entry' | 'exit';
     /** Text line next to the arrow — the order id, or its comment when one was given. */
     label?: string;
+    /** Optional full hover text (direction, quantity, and untruncated reason). */
+    tooltip?: string;
     /** Filled quantity (magnitude); painted signed (`+` for buys, `-` for sells). */
     qty?: number;
     /** Shared by the executions of one round-trip (an entry and its exits). */

@@ -28,6 +28,7 @@ import {
 export interface DrawingBridgeContext extends PriceQuantizationSpec {
   readonly instrumentId: string;
   readonly fallbackEndTs?: number;
+  readonly suppressInlineKeyLevelLabels?: boolean;
 }
 
 export interface CreateCanvasOverlayInput {
@@ -282,10 +283,7 @@ export class DrawingBridge {
           reboundSelectionChanged = true;
         }
 
-        const serialized = overlayToSerializedDrawing(ov, {
-          drawingId,
-          fallbackEndTs: this.context.fallbackEndTs,
-        });
+        const serialized = overlayToSerializedDrawing(ov, this.toDrawingOptions(drawingId));
         if (serialized) {
           this.chart.drawings.update(drawingId, {
             anchors: serialized.anchors,
@@ -317,9 +315,7 @@ export class DrawingBridge {
       for (const ov of editable) {
         const existingDrawingId = this.overlayIdToDrawingId.get(ov.overlayId);
         if (!existingDrawingId) {
-          const serialized = overlayToSerializedDrawing(ov, {
-            fallbackEndTs: this.context.fallbackEndTs,
-          });
+          const serialized = overlayToSerializedDrawing(ov, this.toDrawingOptions());
           if (!serialized) continue;
 
           if (this.chart.drawings.supported) {
@@ -359,10 +355,7 @@ export class DrawingBridge {
           continue;
         }
 
-        const serialized = overlayToSerializedDrawing(ov, {
-          drawingId: existingDrawingId,
-          fallbackEndTs: this.context.fallbackEndTs,
-        });
+        const serialized = overlayToSerializedDrawing(ov, this.toDrawingOptions(existingDrawingId));
         if (!serialized) continue;
 
         this.chart.drawings.update(existingDrawingId, {
@@ -599,6 +592,18 @@ export class DrawingBridge {
     this.chart.drawings.setToolDefaults?.(defaultsMap);
   }
 
+  private toDrawingOptions(drawingId?: string) {
+    return {
+      ...(drawingId !== undefined ? { drawingId } : {}),
+      ...(this.context.fallbackEndTs !== undefined
+        ? { fallbackEndTs: this.context.fallbackEndTs }
+        : {}),
+      ...(this.context.suppressInlineKeyLevelLabels
+        ? { suppressInlineKeyLevelLabel: true }
+        : {}),
+    };
+  }
+
   private loadFullOverlaySet(editable: readonly ChartOverlay[]): void {
     if (!this.chart) return;
     this.drawingIdToOverlayId.clear();
@@ -610,9 +615,7 @@ export class DrawingBridge {
 
     const drawings: SerializedDrawing[] = [];
     for (const ov of editable) {
-      const serialized = overlayToSerializedDrawing(ov, {
-        fallbackEndTs: this.context.fallbackEndTs,
-      });
+      const serialized = overlayToSerializedDrawing(ov, this.toDrawingOptions());
       if (!serialized) continue;
       drawings.push(serialized);
       this.drawingIdToOverlayId.set(serialized.id, ov.overlayId);
@@ -666,9 +669,7 @@ export class DrawingBridge {
 
   private restoreProtectedDrawing(overlay: ChartOverlay): void {
     if (!this.chart) return;
-    const serialized = overlayToSerializedDrawing(overlay, {
-      fallbackEndTs: this.context.fallbackEndTs,
-    });
+    const serialized = overlayToSerializedDrawing(overlay, this.toDrawingOptions());
     if (!serialized) return;
 
     this.runWithCoreGuard(() => {

@@ -508,6 +508,17 @@ type SavedLiveChartIndicator =
       readonly visible: boolean;
     };
 
+export interface CellOverlaySnapshot {
+  readonly cellId: string;
+  readonly overlays: readonly ChartOverlay[];
+  readonly selectedOverlayIds: readonly string[];
+}
+
+function supportsPricePaneMetrics(chart: Vela | undefined): boolean {
+  const renderer = (chart as { renderer?: { getPricePaneMetrics?: unknown } } | undefined)?.renderer;
+  return typeof renderer?.getPricePaneMetrics === "function";
+}
+
 interface CellBindingRecord {
   readonly cell: VelaWorkspaceCellLike;
   readonly drawingBridge: DrawingBridge;
@@ -518,6 +529,8 @@ interface CellBindingRecord {
   readOnly: boolean;
   persistedOverlays: readonly ChartOverlay[];
   projectedOverlays: readonly ChartOverlay[];
+  visibleEditableOverlays: readonly ChartOverlay[];
+  selectedOverlayIds: readonly string[];
   derivatives: readonly DerivativeRecord[];
   bars: readonly BarRecord[];
   savedLiveIndicators?: SavedLiveChartIndicator[];
@@ -539,6 +552,7 @@ export interface VelaCellBridgeCoordinatorOptions {
   readonly locale?: WorkbenchLocale;
   readonly enabledMarketSubpanes?: readonly MarketDataSubpaneKey[];
   readonly initialOverlayFilter?: OverlayFilterCriteria;
+  readonly suppressInlineKeyLevelLabels?: boolean;
   readonly autoRegisterDrawingAction?: boolean;
   readonly autoSubscribeGatewayEvents?: boolean;
   readonly onSnapshotReplayChange?: (state: SnapshotReplayState) => void;
@@ -609,6 +623,7 @@ export class VelaCellBridgeCoordinator {
   >();
   private readonly wakeupPickModeListeners = new Set<(mode: WakeupPickMode) => void>();
   private readonly trajectoryMarkClickListeners = new Set<(event: MarkClickEvent) => void>();
+  private readonly cellOverlayListeners = new Set<(cellId: string) => void>();
   private activeGhostSetupDrawing: SerializedDrawing | null = null;
   private activeGhostSetupCellId: string | null = null;
   private activeGhostSetupDrawingId: string | null = null;
@@ -633,6 +648,7 @@ export class VelaCellBridgeCoordinator {
   private rangePickAnchorTs: number | null = null;
   private rangePickAnchorCellId: string | null = null;
   private locale: WorkbenchLocale = "en";
+  private readonly suppressInlineKeyLevelLabels: boolean;
   private destroyed = false;
 
   constructor(
@@ -645,6 +661,7 @@ export class VelaCellBridgeCoordinator {
     this.instruments = [...(options.instruments ?? [])];
     this.plugins = [...(options.plugins ?? [])];
     this.defaultTimeframe = options.defaultTimeframe ?? "1h";
+    this.suppressInlineKeyLevelLabels = options.suppressInlineKeyLevelLabels === true;
     if (options.locale) {
       this.locale = options.locale;
       this.projectionController.setLocale(options.locale);
@@ -899,11 +916,35 @@ export class VelaCellBridgeCoordinator {
     return this.selectBarRangeInCell(binding, startTs, endTs);
   }
 
+  getCellOverlaySnapshot(cellId?: string): CellOverlaySnapshot | null {
+    const binding = this.resolveCellBinding(cellId);
+    if (!binding) return null;
+    return {
+      cellId: binding.cell.id,
+      overlays: binding.visibleEditableOverlays,
+      selectedOverlayIds: binding.selectedOverlayIds,
+    };
+  }
+
+  subscribeCellOverlays(listener: (cellId: string) => void): () => void {
+    this.cellOverlayListeners.add(listener);
+    return () => {
+      this.cellOverlayListeners.delete(listener);
+    };
+  }
+
+  private notifyCellOverlayListeners(cellId: string): void {
+    for (const listener of this.cellOverlayListeners) {
+      listener(cellId);
+    }
+  }
+
   selectOverlayById(overlayId: string, cellId?: string): ChartWakeupSelection | null {
     const binding = this.resolveCellBinding(cellId);
     if (!binding || binding.readOnly || this.snapshotReplayState.active) {
       return null;
     }
+    binding.drawingBridge.selectOverlay(overlayId);
     return this.selectOverlayInCell(binding, overlayId);
   }
 
@@ -1616,7 +1657,7 @@ export class VelaCellBridgeCoordinator {
 
     const instrumentId = this.resolveCellInstrumentId(cell);
     const timeframe = this.resolveCellTimeframe(cell);
-    const context = this.buildDrawingContext(instrumentId);
+    const context = this.buildDrawingContext(instrumentId, undefined, cell.chart);
 
     const drawingBridge = new DrawingBridge(context);
     const record: CellBindingRecord = {
@@ -1628,6 +1669,8 @@ export class VelaCellBridgeCoordinator {
       readOnly: false,
       persistedOverlays: [],
       projectedOverlays: [],
+      visibleEditableOverlays: [],
+      selectedOverlayIds: [],
       derivatives: [],
       bars: [],
     };
@@ -1652,6 +1695,8 @@ export class VelaCellBridgeCoordinator {
         );
       },
       onSelectionChanged: (overlayIds) => {
+        record.selectedOverlayIds = [...overlayIds];
+        this.notifyCellOverlayListeners(cell.id);
         this.onSelectionChanged?.(cell.id, overlayIds);
         if (!record.readOnly && !this.snapshotReplayState.active) {
           if (overlayIds.length > 0) {
@@ -2205,14 +2250,20 @@ export class VelaCellBridgeCoordinator {
   }
 
   private syncBindingOverlays(record: CellBindingRecord): void {
-    const context = this.buildDrawingContext(record.instrumentId, record.fallbackEndTs);
+    const context = this.buildDrawingContext(
+      record.instrumentId,
+      record.fallbackEndTs,
+      record.cell.chart,
+    );
     if (record.readOnly) {
       const filteredSnapshot = filterChartOverlays(
         this.activeSnapshotOverlays,
         this.overlayFilter,
       );
+      record.visibleEditableOverlays = [];
       record.drawingBridge.syncOverlays([], context);
       this.projectionController.syncOverlays(record.cell.id, filteredSnapshot);
+      this.notifyCellOverlayListeners(record.cell.id);
       return;
     }
 
@@ -2226,6 +2277,7 @@ export class VelaCellBridgeCoordinator {
     const editable = filtered.filter((ov) => isEditableDrawingOverlay(ov));
     const readOnlyProjected = filtered.filter((ov) => !isEditableDrawingOverlay(ov));
 
+    record.visibleEditableOverlays = editable;
     record.drawingBridge.syncOverlays(editable, context);
     this.projectionController.syncOverlays(record.cell.id, readOnlyProjected);
     if (
@@ -2234,17 +2286,22 @@ export class VelaCellBridgeCoordinator {
     ) {
       this.applyGhostSetupDrawingToCell(record.cell, this.activeGhostSetupDrawing);
     }
+    this.notifyCellOverlayListeners(record.cell.id);
   }
 
   private buildDrawingContext(
     instrumentId: string,
     fallbackEndTs?: number,
+    chart?: Vela,
   ): DrawingBridgeContext {
     const inst = resolveInstrumentForSymbol(instrumentId, this.instruments);
     return {
       instrumentId,
       ...(inst ? { priceTick: inst.priceTick, priceScale: inst.priceScale } : {}),
       ...(fallbackEndTs !== undefined ? { fallbackEndTs } : {}),
+      ...(this.suppressInlineKeyLevelLabels && supportsPricePaneMetrics(chart)
+        ? { suppressInlineKeyLevelLabels: true }
+        : {}),
     };
   }
 
@@ -3469,6 +3526,7 @@ export interface AttachVelaCoreBridgeDeps {
   readonly plugins?: readonly PluginDescriptor[];
   readonly defaultTimeframe?: Timeframe;
   readonly locale?: WorkbenchLocale;
+  readonly suppressInlineKeyLevelLabels?: boolean;
   readonly enabledMarketSubpanes?: readonly MarketDataSubpaneKey[];
   readonly initialOverlayFilter?: OverlayFilterCriteria;
   readonly autoRegisterNativeIndicators?: boolean;
@@ -3552,6 +3610,8 @@ export interface VelaCoreBridgeHandle {
   syncCell(cellId: string): Promise<void>;
   refreshAll(): Promise<void>;
   getDrawingBridge(cellId: string): DrawingBridge | undefined;
+  getCellOverlaySnapshot(cellId?: string): CellOverlaySnapshot | null;
+  subscribeCellOverlays(listener: (cellId: string) => void): () => void;
   getChartWakeupSelection(): ChartWakeupSelection | null;
   subscribeChartWakeupSelection(
     listener: (selection: ChartWakeupSelection | null) => void,
@@ -3596,6 +3656,7 @@ export function attachVelaCoreBridge(
     locale: deps.locale,
     enabledMarketSubpanes: deps.enabledMarketSubpanes,
     initialOverlayFilter: deps.initialOverlayFilter,
+    suppressInlineKeyLevelLabels: deps.suppressInlineKeyLevelLabels,
     autoRegisterDrawingAction: deps.autoRegisterDrawingAction,
     autoSubscribeGatewayEvents: deps.autoSubscribeGatewayEvents,
     onSnapshotReplayChange: deps.onSnapshotReplayChange,
@@ -3649,6 +3710,8 @@ export function attachVelaCoreBridge(
     syncCell: (cellId) => cellBridge.syncCell(cellId),
     refreshAll: () => cellBridge.refreshAll(),
     getDrawingBridge: (cellId) => cellBridge.getDrawingBridge(cellId),
+    getCellOverlaySnapshot: (cellId) => cellBridge.getCellOverlaySnapshot(cellId),
+    subscribeCellOverlays: (listener) => cellBridge.subscribeCellOverlays(listener),
     getChartWakeupSelection: () => cellBridge.getChartWakeupSelection(),
     subscribeChartWakeupSelection: (listener) =>
       cellBridge.subscribeChartWakeupSelection(listener),

@@ -1476,7 +1476,7 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
         expect(screen.getByTestId("source-toggle-SCRIPT")).toBeTruthy();
         expect(screen.getByTestId("source-toggle-AI")).toBeTruthy();
         expect(
-          harness.getSyncedDrawings().some((d) => d.text?.value?.includes("AI Direct Resistance")),
+          harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 51400),
         ).toBe(true);
       },
       { timeout: 10_000 },
@@ -1487,7 +1487,7 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     await waitFor(
       () => {
         expect(
-          harness.getSyncedDrawings().some((d) => d.text?.value?.includes("AI Direct Resistance")),
+          harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 51400),
         ).toBe(false);
         expect(
           harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 50020),

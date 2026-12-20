@@ -13,6 +13,8 @@ export const MARK_GLYPH_PX = 16;
 export const MARK_CLUSTER_PX = 20;
 /** Air between a glyph's bottom edge and the time-axis line, px. */
 export const MARK_LANE_INSET = 4;
+/** Height reserved for the dedicated timeline-mark event channel above the time axis, px. */
+export const MARK_LANE_H = MARK_CLUSTER_PX + MARK_LANE_INSET * 2;
 /** In a collapsed stack (several groups on one bar) each deeper group peeks out this far above the one over it, px. */
 export const MARK_DECK_STEP = 3;
 /** Gap between the fanned-out glyphs of an expanded stack, px. */
