@@ -1465,6 +1465,10 @@ export class DeterministicCore implements DeterministicCorePort {
     return this.store.listWatchlistAlertBatches(limit, watchlistAlertId);
   }
 
+  /**
+   * Force-flushes committed watchlist alert batches for shutdown/drain verification.
+   * Does not split windows that still have in-flight snapshot reservations.
+   */
   flushWatchlistAlertBatches(): readonly WatchlistAlertBatchEvent[] {
     return this.watchlistAlertAggregator.flushAll();
   }

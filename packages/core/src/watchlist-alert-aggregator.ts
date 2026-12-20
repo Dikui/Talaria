@@ -187,38 +187,18 @@ export class WatchlistAlertAggregator {
     }
   }
 
-  private isInEmittedCooldown(
-    rule: WatchlistAlertRule,
-    instrumentId: string,
-    tsAvailable: number,
-  ): boolean {
-    const lastTs = this.lastTriggerTsByRuleInstrument.get(
-      cooldownKey(rule.watchlistAlertId, instrumentId),
-    );
-    return lastTs !== undefined && tsAvailable - lastTs < rule.perInstrumentCooldownMs;
-  }
-
   isInCooldown(rule: WatchlistAlertRule, instrumentId: string, tsAvailable: number): boolean {
-    if (this.isInEmittedCooldown(rule, instrumentId, tsAvailable)) {
-      return true;
-    }
     if (rule.perInstrumentCooldownMs <= 0) {
       return false;
     }
-    const buffer = this.buffersByRule.get(rule.watchlistAlertId);
-    if (!buffer) {
-      return false;
-    }
-    for (const entry of buffer.committedHits) {
-      if (
-        entry.hit.instrumentId === instrumentId &&
-        tsAvailable >= entry.hit.tsTriggered &&
-        tsAvailable - entry.hit.tsTriggered < rule.perInstrumentCooldownMs
-      ) {
-        return true;
-      }
-    }
-    return false;
+    const lastTs = this.lastTriggerTsByRuleInstrument.get(
+      cooldownKey(rule.watchlistAlertId, instrumentId),
+    );
+    return (
+      lastTs !== undefined &&
+      tsAvailable >= lastTs &&
+      tsAvailable - lastTs < rule.perInstrumentCooldownMs
+    );
   }
 
   private tryConsumeRateLimitDirect(rule: WatchlistAlertRule, tsAvailable: number): boolean {
@@ -301,39 +281,6 @@ export class WatchlistAlertAggregator {
 
     const consumeRateLimit = options?.consumeRateLimit !== false;
     const enforceCooldown = options?.enforceCooldown !== false;
-    if (reservation.immediate) {
-      if (
-        enforceCooldown &&
-        this.isInEmittedCooldown(latestRule, hit.instrumentId, hit.tsTriggered)
-      ) {
-        this.deleteBufferIfIdle(buffer);
-        return null;
-      }
-      if (consumeRateLimit && !this.tryConsumeRateLimit(latestRule, hit.tsTriggered)) {
-        this.deleteBufferIfIdle(buffer);
-        return null;
-      }
-      this.recordTriggerCooldown(latestRule.watchlistAlertId, hit.instrumentId, hit.tsTriggered);
-      const carried = this.takeCarriedSuppressed(latestRule.watchlistAlertId);
-      const batch = WatchlistAlertBatchEventSchema.parse({
-        batchId: `wbatch-${randomUUID()}`,
-        watchlistAlertId: latestRule.watchlistAlertId,
-        watchlistAlertName: latestRule.name,
-        target: latestRule.target,
-        timeframe: latestRule.timeframe,
-        source: resolveWatchlistAlertSource(latestRule),
-        windowStartedTs: hit.tsTriggered,
-        windowEndedTs: Math.max(this.now(), hit.tsTriggered),
-        hits: [hit],
-        suppressedCount: carried,
-        summaryMessage: buildSummaryMessage(latestRule.name, [hit], carried),
-      });
-      const remainingCarry = this.computePersistedSuppressed(latestRule.watchlistAlertId);
-      this.onFlushBatch(batch, remainingCarry);
-      this.deleteBufferIfIdle(buffer);
-      return batch;
-    }
-
     buffer.committedHits.push({
       rule: latestRule,
       ruleVersion: latestRule.updatedTs,
@@ -376,6 +323,12 @@ export class WatchlistAlertAggregator {
     });
   }
 
+  /**
+   * Force-flushes all committed windows for a single rule that do not overlap an active
+   * in-flight reservation. Any window held open by an in-flight reservation is marked expired
+   * so it drains immediately once that reservation settles without splitting the window.
+   * Call after tick ingestion drains for deterministic shutdown.
+   */
   flushRule(watchlistAlertId: string): WatchlistAlertBatchEvent | null {
     const buffer = this.buffersByRule.get(watchlistAlertId);
     if (!buffer) {
@@ -384,6 +337,12 @@ export class WatchlistAlertAggregator {
     return this.drainRuleBuffer(buffer, true);
   }
 
+  /**
+   * Force-flushes all committed windows across all rules that do not overlap an active
+   * in-flight reservation. Any window held open by an in-flight reservation is marked expired
+   * so it drains immediately once that reservation settles without splitting the window.
+   * Call after tick ingestion drains for deterministic shutdown.
+   */
   flushAll(): readonly WatchlistAlertBatchEvent[] {
     const emitted: WatchlistAlertBatchEvent[] = [];
     for (const buffer of Array.from(this.buffersByRule.values())) {
@@ -413,7 +372,10 @@ export class WatchlistAlertAggregator {
     this.buffersByRule.clear();
   }
 
-  private getMinPendingTsForRuleVersion(buffer: RuleEventBuffer, ruleVersion: number): number | null {
+  private getMinInFlightReservationTsForRuleVersion(
+    buffer: RuleEventBuffer,
+    ruleVersion: number,
+  ): number | null {
     let minTs: number | null = null;
     for (const reservation of buffer.pendingReservations) {
       if (!reservation.immediate && reservation.ruleVersion === ruleVersion) {
@@ -422,6 +384,11 @@ export class WatchlistAlertAggregator {
         }
       }
     }
+    return minTs;
+  }
+
+  private getMinPendingTsForRuleVersion(buffer: RuleEventBuffer, ruleVersion: number): number | null {
+    let minTs = this.getMinInFlightReservationTsForRuleVersion(buffer, ruleVersion);
     if (ruleVersion === buffer.latestRuleVersion && this.getMinPendingQueuedTickTs) {
       const minQueuedTs = this.getMinPendingQueuedTickTs();
       if (minQueuedTs !== null && (minTs === null || minQueuedTs < minTs)) {
@@ -441,6 +408,9 @@ export class WatchlistAlertAggregator {
     let earliestWindowMs = 0;
 
     for (const entry of buffer.committedHits) {
+      if (entry.batchWindowMs === 0) {
+        continue;
+      }
       if (
         entry.ruleVersion < earliestVersion ||
         (entry.ruleVersion === earliestVersion && entry.hit.tsTriggered < earliestTs)
@@ -520,33 +490,64 @@ export class WatchlistAlertAggregator {
         a.seq - b.seq,
     );
 
+    if (forceFlush) {
+      let maxCommittedWEnd = Number.NEGATIVE_INFINITY;
+      for (const entry of buffer.committedHits) {
+        if (entry.batchWindowMs > 0) {
+          const end = entry.hit.tsTriggered + entry.batchWindowMs;
+          if (end > maxCommittedWEnd) {
+            maxCommittedWEnd = end;
+          }
+        }
+      }
+      if (Number.isFinite(maxCommittedWEnd)) {
+        buffer.expiredUntilTs =
+          buffer.expiredUntilTs === null
+            ? maxCommittedWEnd
+            : Math.max(buffer.expiredUntilTs, maxCommittedWEnd);
+      }
+    }
+
     const emitted: WatchlistAlertBatchEvent[] = [];
     while (buffer.committedHits.length > 0) {
       const front = buffer.committedHits[0]!;
+      const isImmediate = front.batchWindowMs === 0;
       const wStart = front.hit.tsTriggered;
       const wEnd = wStart + front.batchWindowMs;
 
-      if (!forceFlush) {
-        const minPendingTs = this.getMinPendingTsForRuleVersion(buffer, front.ruleVersion);
-        if (minPendingTs !== null && minPendingTs < wEnd) {
-          break;
-        }
-        const timerExpired = buffer.expiredUntilTs !== null && buffer.expiredUntilTs >= wEnd;
-        const hasLaterWindowOrVersion = buffer.committedHits.some(
-          (e) => e.ruleVersion !== front.ruleVersion || e.hit.tsTriggered >= wEnd,
-        );
-        if (!timerExpired && !hasLaterWindowOrVersion) {
-          break;
+      if (!isImmediate) {
+        if (forceFlush) {
+          const minInFlightTs = this.getMinInFlightReservationTsForRuleVersion(
+            buffer,
+            front.ruleVersion,
+          );
+          if (minInFlightTs !== null && minInFlightTs < wEnd) {
+            break;
+          }
+        } else {
+          const minPendingTs = this.getMinPendingTsForRuleVersion(buffer, front.ruleVersion);
+          if (minPendingTs !== null && minPendingTs < wEnd) {
+            break;
+          }
+          const timerExpired = buffer.expiredUntilTs !== null && buffer.expiredUntilTs >= wEnd;
+          const hasLaterWindowOrVersion = buffer.committedHits.some(
+            (e) => e.ruleVersion !== front.ruleVersion || e.hit.tsTriggered >= wEnd,
+          );
+          if (!timerExpired && !hasLaterWindowOrVersion) {
+            break;
+          }
         }
       }
 
-      let extractCount = 0;
-      while (
-        extractCount < buffer.committedHits.length &&
-        buffer.committedHits[extractCount]!.ruleVersion === front.ruleVersion &&
-        buffer.committedHits[extractCount]!.hit.tsTriggered < wEnd
-      ) {
-        extractCount += 1;
+      let extractCount = 1;
+      if (!isImmediate) {
+        while (
+          extractCount < buffer.committedHits.length &&
+          buffer.committedHits[extractCount]!.ruleVersion === front.ruleVersion &&
+          buffer.committedHits[extractCount]!.hit.tsTriggered < wEnd
+        ) {
+          extractCount += 1;
+        }
       }
       const extracted = buffer.committedHits.splice(0, extractCount);
       const deduped: CommittedHitEntry[] = [];
@@ -564,13 +565,14 @@ export class WatchlistAlertAggregator {
           deduped.push(entry);
         }
       }
+      deduped.sort((a, b) => a.hit.tsTriggered - b.hit.tsTriggered || a.seq - b.seq);
 
       const emittedHits: WatchlistAlertHit[] = [];
       let windowSuppressed = 0;
       for (const entry of deduped) {
         if (
           entry.enforceCooldown &&
-          this.isInEmittedCooldown(entry.rule, entry.hit.instrumentId, entry.hit.tsTriggered)
+          this.isInCooldown(entry.rule, entry.hit.instrumentId, entry.hit.tsTriggered)
         ) {
           continue;
         }

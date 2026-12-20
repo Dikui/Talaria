@@ -521,8 +521,6 @@ describe("WatchlistAlert engine", () => {
     // Cross above on BTC, ETH (hits 1 & 2) and SOL (exceeds maxTriggersPerWindow=2 -> suppressed)
     const t1 = nowTs;
     await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1, "99", "102", "99", "101"));
-    // Duplicate BTC cross inside 15m cooldown -> ignored (not even counted as suppressed)
-    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1 + 60_000, "99", "103", "99", "102"));
     await core.processMarketTick(makeTick("BINANCE:ETH-USDT-PERP", "1m", t1 + 2_000, "99", "104", "99", "103"));
     await core.processMarketTick(makeTick("OKX:SOL-USDT-PERP", "1m", t1 + 3_000, "99", "105", "99", "104"));
 
@@ -532,6 +530,10 @@ describe("WatchlistAlert engine", () => {
     // Advance past 10s batch window -> single aggregated batch with 2 distinct snapshotIds & suppressedCount=1
     nowTs += 10_000;
     vi.advanceTimersByTime(10_000);
+
+    // Duplicate BTC cross inside 15m cooldown after emit -> ignored (not counted as suppressed, no extra snapshot)
+    nowTs += 50_000;
+    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1 + 60_000, "99", "103", "99", "102"));
 
     expect(batches).toHaveLength(1);
     expect(batches[0]!.hits).toHaveLength(2);
@@ -1190,6 +1192,233 @@ describe("WatchlistAlert engine", () => {
       });
       expect(emitted).toHaveLength(1);
       expect(emitted[0]!.hits).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-sorts deduped hits chronologically before consuming sliding rate-limit quota", () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      let nowTs = t0;
+      const emitted: WatchlistAlertBatchEvent[] = [];
+      const agg = new WatchlistAlertAggregator({
+        now: () => nowTs,
+        onFlushBatch: (b) => emitted.push(b),
+      });
+      const rule = makeRule({
+        watchlistAlertId: "walert-dedup-resort",
+        batchWindowMs: 10_000,
+        perInstrumentCooldownMs: 0,
+        rateLimitWindowMs: 180_000,
+        maxTriggersPerWindow: 30,
+      });
+      const mkHit = (id: string, inst: string, ts: number) => ({
+        triggerId: id,
+        instrumentId: inst,
+        snapshotId: `snap-${id}`,
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: ts,
+        message: "hit",
+      });
+
+      // Emit 30 distinct symbols across 0..870ms
+      for (let i = 0; i < 30; i += 1) {
+        const ts = t0 + i * 30;
+        const r = agg.reserveHit(rule, `BINANCE:S${i}-USDT-PERP`, ts)!;
+        agg.commitHit(r, rule, mkHit(`s${i}`, `BINANCE:S${i}-USDT-PERP`, ts));
+      }
+      nowTs = t0 + 10_000;
+      vi.advanceTimersByTime(10_000);
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]!.hits).toHaveLength(30);
+
+      // Next window [175s, 185s): A@175s, B@176s, A@182s -> deduped to {B@176s, A@182s}.
+      // B@176s must be checked BEFORE A@182s evicts the 0..870ms quota -> B suppressed, A@182s allowed.
+      nowTs = t0 + 175_000;
+      const rA1 = agg.reserveHit(rule, "BINANCE:A-USDT-PERP", t0 + 175_000)!;
+      const rB = agg.reserveHit(rule, "BINANCE:B-USDT-PERP", t0 + 176_000)!;
+      const rA2 = agg.reserveHit(rule, "BINANCE:A-USDT-PERP", t0 + 182_000)!;
+      agg.commitHit(rA1, rule, mkHit("a1", "BINANCE:A-USDT-PERP", t0 + 175_000));
+      agg.commitHit(rB, rule, mkHit("b1", "BINANCE:B-USDT-PERP", t0 + 176_000));
+      agg.commitHit(rA2, rule, mkHit("a2", "BINANCE:A-USDT-PERP", t0 + 182_000));
+      nowTs = t0 + 185_000;
+      vi.advanceTimersByTime(175_000);
+
+      expect(emitted).toHaveLength(2);
+      expect(emitted[1]!.hits.map((h) => `${h.instrumentId}@${h.tsTriggered - t0}`)).toEqual([
+        "BINANCE:A-USDT-PERP@182000",
+      ]);
+      expect(emitted[1]!.suppressedCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("establishes cooldown only from quota-winning emitted hits so unsettled suppressed hits do not block later quota-recovered hits", () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      let nowTs = t0;
+      const mkHit = (id: string, inst: string, ts: number) => ({
+        triggerId: id,
+        instrumentId: inst,
+        snapshotId: `snap-${id}`,
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: ts,
+        message: "hit",
+      });
+
+      // Case 1: maxTriggersPerWindow=1 -> A@150s is suppressed, so A@211s must NOT be blocked by cooldown
+      const emitted1: WatchlistAlertBatchEvent[] = [];
+      const agg1 = new WatchlistAlertAggregator({
+        now: () => nowTs,
+        onFlushBatch: (b) => emitted1.push(b),
+      });
+      const rule1 = makeRule({
+        watchlistAlertId: "walert-cd-suppressed",
+        batchWindowMs: 10_000,
+        perInstrumentCooldownMs: 900_000,
+        rateLimitWindowMs: 180_000,
+        maxTriggersPerWindow: 1,
+      });
+      const rX = agg1.reserveHit(rule1, "BINANCE:X-USDT-PERP", t0)!;
+      agg1.commitHit(rX, rule1, mkHit("x0", "BINANCE:X-USDT-PERP", t0));
+      nowTs = t0 + 10_000;
+      vi.advanceTimersByTime(10_000);
+      expect(emitted1).toHaveLength(1);
+
+      nowTs = t0 + 150_000;
+      const rA1 = agg1.reserveHit(rule1, "BINANCE:A-USDT-PERP", t0 + 150_000)!;
+      agg1.commitHit(rA1, rule1, mkHit("a150", "BINANCE:A-USDT-PERP", t0 + 150_000));
+      expect(agg1.isInCooldown(rule1, "BINANCE:A-USDT-PERP", t0 + 211_000)).toBe(false);
+      const rA2 = agg1.reserveHit(rule1, "BINANCE:A-USDT-PERP", t0 + 211_000)!;
+      agg1.commitHit(rA2, rule1, mkHit("a211", "BINANCE:A-USDT-PERP", t0 + 211_000));
+      nowTs = t0 + 221_000;
+      vi.advanceTimersByTime(221_000);
+
+      expect(emitted1).toHaveLength(2);
+      expect(emitted1[1]!.hits.map((h) => h.tsTriggered - t0)).toEqual([211_000]);
+      expect(emitted1[1]!.suppressedCount).toBe(1);
+
+      // Case 2 (control): maxTriggersPerWindow=2 -> A@150s wins quota and sets cooldown, skipping A@211s
+      nowTs = t0;
+      const emitted2: WatchlistAlertBatchEvent[] = [];
+      const agg2 = new WatchlistAlertAggregator({
+        now: () => nowTs,
+        onFlushBatch: (b) => emitted2.push(b),
+      });
+      const rule2 = { ...rule1, watchlistAlertId: "walert-cd-won", maxTriggersPerWindow: 2 };
+      const cX = agg2.reserveHit(rule2, "BINANCE:X-USDT-PERP", t0)!;
+      agg2.commitHit(cX, rule2, mkHit("cx0", "BINANCE:X-USDT-PERP", t0));
+      nowTs = t0 + 10_000;
+      vi.advanceTimersByTime(10_000);
+      const cA1 = agg2.reserveHit(rule2, "BINANCE:A-USDT-PERP", t0 + 150_000)!;
+      agg2.commitHit(cA1, rule2, mkHit("ca150", "BINANCE:A-USDT-PERP", t0 + 150_000));
+      const cA2 = agg2.reserveHit(rule2, "BINANCE:A-USDT-PERP", t0 + 211_000)!;
+      agg2.commitHit(cA2, rule2, mkHit("ca211", "BINANCE:A-USDT-PERP", t0 + 211_000));
+      nowTs = t0 + 221_000;
+      vi.advanceTimersByTime(221_000);
+
+      expect(emitted2).toHaveLength(2);
+      expect(emitted2[1]!.hits.map((h) => h.tsTriggered - t0)).toEqual([150_000]);
+      expect(emitted2[1]!.suppressedCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drains older-version window before an immediate upgraded hit and short-circuits cooldown=0", () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      const emitted: WatchlistAlertBatchEvent[] = [];
+      const agg = new WatchlistAlertAggregator({
+        now: () => t0,
+        onFlushBatch: (b) => emitted.push(b),
+      });
+      const v1 = makeRule({
+        watchlistAlertId: "walert-upgrade-imm",
+        batchWindowMs: 10_000,
+        perInstrumentCooldownMs: 0,
+        updatedTs: 1_000,
+      });
+      const v2 = makeRule({
+        watchlistAlertId: "walert-upgrade-imm",
+        batchWindowMs: 0,
+        perInstrumentCooldownMs: 0,
+        updatedTs: 2_000,
+      });
+      const r1 = agg.reserveHit(v1, "BINANCE:A-USDT-PERP", t0)!;
+      agg.commitHit(r1, v1, {
+        triggerId: "v1-a",
+        instrumentId: "BINANCE:A-USDT-PERP",
+        snapshotId: "snap-v1-a",
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: t0,
+        message: "v1",
+      });
+      const r2 = agg.reserveHit(v2, "BINANCE:A-USDT-PERP", t0 + 5_000)!;
+      agg.commitHit(r2, v2, {
+        triggerId: "v2-a",
+        instrumentId: "BINANCE:A-USDT-PERP",
+        snapshotId: "snap-v2-a",
+        triggerPrice: assertDecimalStr("102"),
+        tsTriggered: t0 + 5_000,
+        message: "v2",
+      });
+
+      expect(emitted).toHaveLength(2);
+      expect(emitted.map((b) => b.hits[0]!.triggerId)).toEqual(["v1-a", "v2-a"]);
+      expect(agg.isInCooldown(v2, "BINANCE:A-USDT-PERP", t0)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not split an active window with in-flight reservations on flushAll and drains it once settled", () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = 1_700_000_000_000;
+      const emitted: WatchlistAlertBatchEvent[] = [];
+      const agg = new WatchlistAlertAggregator({
+        now: () => t0,
+        onFlushBatch: (b) => emitted.push(b),
+      });
+      const rule = makeRule({
+        watchlistAlertId: "walert-flush-inflight",
+        batchWindowMs: 10_000,
+        perInstrumentCooldownMs: 0,
+        maxTriggersPerWindow: 5,
+      });
+      const rA = agg.reserveHit(rule, "BINANCE:A-USDT-PERP", t0)!;
+      agg.commitHit(rA, rule, {
+        triggerId: "a",
+        instrumentId: "BINANCE:A-USDT-PERP",
+        snapshotId: "snap-a",
+        triggerPrice: assertDecimalStr("101"),
+        tsTriggered: t0,
+        message: "a",
+      });
+      const rB = agg.reserveHit(rule, "BINANCE:B-USDT-PERP", t0 + 5_000)!;
+
+      expect(agg.flushAll()).toHaveLength(0);
+      expect(emitted).toHaveLength(0);
+
+      agg.commitHit(rB, rule, {
+        triggerId: "b",
+        instrumentId: "BINANCE:B-USDT-PERP",
+        snapshotId: "snap-b",
+        triggerPrice: assertDecimalStr("102"),
+        tsTriggered: t0 + 5_000,
+        message: "b",
+      });
+      expect(emitted).toHaveLength(1);
+      expect(emitted[0]!.hits.map((h) => h.instrumentId)).toEqual([
+        "BINANCE:A-USDT-PERP",
+        "BINANCE:B-USDT-PERP",
+      ]);
     } finally {
       vi.useRealTimers();
     }
