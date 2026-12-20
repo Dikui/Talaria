@@ -16,6 +16,14 @@ export {
   type ResolvedInstrumentExecutionSpec,
   type VenueSymbolResolution,
 } from "./catalog.js";
+export {
+  BinanceCombinedStreamMux,
+  DEFAULT_COMBINED_STREAM_CONTROL_PACE_MS,
+  DEFAULT_COMBINED_STREAM_MAX_BATCH,
+  DEFAULT_COMBINED_STREAM_MAX_LIFETIME_MS,
+  DEFAULT_COMBINED_STREAM_MAX_STREAMS,
+  type BinanceCombinedStreamMuxOptions,
+} from "./combined-stream-mux.js";
 export { ColdStore, selectDerivativePartitionsForQuery } from "./cold-store.js";
 export {
   alignBarOpenFloor,

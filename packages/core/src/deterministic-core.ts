@@ -62,6 +62,9 @@ import {
   type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 import {
+  BarConsolidator,
+} from "./bar-consolidator.js";
+import {
   isClassicPlugin,
   type ClassicAdaptedPlugin,
 } from "./classic-adapter.js";
@@ -431,6 +434,9 @@ export class DeterministicCore implements DeterministicCorePort {
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
   }[] = [];
+  private readonly barConsolidator = new BarConsolidator();
+  private readonly lazyWarmupInFlight = new Map<string, Promise<number>>();
+  private synthesizedBaseInstruments = new Set<string>();
   private readonly foundationUnsubscribers: Array<() => void> = [];
   private executionRoundUnsubscribe: (() => void) | null = null;
   private lastActiveRoundInstrumentKey = "";
@@ -563,6 +569,16 @@ export class DeterministicCore implements DeterministicCorePort {
             tsUtc: this.now(),
             ...payload,
           });
+          if (payload.timeframe === "1m" && payload.bars.length > 0 && !this.isClosed) {
+            const finalized = this.barConsolidator.ingestBackfilled1mBars(payload.bars);
+            if (finalized.length > 0) {
+              void this.enqueue(async () => {
+                for (const cTick of finalized) {
+                  await this.processSingleTickInternal(cTick);
+                }
+              });
+            }
+          }
         }),
       );
     }
@@ -671,6 +687,8 @@ export class DeterministicCore implements DeterministicCorePort {
       stream.abort();
     }
     this.activeStreams.clear();
+    this.barConsolidator.clear();
+    this.lazyWarmupInFlight.clear();
     this.executionEngine?.close();
     this.store.close();
   }
@@ -1319,6 +1337,54 @@ export class DeterministicCore implements DeterministicCorePort {
     return Array.from(this.managedBarStreams.keys()).sort();
   }
 
+  getBarConsolidator(): BarConsolidator {
+    return this.barConsolidator;
+  }
+
+  async setSynthesizedStreamTargets(
+    targets: readonly { readonly instrumentId: string; readonly timeframes: readonly Timeframe[] }[],
+  ): Promise<void> {
+    const nextBases = new Set<string>();
+    const prevBases = this.synthesizedBaseInstruments;
+    for (const target of targets) {
+      this.barConsolidator.setTargetTimeframes(target.instrumentId, target.timeframes);
+      if (this.barConsolidator.getTargetTimeframes(target.instrumentId).length > 0) {
+        nextBases.add(target.instrumentId);
+      }
+    }
+    for (const oldId of prevBases) {
+      if (!nextBases.has(oldId)) {
+        this.barConsolidator.clearInstrument(oldId);
+      }
+    }
+    this.synthesizedBaseInstruments = nextBases;
+    await this.refreshManagedStreams();
+  }
+
+  async requestLazyWarmup(
+    instrumentId: string,
+    timeframe: Timeframe,
+    limitBars = 250,
+  ): Promise<number> {
+    if (this.isClosed || !this.dataFoundation.warmupViewingHistory) {
+      return 0;
+    }
+    const key = `${instrumentId}|${timeframe}`;
+    const existing = this.lazyWarmupInFlight.get(key);
+    if (existing) {
+      return existing;
+    }
+    const p = this.dataFoundation.warmupViewingHistory(instrumentId, timeframe, limitBars);
+    this.lazyWarmupInFlight.set(key, p);
+    try {
+      return await p;
+    } finally {
+      if (this.lazyWarmupInFlight.get(key) === p) {
+        this.lazyWarmupInFlight.delete(key);
+      }
+    }
+  }
+
   async setFocusedStreams(
     targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
   ): Promise<void> {
@@ -1461,6 +1527,14 @@ export class DeterministicCore implements DeterministicCorePort {
             timeframe: "1m",
           });
         }
+      }
+    }
+    for (const instrumentId of this.synthesizedBaseInstruments) {
+      if (this.dataFoundation.instruments.get(instrumentId)) {
+        desiredBars.set(`${instrumentId}:1m`, {
+          instrumentId,
+          timeframe: "1m",
+        });
       }
     }
     return desiredBars;
@@ -2347,56 +2421,71 @@ export class DeterministicCore implements DeterministicCorePort {
 
   async processMarketTick(tick: MarketTickEvent): Promise<readonly AlertTriggerEvent[]> {
     return this.enqueue(async () => {
-      this.eventStreamImpl.emit({
-        type: "market.tick",
-        tsUtc: this.now(),
-        tick,
-      });
-
-      let projection: ChartStateProjection | null = null;
-      if (tick.isBarClosed) {
-        projection = await this.computeChartStateInternal(
-          tick.instrumentId,
-          tick.timeframe,
-          tick.tsAvailable,
-          { persistOverlays: true, strictCutoff: true },
-        );
-      }
-
-      const triggered = await this.evaluateAlertsForTick(tick, projection);
-      if (this.executionEngine) {
-        const currentFinest = this.executionTickTimeframeByInstrument.get(tick.instrumentId);
-        if (
-          currentFinest === undefined ||
-          TIMEFRAME_DURATION_MS[tick.timeframe] <= TIMEFRAME_DURATION_MS[currentFinest]
-        ) {
-          if (
-            currentFinest === undefined ||
-            TIMEFRAME_DURATION_MS[tick.timeframe] < TIMEFRAME_DURATION_MS[currentFinest]
-          ) {
-            this.executionTickTimeframeByInstrument.set(tick.instrumentId, tick.timeframe);
-          }
-          await this.executionEngine.processMarketBar(tick.bar, tick.tsAvailable);
+      const triggered: AlertTriggerEvent[] = [
+        ...(await this.processSingleTickInternal(tick)),
+      ];
+      if (tick.timeframe === "1m") {
+        const consolidated = this.barConsolidator.ingest1mTick(tick);
+        for (const cTick of consolidated) {
+          triggered.push(...(await this.processSingleTickInternal(cTick)));
         }
-      }
-      const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
-      const barClose = assertDecimalStr(tick.bar.close);
-      const barHigh = assertDecimalStr(tick.bar.high);
-      const barLow = assertDecimalStr(tick.bar.low);
-      this.lastCloseByStream.set(streamKey, barClose);
-      if (tick.isBarClosed) {
-        this.lastBarExtremeByStream.delete(streamKey);
-      } else {
-        const prevExtreme = this.lastBarExtremeByStream.get(streamKey);
-        const sameBar = prevExtreme !== undefined && prevExtreme.tsEvent === tick.tsEvent;
-        this.lastBarExtremeByStream.set(streamKey, {
-          tsEvent: tick.tsEvent,
-          high: sameBar && cmpDec(prevExtreme.high, barHigh) > 0 ? prevExtreme.high : barHigh,
-          low: sameBar && cmpDec(prevExtreme.low, barLow) < 0 ? prevExtreme.low : barLow,
-        });
       }
       return triggered;
     });
+  }
+
+  private async processSingleTickInternal(
+    tick: MarketTickEvent,
+  ): Promise<readonly AlertTriggerEvent[]> {
+    this.eventStreamImpl.emit({
+      type: "market.tick",
+      tsUtc: this.now(),
+      tick,
+    });
+
+    let projection: ChartStateProjection | null = null;
+    if (tick.isBarClosed) {
+      projection = await this.computeChartStateInternal(
+        tick.instrumentId,
+        tick.timeframe,
+        tick.tsAvailable,
+        { persistOverlays: true, strictCutoff: true },
+      );
+    }
+
+    const triggered = await this.evaluateAlertsForTick(tick, projection);
+    if (this.executionEngine) {
+      const currentFinest = this.executionTickTimeframeByInstrument.get(tick.instrumentId);
+      if (
+        currentFinest === undefined ||
+        TIMEFRAME_DURATION_MS[tick.timeframe] <= TIMEFRAME_DURATION_MS[currentFinest]
+      ) {
+        if (
+          currentFinest === undefined ||
+          TIMEFRAME_DURATION_MS[tick.timeframe] < TIMEFRAME_DURATION_MS[currentFinest]
+        ) {
+          this.executionTickTimeframeByInstrument.set(tick.instrumentId, tick.timeframe);
+        }
+        await this.executionEngine.processMarketBar(tick.bar, tick.tsAvailable);
+      }
+    }
+    const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
+    const barClose = assertDecimalStr(tick.bar.close);
+    const barHigh = assertDecimalStr(tick.bar.high);
+    const barLow = assertDecimalStr(tick.bar.low);
+    this.lastCloseByStream.set(streamKey, barClose);
+    if (tick.isBarClosed) {
+      this.lastBarExtremeByStream.delete(streamKey);
+    } else {
+      const prevExtreme = this.lastBarExtremeByStream.get(streamKey);
+      const sameBar = prevExtreme !== undefined && prevExtreme.tsEvent === tick.tsEvent;
+      this.lastBarExtremeByStream.set(streamKey, {
+        tsEvent: tick.tsEvent,
+        high: sameBar && cmpDec(prevExtreme.high, barHigh) > 0 ? prevExtreme.high : barHigh,
+        low: sameBar && cmpDec(prevExtreme.low, barLow) < 0 ? prevExtreme.low : barLow,
+      });
+    }
+    return triggered;
   }
 
   private async evaluateAlertsForTick(

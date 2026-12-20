@@ -118,6 +118,8 @@ export interface TalariaDataFoundationOptions {
   readonly maxGapBars?: number;
   readonly viewingCacheMaxDays?: number;
   readonly viewingCacheMaxBars?: number;
+  readonly warmupConcurrency?: number;
+  readonly warmupPaceMs?: number;
   readonly degradedFetchCooldownMs?: number;
   readonly awaitTailCatchupTimeoutMs?: number;
   readonly autoCompactionDelayMs?: number;
@@ -284,6 +286,12 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly viewingCache: ViewingCacheStore;
   private readonly viewingCacheMaxDays: number;
   private readonly viewingCacheMaxBars: number;
+  private readonly warmupConcurrency: number;
+  private readonly warmupPaceMs: number;
+  private readonly warmupInFlight = new Map<string, Promise<number>>();
+  private warmupActiveCount = 0;
+  private readonly warmupWaiters: Array<() => void> = [];
+  private lastWarmupStartedTs = 0;
   private readonly degradedFetchCooldownMs: number;
   private readonly awaitTailCatchupTimeoutMs: number;
   private readonly autoCompactionDelayMs: number;
@@ -420,6 +428,8 @@ export class TalariaDataFoundation implements DataFoundation {
     });
     this.viewingCacheMaxDays = this.viewingCache.maxRetentionDays;
     this.viewingCacheMaxBars = this.viewingCache.maxBarsPerInstrument;
+    this.warmupConcurrency = Math.max(1, options.warmupConcurrency ?? 2);
+    this.warmupPaceMs = Math.max(0, options.warmupPaceMs ?? 250);
     this.degradedFetchCooldownMs =
       options.degradedFetchCooldownMs ?? DEFAULT_DEGRADED_FETCH_COOLDOWN_MS;
     this.awaitTailCatchupTimeoutMs = Math.max(
@@ -3508,6 +3518,131 @@ export class TalariaDataFoundation implements DataFoundation {
     entry.promise = promise;
     this.autoBackfillInFlight.set(streamKey, entry);
     return promise.then((result) => ({ result, coalesced: false }));
+  }
+
+  /**
+   * Lightly warms recent bars strictly into `Viewing Cache` (or reads existing archived coverage).
+   * Throttled by concurrency + pacing queue and single-flight deduped.
+   * NEVER promotes an unarchived instrument into `Archived Dataset`.
+   */
+  async warmupViewingHistory(
+    instrumentId: string,
+    timeframe: Timeframe,
+    limitBars = 250,
+  ): Promise<number> {
+    this.assertOpen();
+    if (this.readOnly || this.closed) {
+      return 0;
+    }
+    const instrument = this.instruments.get(instrumentId);
+    if (!instrument) {
+      throw new Error(`Unknown instrumentId: ${instrumentId}`);
+    }
+    const effectiveLimit = Math.max(1, Math.min(Math.floor(limitBars), 300, this.viewingCacheMaxBars));
+    const flightKey = `${instrumentId}|${timeframe}`;
+    const existing = this.warmupInFlight.get(flightKey);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async (): Promise<number> => {
+      const nowTs = this.now();
+      const targetEndTs = latestClosedBarEndTs(nowTs, timeframe);
+      if (targetEndTs <= 0) {
+        return 0;
+      }
+      const targetStartTs = stepBarWindowStart(targetEndTs, timeframe, effectiveLimit);
+      const archived = this.isArchivedInstrument(instrumentId);
+      const cooldownKey = `${flightKey}|warmup`;
+      if (this.isGapInCooldown(cooldownKey, nowTs)) {
+        return 0;
+      }
+
+      if (archived) {
+        const view = await this.readPitView(
+          {
+            instrumentId,
+            timeframe,
+            cutoffTs: nowTs,
+            limitBars: effectiveLimit,
+            includeDerivatives: false,
+          },
+          instrument,
+        );
+        if (view.bars.length >= effectiveLimit) {
+          return 0;
+        }
+      } else {
+        const covered = this.viewingCache.getBarCoverage(instrumentId, timeframe);
+        const missing = subtractCoverageIntervals(
+          { startTs: targetStartTs, endTs: targetEndTs },
+          covered,
+        );
+        if (missing.length === 0) {
+          return 0;
+        }
+      }
+
+      while (this.warmupActiveCount >= this.warmupConcurrency && !this.closed) {
+        await new Promise<void>((resolve) => {
+          this.warmupWaiters.push(resolve);
+        });
+      }
+      if (this.closed) {
+        return 0;
+      }
+      this.warmupActiveCount += 1;
+      try {
+        if (this.warmupPaceMs > 0) {
+          const elapsed = this.now() - this.lastWarmupStartedTs;
+          if (this.lastWarmupStartedTs > 0 && elapsed < this.warmupPaceMs) {
+            await sleepWithAbort(this.warmupPaceMs - elapsed, this.closeAbortController.signal);
+          }
+        }
+        if (this.closed) {
+          return 0;
+        }
+        this.lastWarmupStartedTs = this.now();
+        const result = await this.backfillIntoTarget(
+          {
+            instrumentId,
+            timeframe,
+            sinceTs: targetStartTs,
+            untilTs: targetEndTs - 1,
+            limit: effectiveLimit,
+            granularity: timeframe,
+            includeDerivatives: false,
+            strictSince: true,
+          },
+          archived ? "hot" : "viewing",
+        );
+        if (result.degraded) {
+          this.markGapCooldown(cooldownKey, this.now());
+        }
+        if (!this.closed && result.closedBars.length > 0) {
+          this.emitBarsBackfilled({
+            instrumentId,
+            timeframe,
+            bars: result.closedBars,
+            reason: "catchup",
+          });
+        }
+        return result.barsIngested;
+      } finally {
+        this.warmupActiveCount = Math.max(0, this.warmupActiveCount - 1);
+        const nextWaiter = this.warmupWaiters.shift();
+        nextWaiter?.();
+      }
+    })();
+
+    this.warmupInFlight.set(flightKey, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.warmupInFlight.get(flightKey) === promise) {
+        this.warmupInFlight.delete(flightKey);
+      }
+    }
   }
 
   async ensureRecentHistory(
@@ -6765,6 +6900,7 @@ export class TalariaDataFoundation implements DataFoundation {
     await this.downloadManager.close();
     await Promise.allSettled([
       ...tickerTasks,
+      ...this.warmupInFlight.values(),
       ...this.backgroundDerivWarmupInFlight.values(),
       ...this.backgroundCatchupInFlight.values(),
       ...Array.from(this.autoBackfillInFlight.values(), (entry) => entry.promise),

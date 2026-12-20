@@ -20,6 +20,7 @@ import {
   mulDec,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
+import { BinanceCombinedStreamMux } from "./combined-stream-mux.js";
 import {
   DEFAULT_BATCH_REST_TIMEOUT_MS,
   DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
@@ -183,6 +184,7 @@ export type BinanceFetchLike = (
 }>;
 
 export interface WebSocketLike {
+  readonly readyState?: number;
   addEventListener(
     type: "open" | "message" | "error" | "close",
     listener: (event: unknown) => void,
@@ -191,6 +193,7 @@ export interface WebSocketLike {
     type: "open" | "message" | "error" | "close",
     listener: (event: unknown) => void,
   ): void;
+  send?(data: string): void;
   close(code?: number, reason?: string): void;
 }
 
@@ -200,6 +203,11 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly markPriceWsFactory?: (url: string) => WebSocketLike;
   readonly tickerWsFactory?: (url: string) => WebSocketLike;
   readonly tickerWsMaxLifetimeMs?: number;
+  readonly combinedStreamWsFactory?: (url: string) => WebSocketLike;
+  readonly useCombinedStreams?: boolean;
+  readonly combinedStreamMaxStreams?: number;
+  readonly combinedStreamControlPaceMs?: number;
+  readonly combinedStreamMaxLifetimeMs?: number;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
   readonly periodicDerivBucketMs?: number;
@@ -227,6 +235,7 @@ const BINANCE_SPOT_BASE = "https://api.binance.com";
 const BINANCE_SPOT_VISION_API_BASE = "https://data-api.binance.vision";
 const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/market/ws";
 const BINANCE_FSTREAM_COMBINED_WS_BASE = "wss://fstream.binance.com/market/stream";
+const BINANCE_SPOT_COMBINED_WS_BASE = "wss://stream.binance.com:9443/stream";
 const DEFAULT_TICKER_WS_MAX_LIFETIME_MS = 23 * 60 * 60 * 1_000;
 const BINANCE_SPOT_WS_BASE = "wss://stream.binance.com:9443/ws";
 const BINANCE_VISION_BASE = "https://data.binance.vision";
@@ -621,6 +630,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly markPriceWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly tickerWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly tickerWsMaxLifetimeMs: number;
+  private readonly combinedStreamWsFactory: ((url: string) => WebSocketLike) | undefined;
+  private readonly useCombinedStreams: boolean | undefined;
+  private readonly combinedStreamMaxStreams: number | undefined;
+  private readonly combinedStreamControlPaceMs: number | undefined;
+  private readonly combinedStreamMaxLifetimeMs: number | undefined;
+  private readonly combinedMuxByScope = new Map<"fapi" | "spot", BinanceCombinedStreamMux>();
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
   private readonly activeTickerSockets = new Set<WebSocketLike>();
@@ -732,6 +747,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       1,
       options.tickerWsMaxLifetimeMs ?? DEFAULT_TICKER_WS_MAX_LIFETIME_MS,
     );
+    this.combinedStreamWsFactory = options.combinedStreamWsFactory;
+    this.useCombinedStreams = options.useCombinedStreams;
+    this.combinedStreamMaxStreams = options.combinedStreamMaxStreams;
+    this.combinedStreamControlPaceMs = options.combinedStreamControlPaceMs;
+    this.combinedStreamMaxLifetimeMs = options.combinedStreamMaxLifetimeMs;
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
     this.periodicDerivBucketMs = Math.max(
@@ -2705,6 +2725,129 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     );
   }
 
+  private getCombinedStreamMux(scope: "fapi" | "spot"): BinanceCombinedStreamMux {
+    const existing = this.combinedMuxByScope.get(scope);
+    if (existing) {
+      return existing;
+    }
+    const url =
+      scope === "spot" ? BINANCE_SPOT_COMBINED_WS_BASE : BINANCE_FSTREAM_COMBINED_WS_BASE;
+    const mux = new BinanceCombinedStreamMux({
+      url,
+      wsFactory: this.combinedStreamWsFactory,
+      maxStreamsPerConnection: this.combinedStreamMaxStreams,
+      controlPaceMs: this.combinedStreamControlPaceMs,
+      maxConnectionLifetimeMs: this.combinedStreamMaxLifetimeMs,
+      now: this.now,
+      explicitProxyUrl: this.explicitProxyUrl,
+    });
+    this.combinedMuxByScope.set(scope, mux);
+    return mux;
+  }
+
+  private processKlineEnvelope(
+    parsed: unknown,
+    instrument: Instrument,
+    timeframe: Timeframe,
+    rawSymbol: string,
+    state: { currentOpenBar: BarRecord | null; lastClosedTsEvent: number },
+    queue: MarketTickEvent[],
+  ): boolean {
+    if (!parsed || typeof parsed !== "object") return false;
+    const envelope = parsed as { k?: unknown };
+    if (!envelope.k || typeof envelope.k !== "object") return false;
+    const k = envelope.k as {
+      t?: unknown;
+      T?: unknown;
+      s?: unknown;
+      i?: unknown;
+      o?: unknown;
+      h?: unknown;
+      l?: unknown;
+      c?: unknown;
+      v?: unknown;
+      n?: unknown;
+      x?: unknown;
+      q?: unknown;
+      V?: unknown;
+      Q?: unknown;
+    };
+    if (typeof k.s === "string" && k.s.toUpperCase() !== rawSymbol.toUpperCase()) {
+      return false;
+    }
+    if (typeof k.i === "string" && k.i !== timeframe) {
+      return false;
+    }
+    const tsOpen = parseSafeInt(k.t);
+    if (tsOpen === null || tsOpen <= state.lastClosedTsEvent) {
+      return false;
+    }
+    const tsAvailable = this.now();
+    const isClosed = k.x === true;
+    const tuple: readonly (number | string | undefined)[] = [
+      tsOpen,
+      k.o as string | number | undefined,
+      k.h as string | number | undefined,
+      k.l as string | number | undefined,
+      k.c as string | number | undefined,
+      k.v as string | number | undefined,
+      k.T as number | string | undefined,
+      k.q as string | number | undefined,
+      k.n as number | string | undefined,
+      k.V as string | number | undefined,
+      k.Q as string | number | undefined,
+    ];
+    const candidate = normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, isClosed);
+    let pushed = false;
+
+    if (
+      state.currentOpenBar &&
+      tsOpen > state.currentOpenBar.tsEvent &&
+      state.currentOpenBar.tsEvent > state.lastClosedTsEvent
+    ) {
+      const closedPrev: BarRecord = { ...state.currentOpenBar, isClosed: true, tsAvailable };
+      state.lastClosedTsEvent = closedPrev.tsEvent;
+      state.currentOpenBar = null;
+      queue.push({
+        instrumentId: instrument.instrumentId,
+        timeframe,
+        tsEvent: closedPrev.tsEvent,
+        tsAvailable,
+        bar: closedPrev,
+        isBarClosed: true,
+      });
+      pushed = true;
+    }
+
+    if (isClosed) {
+      state.lastClosedTsEvent = candidate.tsEvent;
+      state.currentOpenBar = null;
+      queue.push({
+        instrumentId: instrument.instrumentId,
+        timeframe,
+        tsEvent: candidate.tsEvent,
+        tsAvailable,
+        bar: candidate,
+        isBarClosed: true,
+      });
+      return true;
+    }
+
+    if (!state.currentOpenBar || !sameOhlcvBar(state.currentOpenBar, candidate)) {
+      state.currentOpenBar = candidate;
+      queue.push({
+        instrumentId: instrument.instrumentId,
+        timeframe,
+        tsEvent: candidate.tsEvent,
+        tsAvailable,
+        bar: candidate,
+        isBarClosed: false,
+      });
+      return true;
+    }
+    return pushed;
+  }
+
   async *streamBars(
     instrument: Instrument,
     timeframe: Timeframe,
@@ -2713,8 +2856,66 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     if (signal?.aborted || this.closed) {
       return;
     }
+    const shouldUseMux =
+      this.useCombinedStreams === true ||
+      (this.useCombinedStreams !== false && this.klineWsFactory === undefined);
+    if (shouldUseMux) {
+      yield* this.streamBarsViaCombinedMux(instrument, timeframe, signal);
+      return;
+    }
 
     yield* this.streamBarsViaNativeWs(instrument, timeframe, signal);
+  }
+
+  private async *streamBarsViaCombinedMux(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    signal?: AbortSignal,
+  ): AsyncIterable<MarketTickEvent> {
+    const scope = instrument.contractType === "spot" ? "spot" : "fapi";
+    this.throwIfScopeAccessBlocked(scope, `streamBars:${instrument.symbol}`);
+    const rawSymbol = toBinanceRawSymbol(instrument);
+    const streamName = `${rawSymbol.toLowerCase()}@kline_${timeframe}`;
+    const mux = this.getCombinedStreamMux(scope);
+    const queue: MarketTickEvent[] = [];
+    const klineState: { currentOpenBar: BarRecord | null; lastClosedTsEvent: number } = {
+      currentOpenBar: null,
+      lastClosedTsEvent: -1,
+    };
+    let wake: (() => void) | null = null;
+    const notifyWake = (): void => {
+      const fn = wake;
+      wake = null;
+      fn?.();
+    };
+    const unsubscribe = mux.subscribe(streamName, (data) => {
+      try {
+        if (this.processKlineEnvelope(data, instrument, timeframe, rawSymbol, klineState, queue)) {
+          notifyWake();
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    });
+    signal?.addEventListener("abort", notifyWake, { once: true });
+    this.closeController.signal.addEventListener("abort", notifyWake, { once: true });
+
+    try {
+      while (!signal?.aborted && !this.closed) {
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          yield next;
+          if (signal?.aborted || this.closed) return;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+    } finally {
+      unsubscribe();
+      signal?.removeEventListener("abort", notifyWake);
+      this.closeController.signal.removeEventListener("abort", notifyWake);
+    }
   }
 
   private async *streamBarsViaNativeWs(
@@ -3789,6 +3990,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
     this.activeTickerSockets.clear();
+    for (const mux of this.combinedMuxByScope.values()) {
+      mux.close();
+    }
+    this.combinedMuxByScope.clear();
   }
 }
 
