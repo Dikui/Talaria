@@ -8,22 +8,29 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { widgetActions } from "@talaria/vela/plugin";
 import type { VelaWorkspaceOptions } from "@talaria/vela/workspace";
 import {
   assertDecimalStr,
   type BarRecord,
   type ChartOverlay,
+  type EvidenceSnapshot,
   type Instrument,
   type SetWebhookConfigInput,
+  type SubAccountConfig,
   type TriggerWakeupInput,
   type VenueDescriptor,
   type WakeupEvent,
   type WakeupFocusState,
   type WebhookState,
 } from "@talaria/types";
+import { TALARIA_ACTION_IDS } from "../src/chart/vela-workspace-chrome.js";
 import { VelaWorkbenchHost, type VelaWorkspaceLike } from "../src/renderer/components/VelaWorkbenchHost.js";
 import { ExternalAiConnectModal } from "../src/renderer/components/ExternalAiConnectModal.js";
-import { buildWakeupClipboardPacket } from "../src/renderer/components/WakeupCollabBar.js";
+import {
+  ActiveWakeupBanner,
+  buildWakeupClipboardPacket,
+} from "../src/renderer/components/WakeupComposer.js";
 import { WorkbenchContext, type WorkbenchContextValue } from "../src/renderer/context/WorkbenchContext.js";
 import { formatLocalMinuteLabel } from "../src/renderer/lib/format.js";
 import type { TalariaGatewayClient } from "../src/renderer/lib/gateway-client.js";
@@ -92,6 +99,8 @@ function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
   const chartEventListeners = new Map<string, Set<(payload?: unknown) => void>>();
   const rendererSet = vi.fn();
   const drawingSelectionListeners = new Set<(payload: { ids: string[] }) => void>();
+  let activeCellRef: { symbol: string; timeframe: string; id: string } | null = null;
+  const wsListeners = new Map<string, Set<(payload?: unknown) => void>>();
 
   const serializedDrawings = overlays.map((ov, idx) => ({
     id: `draw-${idx + 1}`,
@@ -190,6 +199,7 @@ function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
         host: cellHost,
         chart,
       };
+      activeCellRef = cell;
 
       return {
         root,
@@ -210,7 +220,15 @@ function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
         setTheme: vi.fn(),
         setLocale: vi.fn(),
         setLayout: vi.fn(),
-        on: vi.fn(() => () => {}),
+        on: vi.fn((event: string, cb: (payload?: unknown) => void) => {
+          let set = wsListeners.get(event);
+          if (!set) {
+            set = new Set();
+            wsListeners.set(event, set);
+          }
+          set.add(cb);
+          return () => set.delete(cb);
+        }) as unknown as VelaWorkspaceLike["on"],
         getState: vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] })),
         applyState: vi.fn(),
         toast: vi.fn(),
@@ -232,8 +250,46 @@ function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
         cb({ ids: [drawingId] });
       }
     },
+    setActiveMarket: (symbol: string, timeframe: string) => {
+      if (!activeCellRef) return;
+      activeCellRef.id = "c2";
+      activeCellRef.symbol = symbol;
+      activeCellRef.timeframe = timeframe;
+      for (const cb of wsListeners.get("cell:active") ?? []) {
+        cb({ id: "c2" });
+      }
+    },
   };
 }
+
+const PAPER_SUB_ACCOUNT: SubAccountConfig = {
+  subAccountId: "sa-paper-1",
+  displayName: "Paper Default",
+  mode: "paper",
+  venue: "binance",
+  marginMode: "isolated",
+  positionMode: "one_way",
+  initialBalance: assertDecimalStr("10000"),
+  quoteAsset: "USDT",
+  maxLeverage: 10,
+  maxCompositeLeverage: assertDecimalStr("3"),
+  defaultRUnitPct: assertDecimalStr("1"),
+  maxSingleRPct: assertDecimalStr("2"),
+  maxOpenRiskR: assertDecimalStr("3"),
+  maxClusterRiskR: assertDecimalStr("2"),
+  minNetRR: assertDecimalStr("1.5"),
+  liqSafetyBufferPct: assertDecimalStr("1"),
+  dailyLossLimitPct: assertDecimalStr("5"),
+  peakDrawdownSoftPct: assertDecimalStr("10"),
+  peakDrawdownHardPct: assertDecimalStr("20"),
+  maxConsecutiveLosses: 3,
+  highVolPercentileThreshold: assertDecimalStr("80"),
+  highVolRiskScale: assertDecimalStr("0.5"),
+  minProfitRForBreakeven: assertDecimalStr("1"),
+  active: true,
+  createdTs: BASE_TS,
+  updatedTs: BASE_TS,
+};
 
 function makeGatewayClientAndContext(options: {
   readonly locale?: "zh-CN" | "en";
@@ -243,6 +299,22 @@ function makeGatewayClientAndContext(options: {
   readonly initialWakeups?: readonly WakeupEvent[];
   readonly initialFocus?: WakeupFocusState;
   readonly initialWebhook?: WebhookState;
+  readonly subAccounts?: readonly SubAccountConfig[];
+  readonly activeSubAccountId?: string;
+  readonly instrumentId?: string;
+  readonly timeframe?: "1h" | "4h";
+  readonly triggerWakeupImpl?: (input: TriggerWakeupInput) => Promise<{
+    wakeup: WakeupEvent;
+    snapshotId: string;
+    webhookQueued: boolean;
+  }>;
+  readonly clearActiveWakeupFocus?: () => Promise<WakeupFocusState>;
+  readonly updateWakeupStatus?: (
+    wakeupId: string,
+    input: { status: "READ_BY_AGENT" | "COMPLETED"; closeWithoutConclusion?: boolean },
+  ) => Promise<WakeupEvent>;
+  readonly inspectSnapshot?: (snapshotId: string) => Promise<void>;
+  readonly snapshot?: EvidenceSnapshot | null;
 } = {}) {
   const locale = options.locale ?? "zh-CN";
   const theme = options.theme ?? "dark";
@@ -280,6 +352,9 @@ function makeGatewayClientAndContext(options: {
   let recentWakeups: WakeupEvent[] = [...(options.initialWakeups ?? [])];
 
   const triggerWakeup = vi.fn(async (input: TriggerWakeupInput) => {
+    if (options.triggerWakeupImpl) {
+      return options.triggerWakeupImpl(input);
+    }
     triggeredWakeups.push(input);
     const created: WakeupEvent = {
       wakeupId: `wk-${triggeredWakeups.length}`,
@@ -370,7 +445,7 @@ function makeGatewayClientAndContext(options: {
       throw new Error(`unused ${alertId}`);
     },
     listAlertTriggers: async () => [],
-    getSnapshot: async () => null,
+    getSnapshot: async () => options.snapshot ?? null,
     listAuditRecords: async () => [],
     getSystemState: async () => ({ mode: "ANALYSIS_ONLY", tsUtc: Date.now() }),
     triggerLatchingStop: async () => ({ mode: "LATCHED_STOP" }),
@@ -426,10 +501,10 @@ function makeGatewayClientAndContext(options: {
   };
 
   const ctx: WorkbenchContextValue = {
-    instrumentId: "BINANCE:BTC-USDT-PERP",
+    instrumentId: options.instrumentId ?? "BINANCE:BTC-USDT-PERP",
     activeInstrument: INSTRUMENTS[0]!,
     activeVenue: "binance",
-    timeframe: "1h",
+    timeframe: options.timeframe ?? "1h",
     venues: VENUES,
     venueCapabilities: [],
     instruments: INSTRUMENTS,
@@ -463,6 +538,8 @@ function makeGatewayClientAndContext(options: {
     wakeupFocus,
     recentWakeups,
     webhookState,
+    subAccounts: options.subAccounts ?? [PAPER_SUB_ACCOUNT],
+    activeSubAccountId: options.activeSubAccountId ?? PAPER_SUB_ACCOUNT.subAccountId,
     setInstrumentId: vi.fn(),
     setTimeframe: vi.fn(),
     discoverVenueInstruments: async () => INSTRUMENTS,
@@ -479,7 +556,7 @@ function makeGatewayClientAndContext(options: {
     reviewDraft: async () => {},
     createAlertRule: async () => {},
     disableAlertRule: async () => {},
-    inspectSnapshot: async () => {},
+    inspectSnapshot: options.inspectSnapshot ?? (async () => {}),
     clearInspectedSnapshot: vi.fn(),
     triggerLatchingStop: async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }),
     releaseLatchingStop: async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }),
@@ -493,6 +570,12 @@ function makeGatewayClientAndContext(options: {
     togglePinnedCollector: async () => {},
     refreshAll: async () => {},
     triggerWakeup,
+    clearActiveWakeupFocus: options.clearActiveWakeupFocus
+      ? async () => {
+          await options.clearActiveWakeupFocus!();
+        }
+      : undefined,
+    updateWakeupStatus: options.updateWakeupStatus,
     setWebhookConfig,
   };
 
@@ -506,7 +589,7 @@ function makeGatewayClientAndContext(options: {
 }
 
 describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Webhook UI", () => {
-  it("supports single-bar click, Shift+drag range selection, Range-Pick click, and overlay selection with BACKTEST vs LIVE cutoff and clipboard anchor", async () => {
+  it("replaces persistent WakeupCollabBar with composer popover, pick banner, and active banner while supporting full anchor & cutoff flow", async () => {
     const clipboardSpy = vi.fn<(text: string) => Promise<void>>(async () => {});
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText: clipboardSpy },
@@ -534,50 +617,60 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       </WorkbenchContext.Provider>,
     );
 
-    // 1. Default pick mode is Off: plain bar click does not trigger selection
-    const pickOffBtn = screen.getByTestId("wakeup-pick-off-btn");
-    const singleBtn = screen.getByTestId("wakeup-single-mode-btn");
-    const cellHost = document.querySelector(".vela-cell-host") as HTMLElement;
-    expect(cellHost).toBeTruthy();
-    expect(pickOffBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(singleBtn.getAttribute("aria-pressed")).toBe("false");
+    // 0. Idle state has NO persistent WakeupCollabBar
+    expect(screen.queryByTestId("wakeup-collab-bar")).toBeNull();
+    expect(screen.queryByTestId("wakeup-composer-popover")).toBeNull();
+    expect(screen.queryByTestId("wakeup-pick-banner")).toBeNull();
+    expect(screen.queryByTestId("wakeup-active-banner")).toBeNull();
 
+    // Open composer popover -> send is disabled without anchor, account mode is separate from scope
+    const triggerBtn = screen.getByTestId("wakeup-composer-trigger");
+    fireEvent.click(triggerBtn);
+    const popover = screen.getByTestId("wakeup-composer-popover");
+    expect(popover.getAttribute("aria-modal")).toBe("false");
+    expect((screen.getByTestId("wakeup-trigger-btn") as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByTestId("wakeup-account-mode-note").textContent).toContain("Paper");
+    expect(screen.getByTestId("wakeup-mode-selector").textContent).not.toContain("Paper");
+
+    // Plain bar click while not picking does not select anything
     act(() => {
       wsMock.emitBarClick(BASE_TS + STEP_MS);
     });
-    expect(screen.getByTestId("wakeup-selection-pill").textContent).not.toContain("Single Bar");
+    expect(screen.queryByTestId("wakeup-selection-pill")).toBeNull();
 
-    // Enter single-bar mode -> updates hint/cursor/renderer, Escape cancels back to Off
-    fireEvent.click(singleBtn);
-    expect(singleBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(pickOffBtn.getAttribute("aria-pressed")).toBe("false");
+    // 1. Click "Pick on chart…" -> composer collapses, single-row pick banner opens with Shift+drag bar range hint
+    fireEvent.click(screen.getByTestId("wakeup-pick-start-btn"));
+    expect(screen.queryByTestId("wakeup-composer-popover")).toBeNull();
+    const pickBanner = screen.getByTestId("wakeup-pick-banner");
+    expect(pickBanner.textContent).toContain("Shift+drag");
+    const cellHost = document.querySelector(".vela-cell-host") as HTMLElement;
     expect(cellHost.classList.contains("is-wakeup-picking")).toBe(true);
     expect(wsMock.rendererSet).toHaveBeenCalledWith("drawingsInteractive", false);
     expect(wsMock.rendererSet).toHaveBeenCalledWith(
       "crosshairOverride",
       expect.objectContaining({ vertical: true, horizontal: false }),
     );
-    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Click a bar to select");
 
+    // Esc cancels pick banner and returns focus to trigger button
     act(() => {
       fireEvent.keyDown(document, { key: "Escape" });
     });
-    expect(pickOffBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(singleBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByTestId("wakeup-pick-banner")).toBeNull();
     expect(cellHost.classList.contains("is-wakeup-picking")).toBe(false);
     expect(wsMock.rendererSet).toHaveBeenCalledWith("drawingsInteractive", true);
     expect(wsMock.rendererSet).toHaveBeenCalledWith("crosshairOverride", null);
+    expect(document.activeElement).toBe(triggerBtn);
 
-    // Re-enter single-bar mode -> clicking one bar selects single_bar, highlights chart, and auto-returns to Off
-    fireEvent.click(singleBtn);
+    // Re-open composer -> Pick on chart -> click bar -> banner stays visible showing selection -> Done reopens composer with anchor filled
+    fireEvent.click(triggerBtn);
+    fireEvent.click(screen.getByTestId("wakeup-pick-start-btn"));
     act(() => {
       wsMock.emitBarClick(BASE_TS + STEP_MS);
     });
-    expect(pickOffBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(singleBtn.getAttribute("aria-pressed")).toBe("false");
     expect(cellHost.classList.contains("is-wakeup-picking")).toBe(false);
     expect(wsMock.rendererSet).toHaveBeenCalledWith("drawingsInteractive", true);
     expect(wsMock.rendererSet).toHaveBeenCalledWith("crosshairOverride", null);
+    expect(screen.getByTestId("wakeup-pick-banner")).toBeTruthy();
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Single Bar");
     expect(wsMock.rendererSet).toHaveBeenCalledWith(
       "highlights",
@@ -588,6 +681,12 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
         }),
       ]),
     );
+
+    fireEvent.click(screen.getByTestId("wakeup-pick-done-btn"));
+    expect(screen.queryByTestId("wakeup-pick-banner")).toBeNull();
+    expect(screen.getByTestId("wakeup-composer-popover")).toBeTruthy();
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Single Bar");
+    expect((screen.getByTestId("wakeup-trigger-btn") as HTMLButtonElement).disabled).toBe(false);
 
     // Switch to BACKTEST and add note, then trigger Wake AI
     fireEvent.click(screen.getByTestId("wakeup-mode-backtest"));
@@ -607,11 +706,14 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     expect(clipboardSpy.mock.calls[0]![0]).toContain("BACKTEST");
     expect(clipboardSpy.mock.calls[0]![0]).toContain("snap-1");
 
-    // Offline guidance shown because no external AI client is online
+    // Offline guidance shown because no external AI client is online; draft preserved!
     expect(screen.getByTestId("wakeup-offline-guidance")).toBeTruthy();
     expect(screen.getByTestId("wakeup-open-connect-btn")).toBeTruthy();
+    expect((screen.getByTestId("wakeup-note-input") as HTMLTextAreaElement).value).toBe(
+      "Check fake breakdown on bar 1",
+    );
 
-    // 2. Shift+drag range selection across bars 0..3 while Off; Shift+click without drag does not pick single bar
+    // 2. Shift+drag range selection across bars 0..3 while composer open; Shift+click without drag does not pick single bar
     act(() => {
       fireEvent.pointerDown(cellHost, { button: 0, clientX: 0, shiftKey: true });
       fireEvent.pointerMove(document, { clientX: 375 });
@@ -636,13 +738,15 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     expect(triggeredWakeups[1]!.cutoffTs).toBe(BASE_TS + 4 * STEP_MS);
     expect(triggeredWakeups[1]!.anchor.kind).toBe("bar_range");
 
-    // 3. Range-Pick toggle + two bar clicks
+    // 3. Re-pick -> Range mode + two bar clicks -> Done
+    fireEvent.click(screen.getByTestId("wakeup-repick-btn"));
     fireEvent.click(screen.getByTestId("wakeup-range-mode-btn"));
     act(() => {
       wsMock.emitBarClick(BASE_TS + STEP_MS);
       wsMock.emitBarClick(BASE_TS + 2 * STEP_MS);
     });
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("2 Bars");
+    fireEvent.click(screen.getByTestId("wakeup-pick-done-btn"));
 
     // 4. Overlay selection via DrawingBridge selection event
     await waitFor(() => {
@@ -658,7 +762,7 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     expect(triggeredWakeups[2]!.anchor.kind).toBe("overlay");
   });
 
-  it("configures & toggles Webhook in both WakeupCollabBar and ExternalAiConnectModal and validates URL", async () => {
+  it("configures & toggles Webhook inside composer popover and ExternalAiConnectModal and validates URL", async () => {
     const { gatewayClient, ctx, savedWebhooks } = makeGatewayClientAndContext({
       locale: "zh-CN",
       theme: "light",
@@ -687,7 +791,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       </WorkbenchContext.Provider>,
     );
 
-    // Open inline Webhook panel in WakeupCollabBar
+    // Open composer popover and expand Webhook section
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
     fireEvent.click(screen.getByTestId("wakeup-webhook-btn"));
     expect(screen.getByTestId("wakeup-webhook-panel")).toBeTruthy();
 
@@ -783,19 +888,25 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
         </WorkbenchContext.Provider>,
       );
 
-      const bar = screen.getByTestId("wakeup-collab-bar");
-      expect(bar.getAttribute("data-theme")).toBe(combo.theme);
-      expect(bar.getAttribute("data-locale")).toBe(combo.locale);
+      expect(screen.queryByTestId("wakeup-collab-bar")).toBeNull();
+      if (combo.empty) {
+        expect(screen.queryByTestId("wakeup-active-banner")).toBeNull();
+      } else {
+        const banner = screen.getByTestId("wakeup-active-banner");
+        expect(banner.getAttribute("data-status")).toBe("WAITING_AGENT");
+        expect(screen.getByTestId("wakeup-focus-note").textContent).toContain(longNote);
+      }
 
-      const focusEl = screen.getByTestId("wakeup-focus-status");
-      expect(focusEl.getAttribute("data-status")).toBe(combo.empty ? "IDLE" : "WAITING_AGENT");
+      fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
+      const popover = screen.getByTestId("wakeup-composer-popover");
+      expect(popover.getAttribute("data-theme")).toBe(combo.theme);
+      expect(popover.getAttribute("data-locale")).toBe(combo.locale);
 
       fireEvent.click(screen.getByTestId("wakeup-history-toggle"));
       if (combo.empty) {
         expect(screen.getByTestId("wakeup-empty-list")).toBeTruthy();
       } else {
         expect(screen.getByTestId("wakeup-item-wk-long-1")).toBeTruthy();
-        expect(screen.getByTestId("wakeup-focus-note").textContent).toContain(longNote);
       }
     }
 
@@ -804,9 +915,351 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       path.resolve(__dirname, "../src/renderer/styles.css"),
       "utf8",
     );
-    expect(css).toContain(".wakeup-collab-bar");
+    expect(css).toContain(".wakeup-composer-popover");
+    expect(css).toContain(".wakeup-task-banner");
     expect(css).toContain("overflow-wrap: anywhere");
     expect(css).toContain("@media (max-width: 640px)");
+  });
+
+  // [medium][spec] Source: issues/02-wakeup-composer.md & spec.md §6.2
+  it("opens the same composer popover on canvas right-click wake action, returns focus on Escape, prevents double-submit, and preserves draft on failure", async () => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: vi.fn(async () => {}) },
+      configurable: true,
+    });
+
+    let rejectFirst: ((err: Error) => void) | null = null;
+    let callCount = 0;
+    const triggerWakeupImpl = vi.fn(
+      (input: TriggerWakeupInput) =>
+        new Promise<{ wakeup: WakeupEvent; snapshotId: string; webhookQueued: boolean }>(
+          (resolve, reject) => {
+            callCount += 1;
+            if (callCount === 1) {
+              rejectFirst = reject;
+              return;
+            }
+            const created: WakeupEvent = {
+              wakeupId: `wk-retry-${callCount}`,
+              source: "HUMAN",
+              instrumentId: input.instrumentId,
+              timeframe: input.timeframe,
+              snapshotId: `snap-retry-${callCount}`,
+              cutoffTs: input.cutoffTs ?? input.anchor.endTs,
+              analysisMode: input.analysisMode,
+              anchor: input.anchor,
+              ...(input.note ? { note: input.note } : {}),
+              status: "WAITING_AGENT",
+              createdTs: BASE_TS,
+              updatedTs: BASE_TS,
+            };
+            resolve({ wakeup: created, snapshotId: created.snapshotId, webhookQueued: false });
+          },
+        ),
+    );
+
+    const { gatewayClient, ctx, overlays } = makeGatewayClientAndContext({
+      locale: "zh-CN",
+      theme: "dark",
+      online: true,
+      triggerWakeupImpl,
+    });
+    const wsMock = makeChartInteractiveWorkspace(overlays);
+
+    render(
+      <WorkbenchContext.Provider value={ctx}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={wsMock.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const triggerBtn = screen.getByTestId("wakeup-composer-trigger");
+    const wsRoot = document.querySelector(".vela-workspace") as HTMLElement;
+    const actionCtx = {
+      host: wsRoot,
+      pointer: { paneKind: "price", time: BASE_TS + STEP_MS, price: 95150 },
+      toast: vi.fn(),
+    };
+    const wakeAct = widgetActions("context:body", actionCtx as never).find(
+      (a) => a.id === TALARIA_ACTION_IDS.contextWakeAiBody,
+    );
+    expect(wakeAct).toBeTruthy();
+    expect(wakeAct!.when?.(actionCtx as never)).toBe(true);
+
+    // Right-click "Wake AI from Here" selects bar AND opens composer directly
+    act(() => {
+      wakeAct!.run(actionCtx as never);
+    });
+    expect(screen.getByTestId("wakeup-composer-popover")).toBeTruthy();
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("单根 K 线");
+
+    // Draft survives Escape close and focus returns to trigger button
+    fireEvent.change(screen.getByTestId("wakeup-note-input"), {
+      target: { value: "保留草稿测试" },
+    });
+    act(() => {
+      fireEvent.keyDown(document, { key: "Escape" });
+    });
+    expect(screen.queryByTestId("wakeup-composer-popover")).toBeNull();
+    expect(document.activeElement).toBe(triggerBtn);
+
+    fireEvent.click(triggerBtn);
+    expect((screen.getByTestId("wakeup-note-input") as HTMLTextAreaElement).value).toBe(
+      "保留草稿测试",
+    );
+
+    // Rapid double-click during in-flight request only triggers once
+    const sendBtn = screen.getByTestId("wakeup-trigger-btn");
+    fireEvent.click(sendBtn);
+    fireEvent.click(sendBtn);
+    expect(triggerWakeupImpl).toHaveBeenCalledTimes(1);
+
+    // Failure shows alert and preserves draft
+    await act(async () => {
+      rejectFirst?.(new Error("网关离线"));
+    });
+    expect(screen.getByTestId("wakeup-feedback-banner").getAttribute("role")).toBe("alert");
+    expect(screen.getByTestId("wakeup-feedback-banner").textContent).toContain("网关离线");
+    expect((screen.getByTestId("wakeup-note-input") as HTMLTextAreaElement).value).toBe(
+      "保留草稿测试",
+    );
+    expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("单根 K 线");
+
+    // Dismissing feedback notice does NOT clear anchor/draft or close composer
+    fireEvent.click(screen.getByTestId("wakeup-feedback-dismiss-btn"));
+    expect(screen.queryByTestId("wakeup-feedback-banner")).toBeNull();
+    expect((screen.getByTestId("wakeup-note-input") as HTMLTextAreaElement).value).toBe(
+      "保留草稿测试",
+    );
+
+    // Retry succeeds -> composer closes (online + clipboard ok) and active dot appears on trigger
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("wakeup-trigger-btn"));
+    });
+    expect(triggerWakeupImpl).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("wakeup-composer-popover")).toBeNull();
+  });
+
+  // [medium][spec] Source: issues/02-wakeup-composer.md §3 & spec.md §5.3
+  it("disables wakeup trigger, blocks context wake action, and hides wakeup banners during read-only snapshot replay", async () => {
+    const snap: EvidenceSnapshot = {
+      snapshotId: "snap-ro-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: BASE_TS + 2 * STEP_MS,
+      reason: "MANUAL_VIEW",
+      sha256: "a".repeat(64),
+      createdTs: BASE_TS + 2 * STEP_MS,
+      barCount: 5,
+      derivativeCount: 0,
+    };
+    const activeWakeup: WakeupEvent = {
+      wakeupId: "wk-active-ro",
+      source: "HUMAN",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      snapshotId: "snap-ro-1",
+      cutoffTs: BASE_TS + STEP_MS,
+      analysisMode: "LIVE",
+      anchor: {
+        kind: "single_bar",
+        startTs: BASE_TS + STEP_MS,
+        endTs: BASE_TS + STEP_MS,
+        barCount: 1,
+        label: "Bar 1",
+      },
+      status: "WAITING_AGENT",
+      createdTs: BASE_TS,
+      updatedTs: BASE_TS,
+    };
+    const { gatewayClient, ctx, overlays } = makeGatewayClientAndContext({
+      locale: "zh-CN",
+      theme: "dark",
+      snapshot: snap,
+      initialFocus: { status: "WAITING_AGENT", activeWakeup, waitingCount: 1 },
+      initialWakeups: [activeWakeup],
+    });
+    const wsMock = makeChartInteractiveWorkspace(overlays);
+
+    render(
+      <WorkbenchContext.Provider
+        value={{
+          ...ctx,
+          focusedReplay: {
+            snapshot: snap,
+            parameterSource: "SNAPSHOT_CONTEXT",
+            markerTs: BASE_TS + STEP_MS,
+            previousInstrumentId: "BINANCE:BTC-USDT-PERP",
+            previousTimeframe: "1h",
+          },
+        }}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={wsMock.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const triggerBtn = screen.getByTestId("wakeup-composer-trigger") as HTMLButtonElement;
+    expect(triggerBtn.disabled).toBe(true);
+    expect(triggerBtn.getAttribute("data-tooltip") || triggerBtn.getAttribute("title")).toContain(
+      "快照回放",
+    );
+    expect(screen.queryByTestId("wakeup-active-banner")).toBeNull();
+    expect(screen.queryByTestId("wakeup-pick-banner")).toBeNull();
+    expect(screen.queryByTestId("wakeup-composer-popover")).toBeNull();
+
+    const wsRoot = document.querySelector(".vela-workspace") as HTMLElement;
+    const actionCtx = {
+      host: wsRoot,
+      pointer: { paneKind: "price", time: BASE_TS + STEP_MS, price: 95150 },
+      toast: vi.fn(),
+    };
+    const wakeAct = widgetActions("context:body", actionCtx as never).find(
+      (a) => a.id === TALARIA_ACTION_IDS.contextWakeAiBody,
+    );
+    expect(wakeAct).toBeUndefined();
+  });
+
+  // [medium][spec] Source: issues/02-wakeup-composer.md & spec.md §6.2-5/6
+  it("warns on chart mismatch when anchor belongs to original chart and separates clear-focus from completion", async () => {
+    const clearFocusSpy = vi.fn(async () => ({
+      status: "IDLE" as const,
+      activeWakeup: null,
+      waitingCount: 0,
+    }));
+    const inspectSnapshotSpy = vi.fn(async () => {});
+    const updateWakeupStatusSpy = vi.fn(async (wakeupId: string) => ({
+      ...activeWakeup,
+      wakeupId,
+      status: "COMPLETED" as const,
+      closedWithoutConclusion: true,
+    }));
+    const activeWakeup: WakeupEvent = {
+      wakeupId: "wk-life-1",
+      source: "HUMAN",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      snapshotId: "snap-life-1",
+      cutoffTs: BASE_TS,
+      analysisMode: "LIVE",
+      anchor: {
+        kind: "single_bar",
+        startTs: BASE_TS,
+        endTs: BASE_TS,
+        barCount: 1,
+        label: "Bar 0",
+      },
+      note: "Check retest",
+      status: "WAITING_AGENT",
+      createdTs: BASE_TS,
+      updatedTs: BASE_TS,
+    };
+
+    const { gatewayClient, ctx, overlays, triggeredWakeups } = makeGatewayClientAndContext({
+      locale: "zh-CN",
+      theme: "dark",
+      online: true,
+      initialWakeups: [activeWakeup],
+      initialFocus: { status: "WAITING_AGENT", activeWakeup, waitingCount: 1 },
+      clearActiveWakeupFocus: clearFocusSpy,
+      inspectSnapshot: inspectSnapshotSpy,
+      updateWakeupStatus: updateWakeupStatusSpy,
+    });
+    const wsMock = makeChartInteractiveWorkspace(overlays);
+
+    const { rerender } = render(
+      <WorkbenchContext.Provider value={ctx}>
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={wsMock.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    // Active banner renders and supports inspect snapshot + clear focus (without marking completed)
+    expect(screen.getByTestId("wakeup-active-banner")).toBeTruthy();
+    expect(screen.getByTestId("wakeup-trigger-active-dot")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("wakeup-active-inspect-snapshot-btn"));
+    expect(inspectSnapshotSpy).toHaveBeenCalledWith("snap-life-1");
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("wakeup-active-clear-focus-btn"));
+    });
+    expect(clearFocusSpy).toHaveBeenCalledTimes(1);
+    expect(updateWakeupStatusSpy).not.toHaveBeenCalled();
+
+    // Pick anchor on BTC 1h, then switch context to ETH 4h -> mismatch warning blocks send until confirmed
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
+    fireEvent.click(screen.getByTestId("wakeup-pick-start-btn"));
+    act(() => {
+      wsMock.emitBarClick(BASE_TS + STEP_MS);
+    });
+    fireEvent.click(screen.getByTestId("wakeup-pick-done-btn"));
+
+    act(() => {
+      wsMock.setActiveMarket("BINANCE:ETH-USDT-PERP", "240");
+    });
+
+    rerender(
+      <WorkbenchContext.Provider
+        value={{
+          ...ctx,
+          instrumentId: "BINANCE:ETH-USDT-PERP",
+          timeframe: "4h",
+          wakeupFocus: { status: "IDLE", activeWakeup: null, waitingCount: 0 },
+        }}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={gatewayClient}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={wsMock.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    expect(screen.getByTestId("wakeup-mismatch-banner").textContent).toContain("锚点属于原图");
+    expect((screen.getByTestId("wakeup-trigger-btn") as HTMLButtonElement).disabled).toBe(true);
+
+    // Confirm keep original chart -> enables send and posts original chart's instrumentId/timeframe
+    fireEvent.click(screen.getByTestId("wakeup-keep-original-btn"));
+    expect((screen.getByTestId("wakeup-trigger-btn") as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("wakeup-trigger-btn"));
+    });
+    expect(triggeredWakeups[0]!.instrumentId).toBe("BINANCE:BTC-USDT-PERP");
+    expect(triggeredWakeups[0]!.timeframe).toBe("1h");
+
+    // Completed wakeup collapses ActiveWakeupBanner while staying visible in history
+    const { container } = render(
+      <ActiveWakeupBanner
+        locale="zh-CN"
+        activeWakeup={{ ...activeWakeup, status: "COMPLETED" }}
+        onClearFocus={() => {}}
+      />,
+    );
+    expect(container.firstChild).toBeNull();
   });
 
   it("handles realistic canvas crosshair-driven range selection, two-click mode, pass-through guards, cancel/Escape, and gap slot filtering", () => {
@@ -1017,6 +1470,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     const canvas = ws.getCanvas();
     const cellHost = ws.getHost();
     const legend = ws.getLegend();
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
+    fireEvent.click(screen.getByTestId("wakeup-pick-start-btn"));
     const rangeBtn = screen.getByTestId("wakeup-range-mode-btn");
 
     // 1. Two-click mode with movedPx === 0 (at x=400 where hostRect linear ratio would disagree with crosshair)
@@ -1103,11 +1558,12 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     });
     expect(ws.rendererSet).not.toHaveBeenCalledWith("highlights", expect.anything());
 
-    // Escape exits rangePickMode
+    // Escape exits rangePickMode and closes pick banner
     act(() => {
       fireEvent.keyDown(document, { key: "Escape" });
     });
-    expect(rangeBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByTestId("wakeup-pick-banner")).toBeNull();
+    expect(cellHost.classList.contains("is-range-picking")).toBe(false);
 
     // 4. Invisible gap slots inside chart.bars() are ignored when computing barCount
     cleanup();
@@ -1140,6 +1596,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       fireEvent.pointerMove(gapCanvas, { clientX: 500 });
       fireEvent.pointerUp(document, { button: 0, clientX: 500, pointerType: "mouse" });
     });
+    // Direct Shift+drag populates the selection without interrupting normal viewing
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
     expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("3 Bars");
   });
 
@@ -1324,8 +1782,6 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
       </WorkbenchContext.Provider>,
     );
 
-    const rangeBtn = screen.getByTestId("wakeup-range-mode-btn");
-
     // Pre-pan hover at x = 620 when bar 42 (11-22) is at x = 620 (seeds calibration before pan)
     act(() => {
       fireEvent.pointerMove(canvasEl, { clientX: 620 });
@@ -1338,6 +1794,9 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     }
 
     // 1. Two-click range pick: 1st click on bar 42 (11-22 at x = 220), then move & click into empty whitespace (12-25 at x = 550)
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
+    fireEvent.click(screen.getByTestId("wakeup-pick-start-btn"));
+    const rangeBtn = screen.getByTestId("wakeup-range-mode-btn");
     fireEvent.click(rangeBtn);
     act(() => {
       fireEvent.pointerMove(canvasEl, { clientX: 220 });
@@ -1583,6 +2042,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
     }
 
     // Enter rangePickMode, touch ONLY bar 42 (11-22 at x = 420), then move directly into future whitespace (x = 700)
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
+    fireEvent.click(screen.getByTestId("wakeup-pick-start-btn"));
     const rangeBtn = screen.getByTestId("wakeup-range-mode-btn");
     fireEvent.click(rangeBtn);
     act(() => {

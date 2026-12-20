@@ -564,6 +564,7 @@ export interface VelaCellBridgeCoordinatorOptions {
   }) => void;
   readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
+  readonly onWakeAiDrawingRequest?: (selection: ChartWakeupSelection) => void;
   readonly onAlertCreated?: (rule: AlertRule) => void;
   readonly onPositionTradePlanRequest?: (
     candidate: NonNullable<ReturnType<typeof extractPositionToolPlanCandidate>>,
@@ -598,6 +599,7 @@ export class VelaCellBridgeCoordinator {
   }) => void;
   private readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   private readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
+  private readonly onWakeAiDrawingRequest?: (selection: ChartWakeupSelection) => void;
   private readonly onAlertCreated?: (rule: AlertRule) => void;
   private readonly onPositionTradePlanRequest?: (
     candidate: NonNullable<ReturnType<typeof extractPositionToolPlanCandidate>>,
@@ -683,6 +685,7 @@ export class VelaCellBridgeCoordinator {
     this.onSnapshotNavigationLocked = options.onSnapshotNavigationLocked;
     this.onProtectedDeleteBlocked = options.onProtectedDeleteBlocked;
     this.onSelectionChanged = options.onSelectionChanged;
+    this.onWakeAiDrawingRequest = options.onWakeAiDrawingRequest;
     this.onAlertCreated = options.onAlertCreated;
     this.onPositionTradePlanRequest = options.onPositionTradePlanRequest;
     this.onCreateAlertRule = options.onCreateAlertRule;
@@ -898,6 +901,13 @@ export class VelaCellBridgeCoordinator {
     for (const binding of this.cellBindings.values()) {
       this.applyWakeupHighlight(binding, null);
     }
+  }
+
+  setChartWakeupSelection(selection: ChartWakeupSelection | null): void {
+    this.rangePickAnchorTs = null;
+    this.rangePickAnchorCellId = null;
+    this.updateWakeupSelection(selection);
+    this.syncWakeupHighlightsToSelection();
   }
 
   selectBar(ts: number, cellId?: string): ChartWakeupSelection | null {
@@ -2452,7 +2462,10 @@ export class VelaCellBridgeCoordinator {
         if (!binding || binding.readOnly) return;
         const overlayId = binding.drawingBridge.getOverlayIdForDrawing(drawing.id);
         if (overlayId) {
-          coordinator.selectOverlayInCell(binding, overlayId);
+          const selection = coordinator.selectOverlayInCell(binding, overlayId);
+          if (selection) {
+            coordinator.onWakeAiDrawingRequest?.(selection);
+          }
         }
       },
     });
@@ -3542,6 +3555,7 @@ export interface AttachVelaCoreBridgeDeps {
   }) => void;
   readonly onProtectedDeleteBlocked?: (overlay: ChartOverlay) => void;
   readonly onSelectionChanged?: (cellId: string, overlayIds: readonly string[]) => void;
+  readonly onWakeAiDrawingRequest?: (selection: ChartWakeupSelection) => void;
   readonly onAlertCreated?: (rule: AlertRule) => void;
   readonly onPositionTradePlanRequest?: (
     candidate: NonNullable<ReturnType<typeof extractPositionToolPlanCandidate>>,
@@ -3623,6 +3637,7 @@ export interface VelaCoreBridgeHandle {
   selectBarRange(startTs: number, endTs: number, cellId?: string): ChartWakeupSelection | null;
   selectOverlayById(overlayId: string, cellId?: string): ChartWakeupSelection | null;
   clearWakeupSelection(): void;
+  setChartWakeupSelection(selection: ChartWakeupSelection | null): void;
   collectActivePluginInstances(cellId?: string): PluginInstanceDescriptor[];
   detach(): void;
 }
@@ -3664,6 +3679,7 @@ export function attachVelaCoreBridge(
     onSnapshotNavigationLocked: deps.onSnapshotNavigationLocked,
     onProtectedDeleteBlocked: deps.onProtectedDeleteBlocked,
     onSelectionChanged: deps.onSelectionChanged,
+    onWakeAiDrawingRequest: deps.onWakeAiDrawingRequest,
     onAlertCreated: deps.onAlertCreated,
     onPositionTradePlanRequest: deps.onPositionTradePlanRequest,
     onCreateAlertRule: deps.onCreateAlertRule,
@@ -3723,6 +3739,7 @@ export function attachVelaCoreBridge(
       cellBridge.selectBarRange(startTs, endTs, cellId),
     selectOverlayById: (overlayId, cellId) => cellBridge.selectOverlayById(overlayId, cellId),
     clearWakeupSelection: () => cellBridge.clearWakeupSelection(),
+    setChartWakeupSelection: (selection) => cellBridge.setChartWakeupSelection(selection),
     collectActivePluginInstances: (cellId) => cellBridge.collectActivePluginInstances(cellId),
     detach: () => {
       cellBridge.destroy();

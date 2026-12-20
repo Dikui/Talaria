@@ -338,7 +338,7 @@ const MSG_ACTION_PRICE_ALERT = msg(
 );
 const MSG_ACTION_WAKE_AI_BAR = msg(
   "talaria.action.wakeAiBar",
-  "Select Bar for Wake AI",
+  "Wake AI from Here",
 );
 const MSG_ACTION_LEGEND_CREATE_ALERT = msg(
   "talaria.action.legendCreateAlert",
@@ -402,7 +402,7 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.action.externalAiConnect": "External AI",
     "talaria.action.freezeSnapshot": "Freeze Evidence Snapshot",
     "talaria.action.createPriceAlert": "Create Price Alert",
-    "talaria.action.wakeAiBar": "Select Bar for Wake AI",
+    "talaria.action.wakeAiBar": "Wake AI from Here",
     "talaria.action.legendCreateAlert": "Create Indicator Alert",
     ...CORE_LOCALE_EXTRA_EN,
     ...buildCorePluginLocaleMessages(PLUGIN_NAME_EN),
@@ -423,7 +423,7 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.action.externalAiConnect": "外部 AI",
     "talaria.action.freezeSnapshot": "冻结证据快照",
     "talaria.action.createPriceAlert": "快捷创建价格预警",
-    "talaria.action.wakeAiBar": "选中 K 线用于唤醒 AI",
+    "talaria.action.wakeAiBar": "从这里唤醒 AI",
     "talaria.action.legendCreateAlert": "设为指标预警",
     ...CORE_LOCALE_EXTRA_ZH,
     ...buildCorePluginLocaleMessages(PLUGIN_NAME_ZH),
@@ -2631,6 +2631,7 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
     icon: "talaria-connect",
     order: -45,
     when: (ctx) =>
+      !getOrCreateHostState(ctx.host).snapshot.inSnapshotReplay &&
       ctx.pointer?.paneKind === "price" &&
       ctx.pointer.time !== null &&
       Number.isFinite(ctx.pointer.time),

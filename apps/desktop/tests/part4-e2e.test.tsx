@@ -963,7 +963,8 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     await waitFor(
       () => {
         expect(screen.getByTestId("vela-workbench-host")).toBeTruthy();
-        expect(screen.getByTestId("wakeup-collab-bar")).toBeTruthy();
+        expect(screen.getByTestId("wakeup-composer-trigger")).toBeTruthy();
+        expect(screen.queryByTestId("wakeup-collab-bar")).toBeNull();
         expect(screen.getByTestId("external-ai-connect-trigger")).toBeTruthy();
       },
       { timeout: 10_000 },
@@ -1053,7 +1054,8 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     // -----------------------------------------------------------------------
     // 2. Chart selection -> WakeupEvent (BACKTEST vs LIVE cutoff) + SCRIPT alert -> WS + Webhook
     // -----------------------------------------------------------------------
-    // Configure Webhook via UI in WakeupCollabBar
+    // Configure Webhook via UI inside WakeupComposerPopover
+    fireEvent.click(screen.getByTestId("wakeup-composer-trigger"));
     fireEvent.click(screen.getByTestId("wakeup-webhook-btn"));
     const webhookToggle = screen.getByTestId("webhook-enabled-toggle") as HTMLInputElement;
     if (!webhookToggle.checked) {
@@ -1099,14 +1101,16 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
       },
       { timeout: 10_000 },
     );
-    fireEvent.click(screen.getByTestId("wakeup-single-mode-btn"));
+    fireEvent.click(screen.getByTestId("wakeup-pick-start-btn"));
     act(() => {
       harness.emitBarClick(anchorBar.tsEvent);
     });
     await waitFor(() => {
+      expect(screen.getByTestId("wakeup-pick-banner")).toBeTruthy();
       expect(screen.getByTestId("wakeup-selection-pill").textContent).toContain("Single Bar");
-      expect(screen.getByTestId("wakeup-pick-off-btn").getAttribute("aria-pressed")).toBe("true");
     });
+    fireEvent.click(screen.getByTestId("wakeup-pick-done-btn"));
+    expect(screen.getByTestId("wakeup-composer-popover")).toBeTruthy();
     fireEvent.click(screen.getByTestId("wakeup-mode-backtest"));
     fireEvent.change(screen.getByTestId("wakeup-note-input"), {
       target: { value: "Audit pullback strictly without lookahead" },
