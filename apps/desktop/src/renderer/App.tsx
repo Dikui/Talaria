@@ -66,6 +66,7 @@ import {
   type SystemAnomalyRecord,
   type SystemHealthSummary,
   type SystemTradingMode,
+  type SystemTradingModeInterval,
   type Timeframe,
   type TradeJournalEntry,
   type TradeJournalSummary,
@@ -108,6 +109,7 @@ import {
   type CreateAlertRuleInput,
   type IndicatorAlertPrefill,
   type OverlayKindFilterGroup,
+  type PendingTrajectoryFocus,
   type PluginConfigToggleUpdate,
   type SnapshotReplayTriggerMeta,
   type WorkbenchContextValue,
@@ -614,6 +616,13 @@ export function App({
   const [conclusionsNextCursor, setConclusionsNextCursor] = useState<number | null>(null);
   const [conclusionsLoading, setConclusionsLoading] = useState<boolean>(false);
   const activeConclusionsFilterRef = useRef<AnalysisConclusionListFilter>({});
+  const [systemModeIntervals, setSystemModeIntervals] = useState<
+    readonly SystemTradingModeInterval[]
+  >([]);
+  const [focusedConclusionId, setFocusedConclusionId] = useState<string | null>(null);
+  const [pendingTrajectoryFocus, setPendingTrajectoryFocus] =
+    useState<PendingTrajectoryFocus | null>(null);
+  const trajectoryFocusSeqRef = useRef<number>(0);
   const [drafts, setDrafts] = useState<readonly ProposalDraft[]>([]);
   const [alerts, setAlerts] = useState<readonly AlertRule[]>([]);
   const [triggers, setTriggers] = useState<readonly AlertTriggerEvent[]>([]);
@@ -1273,6 +1282,7 @@ export function App({
         sysAnomalyList,
         notifRoutingStateRes,
         conclusionPageRes,
+        sysModeIntervalsRes,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listVenueCapabilities
@@ -1347,6 +1357,9 @@ export function App({
               .listConclusions({ ...activeConclusionsFilterRef.current, limit: 50 })
               .catch(() => null)
           : Promise.resolve(null),
+        gatewayClient.getSystemModeIntervals
+          ? gatewayClient.getSystemModeIntervals().catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (reqSeq !== marketReqSeqRef.current) {
         return;
@@ -1372,6 +1385,9 @@ export function App({
         setConclusions(conclusionPageRes.items);
         setConclusionsTotalCount(conclusionPageRes.totalCount);
         setConclusionsNextCursor(conclusionPageRes.nextCursor);
+      }
+      if (sysModeIntervalsRes) {
+        setSystemModeIntervals(sysModeIntervalsRes);
       }
       setDrafts(draftList);
       setAlerts(alertList);
@@ -1836,6 +1852,12 @@ export function App({
           }
         } else if (event.type === "system.mode_changed") {
           setSystemMode(event.nextMode);
+          if (gatewayClient.getSystemModeIntervals) {
+            void gatewayClient
+              .getSystemModeIntervals()
+              .then(setSystemModeIntervals)
+              .catch(() => {});
+          }
           void refreshExecutionState();
         } else if (
           event.type === "execution.round_updated" ||
@@ -2610,6 +2632,47 @@ export function App({
 
   const clearInspectedSnapshot = useCallback(() => {
     setInspectedSnapshot(null);
+  }, []);
+
+  const clearPendingTrajectoryFocus = useCallback(() => {
+    setPendingTrajectoryFocus(null);
+  }, []);
+
+  const focusConclusionInTrade = useCallback(
+    async (conclusion: AnalysisConclusion) => {
+      const targetInstrument = conclusion.instrumentIds[0];
+      const centerTs = conclusion.cutoffTs ?? conclusion.createdTs;
+      const snapshotId = conclusion.snapshotIds[0];
+      setFocusedConclusionId(conclusion.conclusionId);
+      setActiveWorkspaceMode("trade");
+      if (
+        !snapshotId &&
+        targetInstrument &&
+        targetInstrument !== activeMarketRef.current.instrumentId
+      ) {
+        setInstrumentId(targetInstrument);
+      }
+      trajectoryFocusSeqRef.current += 1;
+      setPendingTrajectoryFocus({
+        conclusionId: conclusion.conclusionId,
+        ...(snapshotId ? { snapshotId } : {}),
+        centerTs,
+        ...(targetInstrument ? { instrumentId: targetInstrument } : {}),
+        nonce: trajectoryFocusSeqRef.current,
+      });
+      if (snapshotId) {
+        await inspectSnapshot(snapshotId, {
+          triggerTs: centerTs,
+          triggerLabel: conclusion.title,
+        });
+      }
+    },
+    [inspectSnapshot],
+  );
+
+  const openConclusionInAudit = useCallback((conclusionId: string) => {
+    setFocusedConclusionId(conclusionId);
+    setActiveWorkspaceMode("audit");
   }, []);
 
   const refreshConclusions = useCallback(
@@ -3812,6 +3875,7 @@ export function App({
     messages,
     wsStatus,
     systemMode,
+    systemModeIntervals,
     systemHealth,
     systemAnomalies,
     systemHealthPanelOpen,
@@ -3941,6 +4005,12 @@ export function App({
     activeBacktestReplay,
     activeWorkspaceMode,
     setActiveWorkspaceMode,
+    focusedConclusionId,
+    setFocusedConclusionId,
+    pendingTrajectoryFocus,
+    clearPendingTrajectoryFocus,
+    focusConclusionInTrade,
+    openConclusionInAudit,
     refreshExecutionState,
     setTradingMode: setTradingModeAction,
     upsertSubAccount: upsertSubAccountAction,

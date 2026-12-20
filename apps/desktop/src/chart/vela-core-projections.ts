@@ -70,6 +70,8 @@ export const TALARIA_REPLAY_INSTANCE_PREFIX = "talaria.replay." as const;
 export const CLASSIC_PLUGIN_PREFIX = "classic." as const;
 export const SNAPSHOT_REPLAY_NATIVE_TYPE = "talaria.core.snapshot-replay" as const;
 export const BACKTEST_TRADES_NATIVE_TYPE = "talaria.backtest.trades" as const;
+export const AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE =
+  "talaria.core.agent-trajectory" as const;
 
 const EXEMPT_CLASSIC_NATIVE_TYPES: ReadonlySet<string> = new Set([
   "volume",
@@ -103,6 +105,7 @@ export function isExemptChartIndicatorNativeType(nativeType: string): boolean {
     nativeType.startsWith(TALARIA_MARKET_NATIVE_PREFIX) ||
     nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE ||
     nativeType === BACKTEST_TRADES_NATIVE_TYPE ||
+    nativeType === AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE ||
     isReplayInstanceNativeType(nativeType)
   );
 }
@@ -1369,6 +1372,8 @@ interface ChartProjectionEntry {
   highlightBarRange: { readonly from: number; readonly to: number } | null;
   backtestReplayReport: BacktestReport | null;
   activeExecutionRounds: readonly PositionRound[];
+  trajectoryBackgrounds: readonly Background[];
+  trajectoryPriceLines: readonly PriceLine[];
   syncDepth: number;
   readonly instances: Map<string, ActiveNativeInstance>;
   readonly recentlyStoppedInstances: Map<
@@ -1736,6 +1741,80 @@ function buildBacktestTradesNativeDescriptor(): NativeIndicatorDescriptor {
   };
 }
 
+function buildAgentTrajectoryOverlayNativeDescriptor(): NativeIndicatorDescriptor {
+  return {
+    type: AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE,
+    title: msg(AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE, "AI Trajectory Bands & Lines"),
+    paneHint: "price",
+    overlay: true,
+    legend: false,
+    inputsSchema: () => [],
+    defaultInputs: () => ({}),
+    create: (): NativeIndicator => {
+      let ctx: NativeIndicatorContext | null = null;
+      let suspended = false;
+      let boundEntry: ChartProjectionEntry | null = null;
+
+      const emitNow = () => {
+        if (!ctx || suspended) return;
+        const entry = boundEntry ?? projectionRegistry.findEntryForNativeContext(ctx);
+        if (!entry) {
+          ctx.emit({ series: [] });
+          return;
+        }
+        boundEntry = entry;
+        const backgrounds = entry.trajectoryBackgrounds;
+        const priceLines = entry.trajectoryPriceLines;
+        ctx.emit({
+          series: [],
+          backgrounds: [...backgrounds],
+          ...(priceLines.length > 0 ? { priceLines: [...priceLines] } : {}),
+        });
+      };
+
+      return {
+        start(nextCtx) {
+          ctx = nextCtx;
+          suspended = false;
+          boundEntry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          if (boundEntry) {
+            boundEntry.instances.set(nextCtx.id, {
+              nativeType: AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE,
+              ctx: nextCtx,
+              inputs: {},
+              suspended: false,
+              emitLatest: emitNow,
+            });
+          }
+          nextCtx.setStatus("idle");
+          emitNow();
+        },
+        onBars() {
+          emitNow();
+        },
+        onViewport() {},
+        setInputs() {
+          emitNow();
+        },
+        suspend() {
+          suspended = true;
+        },
+        resume() {
+          suspended = false;
+          emitNow();
+        },
+        stop() {
+          if (boundEntry && ctx) {
+            boundEntry.instances.delete(ctx.id);
+          }
+          ctx = null;
+          boundEntry = null;
+        },
+      };
+    },
+  };
+}
+
 function buildMarketNativeDescriptor(spec: RawMarketSubpaneSpec): NativeIndicatorDescriptor {
   const nativeType = marketSubpaneToNativeType(spec.key);
   return {
@@ -1886,6 +1965,10 @@ export function registerTalariaNativeIndicators(
   registerNativeIndicator(buildBacktestTradesNativeDescriptor());
   projectionRegistry.registeredNativeTypes.add(BACKTEST_TRADES_NATIVE_TYPE);
   registeredThisCall.push(BACKTEST_TRADES_NATIVE_TYPE);
+
+  registerNativeIndicator(buildAgentTrajectoryOverlayNativeDescriptor());
+  projectionRegistry.registeredNativeTypes.add(AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE);
+  registeredThisCall.push(AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE);
 
   return () => {
     for (const nativeType of registeredThisCall) {
@@ -2341,6 +2424,8 @@ export class VelaCoreProjectionController {
       highlightBarRange: null,
       backtestReplayReport: null,
       activeExecutionRounds: [],
+      trajectoryBackgrounds: [],
+      trajectoryPriceLines: [],
       syncDepth: 0,
       instances: new Map(),
       recentlyStoppedInstances: new Map(),
@@ -2583,6 +2668,43 @@ export class VelaCoreProjectionController {
     if (!entry) return;
     entry.activeExecutionRounds = [...rounds];
     this.reconcileBacktestTradesHandle(entry);
+  }
+
+  setTrajectoryOverlay(
+    chartId: string,
+    backgrounds: readonly Background[],
+    priceLines: readonly PriceLine[],
+  ): void {
+    const entry = projectionRegistry.charts.get(chartId);
+    if (!entry) return;
+    entry.trajectoryBackgrounds = [...backgrounds];
+    entry.trajectoryPriceLines = [...priceLines];
+    this.reconcileAgentTrajectoryOverlayHandle(entry);
+  }
+
+  private reconcileAgentTrajectoryOverlayHandle(entry: ChartProjectionEntry): void {
+    const needsHandle =
+      entry.trajectoryBackgrounds.length > 0 || entry.trajectoryPriceLines.length > 0;
+    if (this.autoManageNativeHandles && typeof entry.chart.addNativeIndicator === "function") {
+      const handle = this.findChartHandleByNativeType(
+        entry.chart,
+        AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE,
+      );
+      if (needsHandle && !handle) {
+        this.withSyncGuard(entry, () => {
+          entry.chart.addNativeIndicator(AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE);
+        });
+      } else if (!needsHandle && handle) {
+        this.withSyncGuard(entry, () => {
+          handle.remove();
+        });
+      }
+    }
+    for (const inst of entry.instances.values()) {
+      if (inst.nativeType === AGENT_TRAJECTORY_OVERLAY_NATIVE_TYPE) {
+        inst.emitLatest();
+      }
+    }
   }
 
   private reconcileBacktestTradesHandle(entry: ChartProjectionEntry): void {

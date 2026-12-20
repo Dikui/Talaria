@@ -7,16 +7,38 @@ import enLocale from "@talaria/vela/locales/en";
 import zhHansLocale from "@talaria/vela/locales/zh-Hans";
 import type {
   AlertRule,
+  AnalysisConclusion,
   BarRecord,
   ChartOverlay,
   EvidenceSnapshot,
   Instrument,
   OutputSource,
   ProposalDraft,
+  SystemTradingModeInterval,
   Timeframe,
   VenueDataCapability,
   VenueDescriptor,
 } from "@talaria/types";
+import {
+  AGENT_TRAJECTORY_PARENT_GROUP_ID,
+  DEFAULT_TRAJECTORY_FOCUS_SPAN_MS,
+  buildAgentTrajectoryMarkGroups,
+  buildGhostSetupDrawing,
+  buildGhostSetupPriceLines,
+  countConclusionsByTrajectoryGroup,
+  filterTrajectoryConclusionsForInstrument,
+  getVisibleOrderedTrajectoryConclusions,
+  loadAgentTrajectoryPrefs,
+  mapConclusionsToTimelineMarks,
+  resolveConclusionTimestamp,
+  resolveFloatingInspectorDockSide,
+  saveAgentTrajectoryPrefs,
+  stepTrajectoryConclusion,
+  type AgentTrajectoryGroupId,
+  type AgentTrajectoryPrefs,
+  type AgentTrajectorySubLayers,
+} from "../../chart/agent-trajectory.js";
+import { projectSystemModeBands } from "../../chart/system-mode-bands.js";
 import {
   DEFAULT_VELA_TIMEFRAME_FAVORITES,
   VELA_WORKSPACE_TIMEFRAMES,
@@ -63,6 +85,15 @@ import {
 } from "../lib/gateway-client.js";
 import { getWorkbenchMessages } from "../lib/i18n.js";
 import type { MarketDataSubpaneKey } from "../lib/market-data-subpanes.js";
+import {
+  AgentTrajectoryControls,
+} from "./AgentTrajectoryControls.js";
+import {
+  AgentTrajectoryClusterPicker,
+  AgentTrajectoryInspector,
+  AgentTrajectoryModeBandLabels,
+  AgentTrajectoryOverlayBadges,
+} from "./AgentTrajectoryInspector.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
 import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
 import { ExecutionTerminalDock } from "./ExecutionTerminalDock.js";
@@ -111,6 +142,9 @@ export interface VelaWorkbenchHostProps {
   readonly initialLayout?: string;
   readonly plugins?: readonly PluginDescriptor[];
   readonly drafts?: readonly ProposalDraft[];
+  readonly conclusions?: readonly AnalysisConclusion[];
+  readonly systemModeIntervals?: readonly SystemTradingModeInterval[];
+  readonly onOpenConclusionInAudit?: (conclusionId: string) => void;
   readonly overlayFilter?: OverlayFilterCriteria;
   readonly marketDataSubpanes?: readonly MarketDataSubpaneKey[];
   readonly snapshotReplay?: VelaSnapshotReplayRequest | null;
@@ -149,6 +183,8 @@ export interface VelaWorkbenchHostProps {
 
 const EMPTY_PLUGINS: readonly PluginDescriptor[] = [];
 const EMPTY_DRAFTS: readonly ProposalDraft[] = [];
+const EMPTY_CONCLUSIONS: readonly AnalysisConclusion[] = [];
+const EMPTY_MODE_INTERVALS: readonly SystemTradingModeInterval[] = [];
 const EMPTY_SUBPANES: readonly MarketDataSubpaneKey[] = [];
 const BACKFILL_RELOAD_DEBOUNCE_MS = 350;
 const BACKFILL_RELOAD_MIN_INTERVAL_MS = 1_000;
@@ -261,6 +297,9 @@ export function VelaWorkbenchHost({
   initialLayout = "1",
   plugins: pluginsProp,
   drafts: draftsProp,
+  conclusions: conclusionsProp,
+  systemModeIntervals: systemModeIntervalsProp,
+  onOpenConclusionInAudit,
   overlayFilter: overlayFilterProp,
   marketDataSubpanes: marketDataSubpanesProp,
   snapshotReplay: snapshotReplayProp,
@@ -312,6 +351,13 @@ export function VelaWorkbenchHost({
 
   const effectivePlugins = pluginsProp ?? workbenchCtx?.plugins ?? EMPTY_PLUGINS;
   const effectiveDrafts = draftsProp ?? workbenchCtx?.drafts ?? EMPTY_DRAFTS;
+  const effectiveConclusions =
+    conclusionsProp ?? workbenchCtx?.conclusions ?? EMPTY_CONCLUSIONS;
+  const effectiveModeIntervals =
+    systemModeIntervalsProp ?? workbenchCtx?.systemModeIntervals ?? EMPTY_MODE_INTERVALS;
+  const activeInstrumentId =
+    workbenchCtx?.instrumentId ?? initialSymbol ?? instruments[0]?.instrumentId ?? "";
+  const activeTimeframe = workbenchCtx?.timeframe ?? initialTimeframe;
   const effectiveOverlayFilter = useMemo<OverlayFilterCriteria>(
     () =>
       overlayFilterProp ?? {
@@ -368,6 +414,20 @@ export function VelaWorkbenchHost({
     useState<ExternalAgentActivitySummary | null>(null);
   const [wakeupSelection, setWakeupSelection] = useState<ChartWakeupSelection | null>(null);
   const [wakeupPickMode, setWakeupPickMode] = useState<WakeupPickMode>("off");
+  const [bridgeVersion, setBridgeVersion] = useState<number>(0);
+  const [trajectoryPrefs, setTrajectoryPrefs] = useState<AgentTrajectoryPrefs>(() =>
+    loadAgentTrajectoryPrefs(),
+  );
+  const [selectedConclusionId, setSelectedConclusionId] = useState<string | null>(null);
+  const [clusterPickerIds, setClusterPickerIds] = useState<readonly string[] | null>(null);
+  const [trajectoryVisibleRange, setTrajectoryVisibleRange] = useState<{
+    readonly from: number;
+    readonly to: number;
+  } | null>(null);
+  const updateTrajectoryPrefs = useCallback((next: AgentTrajectoryPrefs) => {
+    setTrajectoryPrefs(next);
+    saveAgentTrajectoryPrefs(next);
+  }, []);
   const [loadingCount, setLoadingCount] = useState<number>(0);
   const [lastBarsLoaded, setLastBarsLoaded] = useState<{
     readonly instrumentId: string;
@@ -1204,6 +1264,7 @@ export function VelaWorkbenchHost({
       },
     });
     bridgeRef.current = bridge;
+    setBridgeVersion((v) => v + 1);
     setActiveCellId(ws.active?.id ?? ws.cells()[0]?.id ?? "c1");
     bridge.setDrafts(boot.drafts);
     if (ws.cells().some((cell) => Boolean(cell.symbol))) {
@@ -1654,6 +1715,286 @@ export function VelaWorkbenchHost({
     }
   }, [workbenchCtx?.activeBacktestReplay]);
 
+  const scopedTrajectoryConclusions = useMemo(
+    () =>
+      filterTrajectoryConclusionsForInstrument(
+        effectiveConclusions,
+        activeInstrumentId || undefined,
+      ),
+    [activeInstrumentId, effectiveConclusions],
+  );
+  const trajectoryGroupCounts = useMemo(
+    () => countConclusionsByTrajectoryGroup(effectiveConclusions, activeInstrumentId || undefined),
+    [activeInstrumentId, effectiveConclusions],
+  );
+  const visibleOrderedTrajectoryConclusions = useMemo(
+    () =>
+      getVisibleOrderedTrajectoryConclusions(effectiveConclusions, {
+        instrumentId: activeInstrumentId || undefined,
+        groups: trajectoryPrefs.groups,
+      }),
+    [activeInstrumentId, effectiveConclusions, trajectoryPrefs.groups],
+  );
+  const selectedTrajectoryConclusion = useMemo(
+    () =>
+      selectedConclusionId
+        ? scopedTrajectoryConclusions.find((c) => c.conclusionId === selectedConclusionId) ?? null
+        : null,
+    [scopedTrajectoryConclusions, selectedConclusionId],
+  );
+  const activeTrajectoryEventIndex = useMemo(
+    () =>
+      selectedConclusionId
+        ? visibleOrderedTrajectoryConclusions.findIndex(
+            (c) => c.conclusionId === selectedConclusionId,
+          )
+        : -1,
+    [selectedConclusionId, visibleOrderedTrajectoryConclusions],
+  );
+  const clusterPickerItems = useMemo(() => {
+    if (!clusterPickerIds || clusterPickerIds.length === 0) return [];
+    const byId = new Map(scopedTrajectoryConclusions.map((c) => [c.conclusionId, c]));
+    return clusterPickerIds
+      .map((id) => byId.get(id))
+      .filter((item): item is AnalysisConclusion => item !== undefined);
+  }, [clusterPickerIds, scopedTrajectoryConclusions]);
+
+  const projectedModeBands = useMemo(
+    () =>
+      projectSystemModeBands(effectiveModeIntervals, {
+        visible: trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.modeBands,
+        locale,
+      }),
+    [effectiveModeIntervals, locale, trajectoryPrefs.masterVisible, trajectoryPrefs.subLayers.modeBands],
+  );
+
+  const trajectoryDockSide = useMemo(() => {
+    if (!selectedTrajectoryConclusion) return "right" as const;
+    return resolveFloatingInspectorDockSide({
+      conclusionTs: resolveConclusionTimestamp(selectedTrajectoryConclusion),
+      visibleRange: trajectoryVisibleRange,
+    });
+  }, [selectedTrajectoryConclusion, trajectoryVisibleRange]);
+
+  const handleToggleTrajectoryMaster = useCallback(() => {
+    const nextMaster = !trajectoryPrefs.masterVisible;
+    updateTrajectoryPrefs({
+      ...trajectoryPrefs,
+      masterVisible: nextMaster,
+    });
+    if (!nextMaster) {
+      setClusterPickerIds(null);
+    }
+  }, [trajectoryPrefs, updateTrajectoryPrefs]);
+
+  const handleToggleTrajectoryGroup = useCallback(
+    (groupId: AgentTrajectoryGroupId) => {
+      updateTrajectoryPrefs({
+        ...trajectoryPrefs,
+        groups: {
+          ...trajectoryPrefs.groups,
+          [groupId]: !trajectoryPrefs.groups[groupId],
+        },
+      });
+    },
+    [trajectoryPrefs, updateTrajectoryPrefs],
+  );
+
+  const handleToggleTrajectorySubLayer = useCallback(
+    (key: keyof AgentTrajectorySubLayers) => {
+      updateTrajectoryPrefs({
+        ...trajectoryPrefs,
+        subLayers: {
+          ...trajectoryPrefs.subLayers,
+          [key]: !trajectoryPrefs.subLayers[key],
+        },
+      });
+    },
+    [trajectoryPrefs, updateTrajectoryPrefs],
+  );
+
+  const selectTrajectoryConclusion = useCallback((conclusion: AnalysisConclusion) => {
+    setClusterPickerIds(null);
+    setSelectedConclusionId(conclusion.conclusionId);
+    workbenchCtxRef.current?.setFocusedConclusionId?.(conclusion.conclusionId);
+    const bridge = bridgeRef.current;
+    if (bridge) {
+      setTrajectoryVisibleRange(bridge.getVisibleRange());
+    }
+  }, []);
+
+  const handleStepTrajectory = useCallback(
+    (delta: -1 | 1) => {
+      if (!trajectoryPrefs.masterVisible) return;
+      const target = stepTrajectoryConclusion(
+        visibleOrderedTrajectoryConclusions,
+        selectedConclusionId,
+        delta,
+      );
+      if (!target) return;
+      selectTrajectoryConclusion(target);
+      bridgeRef.current?.centerOnTimestamp(
+        resolveConclusionTimestamp(target),
+        DEFAULT_TRAJECTORY_FOCUS_SPAN_MS,
+      );
+      setTrajectoryVisibleRange(bridgeRef.current?.getVisibleRange() ?? null);
+    },
+    [
+      selectTrajectoryConclusion,
+      selectedConclusionId,
+      trajectoryPrefs.masterVisible,
+      visibleOrderedTrajectoryConclusions,
+    ],
+  );
+
+  const handleEnterConclusionSnapshotReplay = useCallback(
+    (conclusion: AnalysisConclusion) => {
+      const snapshotId = conclusion.snapshotIds[0];
+      if (!snapshotId) return;
+      const triggerMeta: SnapshotReplayTriggerMeta = {
+        triggerTs: resolveConclusionTimestamp(conclusion),
+        triggerLabel: conclusion.title,
+      };
+      if (workbenchCtxRef.current?.inspectSnapshot) {
+        void workbenchCtxRef.current.inspectSnapshot(snapshotId, triggerMeta);
+      } else {
+        void bridgeRef.current?.enterSnapshotReplay(snapshotId, {
+          triggerMeta,
+          ifBarReplayActive: "stop",
+        });
+      }
+    },
+    [],
+  );
+
+  const handleOpenConclusionInAudit = useCallback(
+    (conclusionId: string) => {
+      if (onOpenConclusionInAudit) {
+        onOpenConclusionInAudit(conclusionId);
+        return;
+      }
+      if (workbenchCtxRef.current?.openConclusionInAudit) {
+        workbenchCtxRef.current.openConclusionInAudit(conclusionId);
+        return;
+      }
+      workbenchCtxRef.current?.setFocusedConclusionId?.(conclusionId);
+      workbenchCtxRef.current?.setActiveWorkspaceMode?.("audit");
+    },
+    [onOpenConclusionInAudit],
+  );
+
+  // Sync Vela `chart.marks` parent/child trajectory groups & marks.
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    const groups = buildAgentTrajectoryMarkGroups(locale);
+    const marks = mapConclusionsToTimelineMarks(effectiveConclusions, {
+      instrumentId: activeInstrumentId || undefined,
+      locale,
+      visible: trajectoryPrefs.masterVisible,
+    });
+    bridge.setTrajectoryMarks(marks, groups, {
+      [AGENT_TRAJECTORY_PARENT_GROUP_ID]: trajectoryPrefs.masterVisible,
+      trade: trajectoryPrefs.groups.trade,
+      gate: trajectoryPrefs.groups.gate,
+      setup: trajectoryPrefs.groups.setup,
+      noise: trajectoryPrefs.groups.noise,
+    });
+  }, [
+    activeInstrumentId,
+    bridgeVersion,
+    effectiveConclusions,
+    locale,
+    mountedMode,
+    trajectoryPrefs.groups,
+    trajectoryPrefs.masterVisible,
+  ]);
+
+  // Subscribe to Vela `mark:click` events for trajectory marks & clusters.
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    return bridge.subscribeTrajectoryMarkClick((ev) => {
+      if (!trajectoryPrefs.masterVisible) return;
+      if (ev.ids.length > 1) {
+        setClusterPickerIds(ev.ids);
+        return;
+      }
+      const match = scopedTrajectoryConclusions.find((c) => c.conclusionId === ev.id);
+      if (match) {
+        selectTrajectoryConclusion(match);
+      } else {
+        setClusterPickerIds(null);
+        setSelectedConclusionId(ev.id);
+      }
+    });
+  }, [
+    bridgeVersion,
+    mountedMode,
+    scopedTrajectoryConclusions,
+    selectTrajectoryConclusion,
+    trajectoryPrefs.masterVisible,
+  ]);
+
+  // Sync non-ACTIVE `SystemTradingMode` `Background` bands + per-run alert lines.
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    const backgrounds = projectedModeBands.map((band) => band.background);
+    const priceLines = buildGhostSetupPriceLines(selectedTrajectoryConclusion, locale, {
+      visible: trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.runAlerts,
+    });
+    bridge.setTrajectoryOverlay(backgrounds, priceLines);
+  }, [
+    bridgeVersion,
+    locale,
+    mountedMode,
+    projectedModeBands,
+    selectedTrajectoryConclusion,
+    trajectoryPrefs.masterVisible,
+    trajectoryPrefs.subLayers.runAlerts,
+  ]);
+
+  // Sync temporary read-only dashed `PositionTool` ghost setup box (never persisted).
+  useEffect(() => {
+    const bridge = bridgeRef.current;
+    if (!bridge) return;
+    const showGhost =
+      trajectoryPrefs.masterVisible &&
+      trajectoryPrefs.subLayers.ghostSetup &&
+      selectedTrajectoryConclusion !== null;
+    const drawing = showGhost
+      ? buildGhostSetupDrawing(selectedTrajectoryConclusion, {
+          barDurationMs: timeframeToMs(activeTimeframe),
+        })
+      : null;
+    bridge.setGhostSetupDrawing(drawing);
+  }, [
+    activeTimeframe,
+    bridgeVersion,
+    mountedMode,
+    selectedTrajectoryConclusion,
+    trajectoryPrefs.masterVisible,
+    trajectoryPrefs.subLayers.ghostSetup,
+  ]);
+
+  // Consume cross-view focus requests from Audit (`focusConclusionInTrade`).
+  const pendingTrajectoryFocus = workbenchCtx?.pendingTrajectoryFocus ?? null;
+  useEffect(() => {
+    if (!pendingTrajectoryFocus) return;
+    if (!trajectoryPrefs.masterVisible) {
+      updateTrajectoryPrefs({ ...trajectoryPrefs, masterVisible: true });
+    }
+    setClusterPickerIds(null);
+    setSelectedConclusionId(pendingTrajectoryFocus.conclusionId);
+    bridgeRef.current?.centerOnTimestamp(
+      pendingTrajectoryFocus.centerTs,
+      DEFAULT_TRAJECTORY_FOCUS_SPAN_MS,
+    );
+    setTrajectoryVisibleRange(bridgeRef.current?.getVisibleRange() ?? null);
+    workbenchCtxRef.current?.clearPendingTrajectoryFocus?.();
+  }, [bridgeVersion, pendingTrajectoryFocus, trajectoryPrefs, updateTrajectoryPrefs]);
+
   const handleExitSnapshotReplay = useCallback(async () => {
     await bridgeRef.current?.exitSnapshotReplay();
     refreshReplaySnapshot();
@@ -1835,6 +2176,17 @@ export function VelaWorkbenchHost({
           data-testid="vela-replay-controls"
           style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}
         >
+          <AgentTrajectoryControls
+            locale={locale}
+            prefs={trajectoryPrefs}
+            groupCounts={trajectoryGroupCounts}
+            visibleEventCount={visibleOrderedTrajectoryConclusions.length}
+            activeEventIndex={activeTrajectoryEventIndex}
+            onToggleMaster={handleToggleTrajectoryMaster}
+            onToggleGroup={handleToggleTrajectoryGroup}
+            onToggleSubLayer={handleToggleTrajectorySubLayer}
+            onStep={handleStepTrajectory}
+          />
           <button
             type="button"
             className={`btn-secondary btn-xs external-ai-trigger-btn ${
@@ -2107,6 +2459,45 @@ export function VelaWorkbenchHost({
           data-testid="vela-workspace-container"
           style={{ width: "100%", height: "100%", minWidth: 0, minHeight: 0 }}
         />
+
+        {trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.modeBands && (
+          <AgentTrajectoryModeBandLabels bands={projectedModeBands} locale={locale} />
+        )}
+
+        {trajectoryPrefs.masterVisible && selectedTrajectoryConclusion && (
+          <AgentTrajectoryOverlayBadges
+            conclusion={selectedTrajectoryConclusion}
+            locale={locale}
+            showGhostSetup={trajectoryPrefs.subLayers.ghostSetup}
+            dockSide={trajectoryDockSide}
+          />
+        )}
+
+        {trajectoryPrefs.masterVisible &&
+          trajectoryPrefs.subLayers.floatingInspector &&
+          selectedTrajectoryConclusion && (
+            <AgentTrajectoryInspector
+              conclusion={selectedTrajectoryConclusion}
+              locale={locale}
+              dockSide={trajectoryDockSide}
+              showModeBandOffset={projectedModeBands.length > 0}
+              onClose={() => {
+                setSelectedConclusionId(null);
+                workbenchCtxRef.current?.setFocusedConclusionId?.(null);
+              }}
+              onEnterSnapshotReplay={handleEnterConclusionSnapshotReplay}
+              onOpenInAudit={handleOpenConclusionInAudit}
+            />
+          )}
+
+        {trajectoryPrefs.masterVisible && clusterPickerItems.length > 0 && (
+          <AgentTrajectoryClusterPicker
+            items={clusterPickerItems}
+            locale={locale}
+            onSelect={selectTrajectoryConclusion}
+            onClose={() => setClusterPickerIds(null)}
+          />
+        )}
 
         {mountedMode === "fallback" && (
           <div

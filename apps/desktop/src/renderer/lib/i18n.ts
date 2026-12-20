@@ -1242,6 +1242,71 @@ export interface WorkbenchMessages {
     };
     readonly systemModes: Record<SystemTradingMode, string>;
   };
+  readonly trajectoryUi: {
+    readonly splitLabel: string;
+    readonly masterToggleOnTitle: string;
+    readonly masterToggleOffTitle: string;
+    readonly menuButtonAria: string;
+    readonly menuTitle: string;
+    readonly groupsSectionTitle: string;
+    readonly subLayersSectionTitle: string;
+    readonly subLayers: {
+      readonly ghostSetup: string;
+      readonly runAlerts: string;
+      readonly floatingInspector: string;
+      readonly modeBands: string;
+    };
+    readonly independentNote: string;
+    readonly prevKeyEvent: string;
+    readonly nextKeyEvent: string;
+    readonly noKeyEvents: string;
+    readonly clusterPickerTitle: (count: number) => string;
+    readonly closeLabel: string;
+    readonly inspector: {
+      readonly tabJudgment: string;
+      readonly tabOps: string;
+      readonly tabJson: string;
+      readonly snapshotReplayBtn: string;
+      readonly snapshotReplayUnavailable: string;
+      readonly openInAuditBtn: string;
+      readonly legacyNotice: string;
+      readonly noOpsNotice: string;
+      readonly noJsonNotice: string;
+      readonly keyFindingsLabel: string;
+      readonly zeroCotNote: string;
+      readonly opsLabels: {
+        readonly readCalls: string;
+        readonly snapshotFrozen: string;
+        readonly overlaysUpserted: string;
+        readonly overlaysDeactivated: string;
+        readonly alertsUpserted: string;
+        readonly alertsControlled: string;
+        readonly previewSizingCalled: string;
+        readonly ordersSubmitted: string;
+        readonly toolErrors: string;
+      };
+      readonly boolYes: string;
+      readonly boolNo: string;
+    };
+    readonly ghostSetup: {
+      readonly longLabel: string;
+      readonly shortLabel: string;
+      readonly rrLabel: (rr: string, minRr?: string) => string;
+      readonly entryLabel: (price: string) => string;
+      readonly targetLabel: (price: string) => string;
+      readonly stopLabel: (price: string) => string;
+      readonly rejectedPrefix: string;
+      readonly readonlyHint: string;
+    };
+    readonly gateShield: {
+      readonly badgeLabel: string;
+      readonly fallbackReason: string;
+    };
+    readonly modeBand: {
+      readonly reasonPrefix: string;
+      readonly actorPrefix: string;
+    };
+  };
   readonly watchlist: {
     readonly panelTitle: string;
     readonly currentSymbolLabel: string;
@@ -2960,6 +3025,71 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       LATCHED_STOP: "单向停止已锁死",
     },
   },
+  trajectoryUi: {
+    splitLabel: "AI 轨迹",
+    masterToggleOnTitle: "隐藏全部 AI 轨迹图层（不影响画线来源筛选与后台智能体）",
+    masterToggleOffTitle: "显示 AI 轨迹图层",
+    menuButtonAria: "展开 AI 轨迹分组与子图层菜单",
+    menuTitle: "AI 轨迹显示控制",
+    groupsSectionTitle: "事件轨分组",
+    subLayersSectionTitle: "主图子图层",
+    subLayers: {
+      ghostSetup: "幽灵计划框",
+      runAlerts: "本轮预警虚线",
+      floatingInspector: "原地浮卡",
+      modeBands: "停机区间底纹",
+    },
+    independentNote: "独立于「人工 / 脚本 / AI」画线来源筛选，关闭不停止智能体也不删历史。",
+    prevKeyEvent: "上一个关键事件",
+    nextKeyEvent: "下一个关键事件",
+    noKeyEvents: "当前筛选下暂无关键事件",
+    clusterPickerTitle: (count) => `该位置包含 ${count} 条运行记录`,
+    closeLabel: "关闭",
+    inspector: {
+      tabJudgment: "思考判断",
+      tabOps: "执行操作",
+      tabJson: "协议 JSON",
+      snapshotReplayBtn: "快照冻结回放",
+      snapshotReplayUnavailable: "该记录未关联可回放快照",
+      openInAuditBtn: "去复盘页检索 ↗",
+      legacyNotice: "该旧版结论未携带结构化决策轨迹，仅展示标题、摘要与快照入口。",
+      noOpsNotice: "未记录工具执行统计。",
+      noJsonNotice: "无结构化 decisionTrace 协议负载。",
+      keyFindingsLabel: "关键发现",
+      zeroCotNote: "仅展示结构化决策结果与门禁状态，不含原始思考链。",
+      opsLabels: {
+        readCalls: "只读查询",
+        snapshotFrozen: "冻结快照",
+        overlaysUpserted: "新增/更新画线",
+        overlaysDeactivated: "停用画线",
+        alertsUpserted: "新增/更新预警",
+        alertsControlled: "启停预警",
+        previewSizingCalled: "定仓预演",
+        ordersSubmitted: "提交委托",
+        toolErrors: "工具错误",
+      },
+      boolYes: "是",
+      boolNo: "否",
+    },
+    ghostSetup: {
+      longLabel: "候选做多",
+      shortLabel: "候选做空",
+      rrLabel: (rr, minRr) => (minRr ? `盈亏比 ${rr}（门槛 ${minRr}）` : `盈亏比 ${rr}`),
+      entryLabel: (price) => `入场 ${price}`,
+      targetLabel: (price) => `止盈 ${price}`,
+      stopLabel: (price) => `止损 ${price}`,
+      rejectedPrefix: "放弃原因：",
+      readonlyHint: "只读临时投影 · 不落库",
+    },
+    gateShield: {
+      badgeLabel: "门禁拦截",
+      fallbackReason: "硬门禁拦截本轮执行",
+    },
+    modeBand: {
+      reasonPrefix: "原因：",
+      actorPrefix: "操作方：",
+    },
+  },
   watchlist: {
     panelTitle: "观察清单",
     currentSymbolLabel: "当前标的",
@@ -4670,6 +4800,71 @@ const EN_MESSAGES: WorkbenchMessages = {
       ANALYSIS_ONLY: "Analysis Only",
       REDUCING: "Reducing Only",
       LATCHED_STOP: "Latched Stop",
+    },
+  },
+  trajectoryUi: {
+    splitLabel: "AI Trajectory",
+    masterToggleOnTitle: "Hide all AI trajectory layers (keeps overlay source filters & agent running)",
+    masterToggleOffTitle: "Show AI trajectory layers",
+    menuButtonAria: "Open AI trajectory groups and sub-layers menu",
+    menuTitle: "AI Trajectory Display",
+    groupsSectionTitle: "Timeline Mark Groups",
+    subLayersSectionTitle: "Chart Sub-Layers",
+    subLayers: {
+      ghostSetup: "Ghost Setup Box",
+      runAlerts: "Per-Run Alert Lines",
+      floatingInspector: "Floating Inspector",
+      modeBands: "Mode Outage Bands",
+    },
+    independentNote: "Independent of HUMAN / SCRIPT / AI overlay filters. Never stops agents or deletes history.",
+    prevKeyEvent: "Previous key event",
+    nextKeyEvent: "Next key event",
+    noKeyEvents: "No visible key events",
+    clusterPickerTitle: (count) => `${count} runs in this cluster`,
+    closeLabel: "Close",
+    inspector: {
+      tabJudgment: "Judgment",
+      tabOps: "Actions",
+      tabJson: "Trace JSON",
+      snapshotReplayBtn: "Snapshot Replay",
+      snapshotReplayUnavailable: "No snapshot linked to this record",
+      openInAuditBtn: "Open in Audit ↗",
+      legacyNotice: "Legacy conclusion without structured decision trace; showing title, summary, and snapshot link only.",
+      noOpsNotice: "No tool operation summary recorded.",
+      noJsonNotice: "No structured decisionTrace payload.",
+      keyFindingsLabel: "Key Findings",
+      zeroCotNote: "Structured gates and outcomes only; raw CoT is never stored or displayed.",
+      opsLabels: {
+        readCalls: "Read Calls",
+        snapshotFrozen: "Snapshot Frozen",
+        overlaysUpserted: "Overlays Upserted",
+        overlaysDeactivated: "Overlays Deactivated",
+        alertsUpserted: "Alerts Upserted",
+        alertsControlled: "Alerts Controlled",
+        previewSizingCalled: "Sizing Previews",
+        ordersSubmitted: "Orders Submitted",
+        toolErrors: "Tool Errors",
+      },
+      boolYes: "Yes",
+      boolNo: "No",
+    },
+    ghostSetup: {
+      longLabel: "Ghost Long",
+      shortLabel: "Ghost Short",
+      rrLabel: (rr, minRr) => (minRr ? `R:R ${rr} (min ${minRr})` : `R:R ${rr}`),
+      entryLabel: (price) => `Entry ${price}`,
+      targetLabel: (price) => `TP ${price}`,
+      stopLabel: (price) => `SL ${price}`,
+      rejectedPrefix: "Rejected: ",
+      readonlyHint: "Read-only preview · not persisted",
+    },
+    gateShield: {
+      badgeLabel: "Gate Block",
+      fallbackReason: "Blocked by hard gate",
+    },
+    modeBand: {
+      reasonPrefix: "Reason: ",
+      actorPrefix: "Actor: ",
     },
   },
   watchlist: {
