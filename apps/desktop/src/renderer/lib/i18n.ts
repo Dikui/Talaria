@@ -715,6 +715,38 @@ export interface WorkbenchMessages {
   };
   readonly wakeup: {
     readonly barLabel: string;
+    readonly triggerBtn: string;
+    readonly triggerAria: string;
+    readonly triggerDisabledTooltip: string;
+    readonly composerTitle: string;
+    readonly targetLabel: string;
+    readonly targetCurrentChartHint: string;
+    readonly anchorLabel: string;
+    readonly scopeLabel: string;
+    readonly intentLabel: string;
+    readonly pickOnChartBtn: string;
+    readonly repickBtn: string;
+    readonly rightClickHint: string;
+    readonly sendBtn: string;
+    readonly cancelBtn: string;
+    readonly closeBtnAria: string;
+    readonly dismissFeedbackBtn: string;
+    readonly sendDisabledNoAnchor: string;
+    readonly sendDisabledMismatch: string;
+    readonly accountModeIndependent: (modeLabel: string) => string;
+    readonly accountModeLabels: Readonly<Record<"backtest" | "paper" | "live", string>>;
+    readonly mismatchBanner: (origin: string) => string;
+    readonly keepOriginalChartBtn: string;
+    readonly originalChartBoundNotice: (origin: string) => string;
+    readonly pickBannerBadge: string;
+    readonly pickBannerHintSingle: string;
+    readonly pickBannerHintRange: string;
+    readonly pickBannerEmpty: string;
+    readonly pickDoneBtn: string;
+    readonly activeBannerBadge: string;
+    readonly activeBannerNoConclusion: string;
+    readonly recentTitle: string;
+    readonly allRecordsBtn: (count: number) => string;
     readonly selectHint: string;
     readonly selectHintSingle: string;
     readonly selectHintRange: string;
@@ -2531,6 +2563,42 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   },
   wakeup: {
     barLabel: "协同唤醒",
+    triggerBtn: "唤醒 AI",
+    triggerAria: "打开唤醒 AI 编辑器",
+    triggerDisabledTooltip: "快照回放只读模式下不可唤醒 AI",
+    composerTitle: "唤醒 AI 分析",
+    targetLabel: "目标",
+    targetCurrentChartHint: "当前焦点图",
+    anchorLabel: "锚点",
+    scopeLabel: "数据口径",
+    intentLabel: "任务意图",
+    pickOnChartBtn: "在图上选择…",
+    repickBtn: "重选",
+    rightClickHint: "或右键 K 线「从这里唤醒」",
+    sendBtn: "发送唤醒",
+    cancelBtn: "取消",
+    closeBtnAria: "关闭唤醒编辑器",
+    dismissFeedbackBtn: "关闭提示",
+    sendDisabledNoAnchor: "请先选择锚点",
+    sendDisabledMismatch: "请先重选或确认绑定原图",
+    accountModeIndependent: (modeLabel) => `账户：${modeLabel}（与口径无关）`,
+    accountModeLabels: {
+      backtest: "回测",
+      paper: "模拟",
+      live: "实盘",
+    },
+    mismatchBanner: (origin) => `锚点属于原图：${origin}`,
+    keepOriginalChartBtn: "保持绑定原图",
+    originalChartBoundNotice: (origin) => `已绑定原图：${origin}`,
+    pickBannerBadge: "选锚点",
+    pickBannerHintSingle: "点击一根 K 线，或 Shift+拖拽 选 K 线区间（Esc 取消）",
+    pickBannerHintRange: "依次点两根 K 线，或 Shift+拖拽 选 K 线区间（Esc 取消）",
+    pickBannerEmpty: "未选择",
+    pickDoneBtn: "完成",
+    activeBannerBadge: "当前唤醒",
+    activeBannerNoConclusion: "无结论",
+    recentTitle: "最近唤醒",
+    allRecordsBtn: (count) => `全部记录 (${count})`,
     selectHint: "切至单线/区间、Shift+拖拽或选中画线",
     selectHintSingle: "点击一根 K 线选中（Esc 取消）",
     selectHintRange: "拖拽或依次点两根 K 线（Esc 取消）",
@@ -4639,6 +4707,42 @@ const EN_MESSAGES: WorkbenchMessages = {
   },
   wakeup: {
     barLabel: "Wake AI",
+    triggerBtn: "Wake AI",
+    triggerAria: "Open Wake AI composer",
+    triggerDisabledTooltip: "Wake AI is disabled during read-only snapshot replay",
+    composerTitle: "Wake AI Analysis",
+    targetLabel: "Target",
+    targetCurrentChartHint: "focused chart",
+    anchorLabel: "Anchor",
+    scopeLabel: "Data Scope",
+    intentLabel: "Task Intent",
+    pickOnChartBtn: "Pick on chart…",
+    repickBtn: "Re-pick",
+    rightClickHint: "or right-click a bar to wake AI",
+    sendBtn: "Send Wakeup",
+    cancelBtn: "Cancel",
+    closeBtnAria: "Close Wake AI composer",
+    dismissFeedbackBtn: "Dismiss",
+    sendDisabledNoAnchor: "Select an anchor first",
+    sendDisabledMismatch: "Re-pick or confirm binding to the original chart",
+    accountModeIndependent: (modeLabel) => `Account: ${modeLabel} (independent of scope)`,
+    accountModeLabels: {
+      backtest: "Backtest",
+      paper: "Paper",
+      live: "Live",
+    },
+    mismatchBanner: (origin) => `Anchor belongs to original chart: ${origin}`,
+    keepOriginalChartBtn: "Keep original chart",
+    originalChartBoundNotice: (origin) => `Bound to original chart: ${origin}`,
+    pickBannerBadge: "Pick Anchor",
+    pickBannerHintSingle: "Click a bar, or Shift+drag to select a bar range (Esc to cancel)",
+    pickBannerHintRange: "Click 2 bars, or Shift+drag to select a bar range (Esc to cancel)",
+    pickBannerEmpty: "None selected",
+    pickDoneBtn: "Done",
+    activeBannerBadge: "Active Wakeup",
+    activeBannerNoConclusion: "No conclusion",
+    recentTitle: "Recent Wakeups",
+    allRecordsBtn: (count) => `All records (${count})`,
     selectHint: "Switch to Bar/Range, Shift+drag, or select overlay",
     selectHintSingle: "Click a bar to select (Esc to cancel)",
     selectHintRange: "Drag or click 2 bars (Esc to cancel)",

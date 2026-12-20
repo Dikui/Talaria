@@ -8,6 +8,7 @@ import zhHansLocale from "@talaria/vela/locales/zh-Hans";
 import type {
   AlertRule,
   AnalysisConclusion,
+  AnalysisMode,
   BarRecord,
   ChartOverlay,
   EvidenceSnapshot,
@@ -18,6 +19,8 @@ import type {
   Timeframe,
   VenueDataCapability,
   VenueDescriptor,
+  WakeupEvent,
+  WakeupFocusState,
 } from "@talaria/types";
 import {
   AGENT_TRAJECTORY_PARENT_GROUP_ID,
@@ -102,7 +105,12 @@ import { ExternalAiConnectModal } from "./ExternalAiConnectModal.js";
 import { PerpMicrostructurePanel } from "./PerpMicrostructurePanel.js";
 import { ProposalDraftInboxPanel } from "./ProposalDraftInboxPanel.js";
 import { ResearchPanel } from "./ResearchPanel.js";
-import { WakeupCollabBar } from "./WakeupCollabBar.js";
+import {
+  ActiveWakeupBanner,
+  WakeupComposerPopover,
+  WakeupPickBanner,
+  type WakeupFeedback,
+} from "./WakeupComposer.js";
 import { WatchlistPanel } from "./WatchlistPanel.js";
 
 export type HostLocale = "zh-CN" | "en";
@@ -418,7 +426,29 @@ export function VelaWorkbenchHost({
     useState<ExternalAgentActivitySummary | null>(null);
   const [wakeupSelection, setWakeupSelection] = useState<ChartWakeupSelection | null>(null);
   const [wakeupPickMode, setWakeupPickMode] = useState<WakeupPickMode>("off");
+  const [wakeupComposerOpen, setWakeupComposerOpen] = useState<boolean>(false);
+  const [wakeupPickBannerOpen, setWakeupPickBannerOpen] = useState<boolean>(false);
+  const [wakeupPickKind, setWakeupPickKind] = useState<"single" | "range">("single");
+  const [wakeupAnalysisMode, setWakeupAnalysisMode] = useState<AnalysisMode>("LIVE");
+  const [wakeupNote, setWakeupNote] = useState<string>("");
+  const [wakeupFeedback, setWakeupFeedback] = useState<WakeupFeedback | null>(null);
+  const [wakeupAckMismatchKey, setWakeupAckMismatchKey] = useState<string | null>(null);
+  const [localWakeupFocus, setLocalWakeupFocus] = useState<WakeupFocusState>({
+    status: "IDLE",
+    activeWakeup: null,
+    waitingCount: 0,
+  });
+  const [localRecentWakeups, setLocalRecentWakeups] = useState<readonly WakeupEvent[]>([]);
+  const wakeupTriggerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wakeupSelectionRef = useRef<ChartWakeupSelection | null>(null);
+  wakeupSelectionRef.current = wakeupSelection;
+  const wakeupPickPrevSelectionRef = useRef<ChartWakeupSelection | null>(null);
+  const wakeupPickBannerOpenRef = useRef<boolean>(false);
+  wakeupPickBannerOpenRef.current = wakeupPickBannerOpen;
+  const effectiveSnapshotIdRef = useRef<string | null>(null);
+  effectiveSnapshotIdRef.current = effectiveSnapshotId;
   const [bridgeVersion, setBridgeVersion] = useState<number>(0);
+  const [focusedMarketVersion, setFocusedMarketVersion] = useState<number>(0);
   const [trajectoryPrefs, setTrajectoryPrefs] = useState<AgentTrajectoryPrefs>(() =>
     loadAgentTrajectoryPrefs(),
   );
@@ -453,6 +483,7 @@ export function VelaWorkbenchHost({
 
   const isZh = locale === "zh-CN";
   const connectT = useMemo(() => getWorkbenchMessages(locale).externalAiConnect, [locale]);
+  const wakeupT = useMemo(() => getWorkbenchMessages(locale).wakeup, [locale]);
   const copy = useMemo(
     () => ({
       badge: isZh ? "Vela 工作台" : "Vela Workspace",
@@ -758,7 +789,15 @@ export function VelaWorkbenchHost({
       onAlertsUnreadCountChangeRef.current?.(nextDockState.unreadCount);
     },
     onSelectWakeupBar: (ts: number) => {
-      bridgeRef.current?.selectBar(ts);
+      if (snapshotReplayStateRef.current.active || effectiveSnapshotIdRef.current) {
+        return;
+      }
+      const selected = bridgeRef.current?.selectBar(ts);
+      if (selected) {
+        setWakeupPickBannerOpen(false);
+        bridgeRef.current?.setWakeupPickMode("off");
+        setWakeupComposerOpen(true);
+      }
     },
   };
 
@@ -1264,6 +1303,14 @@ export function VelaWorkbenchHost({
       onProtectedDeleteBlocked: (overlay) => {
         onProtectedDeleteBlockedRef.current?.(overlay);
       },
+      onWakeAiDrawingRequest: () => {
+        if (snapshotReplayStateRef.current.active || effectiveSnapshotIdRef.current) {
+          return;
+        }
+        setWakeupPickBannerOpen(false);
+        bridgeRef.current?.setWakeupPickMode("off");
+        setWakeupComposerOpen(true);
+      },
       onError: (err) => {
         ws?.toast?.(err.message, "error");
       },
@@ -1346,6 +1393,7 @@ export function VelaWorkbenchHost({
         }
         syncFocusedStreams();
         syncActiveMarketToContext();
+        setFocusedMarketVersion((v) => v + 1);
         refreshReplaySnapshot();
       });
       const offLoaded = cell.chart.on("data:loaded", () => {
@@ -1386,6 +1434,7 @@ export function VelaWorkbenchHost({
         }
         syncFocusedStreams();
         syncActiveMarketToContext();
+        setFocusedMarketVersion((v) => v + 1);
         refreshReplaySnapshot();
       }),
       ws.replay.on("replay:start", refreshReplaySnapshot),
@@ -1434,6 +1483,8 @@ export function VelaWorkbenchHost({
       bridgeRef.current = null;
       setWakeupSelection(null);
       setWakeupPickMode("off");
+      setWakeupPickBannerOpen(false);
+      setWakeupComposerOpen(false);
       snapshotReplayStateRef.current = EMPTY_SNAPSHOT_REPLAY_STATE;
       setSnapshotReplayState(EMPTY_SNAPSHOT_REPLAY_STATE);
       unbindChrome();
@@ -2085,6 +2136,120 @@ export function VelaWorkbenchHost({
     ]),
   );
 
+  const isSnapshotReplayActive = snapshotReplayState.active || Boolean(effectiveSnapshotId);
+
+  useEffect(() => {
+    if (!isSnapshotReplayActive) return;
+    setWakeupComposerOpen(false);
+    setWakeupPickBannerOpen(false);
+    bridgeRef.current?.setWakeupPickMode("off");
+  }, [isSnapshotReplayActive]);
+
+  const handleCloseWakeupComposer = useCallback((restoreFocus: boolean) => {
+    setWakeupComposerOpen(false);
+    if (restoreFocus) {
+      wakeupTriggerBtnRef.current?.focus();
+    }
+  }, []);
+
+  const handleStartWakeupPick = useCallback(() => {
+    if (isSnapshotReplayActive) return;
+    wakeupPickPrevSelectionRef.current = wakeupSelectionRef.current;
+    setWakeupComposerOpen(false);
+    setWakeupPickBannerOpen(true);
+    bridgeRef.current?.setWakeupPickMode(wakeupPickKind);
+  }, [isSnapshotReplayActive, wakeupPickKind]);
+
+  const handleWakeupPickKindChange = useCallback((kind: "single" | "range") => {
+    setWakeupPickKind(kind);
+    bridgeRef.current?.setWakeupPickMode(kind);
+  }, []);
+
+  const handleWakeupPickDone = useCallback(() => {
+    wakeupPickPrevSelectionRef.current = null;
+    setWakeupPickBannerOpen(false);
+    bridgeRef.current?.setWakeupPickMode("off");
+    setWakeupComposerOpen(true);
+  }, []);
+
+  const handleWakeupPickCancel = useCallback(() => {
+    const prev = wakeupPickPrevSelectionRef.current;
+    wakeupPickPrevSelectionRef.current = null;
+    setWakeupPickBannerOpen(false);
+    bridgeRef.current?.setWakeupPickMode("off");
+    bridgeRef.current?.setChartWakeupSelection(prev);
+    wakeupTriggerBtnRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!wakeupPickBannerOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (!wakeupPickBannerOpenRef.current) return;
+      event.preventDefault();
+      handleWakeupPickCancel();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [wakeupPickBannerOpen, handleWakeupPickCancel]);
+
+  const effectiveWakeupFocus = workbenchCtx?.wakeupFocus ?? localWakeupFocus;
+  const effectiveRecentWakeups = workbenchCtx?.recentWakeups ?? localRecentWakeups;
+  const activeWakeup = effectiveWakeupFocus.activeWakeup;
+  const hasInProgressWakeup = Boolean(activeWakeup && activeWakeup.status !== "COMPLETED");
+
+  const activeAccountMode = useMemo(() => {
+    const matched = workbenchCtx?.subAccounts?.find(
+      (sa) => sa.subAccountId === workbenchCtx.activeSubAccountId,
+    );
+    return matched?.mode ?? workbenchCtx?.accountSummary?.config.mode ?? null;
+  }, [
+    workbenchCtx?.subAccounts,
+    workbenchCtx?.activeSubAccountId,
+    workbenchCtx?.accountSummary,
+  ]);
+
+  const activeWsCell = workspaceRef.current?.active;
+  const currentWakeupInstrumentId = (() => {
+    void bridgeVersion;
+    void focusedMarketVersion;
+    const activeSym = activeWsCell?.symbol;
+    if (activeSym) {
+      const resolved = resolveInstrumentForSymbol(activeSym, instruments);
+      return resolved?.instrumentId ?? activeSym;
+    }
+    return (
+      workbenchCtx?.instrumentId ??
+      initialSymbol ??
+      instruments[0]?.instrumentId ??
+      ""
+    );
+  })();
+  const currentWakeupTimeframe: Timeframe = (() => {
+    void bridgeVersion;
+    void focusedMarketVersion;
+    const activeTf = activeWsCell?.timeframe;
+    if (activeTf) {
+      const mapped = velaTimeframeToTalaria(activeTf);
+      if (mapped) return mapped;
+    }
+    return workbenchCtx?.timeframe ?? initialTimeframe;
+  })();
+  const latestBarTs = workbenchCtx?.bars?.length
+    ? workbenchCtx.bars[workbenchCtx.bars.length - 1]!.tsEvent
+    : null;
+
+  const handleClearWakeupFocus = useCallback(async () => {
+    if (workbenchCtx?.clearActiveWakeupFocus) {
+      await workbenchCtx.clearActiveWakeupFocus();
+      return;
+    }
+    if (gatewayClient.clearActiveWakeupFocus) {
+      const next = await gatewayClient.clearActiveWakeupFocus();
+      setLocalWakeupFocus(next);
+    }
+  }, [gatewayClient, workbenchCtx]);
+
   const isDark = theme === "dark";
   const borderColor = isDark ? "rgba(148, 163, 184, 0.2)" : "rgba(15, 23, 42, 0.14)";
   const barBg = isDark ? "#0f172a" : "#f8fafc";
@@ -2206,6 +2371,81 @@ export function VelaWorkbenchHost({
             onToggleSubLayer={handleToggleTrajectorySubLayer}
             onStep={handleStepTrajectory}
           />
+          <div className="wakeup-trigger-anchor">
+            <button
+              ref={wakeupTriggerBtnRef}
+              type="button"
+              className={`btn-secondary btn-xs wakeup-trigger-entry-btn${
+                wakeupComposerOpen || wakeupPickBannerOpen ? " is-active" : ""
+              }${hasInProgressWakeup ? " has-active-wakeup" : ""}`}
+              data-testid="wakeup-composer-trigger"
+              aria-haspopup="dialog"
+              aria-expanded={wakeupComposerOpen}
+              aria-label={wakeupT.triggerAria}
+              disabled={isSnapshotReplayActive}
+              title={isSnapshotReplayActive ? wakeupT.triggerDisabledTooltip : undefined}
+              data-tooltip={isSnapshotReplayActive ? wakeupT.triggerDisabledTooltip : undefined}
+              onClick={() => setWakeupComposerOpen((prev) => !prev)}
+            >
+              <span className="wakeup-sparkle-glyph" aria-hidden="true">✦</span>
+              <span>{wakeupT.triggerBtn}</span>
+              {hasInProgressWakeup && (
+                <span
+                  className="wakeup-trigger-dot"
+                  data-testid="wakeup-trigger-active-dot"
+                  aria-hidden="true"
+                />
+              )}
+            </button>
+            <WakeupComposerPopover
+              open={wakeupComposerOpen && !isSnapshotReplayActive}
+              locale={locale}
+              theme={theme}
+              instrumentId={currentWakeupInstrumentId}
+              timeframe={currentWakeupTimeframe}
+              latestBarTs={latestBarTs}
+              accountMode={activeAccountMode}
+              selection={wakeupSelection}
+              analysisMode={wakeupAnalysisMode}
+              note={wakeupNote}
+              feedback={wakeupFeedback}
+              acknowledgedMismatchKey={wakeupAckMismatchKey}
+              disabled={isSnapshotReplayActive}
+              gatewayClient={gatewayClient}
+              externalAgentActivity={externalAgentActivity}
+              wakeupFocus={effectiveWakeupFocus}
+              recentWakeups={effectiveRecentWakeups}
+              webhookState={workbenchCtx?.webhookState}
+              onAnalysisModeChange={setWakeupAnalysisMode}
+              onNoteChange={setWakeupNote}
+              onFeedbackChange={setWakeupFeedback}
+              onAcknowledgeMismatch={setWakeupAckMismatchKey}
+              onStartPick={handleStartWakeupPick}
+              onClearSelection={() => {
+                setWakeupAckMismatchKey(null);
+                bridgeRef.current?.clearWakeupSelection();
+              }}
+              onClose={handleCloseWakeupComposer}
+              onSentOnline={(_wakeup, message) => {
+                setWakeupComposerOpen(false);
+                workspaceRef.current?.toast?.(message, "success");
+              }}
+              onWakeupStateUpdated={(nextFocus, created) => {
+                setLocalWakeupFocus(nextFocus);
+                setLocalRecentWakeups((prev) => [
+                  created,
+                  ...prev.filter((w) => w.wakeupId !== created.wakeupId),
+                ]);
+              }}
+              onTriggerWakeup={workbenchCtx?.triggerWakeup}
+              onClearFocus={handleClearWakeupFocus}
+              onUpdateWakeupStatus={workbenchCtx?.updateWakeupStatus}
+              onSetWebhookConfig={workbenchCtx?.setWebhookConfig}
+              onOpenConnectModal={() => setExternalAiConnectOpen(true)}
+              onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+              plugins={effectivePlugins}
+            />
+          </div>
           <button
             type="button"
             className={`btn-secondary btn-xs external-ai-trigger-btn ${
@@ -2278,52 +2518,34 @@ export function VelaWorkbenchHost({
         </div>
       </div>
 
-      {!snapshotReplayState.active && (
-        <WakeupCollabBar
+      {!isSnapshotReplayActive && !activeBacktestReplay && wakeupPickBannerOpen && (
+        <WakeupPickBanner
           locale={locale}
-          theme={theme}
-          instrumentId={
-            workbenchCtx?.instrumentId ??
-            workspaceRef.current?.active?.symbol ??
-            initialSymbol ??
-            instruments[0]?.instrumentId ??
-            ""
-          }
-          timeframe={
-            workbenchCtx?.timeframe ??
-            (workspaceRef.current?.active?.timeframe
-              ? velaTimeframeToTalaria(workspaceRef.current.active.timeframe)
-              : undefined) ??
-            initialTimeframe
-          }
-          latestBarTs={
-            workbenchCtx?.bars?.length
-              ? workbenchCtx.bars[workbenchCtx.bars.length - 1]!.tsEvent
-              : null
-          }
-          selection={wakeupSelection}
+          pickKind={wakeupPickKind}
           pickMode={wakeupPickMode}
-          onPickModeChange={(mode) => {
-            bridgeRef.current?.setWakeupPickMode(mode);
-          }}
+          selection={wakeupSelection}
+          onPickKindChange={handleWakeupPickKindChange}
           onClearSelection={() => {
+            setWakeupAckMismatchKey(null);
             bridgeRef.current?.clearWakeupSelection();
           }}
-          disabled={snapshotReplayState.active}
-          gatewayClient={gatewayClient}
-          externalAgentActivity={externalAgentActivity}
-          wakeupFocus={workbenchCtx?.wakeupFocus}
-          recentWakeups={workbenchCtx?.recentWakeups}
-          webhookState={workbenchCtx?.webhookState}
-          onTriggerWakeup={workbenchCtx?.triggerWakeup}
-          onClearFocus={workbenchCtx?.clearActiveWakeupFocus}
-          onUpdateWakeupStatus={workbenchCtx?.updateWakeupStatus}
-          onSetWebhookConfig={workbenchCtx?.setWebhookConfig}
-          onOpenConnectModal={() => setExternalAiConnectOpen(true)}
-          onInspectSnapshot={workbenchCtx?.inspectSnapshot}
-          plugins={effectivePlugins}
+          onDone={handleWakeupPickDone}
+          onCancel={handleWakeupPickCancel}
         />
       )}
+
+      {!isSnapshotReplayActive &&
+        !activeBacktestReplay &&
+        !wakeupPickBannerOpen &&
+        hasInProgressWakeup && (
+          <ActiveWakeupBanner
+            locale={locale}
+            activeWakeup={activeWakeup}
+            onInspectSnapshot={workbenchCtx?.inspectSnapshot}
+            onClearFocus={handleClearWakeupFocus}
+            plugins={effectivePlugins}
+          />
+        )}
 
       {snapshotReplayState.active && snapshotReplayState.snapshot && (
         <div
