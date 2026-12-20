@@ -996,4 +996,154 @@ describe("CoreStateStore", () => {
     expect(allDesc.map((b) => b.briefingId)).toEqual(["b-2", "b-1", "brief-legacy-1"]);
     store.close();
   });
+
+  it("persists append-only SystemTradingMode history and clamps interval queries cleanly", () => {
+    const dbPath = makeTempDbPath();
+    const store = new CoreStateStore({ dbPath });
+
+    // Empty history synthesizes a single interval from current mode without throwing.
+    expect(store.listSystemTradingModeTransitions()).toEqual([]);
+    expect(store.querySystemTradingModeIntervals(1_000, 5_000)).toEqual([
+      {
+        mode: "ANALYSIS_ONLY",
+        startTs: 1_000,
+        endTs: 5_000,
+        reason: "Current system mode (no transition history)",
+        actorId: "system",
+      },
+    ]);
+
+    // Record transitions across the timeline.
+    store.setSystemTradingMode("ACTIVE", 1_000, {
+      fromMode: "ANALYSIS_ONLY",
+      reason: "Operator enabled trading",
+      actorId: "human:trader-1",
+    });
+    store.setSystemTradingMode("LATCHED_STOP", 2_000, {
+      fromMode: "ACTIVE",
+      reason: "External anomaly",
+      actorId: "agent:monitor",
+    });
+    store.setSystemTradingMode("LATCHED_STOP", 2_000, {
+      fromMode: "LATCHED_STOP",
+      reason: "Second latch same timestamp",
+      actorId: "agent:watchdog",
+    });
+    store.setSystemTradingMode("ANALYSIS_ONLY", 3_500, {
+      fromMode: "LATCHED_STOP",
+      reason: "Human released latching stop",
+      actorId: "human:trader-1",
+    });
+    // Legacy 2-arg overload keeps working and still appends history.
+    store.setSystemTradingMode("REDUCING", 5_000);
+
+    expect(store.getSystemTradingMode()).toBe("REDUCING");
+
+    const all = store.listSystemTradingModeTransitions();
+    expect(all).toHaveLength(5);
+    expect(all.map((t) => [t.fromMode, t.toMode, t.actorId, t.changedTs])).toEqual([
+      ["ANALYSIS_ONLY", "ACTIVE", "human:trader-1", 1_000],
+      ["ACTIVE", "LATCHED_STOP", "agent:monitor", 2_000],
+      ["LATCHED_STOP", "LATCHED_STOP", "agent:watchdog", 2_000],
+      ["LATCHED_STOP", "ANALYSIS_ONLY", "human:trader-1", 3_500],
+      ["ANALYSIS_ONLY", "REDUCING", "system", 5_000],
+    ]);
+
+    // Window entirely before first transition uses first.fromMode.
+    expect(store.querySystemTradingModeIntervals(200, 800)).toEqual([
+      {
+        mode: "ANALYSIS_ONLY",
+        startTs: 200,
+        endTs: 800,
+        reason: "Initial mode prior to transition at 1000",
+        actorId: "system",
+      },
+    ]);
+
+    // Window spanning before first transition through inside transitions (with same-ts dedup).
+    expect(store.querySystemTradingModeIntervals(500, 4_000)).toEqual([
+      {
+        mode: "ANALYSIS_ONLY",
+        startTs: 500,
+        endTs: 1_000,
+        reason: "Initial mode prior to transition at 1000",
+        actorId: "system",
+      },
+      {
+        mode: "ACTIVE",
+        startTs: 1_000,
+        endTs: 2_000,
+        reason: "Operator enabled trading",
+        actorId: "human:trader-1",
+      },
+      {
+        mode: "LATCHED_STOP",
+        startTs: 2_000,
+        endTs: 3_500,
+        reason: "Second latch same timestamp",
+        actorId: "agent:watchdog",
+      },
+      {
+        mode: "ANALYSIS_ONLY",
+        startTs: 3_500,
+        endTs: 4_000,
+        reason: "Human released latching stop",
+        actorId: "human:trader-1",
+      },
+    ]);
+
+    // Boundary alignment: fromTs exactly at transition timestamp and toTs at another.
+    expect(store.querySystemTradingModeIntervals(2_000, 3_500)).toEqual([
+      {
+        mode: "LATCHED_STOP",
+        startTs: 2_000,
+        endTs: 3_500,
+        reason: "Second latch same timestamp",
+        actorId: "agent:watchdog",
+      },
+    ]);
+
+    // Window strictly after last transition clamps to latest transition state.
+    expect(store.querySystemTradingModeIntervals(6_000, 7_000)).toEqual([
+      {
+        mode: "REDUCING",
+        startTs: 6_000,
+        endTs: 7_000,
+        reason: "Mode changed to REDUCING",
+        actorId: "system",
+      },
+    ]);
+
+    // Zero-width window returns the single active mode at that timestamp.
+    expect(store.querySystemTradingModeIntervals(2_500, 2_500)).toEqual([
+      {
+        mode: "LATCHED_STOP",
+        startTs: 2_500,
+        endTs: 2_500,
+        reason: "Second latch same timestamp",
+        actorId: "agent:watchdog",
+      },
+    ]);
+
+    // Invalid bounds throw RangeError.
+    expect(() => store.querySystemTradingModeIntervals(3_000, 2_000)).toThrow(RangeError);
+    expect(() => store.querySystemTradingModeIntervals(-1, 2_000)).toThrow(RangeError);
+
+    store.close();
+
+    // SQLite append-only triggers reject direct UPDATE and DELETE even on reopen.
+    const rawDb = new DatabaseSync(dbPath);
+    expect(() =>
+      rawDb.prepare("UPDATE system_mode_history SET reason = 'tampered' WHERE seq = 1").run(),
+    ).toThrow(/append-only/i);
+    expect(() => rawDb.prepare("DELETE FROM system_mode_history WHERE seq = 1").run()).toThrow(
+      /append-only/i,
+    );
+    rawDb.close();
+
+    // Restart preserves full mode history.
+    const reopened = new CoreStateStore({ dbPath });
+    expect(reopened.listSystemTradingModeTransitions()).toHaveLength(5);
+    reopened.close();
+  });
 });

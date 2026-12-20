@@ -13,6 +13,7 @@ import {
   resolveAlertSource,
   resolveAlertStatus,
   SystemTradingModeSchema,
+  SystemTradingModeTransitionSchema,
   type AlertRule,
   type AlertRuleStatus,
   type AlertTriggerEvent,
@@ -25,6 +26,8 @@ import {
   type OverlayLineage,
   type PluginConfig,
   type SystemTradingMode,
+  type SystemTradingModeInterval,
+  type SystemTradingModeTransition,
   type Timeframe,
 } from "@talaria/types";
 import { WatchlistStore, type WatchlistListFilter } from "./watchlist-store.js";
@@ -59,6 +62,38 @@ export interface HumanOverlayEditPatch {
   readonly editedBy: string;
   readonly editedTs: number;
   readonly newOverlayId?: string;
+}
+
+export interface SystemTradingModeTransitionMeta {
+  readonly fromMode?: SystemTradingMode;
+  readonly reason?: string;
+  readonly actorId?: string;
+}
+
+export interface SystemTradingModeHistoryFilter {
+  readonly fromTs?: number;
+  readonly toTs?: number;
+  readonly limit?: number;
+}
+
+interface SystemModeHistoryRow {
+  readonly seq: number;
+  readonly from_mode: string;
+  readonly to_mode: string;
+  readonly reason: string;
+  readonly actor_id: string;
+  readonly changed_ts: number;
+}
+
+function rowToModeTransition(row: SystemModeHistoryRow): SystemTradingModeTransition {
+  return SystemTradingModeTransitionSchema.parse({
+    seq: row.seq,
+    fromMode: row.from_mode,
+    toMode: row.to_mode,
+    reason: row.reason,
+    actorId: row.actor_id,
+    changedTs: row.changed_ts,
+  });
 }
 
 interface OverlayRow {
@@ -418,6 +453,30 @@ export class CoreStateStore {
         value TEXT NOT NULL,
         updated_ts INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS system_mode_history (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        from_mode TEXT NOT NULL,
+        to_mode TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        actor_id TEXT NOT NULL,
+        changed_ts INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_system_mode_history_ts
+        ON system_mode_history (changed_ts ASC, seq ASC);
+
+      CREATE TRIGGER IF NOT EXISTS trg_system_mode_history_no_update
+      BEFORE UPDATE ON system_mode_history
+      BEGIN
+        SELECT RAISE(ABORT, 'system_mode_history is append-only: UPDATE is forbidden');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS trg_system_mode_history_no_delete
+      BEFORE DELETE ON system_mode_history
+      BEGIN
+        SELECT RAISE(ABORT, 'system_mode_history is append-only: DELETE is forbidden');
+      END;
     `);
 
     this.ensureAlertRulesColumns();
@@ -1552,17 +1611,219 @@ export class CoreStateStore {
     return SystemTradingModeSchema.parse(row.value);
   }
 
-  setSystemTradingMode(mode: SystemTradingMode, updatedTs: number): void {
-    const parsed = SystemTradingModeSchema.parse(mode);
-    this.db
+  setSystemTradingMode(
+    mode: SystemTradingMode,
+    updatedTs: number,
+    meta?: SystemTradingModeTransitionMeta,
+  ): void {
+    const parsedTo = SystemTradingModeSchema.parse(mode);
+    if (!Number.isSafeInteger(updatedTs) || updatedTs < 0) {
+      throw new RangeError(`updatedTs must be a non-negative integer, got: ${updatedTs}`);
+    }
+    this.runInTransaction(() => {
+      const previousMode = meta?.fromMode
+        ? SystemTradingModeSchema.parse(meta.fromMode)
+        : this.getSystemTradingMode();
+      const reason = (meta?.reason ?? "").trim() || `Mode changed to ${parsedTo}`;
+      const actorId = (meta?.actorId ?? "").trim() || "system";
+      this.db
+        .prepare(
+          `INSERT INTO system_state (key, value, updated_ts)
+           VALUES ('trading_mode', ?, ?)
+           ON CONFLICT(key) DO UPDATE SET
+             value = excluded.value,
+             updated_ts = excluded.updated_ts`,
+        )
+        .run(parsedTo, updatedTs);
+      this.db
+        .prepare(
+          `INSERT INTO system_mode_history (
+             from_mode, to_mode, reason, actor_id, changed_ts
+           ) VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(previousMode, parsedTo, reason, actorId, updatedTs);
+    });
+  }
+
+  listSystemTradingModeTransitions(
+    filter: SystemTradingModeHistoryFilter = {},
+  ): readonly SystemTradingModeTransition[] {
+    const clauses: string[] = [];
+    const params: Array<number> = [];
+    if (filter.fromTs !== undefined) {
+      if (!Number.isSafeInteger(filter.fromTs) || filter.fromTs < 0) {
+        throw new RangeError(`fromTs must be a non-negative integer, got: ${filter.fromTs}`);
+      }
+      clauses.push("changed_ts >= ?");
+      params.push(filter.fromTs);
+    }
+    if (filter.toTs !== undefined) {
+      if (!Number.isSafeInteger(filter.toTs) || filter.toTs < 0) {
+        throw new RangeError(`toTs must be a non-negative integer, got: ${filter.toTs}`);
+      }
+      clauses.push("changed_ts <= ?");
+      params.push(filter.toTs);
+    }
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    let limitSql = "";
+    if (filter.limit !== undefined) {
+      if (!Number.isInteger(filter.limit) || filter.limit < 1) {
+        throw new RangeError(`limit must be a positive integer, got: ${filter.limit}`);
+      }
+      limitSql = " LIMIT ?";
+      params.push(filter.limit);
+    }
+    const rows = this.db
       .prepare(
-        `INSERT INTO system_state (key, value, updated_ts)
-         VALUES ('trading_mode', ?, ?)
-         ON CONFLICT(key) DO UPDATE SET
-           value = excluded.value,
-           updated_ts = excluded.updated_ts`,
+        `SELECT seq, from_mode, to_mode, reason, actor_id, changed_ts
+         FROM system_mode_history
+         ${whereSql}
+         ORDER BY changed_ts ASC, seq ASC${limitSql}`,
       )
-      .run(parsed, updatedTs);
+      .all(...params) as unknown as SystemModeHistoryRow[];
+    return rows.map(rowToModeTransition);
+  }
+
+  querySystemTradingModeIntervals(
+    fromTs: number,
+    toTs: number,
+  ): readonly SystemTradingModeInterval[] {
+    if (!Number.isSafeInteger(fromTs) || fromTs < 0) {
+      throw new RangeError(`fromTs must be a non-negative integer, got: ${fromTs}`);
+    }
+    if (!Number.isSafeInteger(toTs) || toTs < 0) {
+      throw new RangeError(`toTs must be a non-negative integer, got: ${toTs}`);
+    }
+    if (toTs < fromTs) {
+      throw new RangeError(`toTs (${toTs}) must be >= fromTs (${fromTs})`);
+    }
+
+    const beforeRow = this.db
+      .prepare(
+        `SELECT seq, from_mode, to_mode, reason, actor_id, changed_ts
+         FROM system_mode_history
+         WHERE changed_ts <= ?
+         ORDER BY changed_ts DESC, seq DESC
+         LIMIT 1`,
+      )
+      .get(fromTs) as SystemModeHistoryRow | undefined;
+
+    const inWindowRows = this.db
+      .prepare(
+        `SELECT seq, from_mode, to_mode, reason, actor_id, changed_ts
+         FROM system_mode_history
+         WHERE changed_ts > ? AND changed_ts <= ?
+         ORDER BY changed_ts ASC, seq ASC`,
+      )
+      .all(fromTs, toTs) as unknown as SystemModeHistoryRow[];
+
+    const before = beforeRow ? rowToModeTransition(beforeRow) : undefined;
+    const inWindow = inWindowRows.map(rowToModeTransition);
+
+    let activeState: {
+      mode: SystemTradingMode;
+      reason: string;
+      actorId: string;
+    };
+
+    if (before) {
+      activeState = {
+        mode: before.toMode,
+        reason: before.reason,
+        actorId: before.actorId,
+      };
+    } else if (inWindow.length > 0) {
+      const first = inWindow[0]!;
+      activeState = {
+        mode: first.fromMode,
+        reason: `Initial mode prior to transition at ${first.changedTs}`,
+        actorId: "system",
+      };
+    } else {
+      const firstAfterRow = this.db
+        .prepare(
+          `SELECT seq, from_mode, to_mode, reason, actor_id, changed_ts
+           FROM system_mode_history
+           WHERE changed_ts > ?
+           ORDER BY changed_ts ASC, seq ASC
+           LIMIT 1`,
+        )
+        .get(toTs) as SystemModeHistoryRow | undefined;
+      if (firstAfterRow) {
+        const firstAfter = rowToModeTransition(firstAfterRow);
+        return [
+          {
+            mode: firstAfter.fromMode,
+            startTs: fromTs,
+            endTs: toTs,
+            reason: `Initial mode prior to transition at ${firstAfter.changedTs}`,
+            actorId: "system",
+          },
+        ];
+      }
+      return [
+        {
+          mode: this.getSystemTradingMode(),
+          startTs: fromTs,
+          endTs: toTs,
+          reason: "Current system mode (no transition history)",
+          actorId: "system",
+        },
+      ];
+    }
+
+    if (fromTs === toTs) {
+      const latestAtWindow = inWindow.length > 0 ? inWindow[inWindow.length - 1]! : undefined;
+      return [
+        latestAtWindow
+          ? {
+              mode: latestAtWindow.toMode,
+              startTs: fromTs,
+              endTs: toTs,
+              reason: latestAtWindow.reason,
+              actorId: latestAtWindow.actorId,
+            }
+          : {
+              mode: activeState.mode,
+              startTs: fromTs,
+              endTs: toTs,
+              reason: activeState.reason,
+              actorId: activeState.actorId,
+            },
+      ];
+    }
+
+    const intervals: SystemTradingModeInterval[] = [];
+    let cursorTs = fromTs;
+    for (const transition of inWindow) {
+      if (transition.changedTs > cursorTs) {
+        intervals.push({
+          mode: activeState.mode,
+          startTs: cursorTs,
+          endTs: transition.changedTs,
+          reason: activeState.reason,
+          actorId: activeState.actorId,
+        });
+        cursorTs = transition.changedTs;
+      }
+      activeState = {
+        mode: transition.toMode,
+        reason: transition.reason,
+        actorId: transition.actorId,
+      };
+    }
+
+    if (cursorTs < toTs) {
+      intervals.push({
+        mode: activeState.mode,
+        startTs: cursorTs,
+        endTs: toTs,
+        reason: activeState.reason,
+        actorId: activeState.actorId,
+      });
+    }
+
+    return intervals;
   }
 
   listPinnedCollectors(): readonly string[] {

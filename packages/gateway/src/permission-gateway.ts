@@ -142,6 +142,7 @@ import {
   type SystemAnomalyRecord,
   type SystemHealthSummary,
   type SystemTradingMode,
+  type SystemTradingModeInterval,
   type TestNotificationReceiverInput,
   type TestNotificationReceiverResult,
   type Timeframe,
@@ -6043,6 +6044,69 @@ export class PermissionGateway {
       mode: this.core.executionSeam.mode,
       tsUtc: this.now(),
     };
+  }
+
+  async getSystemModeIntervals(
+    ctx: GatewayCallerContext,
+    query: { readonly fromTs?: number; readonly toTs?: number } = {},
+  ): Promise<readonly SystemTradingModeInterval[]> {
+    const resource = "system:mode_history";
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+
+    const toTs = query.toTs ?? this.now();
+    const fromTs = query.fromTs ?? 0;
+
+    if (!Number.isSafeInteger(fromTs) || fromTs < 0) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Query parameter 'fromTs' must be a non-negative integer",
+      );
+    }
+    if (!Number.isSafeInteger(toTs) || toTs < 0) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Query parameter 'toTs' must be a non-negative integer",
+      );
+    }
+    if (toTs < fromTs) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Query parameter 'toTs' must be greater than or equal to 'fromTs'",
+      );
+    }
+
+    const intervals: readonly SystemTradingModeInterval[] = this.core.getSystemModeIntervals
+      ? await this.core.getSystemModeIntervals({ fromTs, toTs })
+      : [
+          {
+            mode: this.core.executionSeam.mode,
+            startTs: fromTs,
+            endTs: toTs,
+            reason: "Current system mode (no transition history)",
+            actorId: "system",
+          },
+        ];
+
+    this.recordAudit(
+      ctx,
+      "core.read",
+      resource,
+      "ALLOW",
+      `Queried ${intervals.length} system trading mode interval(s) for [${fromTs}, ${toTs}]`,
+    );
+    return intervals;
   }
 
   /** Authorizes read-only external-agent activity polling without flooding ALLOW audits. */

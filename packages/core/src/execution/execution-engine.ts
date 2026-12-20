@@ -38,6 +38,7 @@ import {
 } from "@talaria/types";
 import { NOOP_HEALTH_READER, NOOP_HEALTH_REPORTER } from "@talaria/types";
 import type { CoreEventStreamImpl } from "../event-stream.js";
+import type { ModeChangeMeta } from "../execution-seam.js";
 import {
   dec,
   fmtDec,
@@ -72,7 +73,11 @@ export interface ExecutionEngineOptions {
   readonly instrumentCatalog?: InstrumentCatalog;
   readonly initialMode?: SystemTradingMode;
   readonly now?: () => number;
-  readonly onModeChange?: (mode: SystemTradingMode, tsUtc: number) => void;
+  readonly onModeChange?: (
+    mode: SystemTradingMode,
+    tsUtc: number,
+    meta?: ModeChangeMeta,
+  ) => void;
   readonly healthReporter?: HealthReporter;
   readonly healthReader?: HealthReader;
   readonly defaultSubAccount?: SubAccountConfig;
@@ -106,7 +111,11 @@ export class ExecutionEngine implements ExecutionSeam {
   private readonly eventStream: CoreEventStreamImpl;
   private readonly instrumentCatalog?: InstrumentCatalog;
   private readonly now: () => number;
-  private readonly onModeChange?: (mode: SystemTradingMode, tsUtc: number) => void;
+  private readonly onModeChange?: (
+    mode: SystemTradingMode,
+    tsUtc: number,
+    meta?: ModeChangeMeta,
+  ) => void;
   private readonly healthReporter: HealthReporter;
   private readonly healthReader: HealthReader;
   private readonly latestPriceByInstrument = new Map<string, DecimalStr>();
@@ -309,8 +318,12 @@ export class ExecutionEngine implements ExecutionSeam {
       return this.currentMode;
     }
     const tsUtc = this.now();
+    this.onModeChange?.(nextMode, tsUtc, {
+      fromMode: previousMode,
+      reason,
+      actorId,
+    });
     this.currentMode = nextMode;
-    this.onModeChange?.(nextMode, tsUtc);
     this.eventStream.emit({
       type: "system.mode_changed",
       tsUtc,
