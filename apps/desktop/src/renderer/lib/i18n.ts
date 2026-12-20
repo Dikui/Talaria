@@ -996,6 +996,9 @@ export interface WorkbenchMessages {
       readonly beAllBtn: string;
       readonly openAuditBtn: string;
       readonly zeroSumOk: string;
+      readonly unrealizedLabel: string;
+      readonly compliantLabel: string;
+      readonly complianceAlertLabel: (count: number) => string;
       readonly emptyPositions: string;
       readonly emptyOrders: string;
       readonly emptyDrafts: string;
@@ -3006,8 +3009,11 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       collapseBtn: "折叠",
       expandBtn: "展开终端",
       beAllBtn: "全部保本 BE",
-      openAuditBtn: "账本明细",
+      openAuditBtn: "账本明细 →",
       zeroSumOk: "守恒",
+      unrealizedLabel: "未实现",
+      compliantLabel: "守规",
+      complianceAlertLabel: (count) => `违规 ${count}`,
       emptyPositions: "当前无活跃持仓回合。",
       emptyOrders: "当前无活跃保护止损/止盈单。",
       emptyDrafts: "当前无待审批交易计划草稿。",
@@ -5229,8 +5235,11 @@ const EN_MESSAGES: WorkbenchMessages = {
       collapseBtn: "Collapse",
       expandBtn: "Expand Dock",
       beAllBtn: "BE All",
-      openAuditBtn: "Audit Center",
+      openAuditBtn: "Audit Center →",
       zeroSumOk: "Zero-Sum",
+      unrealizedLabel: "uPnL",
+      compliantLabel: "Compliant",
+      complianceAlertLabel: (count) => `Violation ${count}`,
       emptyPositions: "No active position rounds.",
       emptyOrders: "No active stop-loss or take-profit barriers.",
       emptyDrafts: "No pending trade plan drafts.",

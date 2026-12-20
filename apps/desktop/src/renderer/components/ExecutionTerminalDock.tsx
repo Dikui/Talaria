@@ -2,7 +2,9 @@ import { useState } from "react";
 import { ChevronDown, ChevronUp, ShieldCheck } from "lucide-react";
 import {
   TradePlanPayloadSchema,
+  addDec,
   assertDecimalStr,
+  cmpDec,
   type ExecutionIntervention,
   type PositionRound,
   type ProposalDraft,
@@ -36,11 +38,19 @@ function isClosedRound(round: PositionRound): boolean {
   );
 }
 
+export interface ExecutionTerminalDockProps {
+  readonly expanded?: boolean;
+  readonly onExpandedChange?: (expanded: boolean) => void;
+}
+
 /**
  * Full-width collapsible bottom trading terminal dock combining TradingView Account Manager,
  * Binance/OKX horizontal Positions table, and Tealstreet one-click inline risk actions.
  */
-export function ExecutionTerminalDock() {
+export function ExecutionTerminalDock({
+  expanded,
+  onExpandedChange,
+}: ExecutionTerminalDockProps = {}) {
   const {
     locale,
     messages: t,
@@ -56,7 +66,15 @@ export function ExecutionTerminalDock() {
 
   const bu = t.benchmarkUi;
   const ep = t.executionPanel;
-  const [collapsed, setCollapsed] = useState(true);
+  const [internalCollapsed, setInternalCollapsed] = useState(true);
+  const collapsed = expanded !== undefined ? !expanded : internalCollapsed;
+  const setCollapsed = (next: boolean | ((prev: boolean) => boolean)) => {
+    const nextCollapsed = typeof next === "function" ? next(collapsed) : next;
+    if (expanded === undefined) {
+      setInternalCollapsed(nextCollapsed);
+    }
+    onExpandedChange?.(!nextCollapsed);
+  };
   const [activeTab, setActiveTab] = useState<DockTab>("positions");
   const [stopInputs, setStopInputs] = useState<Record<string, string>>({});
   const [pendingWiden, setPendingWiden] = useState<{
@@ -76,7 +94,22 @@ export function ExecutionTerminalDock() {
     (sum, r) => sum + 1 + r.takeProfitTargets.length,
     0,
   );
-  const hasComplianceAlert = activeRounds.some((r) => r.complianceStatus !== "COMPLIANT");
+  const nonCompliantRounds = activeRounds.filter((r) => r.complianceStatus !== "COMPLIANT");
+  const hasComplianceAlert = nonCompliantRounds.length > 0;
+  const zeroDec = assertDecimalStr("0");
+  const totalUnrealizedPnl = activeRounds.reduce(
+    (sum, r) => addDec(sum, r.unrealizedPnl),
+    zeroDec,
+  );
+  const pnlSign = cmpDec(totalUnrealizedPnl, zeroDec);
+  const complianceTooltip = hasComplianceAlert
+    ? nonCompliantRounds
+        .map(
+          (r) =>
+            `${r.instrumentId}: ${bu.audit.complianceStatuses[r.complianceStatus] ?? r.complianceStatus}`,
+        )
+        .join("\n")
+    : bu.dock.compliantLabel;
   const ledgerSeq = accountSummary?.ledgerSeq ?? 0;
 
   const dispatchIntervention = async (
@@ -247,6 +280,33 @@ export function ExecutionTerminalDock() {
             {bu.dock.historyTab} ({historyRounds.length})
           </button>
         </div>
+
+        {activeRounds.length > 0 && (
+          <div className="dock-risk-summary mono-small" data-testid="dock-risk-summary">
+            <span
+              className="dock-upnl-wrap"
+              title={`${bu.dock.unrealizedLabel}: ${totalUnrealizedPnl}`}
+            >
+              <span className="dock-upnl-label">{bu.dock.unrealizedLabel}</span>{" "}
+              <strong
+                className={pnlSign > 0 ? "is-up" : pnlSign < 0 ? "is-down" : ""}
+              >
+                {formatSignedReadableDecimal(totalUnrealizedPnl, 2)}
+              </strong>
+            </span>
+            <span
+              className={`dock-compliance-badge${hasComplianceAlert ? " is-alert" : ""}`}
+              data-testid="dock-compliance-badge"
+              data-alert={hasComplianceAlert ? "true" : "false"}
+              title={complianceTooltip}
+            >
+              <span className="dock-compliance-dot" aria-hidden="true" />
+              {hasComplianceAlert
+                ? bu.dock.complianceAlertLabel(nonCompliantRounds.length)
+                : bu.dock.compliantLabel}
+            </span>
+          </div>
+        )}
 
         <div className="terminal-dock-meta mono-small">
           {accountSummary && (

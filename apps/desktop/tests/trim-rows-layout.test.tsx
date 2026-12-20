@@ -821,4 +821,108 @@ describe("trade-layout-v2 task 03 trim rows", () => {
     });
     expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
   });
+
+  // [small][spec] Source: .scratch/trade-layout-v2/issues/06-bottom-dock.md §3
+  it("shows decimal-exact unrealized PnL and compliance status in terminal dock bar when positions exist, turning red on violation without duplicating equity", () => {
+    const empty = makeDockContext({
+      accountSummary: {
+        config: makeSubAccount(),
+        balances: { ASSET_AVAILABLE: assertDecimalStr("9000"), ASSET_LOCKED: assertDecimalStr("1000") },
+        equity: assertDecimalStr("12345.67"),
+        compositeLeverage: assertDecimalStr("1.5"),
+        ledgerSeq: 12,
+      } as unknown as SubAccountSummary,
+    });
+    const { rerender } = render(
+      <WorkbenchContext.Provider value={empty}>
+        <ExecutionTerminalDock />
+      </WorkbenchContext.Provider>,
+    );
+    expect(screen.queryByTestId("dock-risk-summary")).toBeNull();
+
+    // Compliant active positions (0.1 + 0.2 = 0.3 exact decimal)
+    rerender(
+      <WorkbenchContext.Provider
+        value={{
+          ...empty,
+          executionRounds: [
+            { ...makeOpenRound("r-1"), unrealizedPnl: assertDecimalStr("0.1") },
+            { ...makeOpenRound("r-2"), unrealizedPnl: assertDecimalStr("0.2") },
+          ],
+        }}
+      >
+        <ExecutionTerminalDock />
+      </WorkbenchContext.Provider>,
+    );
+    const summary = screen.getByTestId("dock-risk-summary");
+    expect(summary.textContent).toContain("+0.3");
+    expect(summary.querySelector(".is-up")).not.toBeNull();
+    const complianceBadge = screen.getByTestId("dock-compliance-badge");
+    expect(complianceBadge.getAttribute("data-alert")).toBe("false");
+    expect(complianceBadge.textContent).toContain("守规");
+    const dock = screen.getByTestId("execution-terminal-dock");
+    expect(dock.textContent).not.toContain("12345.67");
+    expect(dock.textContent).not.toContain("权益");
+
+    // Non-compliant position turns badge red and shows negative total PnL
+    rerender(
+      <WorkbenchContext.Provider
+        value={{
+          ...empty,
+          executionRounds: [
+            {
+              ...makeOpenRound("r-1"),
+              unrealizedPnl: assertDecimalStr("-55.25"),
+              complianceStatus: "VIOLATION_WIDENED_STOP",
+            },
+          ],
+        }}
+      >
+        <ExecutionTerminalDock />
+      </WorkbenchContext.Provider>,
+    );
+    const alertSummary = screen.getByTestId("dock-risk-summary");
+    expect(alertSummary.textContent).toContain("-55.25");
+    expect(alertSummary.querySelector(".is-down")).not.toBeNull();
+    const alertBadge = screen.getByTestId("dock-compliance-badge");
+    expect(alertBadge.getAttribute("data-alert")).toBe("true");
+    expect(alertBadge.classList.contains("is-alert")).toBe(true);
+    expect(alertBadge.textContent).toContain("1");
+  });
+
+  // [small][spec] Source: .scratch/trade-layout-v2/issues/06-bottom-dock.md §3
+  it("requires secondary confirmation before widening stop loss from terminal dock", async () => {
+    const interveneExecution = vi.fn(async () => null);
+    render(
+      <WorkbenchContext.Provider
+        value={makeDockContext({
+          executionRounds: [makeOpenRound("r-long")],
+          interveneExecution,
+        })}
+      >
+        <ExecutionTerminalDock />
+      </WorkbenchContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByTestId("dock-tab-positions"));
+    fireEvent.change(screen.getByTestId("dock-stop-input-r-long"), {
+      target: { value: "66000" },
+    });
+    fireEvent.click(screen.getByTestId("dock-stop-btn-r-long"));
+
+    expect(interveneExecution).not.toHaveBeenCalled();
+    expect(screen.getByTestId("dock-widen-confirm-r-long")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("dock-widen-confirm-btn-r-long"));
+    await waitFor(() => {
+      expect(interveneExecution).toHaveBeenCalledWith(
+        expect.objectContaining({
+          roundId: "r-long",
+          kind: "WIDEN_STOP",
+          newStopLossPrice: "66000",
+          humanConfirmedRiskIncrease: true,
+        }),
+      );
+    });
+  });
 });
