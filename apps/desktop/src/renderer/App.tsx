@@ -115,6 +115,7 @@ import {
   type SnapshotReplayTriggerMeta,
   type WorkbenchContextValue,
   type WorkbenchTheme,
+  type StrategyLabMode,
   type WorkbenchWorkspaceMode,
 } from "./context/WorkbenchContext.js";
 import {
@@ -478,6 +479,7 @@ export function App({
   >([]);
   const [activeBacktestReplay, setActiveBacktestReplay] = useState<BacktestReport | null>(null);
   const [activeWorkspaceMode, setActiveWorkspaceMode] = useState<WorkbenchWorkspaceMode>("trade");
+  const [activeLabMode, setActiveLabMode] = useState<StrategyLabMode>("deterministic");
   const [systemHealth, setSystemHealth] = useState<SystemHealthSummary>(() =>
     NOOP_HEALTH_READER.getSummary(),
   );
@@ -4042,6 +4044,8 @@ export function App({
     activeBacktestReplay,
     activeWorkspaceMode,
     setActiveWorkspaceMode,
+    activeLabMode,
+    setActiveLabMode,
     focusedConclusionId,
     setFocusedConclusionId,
     pendingTrajectoryFocus,

@@ -76,7 +76,7 @@ import {
   type TalariaIntradayRangePreset,
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
-import { formatLocalTimestamp, timeframeToMs } from "../lib/format.js";
+import { formatLocalTimestamp, formatSignedReadableDecimal, timeframeToMs } from "../lib/format.js";
 import {
   isPluginDescriptorEnabled,
   type ExternalAgentActivitySummary,
@@ -379,6 +379,7 @@ export function VelaWorkbenchHost({
       null
     : null;
   const effectiveTriggerMeta = effectiveSnapshotReplayRequest?.triggerMeta;
+  const activeBacktestReplay = workbenchCtx?.activeBacktestReplay ?? null;
 
   const [activeCellId, setActiveCellId] = useState<string>("c1");
   const [enabledSubpanesByCell, setEnabledSubpanesByCell] = useState<
@@ -472,6 +473,9 @@ export function VelaWorkbenchHost({
       replayBlockedTooltip: isZh
         ? "只读快照回放激活时禁止盘感回放"
         : "Bar Replay is blocked while Snapshot Chart Replay is active",
+      replayBlockedByBacktestTooltip: isZh
+        ? "回测复盘激活时禁止多图回放，请先退出回测复盘"
+        : "Bar Replay is blocked while Backtest Replay is active; exit Backtest Replay first",
       snapshotReplayBadge: isZh ? "只读快照回放" : "READ-ONLY REPLAY",
       snapshotReplayLocked: isZh
         ? "画线编辑与标的/周期切换已锁定"
@@ -483,6 +487,12 @@ export function VelaWorkbenchHost({
         ? "当前配置回退（无快照插件上下文）"
         : "Current Config Fallback",
       snapshotReplayExit: isZh ? "退出回放" : "Exit Replay",
+      backtestReplayBadge: isZh ? "回测复盘" : "BACKTEST REPLAY",
+      backtestReplayTradesCount: (count: number) => (isZh ? `${count} 笔成交` : `${count} trades`),
+      backtestReplayNetReturn: (formattedPct: string) =>
+        isZh ? `净收益 ${formattedPct}%` : `Net ${formattedPct}%`,
+      backtestReplayOpenLab: isZh ? "返回回测报告" : "Back to Report",
+      backtestReplayExit: isZh ? "退出回测复盘" : "Exit Backtest Replay",
       fallbackTitle: isZh
         ? "当前运行环境不支持画布渲染（无头模式），已保留权限网关数据源与工作台配置"
         : "Canvas rendering is unavailable in this environment; Permission Gateway providers remain wired",
@@ -2231,12 +2241,15 @@ export function VelaWorkbenchHost({
             disabled={
               (!replayState.active && !replayState.hasBounds) ||
               snapshotReplayState.active ||
-              Boolean(effectiveSnapshotId)
+              Boolean(effectiveSnapshotId) ||
+              Boolean(activeBacktestReplay)
             }
             data-tooltip={
               snapshotReplayState.active || effectiveSnapshotId
                 ? copy.replayBlockedTooltip
-                : undefined
+                : activeBacktestReplay
+                  ? copy.replayBlockedByBacktestTooltip
+                  : undefined
             }
             onClick={() => void handleToggleReplay()}
           >
@@ -2400,6 +2413,68 @@ export function VelaWorkbenchHost({
           >
             {copy.snapshotReplayExit}
           </button>
+        </div>
+      )}
+
+      {!snapshotReplayState.active && activeBacktestReplay && (
+        <div
+          className="vela-backtest-replay-banner backtest-replay-banner"
+          data-testid="vela-backtest-replay-banner"
+          role="status"
+        >
+          <div className="backtest-replay-info">
+            <span className="backtest-replay-badge" data-testid="vela-backtest-replay-badge">
+              {copy.backtestReplayBadge}
+            </span>
+            <span
+              className="mono-small backtest-replay-market"
+              data-testid="vela-backtest-replay-market"
+            >
+              {activeBacktestReplay.instrumentId} · {activeBacktestReplay.timeframe}
+            </span>
+            <span className="backtest-replay-meta" data-testid="vela-backtest-replay-trades">
+              {copy.backtestReplayTradesCount(activeBacktestReplay.trades.length)}
+            </span>
+            <span
+              className={`mono-small backtest-replay-return ${
+                Number(activeBacktestReplay.metrics.netReturnPct) >= 0 ? "is-up" : "is-down"
+              }`}
+              data-testid="vela-backtest-replay-return"
+            >
+              {copy.backtestReplayNetReturn(
+                formatSignedReadableDecimal(activeBacktestReplay.metrics.netReturnPct, 2),
+              )}
+            </span>
+            <span
+              className="mono-small backtest-replay-run-id"
+              data-testid="vela-backtest-replay-run-id"
+            >
+              {activeBacktestReplay.runId}
+            </span>
+          </div>
+          <div className="backtest-replay-actions">
+            {workbenchCtx?.setActiveWorkspaceMode && (
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                data-testid="vela-backtest-replay-open-lab-btn"
+                onClick={() => workbenchCtx.setActiveWorkspaceMode?.("lab")}
+              >
+                {copy.backtestReplayOpenLab}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-danger-outline btn-xs backtest-replay-exit-btn"
+              data-testid="vela-backtest-replay-exit-btn"
+              onClick={() => {
+                bridgeRef.current?.exitBacktestTradeReplay();
+                workbenchCtx?.exitBacktestTradeReplay?.();
+              }}
+            >
+              {copy.backtestReplayExit}
+            </button>
+          </div>
         </div>
       )}
 

@@ -9,7 +9,7 @@ import {
   type EntryOrderType,
   type Timeframe,
 } from "@talaria/types";
-import { useWorkbench } from "../context/WorkbenchContext.js";
+import { useWorkbench, type StrategyLabMode } from "../context/WorkbenchContext.js";
 import {
   formatDisplayPrice,
   formatLocalDateTimeMinute,
@@ -22,7 +22,7 @@ import { AgentReplayLabView } from "./AgentReplayLabView.js";
 import { BacktestEquityCurveSvg, SixDimWaterfallSvg } from "./ResearchPanel.js";
 
 const DAY_MS = 86_400_000;
-type LabMode = "deterministic" | "agent";
+type LabMode = StrategyLabMode;
 type LabAnalyticsTab = "overview" | "trades" | "validation";
 
 function toUtcDateString(ts: number): string {
@@ -66,6 +66,8 @@ export function StrategyLabWorkspace() {
     exitBacktestTradeReplay,
     navigateToTimestamp,
     setActiveWorkspaceMode,
+    activeLabMode,
+    setActiveLabMode,
   } = useWorkbench();
 
   const ep = t.executionPanel;
@@ -84,7 +86,9 @@ export function StrategyLabWorkspace() {
   const [activeJob, setActiveJob] = useState<BacktestJobRecord | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [labMode, setLabMode] = useState<LabMode>("deterministic");
+  const [localLabMode, setLocalLabMode] = useState<LabMode>("deterministic");
+  const labMode: LabMode = activeLabMode ?? localLabMode;
+  const setLabMode = setActiveLabMode ?? setLocalLabMode;
   const [analyticsTab, setAnalyticsTab] = useState<LabAnalyticsTab>("overview");
 
   const signalPlugins = useMemo(

@@ -1901,6 +1901,78 @@ html[data-workbench-theme="light"] #root {
   flex-shrink: 0;
 }
 
+.backtest-replay-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  background: rgba(56, 189, 248, 0.12);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.45);
+  font-size: 11px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.backtest-replay-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.backtest-replay-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.22);
+  color: #38bdf8;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.workbench-shell.theme-light .backtest-replay-badge,
+.vela-workbench-host.theme-light .backtest-replay-badge {
+  color: #0369a1;
+  background: rgba(14, 165, 233, 0.18);
+}
+
+.backtest-replay-market {
+  color: var(--talaria-fg);
+  font-weight: 600;
+}
+
+.backtest-replay-meta,
+.backtest-replay-run-id {
+  color: var(--talaria-muted);
+}
+
+.backtest-replay-return.is-up {
+  color: var(--talaria-up);
+  font-weight: 600;
+}
+
+.backtest-replay-return.is-down {
+  color: var(--talaria-down);
+  font-weight: 600;
+}
+
+.backtest-replay-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.backtest-replay-exit-btn {
+  flex-shrink: 0;
+}
+
 .feed-stale {
   background: rgba(239, 68, 68, 0.2);
   border: 1px solid rgba(239, 68, 68, 0.45);
@@ -5609,6 +5681,10 @@ html[data-workbench-theme="light"] #root {
 
 .vela-snapshot-replay-banner {
   border-top: 1px solid rgba(245, 158, 11, 0.25);
+}
+
+.vela-backtest-replay-banner {
+  border-top: 1px solid rgba(56, 189, 248, 0.25);
 }
 
 .vela-snapshot-trigger-badge {

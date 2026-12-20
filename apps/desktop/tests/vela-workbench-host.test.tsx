@@ -27,6 +27,7 @@ import {
   TIMEFRAMES,
   assertDecimalStr,
   type AlertRule,
+  type BacktestReport,
   type BarRecord,
   type ChartOverlay,
   type DerivativeRecord,
@@ -44,6 +45,7 @@ import {
   type VelaWorkspaceCellLike,
 } from "../src/chart/vela-cell-bridge.js";
 import {
+  BACKTEST_TRADES_NATIVE_TYPE,
   SNAPSHOT_REPLAY_NATIVE_TYPE,
   unregisterTalariaNativeIndicators,
 } from "../src/chart/vela-core-projections.js";
@@ -1943,5 +1945,195 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     expect(registeredGetter).toBeNull();
     c1.cell.chart.destroy();
     unregisterNativeIndicator("ema");
+  });
+
+  it("renders Backtest Replay banner on VelaWorkbenchHost, blocks bar replay, opens lab, and exits cleanly", async () => {
+    const sampleBars = makeSampleBars();
+    const ohlcv = sampleBars.map((b) => ({
+      time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+    }));
+    const c1 = createHeadlessVelaCell("c1", "BINANCE:BTC-USDT-PERP", "60", ohlcv);
+    await c1.cell.chart.ready();
+    const wsHarness = createFullBridgeSpyWorkspace([c1]);
+    const { client } = makeFakeGatewayClient();
+
+    const makeTrade = (roundId: string, entryTs: number, exitTs: number) => ({
+      roundId,
+      side: "long" as const,
+      entryTs,
+      exitTs,
+      entryPrice: assertDecimalStr("50000"),
+      exitPrice: assertDecimalStr("51000"),
+      qty: assertDecimalStr("0.1"),
+      stopLossPrice: assertDecimalStr("49000"),
+      status: "CLOSED" as const,
+      grossPnl: assertDecimalStr("110"),
+      netPnl: assertDecimalStr("100"),
+      fees: assertDecimalStr("10"),
+      slippageCost: assertDecimalStr("0"),
+      latencyDriftCost: assertDecimalStr("0"),
+      netFunding: assertDecimalStr("0"),
+      liquidationPenalty: assertDecimalStr("0"),
+      rMultiple: assertDecimalStr("1.0"),
+      mfePct: assertDecimalStr("2.0"),
+      maePct: assertDecimalStr("0.2"),
+      holdingMs: Math.max(0, exitTs - entryTs),
+      exitReason: "TAKE_PROFIT" as const,
+    });
+
+    const report: BacktestReport = {
+      runId: "bt-run-001",
+      deterministicDigest: "digest-001",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      startTs: sampleBars[0]!.tsEvent,
+      endTs: sampleBars[sampleBars.length - 1]!.tsEvent,
+      initialCapital: assertDecimalStr("10000"),
+      finalEquity: assertDecimalStr("10235"),
+      waterfall: {
+        grossTheoreticalPnl: assertDecimalStr("250"),
+        latencyDriftCost: assertDecimalStr("5"),
+        slippageCost: assertDecimalStr("5"),
+        tradingFees: assertDecimalStr("5"),
+        netFunding: assertDecimalStr("0"),
+        liquidationPenalty: assertDecimalStr("0"),
+        netPnl: assertDecimalStr("235"),
+        identityResidual: assertDecimalStr("0"),
+      },
+      metrics: {
+        netPnl: assertDecimalStr("235"),
+        netReturnPct: assertDecimalStr("2.35"),
+        cagrPct: assertDecimalStr("12"),
+        maxDrawdown: assertDecimalStr("50"),
+        maxDrawdownPct: assertDecimalStr("0.5"),
+        maxUnderwaterMs: 600_000,
+        calmarRatio: assertDecimalStr("4.0"),
+        sharpeRatio: assertDecimalStr("2.1"),
+        sortinoRatio: assertDecimalStr("3.0"),
+        profitFactor: assertDecimalStr("99"),
+        totalRounds: 2,
+        wins: 2,
+        losses: 0,
+        even: 0,
+        winRatePct: assertDecimalStr("100"),
+        payoffRatio: assertDecimalStr("2.0"),
+        meanR: assertDecimalStr("1.0"),
+        medianR: assertDecimalStr("1.0"),
+        maxConsecutiveLosses: 0,
+        meanMfePct: assertDecimalStr("2.0"),
+        meanMaePct: assertDecimalStr("0.2"),
+        meanHoldingMs: 600_000,
+        costToGrossRatio: assertDecimalStr("0.06"),
+        turnoverNotional: assertDecimalStr("20000"),
+        buyHoldReturnPct: assertDecimalStr("0.5"),
+        buyHoldPnl: assertDecimalStr("50"),
+        outperformancePct: assertDecimalStr("1.85"),
+      },
+      trades: [
+        makeTrade("bt-r1", sampleBars[0]!.tsEvent, sampleBars[1]!.tsEvent),
+        makeTrade("bt-r2", sampleBars[2]!.tsEvent, sampleBars[3]!.tsEvent),
+      ],
+      equityCurve: [
+        {
+          tsEvent: sampleBars[0]!.tsEvent,
+          equity: assertDecimalStr("10000"),
+          drawdown: assertDecimalStr("0"),
+          drawdownPct: assertDecimalStr("0"),
+          benchmarkEquity: assertDecimalStr("10000"),
+        },
+      ],
+      warnings: [],
+    };
+
+    const setActiveWorkspaceMode = vi.fn();
+    const exitBacktestTradeReplay = vi.fn();
+
+    const { rerender, unmount } = render(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextForHost({
+          locale: "zh-CN",
+          messages: getWorkbenchMessages("zh-CN"),
+          activeBacktestReplay: report,
+          setActiveWorkspaceMode,
+          exitBacktestTradeReplay,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("vela-backtest-replay-banner")).toBeTruthy();
+    });
+    expect(screen.getByTestId("vela-backtest-replay-badge").textContent).toBe("回测复盘");
+    expect(screen.getByTestId("vela-backtest-replay-market").textContent).toBe(
+      "BINANCE:BTC-USDT-PERP · 1h",
+    );
+    expect(screen.getByTestId("vela-backtest-replay-trades").textContent).toBe("2 笔成交");
+    expect(screen.getByTestId("vela-backtest-replay-return").textContent).toBe("净收益 +2.35%");
+    expect(screen.getByTestId("vela-backtest-replay-run-id").textContent).toBe("bt-run-001");
+    expect(screen.getByTestId("vela-backtest-replay-open-lab-btn").textContent).toBe("返回回测报告");
+    expect(screen.getByTestId("vela-backtest-replay-exit-btn").textContent).toBe("退出回测复盘");
+
+    const replayToggle = screen.getByTestId("vela-replay-toggle") as HTMLButtonElement;
+    expect(replayToggle.disabled).toBe(true);
+    expect(replayToggle.getAttribute("data-tooltip")).toContain("回测复盘");
+    expect(
+      c1.cell.chart.indicators().some((h) => h.nativeType === BACKTEST_TRADES_NATIVE_TYPE),
+    ).toBe(true);
+
+    fireEvent.click(screen.getByTestId("vela-backtest-replay-open-lab-btn"));
+    expect(setActiveWorkspaceMode).toHaveBeenCalledWith("lab");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("vela-backtest-replay-exit-btn"));
+    });
+    expect(exitBacktestTradeReplay).toHaveBeenCalledTimes(1);
+    expect(
+      c1.cell.chart.indicators().some((h) => h.nativeType === BACKTEST_TRADES_NATIVE_TYPE),
+    ).toBe(false);
+
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextForHost({
+          locale: "zh-CN",
+          messages: getWorkbenchMessages("zh-CN"),
+          activeBacktestReplay: null,
+          setActiveWorkspaceMode,
+          exitBacktestTradeReplay,
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("vela-backtest-replay-banner")).toBeNull();
+    });
+    expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(false);
+
+    unmount();
+    c1.cell.chart.destroy();
   });
 });

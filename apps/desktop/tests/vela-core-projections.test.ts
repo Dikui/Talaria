@@ -15,13 +15,16 @@ import {
 import { getNativeIndicator, registerNativeIndicator, unregisterNativeIndicator } from "@talaria/vela/plugin";
 import {
   assertDecimalStr,
+  type BacktestReport,
   type BarRecord,
   type ChartOverlay,
   type DerivativeRecord,
   type Instrument,
+  type PositionRound,
   type SnapshotReplayPayload,
 } from "@talaria/types";
 import {
+  BACKTEST_TRADES_NATIVE_TYPE,
   BUILTIN_CORE_PLUGINS,
   TALARIA_REPLAY_INSTANCE_PREFIX,
   VelaCoreProjectionController,
@@ -123,6 +126,7 @@ function createHeadlessVelaChart(
         ...(patch.labels ? { labels: patch.labels } : {}),
         ...(patch.backgrounds ? { backgrounds: patch.backgrounds } : {}),
         ...(patch.priceLines ? { priceLines: patch.priceLines } : {}),
+        ...(patch.trades ? { trades: patch.trades } : {}),
       });
     },
     removeIndicator: (handle: IndicatorRenderHandle) => {
@@ -1484,6 +1488,171 @@ describe("vela-core-projections", () => {
         .indicators()
         .some((h) => h.nativeType === corePluginToNativeType("indicator.orderflow-cvd")),
     ).toBe(false);
+
+    controller.destroy();
+    harness.chart.destroy();
+  });
+
+  it("explicitly emits empty trades[] when exiting backtest replay while an active execution round keeps the handle mounted", async () => {
+    registerTalariaNativeIndicators();
+    const bars = makeSampleOhlcvBars(4);
+    const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+    await harness.chart.ready();
+
+    const controller = new VelaCoreProjectionController();
+    controller.bindChart("c1", harness.chart, {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+    });
+
+    const openRound: PositionRound = {
+      roundId: "r-open-1",
+      subAccountId: "paper-default",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      direction: "long",
+      mode: "paper",
+      marginMode: "isolated",
+      status: "ACTIVE_PROTECTED",
+      source: "HUMAN",
+      entryAvgPrice: assertDecimalStr("50000"),
+      plannedEntryPrice: assertDecimalStr("50000"),
+      currentQty: assertDecimalStr("0.1"),
+      peakQty: assertDecimalStr("0.1"),
+      lastEntrySliceQty: assertDecimalStr("0.1"),
+      addOnCount: 0,
+      stopLossPrice: assertDecimalStr("49000"),
+      initialStopLossPrice: assertDecimalStr("49000"),
+      takeProfitTargets: [{ price: assertDecimalStr("52000"), ratioPct: assertDecimalStr("100") }],
+      openedTs: bars[0]!.time,
+      leverage: 10,
+      lockedMargin: assertDecimalStr("500"),
+      plannedRiskAmount: assertDecimalStr("100"),
+      initialRiskAmount: assertDecimalStr("100"),
+      realizedPnl: assertDecimalStr("0"),
+      unrealizedPnl: assertDecimalStr("50"),
+      totalFees: assertDecimalStr("5"),
+      netFunding: assertDecimalStr("-1"),
+      liquidationPenalty: assertDecimalStr("0"),
+      slippageCost: assertDecimalStr("1"),
+      latencyDriftCost: assertDecimalStr("0"),
+      interventionCount: 0,
+      complianceStatus: "COMPLIANT",
+      ledgerSeq: 1,
+    };
+
+    const report: BacktestReport = {
+      runId: "bt-stale-check",
+      deterministicDigest: "digest-stale",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      startTs: bars[0]!.time,
+      endTs: bars[bars.length - 1]!.time,
+      initialCapital: assertDecimalStr("10000"),
+      finalEquity: assertDecimalStr("10100"),
+      waterfall: {
+        grossTheoreticalPnl: assertDecimalStr("120"),
+        latencyDriftCost: assertDecimalStr("5"),
+        slippageCost: assertDecimalStr("5"),
+        tradingFees: assertDecimalStr("10"),
+        netFunding: assertDecimalStr("0"),
+        liquidationPenalty: assertDecimalStr("0"),
+        netPnl: assertDecimalStr("100"),
+        identityResidual: assertDecimalStr("0"),
+      },
+      metrics: {
+        netPnl: assertDecimalStr("100"),
+        netReturnPct: assertDecimalStr("1"),
+        cagrPct: assertDecimalStr("12"),
+        maxDrawdown: assertDecimalStr("50"),
+        maxDrawdownPct: assertDecimalStr("0.5"),
+        maxUnderwaterMs: 600_000,
+        calmarRatio: assertDecimalStr("4.0"),
+        sharpeRatio: assertDecimalStr("2.1"),
+        sortinoRatio: assertDecimalStr("3.0"),
+        profitFactor: assertDecimalStr("99"),
+        totalRounds: 1,
+        wins: 1,
+        losses: 0,
+        even: 0,
+        winRatePct: assertDecimalStr("100"),
+        payoffRatio: assertDecimalStr("2.0"),
+        meanR: assertDecimalStr("1.0"),
+        medianR: assertDecimalStr("1.0"),
+        maxConsecutiveLosses: 0,
+        meanMfePct: assertDecimalStr("2.0"),
+        meanMaePct: assertDecimalStr("0.2"),
+        meanHoldingMs: 600_000,
+        costToGrossRatio: assertDecimalStr("0.1"),
+        turnoverNotional: assertDecimalStr("10000"),
+        buyHoldReturnPct: assertDecimalStr("0.5"),
+        buyHoldPnl: assertDecimalStr("50"),
+        outperformancePct: assertDecimalStr("0.5"),
+      },
+      trades: [
+        {
+          roundId: "bt-r1",
+          side: "long",
+          entryTs: bars[0]!.time,
+          exitTs: bars[2]!.time,
+          entryPrice: assertDecimalStr("50000"),
+          exitPrice: assertDecimalStr("51000"),
+          qty: assertDecimalStr("0.1"),
+          stopLossPrice: assertDecimalStr("49000"),
+          status: "CLOSED",
+          grossPnl: assertDecimalStr("110"),
+          netPnl: assertDecimalStr("100"),
+          fees: assertDecimalStr("10"),
+          slippageCost: assertDecimalStr("0"),
+          latencyDriftCost: assertDecimalStr("0"),
+          netFunding: assertDecimalStr("0"),
+          liquidationPenalty: assertDecimalStr("0"),
+          rMultiple: assertDecimalStr("1.0"),
+          mfePct: assertDecimalStr("2.0"),
+          maePct: assertDecimalStr("0.2"),
+          holdingMs: 2 * STEP_MS,
+          exitReason: "TAKE_PROFIT",
+        },
+      ],
+      equityCurve: [
+        {
+          tsEvent: bars[0]!.time,
+          equity: assertDecimalStr("10000"),
+          drawdown: assertDecimalStr("0"),
+          drawdownPct: assertDecimalStr("0"),
+          benchmarkEquity: assertDecimalStr("10000"),
+        },
+      ],
+      warnings: [],
+    };
+
+    controller.setActiveExecutionRounds("c1", [openRound]);
+    controller.setBacktestTradeReplay("c1", report);
+
+    await vi.waitFor(() => {
+      const handle = harness.chart
+        .indicators()
+        .find((h) => h.nativeType === BACKTEST_TRADES_NATIVE_TYPE);
+      expect(handle).toBeTruthy();
+      const model = harness.getLatestModel(handle!.id);
+      expect(model?.priceLines?.length).toBeGreaterThan(0);
+      expect(model?.trades?.length).toBe(2);
+    });
+
+    const handle = harness.chart
+      .indicators()
+      .find((h) => h.nativeType === BACKTEST_TRADES_NATIVE_TYPE)!;
+    controller.setBacktestTradeReplay("c1", null);
+
+    await vi.waitFor(() => {
+      const stillMounted = harness.chart
+        .indicators()
+        .find((h) => h.nativeType === BACKTEST_TRADES_NATIVE_TYPE);
+      expect(stillMounted).toBeTruthy();
+      const model = harness.getLatestModel(handle.id);
+      expect(model?.priceLines?.length).toBeGreaterThan(0);
+      expect(Array.isArray(model?.trades)).toBe(true);
+      expect(model?.trades).toEqual([]);
+    });
 
     controller.destroy();
     harness.chart.destroy();

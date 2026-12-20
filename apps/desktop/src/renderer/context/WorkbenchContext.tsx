@@ -155,6 +155,8 @@ export type OverlayKindFilterGroup =
 
 export type WorkbenchWorkspaceMode = "trade" | "lab" | "audit";
 
+export type StrategyLabMode = "deterministic" | "agent";
+
 export interface PendingTrajectoryFocus {
   readonly conclusionId: string;
   readonly snapshotId?: string;
@@ -248,6 +250,8 @@ export interface WorkbenchContextValue {
   readonly activeBacktestReplay?: BacktestReport | null;
   readonly activeWorkspaceMode?: WorkbenchWorkspaceMode;
   setActiveWorkspaceMode?(mode: WorkbenchWorkspaceMode): void;
+  readonly activeLabMode?: StrategyLabMode;
+  setActiveLabMode?(mode: StrategyLabMode): void;
   readonly focusedConclusionId?: string | null;
   setFocusedConclusionId?(id: string | null): void;
   readonly pendingTrajectoryFocus?: PendingTrajectoryFocus | null;

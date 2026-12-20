@@ -1750,8 +1750,8 @@ function buildBacktestTradesNativeDescriptor(): NativeIndicatorDescriptor {
         );
         ctx.emit({
           series: [],
-          ...(priceLines.length > 0 ? { priceLines } : {}),
-          ...(trades.length > 0 ? { trades } : {}),
+          priceLines,
+          trades,
         });
       };
 

@@ -945,6 +945,9 @@ export class VelaCellBridgeCoordinator {
     }
     const target = this.resolveTargetCell(cellId);
     if (!target) return;
+    if (this.backtestReplayCellId && this.backtestReplayCellId !== target.id) {
+      this.projectionController.setBacktestTradeReplay(this.backtestReplayCellId, null);
+    }
     this.backtestReplayCellId = target.id;
     this.backtestReplayReport = report;
     this.projectionController.setBacktestTradeReplay(target.id, report);
