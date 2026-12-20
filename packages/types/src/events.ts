@@ -1,4 +1,9 @@
-import type { AlertRule, AlertTriggerEvent } from "./alert.js";
+import type {
+  AlertRule,
+  AlertTriggerEvent,
+  WatchlistAlertBatchEvent,
+  WatchlistAlertRule,
+} from "./alert.js";
 import type { AnalysisConclusion } from "./conclusion.js";
 import type { DecimalStr } from "./decimal.js";
 import type {
@@ -22,6 +27,7 @@ import type {
 import type { SystemAnomalyAction, SystemAnomalyRecord, SystemHealthSummary } from "./health.js";
 import type { DesktopNotificationConfig } from "./notifications.js";
 import type { ChartOverlay, MarketBriefing } from "./overlay.js";
+import type { DynamicCandidatePool, ScannerConfig } from "./scanner.js";
 import type { WakeupEvent } from "./wakeup.js";
 import type { ObservationWatchlist } from "./watchlist.js";
 
@@ -140,6 +146,26 @@ export type CoreEvent =
       readonly type: "watchlist.updated";
       readonly tsUtc: number;
       readonly watchlist: ObservationWatchlist;
+    }
+  | {
+      readonly type: "scanner.pool_updated";
+      readonly tsUtc: number;
+      readonly pool: DynamicCandidatePool;
+    }
+  | {
+      readonly type: "scanner.config_updated";
+      readonly tsUtc: number;
+      readonly config: ScannerConfig;
+    }
+  | {
+      readonly type: "watchlist_alert.updated";
+      readonly tsUtc: number;
+      readonly watchlistAlert: WatchlistAlertRule;
+    }
+  | {
+      readonly type: "watchlist_alert.triggered";
+      readonly tsUtc: number;
+      readonly batch: WatchlistAlertBatchEvent;
     }
   | {
       readonly type: "system.mode_changed";

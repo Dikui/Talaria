@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
-  MAX_PINNED_COLLECTORS,
   NOOP_HEALTH_READER,
   OUTPUT_SOURCES,
   TIMEFRAMES,
@@ -3002,36 +3001,6 @@ export function App({
     });
   }, []);
 
-  const autoPinPerpetualsIfSpace = useCallback(
-    async (candidateIds: readonly string[]) => {
-      if (candidateIds.length === 0) return;
-      const availableSlots = MAX_PINNED_COLLECTORS - pinnedCollectors.length;
-      if (availableSlots <= 0) return;
-      const toPin: string[] = [];
-      for (const candidateId of candidateIds) {
-        if (pinnedCollectors.includes(candidateId) || toPin.includes(candidateId)) continue;
-        const inst = instruments.find((i) => i.instrumentId === candidateId);
-        if (inst?.contractType === "perpetual") {
-          toPin.push(candidateId);
-          if (toPin.length >= availableSlots) break;
-        }
-      }
-      if (toPin.length === 0) return;
-      try {
-        if (gatewayClient.addPinnedCollectors) {
-          const res = await gatewayClient.addPinnedCollectors(toPin);
-          setPinnedCollectors(res.instrumentIds);
-        } else if (gatewayClient.setPinnedCollectors) {
-          const res = await gatewayClient.setPinnedCollectors([...pinnedCollectors, ...toPin]);
-          setPinnedCollectors(res.instrumentIds);
-        }
-      } catch {
-        // Auto-pin is best-effort; watchlist update still stands.
-      }
-    },
-    [gatewayClient, instruments, pinnedCollectors],
-  );
-
   const toggleWatchInstrument = useCallback(
     async (targetInstrumentId: string) => {
       const normalized = targetInstrumentId.trim();
@@ -3060,12 +3029,11 @@ export function App({
                 instrumentIds: [normalized],
               });
           upsertWatchlistState(saved);
-          await autoPinPerpetualsIfSpace([normalized]);
         }
         setAudits(await gatewayClient.listAuditRecords(20));
       });
     },
-    [autoPinPerpetualsIfSpace, gatewayClient, locale, runMutation, upsertWatchlistState, watchlists],
+    [gatewayClient, locale, runMutation, upsertWatchlistState, watchlists],
   );
 
   const createHumanWatchlist = useCallback(
@@ -3082,12 +3050,11 @@ export function App({
           instrumentIds: [...instrumentIds],
         });
         upsertWatchlistState(created);
-        await autoPinPerpetualsIfSpace(created.instrumentIds);
         setAudits(await gatewayClient.listAuditRecords(20));
       });
       return created;
     },
-    [autoPinPerpetualsIfSpace, gatewayClient, runMutation, upsertWatchlistState],
+    [gatewayClient, runMutation, upsertWatchlistState],
   );
 
   const updateHumanWatchlist = useCallback(
@@ -3100,14 +3067,11 @@ export function App({
       await runMutation(async () => {
         updated = await gatewayClient.patchWatchlist!(watchlistId, patch);
         upsertWatchlistState(updated);
-        if (patch.addInstrumentIds && patch.addInstrumentIds.length > 0) {
-          await autoPinPerpetualsIfSpace(patch.addInstrumentIds);
-        }
         setAudits(await gatewayClient.listAuditRecords(20));
       });
       return updated;
     },
-    [autoPinPerpetualsIfSpace, gatewayClient, runMutation, upsertWatchlistState],
+    [gatewayClient, runMutation, upsertWatchlistState],
   );
 
   const deactivateHumanWatchlist = useCallback(

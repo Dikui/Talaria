@@ -63,12 +63,12 @@ _Avoid_: Global latest config assumption, unverified plugin metadata
 _Avoid_: Hidden scraper, blocking fetch
 
 **Pinned Collector（常驻采集标的）**:
-被人工钉选在后台常驻采集清单中的核心永续交易标的（受数量上限约束），即使未正在看盘或未设置盘面预警，守护进程运行与重启恢复期间仍持续录制其基础 K 线与衍生品数据。
-_Avoid_: Watchlist only, unbounded background scraper
+被人工显式钉选在后台常驻采集清单中的核心永续交易标的（受数量上限约束，不与观察清单隐式绑定），即使未正在看盘或未设置盘面预警，守护进程运行与重启恢复期间仍持续录制其基础 K 线与衍生品数据。
+_Avoid_: Watchlist only, unbounded background scraper, auto-pinned favorite
 
 **Archived Dataset（归档数据集）**:
-用户主动发起历史下载、加入常驻采集或挂设盘面预警的交易标的持久化历史库，进入本地数据集清单并参与断层检测与增量续更。
-_Avoid_: Viewed history, global cache, raw dump
+用户主动发起历史下载或显式加入常驻采集的交易标的持久化历史库，进入本地数据集清单并参与断层检测与增量续更；观察清单、动态候选热池与清单预警不自动升格进入归档数据集。
+_Avoid_: Viewed history, global cache, raw dump, auto-archived watchlist
 
 **Viewing Cache（临时看盘缓存）**:
 浏览未归档交易标的时使用的独立滚动磁盘缓存，按时间或条数上限自动淘汰，不进入本地数据集清单，也不触发多天长断层补缺。
@@ -123,6 +123,18 @@ _Avoid_: AI trendline, repainted ray
 **Alert（盘面预警）**:
 绑定在交易标的、指标或市场结构上的确定性触发条件（支持按人工、脚本、AI 三类来源隔离管理新建、修改、暂停、恢复与软停用），触发时固化证据快照并向界面发送通知及唤醒事件。
 _Avoid_: Cron poll
+
+**Market Scanner（全市场粗筛）**:
+持续监听已启用交易所永续全市场广播与批量行情、按可配置条件定时刷新活跃与异动候选集合的确定性组件。
+_Avoid_: Blind scraper, cron coin picker
+
+**Dynamic Candidate Pool（动态候选热池）**:
+由 `Market Scanner` 定时产出的短期高活跃与异动永续标的集合，实时数据与按需预热仅落入 `Viewing Cache`，不升格进入 `Archived Dataset`。
+_Avoid_: Auto archive, static top list
+
+**Watchlist Alert（清单预警）**:
+绑定在 `ObservationWatchlist` 或 `Dynamic Candidate Pool` 上的确定性盘面预警模板，随集合增删自动生效，并具备单币冷却、短窗口跨币聚合唤醒与总频次限流。
+_Avoid_: Duplicate per-symbol rule, unthrottled broadcast alert
 
 **Wakeup Event（唤醒事件）**:
 由人工图表选区（单根/多根 K 线或画线）或系统内置脚本盘面预警触发、绑定证据快照与分析口径（实盘全量看或回测不看未来）的统一协同事件，经剪贴板、主动查询、实时事件流与 Webhook 回调分发给外部智能体。

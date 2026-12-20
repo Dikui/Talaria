@@ -51,6 +51,7 @@ import type {
   ViewingCacheStats,
 } from "./market.js";
 import type { ChartOverlay, MarketBriefing, OutputSource, PluginConfig } from "./overlay.js";
+import type { MarketTickerSnapshot } from "./scanner.js";
 import type { ObservationWatchlist } from "./watchlist.js";
 import type {
   EvidenceSnapshot,
@@ -98,6 +99,25 @@ export interface DataFoundationPort {
     kinds?: readonly DerivativeKind[],
     signal?: { readonly aborted: boolean },
   ): AsyncIterable<DerivativeRecord>;
+  subscribeMarketTickers?(
+    venues?: readonly string[],
+    signal?: { readonly aborted: boolean },
+  ): AsyncIterable<readonly MarketTickerSnapshot[]>;
+  getLatestMarketTickers?(
+    venue?: string,
+  ): readonly MarketTickerSnapshot[];
+  onMarketTickersUpdated?(
+    listener: (snapshots: readonly MarketTickerSnapshot[]) => void,
+  ): () => void;
+  /**
+   * Lightly warms recent bars strictly into `Viewing Cache`.
+   * Implementations must NEVER promote the instrument into `Archived Dataset`.
+   */
+  warmupViewingHistory?(
+    instrumentId: string,
+    timeframe: Timeframe,
+    limitBars?: number,
+  ): Promise<number>;
   getLatestDerivatives?(
     instrumentId: string,
   ): Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
