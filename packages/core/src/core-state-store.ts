@@ -7,11 +7,13 @@ import {
   AlertRuleStatusSchema,
   AlertTriggerEventSchema,
   ChartOverlaySchema,
+  DEFAULT_SCANNER_CONFIG,
   MarketBriefingSchema,
   migrateLegacyOutputSource,
   PluginConfigSchema,
   resolveAlertSource,
   resolveAlertStatus,
+  ScannerConfigSchema,
   SystemTradingModeSchema,
   SystemTradingModeTransitionSchema,
   type AlertRule,
@@ -25,6 +27,7 @@ import {
   type OutputSource,
   type OverlayLineage,
   type PluginConfig,
+  type ScannerConfig,
   type SystemTradingMode,
   type SystemTradingModeInterval,
   type SystemTradingModeTransition,
@@ -1643,6 +1646,34 @@ export class CoreStateStore {
         )
         .run(previousMode, parsedTo, reason, actorId, updatedTs);
     });
+  }
+
+  getScannerConfig(): ScannerConfig {
+    const row = this.db
+      .prepare("SELECT value FROM system_state WHERE key = 'market_scanner_config'")
+      .get() as { value: string } | undefined;
+    if (!row) {
+      return DEFAULT_SCANNER_CONFIG;
+    }
+    try {
+      return ScannerConfigSchema.parse(JSON.parse(row.value));
+    } catch {
+      return DEFAULT_SCANNER_CONFIG;
+    }
+  }
+
+  setScannerConfig(config: ScannerConfig): ScannerConfig {
+    const parsed = ScannerConfigSchema.parse(config);
+    this.db
+      .prepare(
+        `INSERT INTO system_state (key, value, updated_ts)
+         VALUES ('market_scanner_config', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           value = excluded.value,
+           updated_ts = excluded.updated_ts`,
+      )
+      .run(JSON.stringify(parsed), parsed.updatedTs);
+    return parsed;
   }
 
   listSystemTradingModeTransitions(

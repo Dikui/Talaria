@@ -6,6 +6,8 @@ import {
   MAX_PINNED_COLLECTORS,
   NOOP_HEALTH_READER,
   NOOP_HEALTH_REPORTER,
+  ScannerConfigSchema,
+  UpdateScannerConfigInputSchema,
   addDec,
   assertDecimalStr,
   cmpDec,
@@ -24,6 +26,7 @@ import {
   type DataFoundationPort,
   type DecimalStr,
   type DeterministicCorePort,
+  type DynamicCandidatePool,
   type EvidenceSnapshot,
   type ExecutionSeam,
   type FreezeEvidenceSnapshotOptions,
@@ -31,12 +34,14 @@ import {
   type HealthReporter,
   type MarketBriefing,
   type MarketTickEvent,
+  type MarketTickerSnapshot,
   type ObservationWatchlist,
   type OutputSource,
   type PluginConfig,
   type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
   type PointInTimeView,
+  type ScannerConfig,
   type SnapshotPluginContextEntry,
   type SnapshotReplayInstance,
   type SnapshotReplayParameterSource,
@@ -47,6 +52,7 @@ import {
   type SystemTradingModeIntervalQuery,
   type SystemTradingModeTransition,
   type Timeframe,
+  type UpdateScannerConfigInput,
 } from "@talaria/types";
 import {
   createPluginReadonlyContext,
@@ -63,6 +69,10 @@ import {
   evaluateIndicatorAlertRules,
   type IndicatorRuleEvaluationMatch,
 } from "./indicator-alert-evaluator.js";
+import {
+  createEmptyDynamicCandidatePool,
+  evaluateDynamicCandidatePool,
+} from "./market-scanner.js";
 import {
   CoreStateStore,
   type AlertRuleListFilter,
@@ -127,6 +137,7 @@ export interface DeterministicCoreOptions {
   readonly healthReader?: HealthReader;
   readonly health?: HealthReporter & Partial<HealthReader>;
   readonly execution?: DeterministicCoreExecutionOptions;
+  readonly enableMarketScanner?: boolean;
 }
 
 function resolveHealthReader(
@@ -423,6 +434,14 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly foundationUnsubscribers: Array<() => void> = [];
   private executionRoundUnsubscribe: (() => void) | null = null;
   private lastActiveRoundInstrumentKey = "";
+  private readonly enableMarketScanner: boolean;
+  private scannerConfig: ScannerConfig;
+  private latestCandidatePool: DynamicCandidatePool;
+  private previousTickerBaseline = new Map<string, MarketTickerSnapshot>();
+  private scannerTimer: ReturnType<typeof setInterval> | null = null;
+  private scannerTickerAbort: AbortController | null = null;
+  private scannerTickerVenuesKey = "";
+  private scannerFirstRefreshDone = false;
 
   constructor(options: DeterministicCoreOptions) {
     this.dataFoundation = options.dataFoundation;
@@ -443,6 +462,9 @@ export class DeterministicCore implements DeterministicCorePort {
     this.maxStreamRetries = options.maxStreamRetries ?? 5;
     this.healthReporter = options.healthReporter ?? options.health ?? NOOP_HEALTH_REPORTER;
     this.healthReader = resolveHealthReader(options.healthReader, options.health);
+    this.enableMarketScanner = options.enableMarketScanner === true;
+    this.scannerConfig = this.store.getScannerConfig();
+    this.latestCandidatePool = createEmptyDynamicCandidatePool(this.scannerConfig, this.now());
     const executionEnabled = options.execution?.enabled !== false;
     if (executionEnabled) {
       const ledgerDbPath =
@@ -606,6 +628,7 @@ export class DeterministicCore implements DeterministicCorePort {
    * Stops health event forwarding without closing the core state store.
    */
   stop(): void {
+    this.stopMarketScannerLoop();
     if (this.healthUnsubscribe !== null) {
       try {
         this.healthUnsubscribe();
@@ -684,6 +707,168 @@ export class DeterministicCore implements DeterministicCorePort {
     ) {
       await this.refreshManagedStreams();
     }
+    this.scannerConfig = this.store.getScannerConfig();
+    this.latestCandidatePool = createEmptyDynamicCandidatePool(this.scannerConfig, initTs);
+    if (this.enableMarketScanner && this.scannerConfig.enabled) {
+      this.startMarketScannerLoop();
+    }
+  }
+
+  getScannerConfig(): ScannerConfig {
+    return this.scannerConfig;
+  }
+
+  getDynamicCandidatePool(): DynamicCandidatePool {
+    return this.latestCandidatePool;
+  }
+
+  getMarketTickers(venue?: string): readonly MarketTickerSnapshot[] {
+    return this.dataFoundation.getLatestMarketTickers?.(venue) ?? [];
+  }
+
+  refreshMarketScannerNow(): DynamicCandidatePool {
+    const nowTs = this.now();
+    const snapshots = this.getMarketTickers();
+    const nextPool = evaluateDynamicCandidatePool({
+      snapshots,
+      config: this.scannerConfig,
+      previousPool: this.latestCandidatePool,
+      previousBaseline: this.previousTickerBaseline,
+      nowTs,
+    });
+    this.latestCandidatePool = nextPool;
+    const nextBaseline = new Map<string, MarketTickerSnapshot>(this.previousTickerBaseline);
+    for (const snap of snapshots) {
+      nextBaseline.set(snap.instrumentId, snap);
+    }
+    this.previousTickerBaseline = nextBaseline;
+    this.eventStreamImpl.emit({
+      type: "scanner.pool_updated",
+      tsUtc: nowTs,
+      pool: nextPool,
+    });
+    return nextPool;
+  }
+
+  updateScannerConfig(
+    patch: UpdateScannerConfigInput,
+    updatedBy?: string,
+  ): { readonly config: ScannerConfig; readonly pool: DynamicCandidatePool } {
+    const parsedPatch = UpdateScannerConfigInputSchema.parse(patch);
+    const nowTs = this.now();
+    const merged: ScannerConfig = ScannerConfigSchema.parse({
+      ...this.scannerConfig,
+      ...(parsedPatch.enabled !== undefined ? { enabled: parsedPatch.enabled } : {}),
+      ...(parsedPatch.venues !== undefined
+        ? {
+            venues: Array.from(
+              new Set(parsedPatch.venues.map((v) => v.trim().toLowerCase()).filter(Boolean)),
+            ),
+          }
+        : {}),
+      ...(parsedPatch.refreshIntervalMs !== undefined
+        ? { refreshIntervalMs: parsedPatch.refreshIntervalMs }
+        : {}),
+      ...(parsedPatch.topVolumeCount !== undefined
+        ? { topVolumeCount: parsedPatch.topVolumeCount }
+        : {}),
+      ...(parsedPatch.anomalyCount !== undefined ? { anomalyCount: parsedPatch.anomalyCount } : {}),
+      ...(parsedPatch.maxPoolSize !== undefined ? { maxPoolSize: parsedPatch.maxPoolSize } : {}),
+      ...(parsedPatch.minQuoteVolume24h !== undefined
+        ? { minQuoteVolume24h: parsedPatch.minQuoteVolume24h }
+        : {}),
+      ...(parsedPatch.minAbsPriceChangePct24h !== undefined
+        ? { minAbsPriceChangePct24h: parsedPatch.minAbsPriceChangePct24h }
+        : {}),
+      ...(parsedPatch.minAbsFundingRate !== undefined
+        ? { minAbsFundingRate: parsedPatch.minAbsFundingRate }
+        : {}),
+      updatedTs: nowTs,
+      ...(updatedBy !== undefined && updatedBy.trim().length > 0
+        ? { updatedBy: updatedBy.trim() }
+        : this.scannerConfig.updatedBy !== undefined
+          ? { updatedBy: this.scannerConfig.updatedBy }
+          : {}),
+    });
+    const prevVenuesKey = [...this.scannerConfig.venues].sort().join(",");
+    const prevIntervalMs = this.scannerConfig.refreshIntervalMs;
+    const prevEnabled = this.scannerConfig.enabled;
+    this.scannerConfig = this.store.setScannerConfig(merged);
+    this.eventStreamImpl.emit({
+      type: "scanner.config_updated",
+      tsUtc: nowTs,
+      config: this.scannerConfig,
+    });
+    const nextVenuesKey = [...this.scannerConfig.venues].sort().join(",");
+    if (this.enableMarketScanner && this.scannerConfig.enabled) {
+      if (
+        !prevEnabled ||
+        prevVenuesKey !== nextVenuesKey ||
+        prevIntervalMs !== this.scannerConfig.refreshIntervalMs
+      ) {
+        this.startMarketScannerLoop();
+      }
+    } else {
+      this.stopMarketScannerLoop();
+    }
+    const pool = this.refreshMarketScannerNow();
+    return { config: this.scannerConfig, pool };
+  }
+
+  private startMarketScannerLoop(): void {
+    if (this.isClosed || !this.enableMarketScanner || !this.scannerConfig.enabled) {
+      return;
+    }
+    const venues = [...this.scannerConfig.venues].map((v) => v.trim().toLowerCase()).filter(Boolean);
+    const venuesKey = [...venues].sort().join(",");
+    if (this.scannerTimer !== null) {
+      clearInterval(this.scannerTimer);
+      this.scannerTimer = null;
+    }
+    this.scannerTimer = setInterval(() => {
+      if (this.isClosed || !this.scannerConfig.enabled) return;
+      this.refreshMarketScannerNow();
+    }, this.scannerConfig.refreshIntervalMs);
+    this.scannerTimer.unref?.();
+
+    if (this.scannerTickerAbort === null || this.scannerTickerVenuesKey !== venuesKey) {
+      this.scannerTickerAbort?.abort();
+      this.scannerTickerVenuesKey = venuesKey;
+      this.scannerFirstRefreshDone = false;
+      const ac = new AbortController();
+      this.scannerTickerAbort = ac;
+      if (this.dataFoundation.subscribeMarketTickers) {
+        void (async () => {
+          try {
+            for await (const batch of this.dataFoundation.subscribeMarketTickers!(
+              venues,
+              ac.signal,
+            )) {
+              if (ac.signal.aborted || this.isClosed) break;
+              if (!this.scannerFirstRefreshDone && batch.length > 0) {
+                this.scannerFirstRefreshDone = true;
+                this.refreshMarketScannerNow();
+              }
+            }
+          } catch {
+            // Supervisor inside DataFoundation handles reconnects; ignore abort errors
+          }
+        })();
+      }
+    }
+  }
+
+  private stopMarketScannerLoop(): void {
+    if (this.scannerTimer !== null) {
+      clearInterval(this.scannerTimer);
+      this.scannerTimer = null;
+    }
+    if (this.scannerTickerAbort !== null) {
+      this.scannerTickerAbort.abort();
+      this.scannerTickerAbort = null;
+      this.scannerTickerVenuesKey = "";
+    }
+    this.scannerFirstRefreshDone = false;
   }
 
   async listPluginConfigs(): Promise<readonly PluginConfig[]> {

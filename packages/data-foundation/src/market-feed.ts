@@ -14,7 +14,10 @@ import {
   type HealthReporter,
   type Instrument,
   type MarketTickEvent,
+  type MarketTickerSnapshot,
   type Timeframe,
+  MarketTickerSnapshotSchema,
+  mulDec,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
 import {
@@ -98,6 +101,14 @@ export interface MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord>;
+  fetchMarketTickerSnapshots?(
+    venue: string,
+    signal?: AbortSignal,
+  ): Promise<readonly MarketTickerSnapshot[]>;
+  streamMarketTickers?(
+    venue: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<readonly MarketTickerSnapshot[]>;
   discoverInstruments?(venue: string): Promise<readonly Instrument[]>;
   close?(): Promise<void>;
 }
@@ -187,6 +198,8 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly fetchFn?: BinanceFetchLike;
   readonly klineWsFactory?: (url: string) => WebSocketLike;
   readonly markPriceWsFactory?: (url: string) => WebSocketLike;
+  readonly tickerWsFactory?: (url: string) => WebSocketLike;
+  readonly tickerWsMaxLifetimeMs?: number;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
   readonly periodicDerivBucketMs?: number;
@@ -213,6 +226,8 @@ const BINANCE_FAPI_BASE = "https://fapi.binance.com";
 const BINANCE_SPOT_BASE = "https://api.binance.com";
 const BINANCE_SPOT_VISION_API_BASE = "https://data-api.binance.vision";
 const BINANCE_FSTREAM_WS_BASE = "wss://fstream.binance.com/market/ws";
+const BINANCE_FSTREAM_COMBINED_WS_BASE = "wss://fstream.binance.com/market/stream";
+const DEFAULT_TICKER_WS_MAX_LIFETIME_MS = 23 * 60 * 60 * 1_000;
 const BINANCE_SPOT_WS_BASE = "wss://stream.binance.com:9443/ws";
 const BINANCE_VISION_BASE = "https://data.binance.vision";
 const THIRTY_DAYS_MS = 30 * 86_400_000;
@@ -286,6 +301,47 @@ function parseWsMessageJson(data: unknown): unknown {
 
 function toBinanceRawSymbol(instrument: Instrument): string {
   return `${instrument.baseAsset}${instrument.quoteAsset}`;
+}
+
+function parseBinancePerpRawSymbol(rawSymbol: string): {
+  readonly instrumentId: string;
+  readonly symbol: string;
+} | null {
+  const normalized = rawSymbol.trim().toUpperCase();
+  if (!normalized || normalized.includes("_")) {
+    return null;
+  }
+  for (const quote of ["USDT", "USDC"] as const) {
+    if (normalized.endsWith(quote) && normalized.length > quote.length) {
+      const base = normalized.slice(0, normalized.length - quote.length);
+      return {
+        instrumentId: `BINANCE:${base}-${quote}-PERP`,
+        symbol: `${base}/${quote}:${quote}`,
+      };
+    }
+  }
+  return null;
+}
+
+function safeNonNegTickerDecimal(raw: unknown): DecimalStr | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "string" && raw.trim().length === 0) return undefined;
+  try {
+    const val = normalizeExchangeDecimal(raw);
+    return cmpDec(val, assertDecimalStr("0")) >= 0 ? val : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeSignedTickerDecimal(raw: unknown): DecimalStr | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "string" && raw.trim().length === 0) return undefined;
+  try {
+    return normalizeExchangeDecimal(raw);
+  } catch {
+    return undefined;
+  }
 }
 
 const BINANCE_STATS_PERIODS = new Set<Timeframe>([
@@ -563,8 +619,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly fetchFn: BinanceFetchLike;
   private readonly klineWsFactory: ((url: string) => WebSocketLike) | undefined;
   private readonly markPriceWsFactory: ((url: string) => WebSocketLike) | undefined;
+  private readonly tickerWsFactory: ((url: string) => WebSocketLike) | undefined;
+  private readonly tickerWsMaxLifetimeMs: number;
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
+  private readonly activeTickerSockets = new Set<WebSocketLike>();
   private readonly closeController = new AbortController();
   private closed = false;
   private readonly now: () => number;
@@ -668,6 +727,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as BinanceFetchLike);
     this.klineWsFactory = options.klineWsFactory;
     this.markPriceWsFactory = options.markPriceWsFactory;
+    this.tickerWsFactory = options.tickerWsFactory;
+    this.tickerWsMaxLifetimeMs = Math.max(
+      1,
+      options.tickerWsMaxLifetimeMs ?? DEFAULT_TICKER_WS_MAX_LIFETIME_MS,
+    );
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_POLL_MS;
     this.periodicDerivBucketMs = Math.max(
@@ -3304,6 +3368,294 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
   }
 
+  async fetchMarketTickerSnapshots(
+    venue: string,
+    signal?: AbortSignal,
+  ): Promise<readonly MarketTickerSnapshot[]> {
+    if (venue !== BINANCE_VENUE || signal?.aborted || this.closed) {
+      return [];
+    }
+    this.throwIfScopeAccessBlocked("fapi", "fetchMarketTickerSnapshots");
+    const [tickersRaw, premiumRaw] = await Promise.all([
+      this.fetchBinanceJson(`${BINANCE_FAPI_BASE}/fapi/v1/ticker/24hr`, signal, {
+        isBatch: false,
+      }),
+      this.fetchBinanceJson(`${BINANCE_FAPI_BASE}/fapi/v1/premiumIndex`, signal, {
+        isBatch: false,
+      }).catch((err: unknown) => {
+        if (err instanceof ExchangeAccessBlockedError || err instanceof RateLimitCooldownError) {
+          throw err;
+        }
+        return [];
+      }),
+    ]);
+    if (!Array.isArray(tickersRaw)) {
+      return [];
+    }
+    const tsAvailable = this.now();
+    const premiumBySymbol = new Map<string, Record<string, unknown>>();
+    if (Array.isArray(premiumRaw)) {
+      for (const item of premiumRaw) {
+        if (!item || typeof item !== "object") continue;
+        const row = item as Record<string, unknown>;
+        if (typeof row.symbol === "string") {
+          premiumBySymbol.set(row.symbol.toUpperCase(), row);
+        }
+      }
+    }
+
+    const out: MarketTickerSnapshot[] = [];
+    for (const item of tickersRaw) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      if (typeof row.symbol !== "string") continue;
+      const rawSymbol = row.symbol.toUpperCase();
+      const mapped = parseBinancePerpRawSymbol(rawSymbol);
+      if (!mapped) continue;
+      const lastPrice = safeNonNegTickerDecimal(row.lastPrice);
+      const quoteVolume24h = safeNonNegTickerDecimal(row.quoteVolume);
+      const priceChangePct24h =
+        safeSignedTickerDecimal(row.priceChangePercent) ?? assertDecimalStr("0");
+      if (lastPrice === undefined || quoteVolume24h === undefined) continue;
+      const baseVolume24h = safeNonNegTickerDecimal(row.volume);
+      const premium = premiumBySymbol.get(rawSymbol);
+      const markPrice = premium ? safeNonNegTickerDecimal(premium.markPrice) : undefined;
+      const indexPrice = premium ? safeNonNegTickerDecimal(premium.indexPrice) : undefined;
+      const fundingRate = premium ? safeSignedTickerDecimal(premium.lastFundingRate) : undefined;
+      const nextFundingTs = premium
+        ? (parseSafeInt(premium.nextFundingTime) ?? undefined)
+        : undefined;
+      const closeTs = parseSafeInt(row.closeTime);
+      const premiumTs = premium ? parseSafeInt(premium.time) : null;
+      const tsEvent = closeTs ?? premiumTs ?? tsAvailable;
+      out.push(
+        MarketTickerSnapshotSchema.parse({
+          instrumentId: mapped.instrumentId,
+          venue: BINANCE_VENUE,
+          symbol: mapped.symbol,
+          contractType: "perpetual",
+          lastPrice,
+          ...(markPrice !== undefined ? { markPrice } : {}),
+          ...(indexPrice !== undefined ? { indexPrice } : {}),
+          ...(fundingRate !== undefined ? { fundingRate } : {}),
+          ...(nextFundingTs !== undefined ? { nextFundingTs } : {}),
+          priceChangePct24h,
+          quoteVolume24h,
+          ...(baseVolume24h !== undefined ? { baseVolume24h } : {}),
+          tsEvent,
+          tsAvailable,
+        }),
+      );
+    }
+    return out.sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
+  }
+
+  async *streamMarketTickers(
+    venue: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<readonly MarketTickerSnapshot[]> {
+    if (venue !== BINANCE_VENUE || signal?.aborted || this.closed) {
+      return;
+    }
+    this.throwIfScopeAccessBlocked("fapi", "streamMarketTickers");
+    const url = `${BINANCE_FSTREAM_COMBINED_WS_BASE}?streams=!ticker@arr/!markPrice@arr@1s`;
+    const factory =
+      this.tickerWsFactory ??
+      ((wsUrl: string) =>
+        createProxiedWebSocket(wsUrl, {
+          explicitProxy: this.explicitProxyUrl,
+        }) as unknown as WebSocketLike);
+    const socket = factory(url);
+
+    interface MutableTickerState {
+      instrumentId: string;
+      symbol: string;
+      lastPrice?: DecimalStr;
+      markPrice?: DecimalStr;
+      indexPrice?: DecimalStr;
+      fundingRate?: DecimalStr;
+      nextFundingTs?: number;
+      priceChangePct24h?: DecimalStr;
+      quoteVolume24h?: DecimalStr;
+      baseVolume24h?: DecimalStr;
+      tsEvent: number;
+      tsAvailable: number;
+    }
+
+    const mergedByRawSymbol = new Map<string, MutableTickerState>();
+    let pendingBatch: readonly MarketTickerSnapshot[] | null = null;
+    let rotatedByLifetime = false;
+    let wake: (() => void) | null = null;
+    const notifyWake = (): void => {
+      const fn = wake;
+      wake = null;
+      fn?.();
+    };
+
+    const buildSnapshotBatch = (): readonly MarketTickerSnapshot[] => {
+      const list: MarketTickerSnapshot[] = [];
+      for (const state of mergedByRawSymbol.values()) {
+        if (
+          state.lastPrice === undefined ||
+          state.quoteVolume24h === undefined ||
+          state.priceChangePct24h === undefined
+        ) {
+          continue;
+        }
+        list.push(
+          MarketTickerSnapshotSchema.parse({
+            instrumentId: state.instrumentId,
+            venue: BINANCE_VENUE,
+            symbol: state.symbol,
+            contractType: "perpetual",
+            lastPrice: state.lastPrice,
+            ...(state.markPrice !== undefined ? { markPrice: state.markPrice } : {}),
+            ...(state.indexPrice !== undefined ? { indexPrice: state.indexPrice } : {}),
+            ...(state.fundingRate !== undefined ? { fundingRate: state.fundingRate } : {}),
+            ...(state.nextFundingTs !== undefined ? { nextFundingTs: state.nextFundingTs } : {}),
+            priceChangePct24h: state.priceChangePct24h,
+            quoteVolume24h: state.quoteVolume24h,
+            ...(state.baseVolume24h !== undefined ? { baseVolume24h: state.baseVolume24h } : {}),
+            tsEvent: state.tsEvent,
+            tsAvailable: state.tsAvailable,
+          }),
+        );
+      }
+      return list.sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
+    };
+
+    const onMessage = (event: unknown): void => {
+      try {
+        const msgEvent = event as { data?: unknown };
+        const parsed = parseWsMessageJson(msgEvent?.data);
+        if (!parsed) return;
+        let streamName = "";
+        let payload: unknown = parsed;
+        if (!Array.isArray(parsed) && typeof parsed === "object") {
+          const outer = parsed as { stream?: unknown; data?: unknown };
+          if (typeof outer.stream === "string") {
+            streamName = outer.stream;
+          }
+          if (Array.isArray(outer.data)) {
+            payload = outer.data;
+          } else {
+            return;
+          }
+        }
+        if (!Array.isArray(payload)) {
+          return;
+        }
+        const tsAvailable = this.now();
+        let touched = false;
+        for (const entry of payload) {
+          if (!entry || typeof entry !== "object") continue;
+          const row = entry as Record<string, unknown>;
+          if (typeof row.s !== "string") continue;
+          const rawSymbol = row.s.toUpperCase();
+          const mapped = parseBinancePerpRawSymbol(rawSymbol);
+          if (!mapped) continue;
+          const eventType = typeof row.e === "string" ? row.e : "";
+          const isMark =
+            eventType === "markPriceUpdate" ||
+            eventType === "markPrice" ||
+            (eventType.length === 0 && streamName.includes("markPrice"));
+          const isTicker =
+            eventType === "24hrTicker" ||
+            (eventType.length === 0 && streamName.includes("ticker"));
+          if (!isMark && !isTicker) continue;
+
+          const existing = mergedByRawSymbol.get(rawSymbol) ?? {
+            instrumentId: mapped.instrumentId,
+            symbol: mapped.symbol,
+            tsEvent: tsAvailable,
+            tsAvailable,
+          };
+          const rowEventTs = parseSafeInt(row.E) ?? tsAvailable;
+          existing.tsEvent = rowEventTs;
+          existing.tsAvailable = tsAvailable;
+
+          if (isTicker) {
+            const lastPrice = safeNonNegTickerDecimal(row.c);
+            const priceChangePct24h = safeSignedTickerDecimal(row.P);
+            const quoteVolume24h = safeNonNegTickerDecimal(row.q);
+            const baseVolume24h = safeNonNegTickerDecimal(row.v);
+            if (lastPrice !== undefined) existing.lastPrice = lastPrice;
+            if (priceChangePct24h !== undefined) existing.priceChangePct24h = priceChangePct24h;
+            if (quoteVolume24h !== undefined) existing.quoteVolume24h = quoteVolume24h;
+            if (baseVolume24h !== undefined) existing.baseVolume24h = baseVolume24h;
+            mergedByRawSymbol.set(rawSymbol, existing);
+            touched = true;
+          } else if (isMark) {
+            const markPrice = safeNonNegTickerDecimal(row.p);
+            const indexPrice = safeNonNegTickerDecimal(row.i);
+            const fundingRate = safeSignedTickerDecimal(row.r);
+            const nextFundingTs = parseSafeInt(row.T);
+            if (markPrice !== undefined) existing.markPrice = markPrice;
+            if (indexPrice !== undefined) existing.indexPrice = indexPrice;
+            if (fundingRate !== undefined) existing.fundingRate = fundingRate;
+            if (nextFundingTs !== null) existing.nextFundingTs = nextFundingTs;
+            mergedByRawSymbol.set(rawSymbol, existing);
+            touched = true;
+          }
+        }
+        if (touched) {
+          const batch = buildSnapshotBatch();
+          if (batch.length > 0) {
+            pendingBatch = batch;
+            notifyWake();
+          }
+        }
+      } catch {
+        // Ignore malformed broadcast frames
+      }
+    };
+
+    const session = bindManagedNativeWebSocket({
+      socket,
+      activeSockets: this.activeTickerSockets,
+      signal,
+      isFeedClosed: () => this.closed,
+      label: "Binance Futures Market Tickers",
+      onMessage,
+      onSignalOrStateChange: () => {
+        notifyWake();
+      },
+    });
+
+    const lifetimeTimer = setTimeout(() => {
+      rotatedByLifetime = true;
+      notifyWake();
+    }, this.tickerWsMaxLifetimeMs);
+    lifetimeTimer.unref?.();
+
+    try {
+      while (!signal?.aborted && !this.closed) {
+        if (pendingBatch !== null) {
+          const batch = pendingBatch;
+          pendingBatch = null;
+          yield batch;
+          continue;
+        }
+        if (rotatedByLifetime) {
+          return;
+        }
+        const err = session.getError();
+        if (err) {
+          throw err;
+        }
+        if (session.isClosed()) {
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+    } finally {
+      clearTimeout(lifetimeTimer);
+      session.dispose();
+    }
+  }
+
   async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
     if (venue !== BINANCE_VENUE) {
       return [];
@@ -3429,6 +3781,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     }
     this.activeMarkPriceSockets.clear();
+    for (const socket of this.activeTickerSockets) {
+      try {
+        socket.close();
+      } catch {
+        // Ignore close errors during teardown
+      }
+    }
+    this.activeTickerSockets.clear();
   }
 }
 
@@ -3436,6 +3796,7 @@ export interface FixtureFeedPayload {
   readonly bars?: readonly BarRecord[];
   readonly derivatives?: readonly DerivativeRecord[];
   readonly ticks?: readonly MarketTickEvent[];
+  readonly marketTickers?: readonly MarketTickerSnapshot[];
   readonly discoverableInstruments?: readonly Instrument[];
   readonly fallbackBarGenerator?: (
     instrument: Instrument,
@@ -3461,6 +3822,8 @@ export class FixtureMarketFeed implements MarketFeed {
     | undefined;
   private readonly liveListeners = new Set<(tick: MarketTickEvent) => void>();
   private readonly liveDerivListeners = new Set<(record: DerivativeRecord) => void>();
+  private readonly liveTickerListeners = new Set<(snapshots: readonly MarketTickerSnapshot[]) => void>();
+  private readonly fixtureMarketTickers: MarketTickerSnapshot[] = [];
   private readonly completeListeners = new Set<() => void>();
   private completed = false;
 
@@ -3479,6 +3842,45 @@ export class FixtureMarketFeed implements MarketFeed {
     }
     this.discoverableInstruments = payload.discoverableInstruments;
     this.fallbackBarGenerator = payload.fallbackBarGenerator;
+    if (payload.marketTickers && payload.marketTickers.length > 0) {
+      for (const snap of payload.marketTickers) {
+        this.fixtureMarketTickers.push(MarketTickerSnapshotSchema.parse(snap));
+      }
+    } else {
+      const latestByInst = new Map<string, BarRecord>();
+      const quoteVolByInst = new Map<string, DecimalStr>();
+      for (const bar of this.historicalBars) {
+        if (!bar.instrumentId.includes("-PERP")) continue;
+        const prev = latestByInst.get(bar.instrumentId);
+        if (!prev || bar.tsEvent >= prev.tsEvent) {
+          latestByInst.set(bar.instrumentId, bar);
+        }
+        const barQuote = bar.quoteVolume ?? mulDec(bar.volume, bar.close);
+        const curVol = quoteVolByInst.get(bar.instrumentId) ?? assertDecimalStr("0");
+        quoteVolByInst.set(bar.instrumentId, addExchangeDecimal(curVol, barQuote));
+      }
+      for (const [instrumentId, bar] of latestByInst.entries()) {
+        const colonIdx = instrumentId.indexOf(":");
+        const venue = colonIdx > 0 ? instrumentId.slice(0, colonIdx).toLowerCase() : "binance";
+        const baseQuote = colonIdx > 0 ? instrumentId.slice(colonIdx + 1) : instrumentId;
+        const parts = baseQuote.split("-");
+        const symbol = parts.length >= 2 ? `${parts[0]}/${parts[1]}:${parts[1]}` : baseQuote;
+        this.fixtureMarketTickers.push(
+          MarketTickerSnapshotSchema.parse({
+            instrumentId,
+            venue,
+            symbol,
+            contractType: "perpetual",
+            lastPrice: bar.close,
+            markPrice: bar.close,
+            priceChangePct24h: assertDecimalStr("0"),
+            quoteVolume24h: quoteVolByInst.get(instrumentId) ?? assertDecimalStr("0"),
+            tsEvent: bar.tsEvent,
+            tsAvailable: bar.tsAvailable,
+          }),
+        );
+      }
+    }
   }
 
   static fromFile(filePath: string): FixtureMarketFeed {
@@ -3595,6 +3997,32 @@ export class FixtureMarketFeed implements MarketFeed {
     yield* this.createAsyncPushStream(
       this.liveListeners,
       (tick) => tick.instrumentId === instrument.instrumentId && tick.timeframe === timeframe,
+      signal,
+    );
+  }
+
+  pushMarketTickers(snapshots: readonly MarketTickerSnapshot[]): void {
+    const parsed = snapshots.map((s) => MarketTickerSnapshotSchema.parse(s));
+    for (const listener of this.liveTickerListeners) {
+      listener(parsed);
+    }
+  }
+
+  async fetchMarketTickerSnapshots(venue: string): Promise<readonly MarketTickerSnapshot[]> {
+    return this.fixtureMarketTickers.filter((s) => s.venue === venue);
+  }
+
+  async *streamMarketTickers(
+    venue: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<readonly MarketTickerSnapshot[]> {
+    const initial = this.fixtureMarketTickers.filter((s) => s.venue === venue);
+    if (initial.length > 0 && !signal?.aborted) {
+      yield initial;
+    }
+    yield* this.createAsyncPushStream(
+      this.liveTickerListeners,
+      (batch) => batch.some((s) => s.venue === venue),
       signal,
     );
   }

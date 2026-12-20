@@ -85,6 +85,9 @@ export const MCP_TOOL_NAMES = [
   "control_alert",
   "list_watchlists",
   "update_watchlist",
+  "get_market_scanner",
+  "update_scanner_config",
+  "get_market_tickers",
   "manage_pinned_collectors",
   "run_historical_scan",
   "submit_research_scan_job",
@@ -1151,6 +1154,55 @@ export function createMcpServer(
           ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
         });
       }),
+  );
+
+  server.registerTool(
+    "get_market_scanner",
+    {
+      description:
+        "Read the current L0 Market Scanner configuration and Dynamic Candidate Pool (silent perpetual opportunity board; does not trigger alerts or archive data).",
+      inputSchema: {},
+    },
+    async () => runTool(() => gateway.getMarketScanner(ctxFor())),
+  );
+
+  server.registerTool(
+    "update_scanner_config",
+    {
+      description:
+        "Update L0 Market Scanner configuration (venues, refreshIntervalMs, topVolumeCount, anomalyCount, maxPoolSize, min thresholds) and refresh the candidate pool immediately.",
+      inputSchema: {
+        enabled: z.boolean().optional(),
+        venues: z.array(z.string().min(1)).min(1).optional(),
+        refreshIntervalMs: z.number().int().min(10_000).max(3_600_000).optional(),
+        topVolumeCount: z.number().int().min(0).max(100).optional(),
+        anomalyCount: z.number().int().min(0).max(100).optional(),
+        maxPoolSize: z.number().int().min(1).max(200).optional(),
+        minQuoteVolume24h: DecimalStrSchema.optional(),
+        minAbsPriceChangePct24h: DecimalStrSchema.optional(),
+        minAbsFundingRate: DecimalStrSchema.optional(),
+      },
+    },
+    async (args) => runTool(() => gateway.updateScannerConfig(ctxFor(), args)),
+  );
+
+  server.registerTool(
+    "get_market_tickers",
+    {
+      description:
+        "Read latest in-memory L0 perpetual MarketTickerSnapshots across enabled venues.",
+      inputSchema: {
+        venue: z.string().min(1).optional(),
+        limit: z.number().int().positive().max(500).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.getMarketTickers(ctxFor(), {
+          ...(args.venue !== undefined ? { venue: args.venue } : {}),
+          ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        }),
+      ),
   );
 
   server.registerTool(

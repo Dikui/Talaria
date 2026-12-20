@@ -58,6 +58,7 @@ import {
   type SnapshotPluginContextEntry,
   type SnapshotReason,
   type SubAccountConfig,
+  type UpdateScannerConfigInput,
   type SyncLocalDatasetsInput,
   type SystemTradingMode,
   type TestNotificationReceiverInput,
@@ -1602,6 +1603,37 @@ export class GatewayServer {
           instrumentIds: instrumentIds as readonly string[],
         });
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/scanner") {
+        const result = await this.gateway.getMarketScanner(ctx);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if ((method === "PATCH" || method === "POST") && pathname === "/api/scanner/config") {
+        const body = (await readJsonObject(req, this.maxBodyBytes)) as unknown as UpdateScannerConfigInput;
+        const result = await this.gateway.updateScannerConfig(ctx, body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/scanner/refresh") {
+        const pool = await this.gateway.refreshMarketScanner(ctx);
+        sendJson(res, 200, pool);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/scanner/tickers") {
+        const venue = url.searchParams.get("venue") ?? undefined;
+        const rawLimit = url.searchParams.get("limit");
+        const limit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : undefined;
+        const tickers = await this.gateway.getMarketTickers(ctx, {
+          ...(venue ? { venue } : {}),
+          ...(limit !== undefined && Number.isSafeInteger(limit) && limit > 0 ? { limit } : {}),
+        });
+        sendJson(res, 200, tickers);
         return;
       }
 

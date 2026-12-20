@@ -39,6 +39,7 @@ import {
   TimeframeSchema,
   TradePlanPayloadSchema,
   TriggerWakeupInputSchema,
+  UpdateScannerConfigInputSchema,
   UpdateWakeupStatusInputSchema,
   WakeupSourceSchema,
   WakeupStatusSchema,
@@ -89,6 +90,7 @@ import {
   type DerivativeKind,
   type DerivativeRecord,
   type DownloadJob,
+  type DynamicCandidatePool,
   type EvidenceSnapshot,
   type ExecutionFill,
   type ExecutionIntervention,
@@ -110,6 +112,7 @@ import {
   type LocalDatasetSummary,
   type MarketBriefing,
   type MarketDataRefreshResult,
+  type MarketTickerSnapshot,
   type NotificationRoutingState,
   type ObservationWatchlist,
   type OutputSource,
@@ -118,6 +121,8 @@ import {
   type PluginDescriptor,
   type PluginOrigin,
   type PluginSeriesRenderMeta,
+  type ScannerConfig,
+  type UpdateScannerConfigInput,
   type PluginValidationReport,
   type PointInTimeView,
   type PositionRound,
@@ -3345,6 +3350,63 @@ export class PermissionGateway {
     filter?: WatchlistListFilter,
   ): Promise<readonly ObservationWatchlist[]> {
     return listWatchlistsForGateway(this.getAlertWatchlistHost(), ctx, filter);
+  }
+
+  async getMarketScanner(
+    ctx: GatewayCallerContext,
+  ): Promise<{ readonly config: ScannerConfig; readonly pool: DynamicCandidatePool }> {
+    this.authorizeOrThrow(ctx, "core.read", "scanner:pool");
+    return {
+      config: this.core.getScannerConfig(),
+      pool: this.core.getDynamicCandidatePool(),
+    };
+  }
+
+  async updateScannerConfig(
+    ctx: GatewayCallerContext,
+    input: UpdateScannerConfigInput,
+  ): Promise<{ readonly config: ScannerConfig; readonly pool: DynamicCandidatePool }> {
+    this.authorizeOrThrow(ctx, "watchlist.write", "scanner:config", null, true);
+    const parsed = UpdateScannerConfigInputSchema.safeParse(input);
+    if (!parsed.success) {
+      this.denyGate(ctx, "watchlist.write", "scanner:config", "BAD_REQUEST", 400, parsed.error.message);
+    }
+    const actor = ctx.reportedActor ?? ctx.actorId;
+    const result = this.core.updateScannerConfig(parsed.data, actor);
+    this.recordAudit(
+      ctx,
+      "watchlist.write",
+      "scanner:config",
+      "ALLOW",
+      `Updated scanner config (enabled=${result.config.enabled}, venues=${result.config.venues.join(",")}, maxPool=${result.config.maxPoolSize})`,
+    );
+    return result;
+  }
+
+  async refreshMarketScanner(ctx: GatewayCallerContext): Promise<DynamicCandidatePool> {
+    this.authorizeOrThrow(ctx, "watchlist.write", "scanner:refresh", null, true);
+    const pool = this.core.refreshMarketScannerNow();
+    this.recordAudit(
+      ctx,
+      "watchlist.write",
+      "scanner:refresh",
+      "ALLOW",
+      `Refreshed market scanner pool (${pool.entries.length} entries)`,
+    );
+    return pool;
+  }
+
+  async getMarketTickers(
+    ctx: GatewayCallerContext,
+    filter?: { readonly venue?: string; readonly limit?: number },
+  ): Promise<readonly MarketTickerSnapshot[]> {
+    this.authorizeOrThrow(ctx, "core.read", "scanner:tickers");
+    const venue = filter?.venue?.trim().toLowerCase() || undefined;
+    const list = this.core.getMarketTickers(venue);
+    if (filter?.limit !== undefined && Number.isFinite(filter.limit) && filter.limit > 0) {
+      return list.slice(0, Math.floor(filter.limit));
+    }
+    return list;
   }
 
   async getWatchlist(

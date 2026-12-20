@@ -40,6 +40,8 @@ import {
   type LocalTimeframeCoverage,
   type MarketDataRefreshResult,
   type MarketTickEvent,
+  type MarketTickerSnapshot,
+  MarketTickerSnapshotSchema,
   type PitQueryOptions,
   type PointInTimeView,
   type SnapshotReason,
@@ -319,6 +321,14 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly backgroundDerivWarmedAt = new Map<string, number>();
   private readonly discoveredByVenue = new Map<string, readonly Instrument[]>();
   private readonly latestDerivativesByInstrument = new Map<string, Map<DerivativeKind, DerivativeRecord>>();
+  private readonly latestMarketTickersByInstrument = new Map<string, MarketTickerSnapshot>();
+  private readonly marketTickerListeners = new Set<
+    (snapshots: readonly MarketTickerSnapshot[]) => void
+  >();
+  private readonly marketTickerSupervisors = new Map<
+    string,
+    { readonly abortController: AbortController; readonly done: Promise<void> }
+  >();
   private readonly throttledDerivativeBuckets = new Map<string, ThrottleEntry>();
   private readonly feedStatuses = new Map<string, FeedStreamStatus>();
   private readonly streamHealthStates = new Map<
@@ -1533,6 +1543,191 @@ export class TalariaDataFoundation implements DataFoundation {
     return () => {
       this.derivativeListeners.delete(listener);
     };
+  }
+
+  getLatestMarketTickers(venue?: string): readonly MarketTickerSnapshot[] {
+    this.assertOpen();
+    const normalizedVenue = venue?.trim().toLowerCase();
+    const values = Array.from(this.latestMarketTickersByInstrument.values());
+    const filtered = normalizedVenue
+      ? values.filter((snap) => snap.venue.toLowerCase() === normalizedVenue)
+      : values;
+    return filtered.sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
+  }
+
+  onMarketTickersUpdated(
+    listener: (snapshots: readonly MarketTickerSnapshot[]) => void,
+  ): () => void {
+    this.marketTickerListeners.add(listener);
+    return () => {
+      this.marketTickerListeners.delete(listener);
+    };
+  }
+
+  private applyMarketTickerBatch(
+    rawBatch: readonly MarketTickerSnapshot[],
+  ): readonly MarketTickerSnapshot[] {
+    if (this.closed || rawBatch.length === 0) {
+      return [];
+    }
+    const valid: MarketTickerSnapshot[] = [];
+    for (const raw of rawBatch) {
+      const parsed = MarketTickerSnapshotSchema.safeParse(raw);
+      if (!parsed.success) continue;
+      this.latestMarketTickersByInstrument.set(parsed.data.instrumentId, parsed.data);
+      valid.push(parsed.data);
+    }
+    if (valid.length === 0) {
+      return [];
+    }
+    valid.sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
+    for (const listener of this.marketTickerListeners) {
+      try {
+        listener(valid);
+      } catch {
+        // Isolate listener failures from L0 broadcast ingestion
+      }
+    }
+    return valid;
+  }
+
+  private ensureMarketTickerSupervisor(venue: string): void {
+    if (this.closed || this.marketTickerSupervisors.has(venue)) {
+      return;
+    }
+    const ac = new AbortController();
+    const done = (async () => {
+      let attempt = 0;
+      const runWarmFetch = async (): Promise<void> => {
+        if (!this.feed.fetchMarketTickerSnapshots || ac.signal.aborted || this.closed) {
+          return;
+        }
+        try {
+          const initial = await this.feed.fetchMarketTickerSnapshots(venue, ac.signal);
+          this.applyMarketTickerBatch(initial);
+        } catch (err) {
+          if (isExchangeAccessBlockedError(err) || ac.signal.aborted || this.closed) {
+            return;
+          }
+          const retryUntil = extractRetryUntilTsFromError(err, this.now());
+          if (retryUntil !== null) {
+            await sleepWithAbort(Math.max(100, retryUntil - this.now()), ac.signal);
+          }
+        }
+      };
+
+      await runWarmFetch();
+      if (!this.feed.streamMarketTickers) {
+        return;
+      }
+
+      while (!ac.signal.aborted && !this.closed) {
+        let attemptError: unknown = null;
+        try {
+          for await (const batch of this.feed.streamMarketTickers(venue, ac.signal)) {
+            if (ac.signal.aborted || this.closed) {
+              break;
+            }
+            attempt = 0;
+            this.applyMarketTickerBatch(batch);
+          }
+        } catch (err) {
+          attemptError = err;
+        }
+        if (ac.signal.aborted || this.closed) {
+          break;
+        }
+        if (attemptError !== null && isExchangeAccessBlockedError(attemptError)) {
+          break;
+        }
+        const retryUntil =
+          attemptError !== null
+            ? extractRetryUntilTsFromError(attemptError, this.now())
+            : null;
+        if (retryUntil !== null) {
+          await sleepWithAbort(Math.max(100, retryUntil - this.now()), ac.signal);
+          continue;
+        }
+        attempt += 1;
+        const backoffMs =
+          attemptError === null
+            ? Math.min(50, this.initialBackoffMs)
+            : Math.min(this.maxBackoffMs, this.initialBackoffMs * (1 << Math.min(attempt - 1, 6)));
+        await sleepWithAbort(backoffMs, ac.signal);
+      }
+    })();
+
+    this.marketTickerSupervisors.set(venue, { abortController: ac, done });
+  }
+
+  async *subscribeMarketTickers(
+    venues: readonly string[] = [BINANCE_VENUE, OKX_VENUE],
+    signal?: { readonly aborted: boolean },
+  ): AsyncIterable<readonly MarketTickerSnapshot[]> {
+    this.assertOpen();
+    const normalizedVenues = Array.from(
+      new Set(venues.map((v) => v.trim().toLowerCase()).filter((v) => v.length > 0)),
+    );
+    if (normalizedVenues.length === 0 || signal?.aborted) {
+      return;
+    }
+    const want = new Set(normalizedVenues);
+    for (const venue of normalizedVenues) {
+      this.ensureMarketTickerSupervisor(venue);
+    }
+
+    const queue: (readonly MarketTickerSnapshot[])[] = [];
+    const initial = this.getLatestMarketTickers().filter((snap) =>
+      want.has(snap.venue.toLowerCase()),
+    );
+    if (initial.length > 0) {
+      queue.push(initial);
+    }
+
+    let notify: (() => void) | null = null;
+    const wake = () => {
+      const fn = notify;
+      notify = null;
+      fn?.();
+    };
+    const abortSignal =
+      signal && typeof (signal as AbortSignal).addEventListener === "function"
+        ? (signal as AbortSignal)
+        : undefined;
+    abortSignal?.addEventListener("abort", wake, { once: true });
+    this.closeAbortController.signal.addEventListener("abort", wake, { once: true });
+
+    const unsub = this.onMarketTickersUpdated((batch) => {
+      const matching = batch.filter((snap) => want.has(snap.venue.toLowerCase()));
+      if (matching.length === 0) return;
+      if (queue.length > 0) {
+        queue[queue.length - 1] = matching;
+      } else {
+        queue.push(matching);
+      }
+      wake();
+    });
+
+    try {
+      while (!signal?.aborted && !this.closed) {
+        while (queue.length > 0) {
+          const next = queue.shift();
+          if (next && next.length > 0) {
+            yield next;
+          }
+          if (signal?.aborted || this.closed) {
+            return;
+          }
+        }
+        await new Promise<void>((resolve) => {
+          notify = resolve;
+        });
+      }
+    } finally {
+      unsub();
+      abortSignal?.removeEventListener("abort", wake);
+      this.closeAbortController.signal.removeEventListener("abort", wake);
+    }
   }
 
   onBarsBackfilled(listener: (event: BarsBackfilledNotification) => void): () => void {
@@ -6560,8 +6755,16 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     }
     this.channels.clear();
+    for (const sup of this.marketTickerSupervisors.values()) {
+      sup.abortController.abort();
+    }
+    const tickerTasks = Array.from(this.marketTickerSupervisors.values(), (s) => s.done);
+    this.marketTickerSupervisors.clear();
+    this.marketTickerListeners.clear();
+    this.latestMarketTickersByInstrument.clear();
     await this.downloadManager.close();
     await Promise.allSettled([
+      ...tickerTasks,
       ...this.backgroundDerivWarmupInFlight.values(),
       ...this.backgroundCatchupInFlight.values(),
       ...Array.from(this.autoBackfillInFlight.values(), (entry) => entry.promise),

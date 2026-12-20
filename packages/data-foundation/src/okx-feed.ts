@@ -13,7 +13,12 @@ import {
   type HealthReporter,
   type Instrument,
   type MarketTickEvent,
+  type MarketTickerSnapshot,
   type Timeframe,
+  MarketTickerSnapshotSchema,
+  divDec,
+  mulDec,
+  subDec,
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
 import {
@@ -69,6 +74,7 @@ import { extractZipTextEntries, parseCsvRows } from "./zip-csv.js";
 
 const OKX_API_BASE = "https://www.okx.com";
 const DEFAULT_DERIV_POLL_INTERVAL_MS = 60_000;
+const DEFAULT_MARKET_TICKER_POLL_INTERVAL_MS = 30_000;
 const FIVE_DAYS_MS = 5 * 86_400_000;
 const SIXTY_DAYS_MS = 60 * 86_400_000;
 const EIGHTY_FIVE_DAYS_MS = 85 * 86_400_000;
@@ -145,6 +151,7 @@ export interface CcxtOkxFeedOptions {
   readonly fetchFn?: OkxFetchLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
+  readonly marketTickerPollIntervalMs?: number;
   readonly periodicDerivBucketMs?: number;
   readonly periodicDerivSettleDelayMs?: number;
   readonly proxyUrl?: string | null;
@@ -220,6 +227,37 @@ function toOkxInstId(instrument: Instrument): string {
     return `${instrument.baseAsset}-${instrument.quoteAsset}-SWAP`;
   }
   return `${instrument.baseAsset}-${instrument.quoteAsset}`;
+}
+
+function parseOkxSwapInstId(instId: string): {
+  readonly instrumentId: string;
+  readonly symbol: string;
+} | null {
+  const normalized = instId.trim().toUpperCase();
+  const parts = normalized.split("-");
+  if (parts.length !== 3 || parts[2] !== "SWAP") {
+    return null;
+  }
+  const base = parts[0]!;
+  const quote = parts[1]!;
+  if (!base || (quote !== "USDT" && quote !== "USDC")) {
+    return null;
+  }
+  return {
+    instrumentId: `OKX:${base}-${quote}-PERP`,
+    symbol: `${base}/${quote}:${quote}`,
+  };
+}
+
+function safeOkxNonNegDecimal(raw: unknown): DecimalStr | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "string" && raw.trim().length === 0) return undefined;
+  try {
+    const val = normalizeExchangeDecimal(raw);
+    return cmpDec(val, assertDecimalStr("0")) >= 0 ? val : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function toOkxUnderlying(instrument: Instrument): string {
@@ -356,6 +394,7 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly fetchFn: OkxFetchLike;
   private readonly now: () => number;
   private readonly derivPollIntervalMs: number;
+  private readonly marketTickerPollIntervalMs: number;
   private readonly periodicDerivBucketMs: number;
   private readonly periodicDerivSettleDelayMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
@@ -400,6 +439,10 @@ export class CcxtOkxFeed implements MarketFeed {
       (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as OkxFetchLike);
     this.now = options.now ?? (() => Date.now());
     this.derivPollIntervalMs = options.derivPollIntervalMs ?? DEFAULT_DERIV_POLL_INTERVAL_MS;
+    this.marketTickerPollIntervalMs = Math.max(
+      1,
+      options.marketTickerPollIntervalMs ?? DEFAULT_MARKET_TICKER_POLL_INTERVAL_MS,
+    );
     this.periodicDerivBucketMs = Math.max(
       1,
       options.periodicDerivBucketMs ?? PERIODIC_DERIV_BUCKET_MS,
@@ -2376,6 +2419,159 @@ export class CcxtOkxFeed implements MarketFeed {
     }
 
     return Array.from(byId.values()).sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
+  }
+
+  async fetchMarketTickerSnapshots(
+    venue: string,
+    signal?: AbortSignal,
+  ): Promise<readonly MarketTickerSnapshot[]> {
+    if (venue !== OKX_VENUE || signal?.aborted || this.closed) {
+      return [];
+    }
+    const tickersData = await this.fetchOkxJson(
+      "/api/v5/market/tickers?instType=SWAP",
+      signal,
+      { isBatch: false },
+    );
+    if (!Array.isArray(tickersData)) {
+      return [];
+    }
+    const [oiData, markData] = await Promise.all([
+      this.fetchOkxJson("/api/v5/public/open-interest?instType=SWAP", signal, {
+        isBatch: false,
+      }).catch((err: unknown) => {
+        if (err instanceof RateLimitCooldownError) {
+          throw err;
+        }
+        return [];
+      }),
+      this.fetchOkxJson("/api/v5/public/mark-price?instType=SWAP", signal, {
+        isBatch: false,
+      }).catch((err: unknown) => {
+        if (err instanceof RateLimitCooldownError) {
+          throw err;
+        }
+        return [];
+      }),
+    ]);
+
+    const tsAvailable = this.now();
+    const oiByInstId = new Map<string, { openInterest?: DecimalStr; openInterestValue?: DecimalStr }>();
+    if (Array.isArray(oiData)) {
+      for (const item of oiData) {
+        if (!item || typeof item !== "object") continue;
+        const row = item as Record<string, unknown>;
+        if (typeof row.instId !== "string") continue;
+        const openInterest = safeOkxNonNegDecimal(row.oiCcy);
+        const openInterestValue = safeOkxNonNegDecimal(row.oiUsd);
+        oiByInstId.set(row.instId.toUpperCase(), {
+          ...(openInterest !== undefined ? { openInterest } : {}),
+          ...(openInterestValue !== undefined ? { openInterestValue } : {}),
+        });
+      }
+    }
+
+    const markByInstId = new Map<string, DecimalStr>();
+    if (Array.isArray(markData)) {
+      for (const item of markData) {
+        if (!item || typeof item !== "object") continue;
+        const row = item as Record<string, unknown>;
+        if (typeof row.instId !== "string") continue;
+        const markPrice = safeOkxNonNegDecimal(row.markPx);
+        if (markPrice !== undefined) {
+          markByInstId.set(row.instId.toUpperCase(), markPrice);
+        }
+      }
+    }
+
+    const zero = assertDecimalStr("0");
+    const hundred = assertDecimalStr("100");
+    const out: MarketTickerSnapshot[] = [];
+    for (const item of tickersData) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      if (typeof row.instId !== "string") continue;
+      const rawInstId = row.instId.toUpperCase();
+      const mapped = parseOkxSwapInstId(rawInstId);
+      if (!mapped) continue;
+      const lastPrice = safeOkxNonNegDecimal(row.last);
+      if (lastPrice === undefined) continue;
+      const open24h = safeOkxNonNegDecimal(row.open24h);
+      const priceChangePct24h =
+        open24h !== undefined && cmpDec(open24h, zero) > 0
+          ? mulDec(divDec(subDec(lastPrice, open24h), open24h), hundred)
+          : zero;
+      const volCcy24h = safeOkxNonNegDecimal(row.volCcy24h) ?? zero;
+      const quoteVolume24h = mulDec(volCcy24h, lastPrice);
+      const markPrice = markByInstId.get(rawInstId);
+      const oi = oiByInstId.get(rawInstId);
+      const tsEvent = parseSafeInt(row.ts) ?? tsAvailable;
+
+      out.push(
+        MarketTickerSnapshotSchema.parse({
+          instrumentId: mapped.instrumentId,
+          venue: OKX_VENUE,
+          symbol: mapped.symbol,
+          contractType: "perpetual",
+          lastPrice,
+          ...(markPrice !== undefined ? { markPrice } : {}),
+          priceChangePct24h,
+          quoteVolume24h,
+          baseVolume24h: volCcy24h,
+          ...(oi?.openInterest !== undefined ? { openInterest: oi.openInterest } : {}),
+          ...(oi?.openInterestValue !== undefined ? { openInterestValue: oi.openInterestValue } : {}),
+          tsEvent,
+          tsAvailable,
+        }),
+      );
+    }
+    return out.sort((a, b) => a.instrumentId.localeCompare(b.instrumentId));
+  }
+
+  async *streamMarketTickers(
+    venue: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<readonly MarketTickerSnapshot[]> {
+    if (venue !== OKX_VENUE || signal?.aborted || this.closed) {
+      return;
+    }
+    while (!signal?.aborted && !this.closed) {
+      let sleepMs = this.marketTickerPollIntervalMs;
+      try {
+        const batch = await this.fetchMarketTickerSnapshots(venue, signal);
+        if (batch.length > 0 && !signal?.aborted && !this.closed) {
+          this.health.recordComponentCheck({
+            componentId: "feed:okx:market_tickers_poll",
+            sourceLayer: "data-foundation",
+            status: "pass",
+            venue: OKX_VENUE,
+            checkedTs: this.now(),
+          });
+          yield batch;
+        }
+      } catch (err) {
+        if (signal?.aborted || this.closed) {
+          return;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        this.health.recordComponentCheck({
+          componentId: "feed:okx:market_tickers_poll",
+          sourceLayer: "data-foundation",
+          status: "warn",
+          venue: OKX_VENUE,
+          checkedTs: this.now(),
+          message: `OKX market ticker batch poll failed: ${detail}`,
+          details: { advisory: true },
+        });
+        if (err instanceof RateLimitCooldownError) {
+          sleepMs = Math.max(this.marketTickerPollIntervalMs, err.retryUntilTs - this.now());
+        }
+      }
+      if (signal?.aborted || this.closed) {
+        return;
+      }
+      await sleepWithAbort(sleepMs, signal);
+    }
   }
 
   async close(): Promise<void> {

@@ -22,6 +22,7 @@ export const MCP_RESOURCE_URIS = [
   "talaria://datasets",
   "talaria://alerts",
   "talaria://watchlists",
+  "talaria://scanner/pool",
   "talaria://plugins",
 ] as const;
 
@@ -105,6 +106,9 @@ function affectedResourceUrisForEvent(event: CoreEvent): readonly string[] {
       ];
     case "watchlist.updated":
       return ["talaria://watchlists"];
+    case "scanner.pool_updated":
+    case "scanner.config_updated":
+      return ["talaria://scanner/pool"];
     case "plugin.reloaded":
       return ["talaria://plugins"];
     case "streams.pinned_updated":
@@ -191,6 +195,18 @@ export function registerMcpResourcesAndPrompts(
     },
     async (uri) =>
       jsonResource(uri, await gateway.listAnalysisConclusions(ctxFor(), { limit: 50 })),
+  );
+
+  server.registerResource(
+    "scanner-pool",
+    "talaria://scanner/pool",
+    {
+      title: "Market Scanner & Dynamic Candidate Pool",
+      description:
+        "Current L0 Market Scanner configuration and Dynamic Candidate Pool across enabled perpetual venues.",
+      mimeType: "application/json",
+    },
+    async (uri) => jsonResource(uri, await gateway.getMarketScanner(ctxFor())),
   );
 
   server.registerResource(
