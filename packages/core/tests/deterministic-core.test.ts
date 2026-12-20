@@ -605,6 +605,119 @@ describe("DeterministicCore", () => {
     core.close();
   });
 
+  it("does not false-trigger mid-bar armed overlay_touch on pre-arm bar extremes (W30 regression)", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });
+    await registry.reload();
+
+    const barOpenTs = Date.UTC(2026, 11, 19, 0, 0, 0);
+    const armTs = Date.UTC(2026, 11, 19, 1, 30, 5, 821);
+    const make4hTick = (tsAvailable: number, close: string, low = "45688.4", high = "46980"): MarketTickEvent => ({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "4h",
+      tsEvent: barOpenTs,
+      tsAvailable,
+      isBarClosed: false,
+      bar: {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        timeframe: "4h",
+        tsEvent: barOpenTs,
+        tsAvailable,
+        open: assertDecimalStr("46000"),
+        high: assertDecimalStr(high),
+        low: assertDecimalStr(low),
+        close: assertDecimalStr(close),
+        volume: assertDecimalStr("1000"),
+        isClosed: false,
+      },
+    });
+
+    // Case A: Prior tick established sameBarExtreme before rule was armed mid-bar
+    const dfWarm = new FakeDataFoundation([]);
+    const coreWarm = new DeterministicCore({
+      dataFoundation: dfWarm,
+      registry,
+      dbPath: ":memory:",
+      now: () => armTs,
+    });
+    for (const id of registry.list().map((p) => p.manifest.id)) {
+      await coreWarm.setPluginConfig({ pluginId: id, enabled: false, params: {}, updatedTs: barOpenTs });
+    }
+    expect(await coreWarm.processMarketTick(make4hTick(armTs - 5_000, "46815"))).toEqual([]);
+
+    await coreWarm.upsertOverlay({
+      overlayId: "ov-w30",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "4h",
+      kind: "key_level",
+      source: "AI",
+      title: "Support 46168.9",
+      geometry: { kind: "key_level", price: assertDecimalStr("46168.9"), startTs: barOpenTs - 14_400_000 },
+      lineage: [],
+      createdTs: armTs,
+      updatedTs: armTs,
+      active: true,
+    });
+    await coreWarm.upsertAlertRule({
+      alertId: "rule-w30",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "4h",
+      name: "Touch 46168.9",
+      condition: { kind: "overlay_touch", overlayId: "ov-w30", toleranceTicks: 10 },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: armTs,
+      updatedTs: armTs,
+    });
+
+    // Tick 0.227s later at 46818.6 (same cumulative low 45688.4) must NOT trigger
+    expect(await coreWarm.processMarketTick(make4hTick(armTs + 227, "46818.6"))).toEqual([]);
+    // Subsequent pullback to 46169.5 (within 10 ticks of 46168.9 at priceTick=0.1) MUST trigger
+    const pullbackTriggers = await coreWarm.processMarketTick(make4hTick(armTs + 60_000, "46169.5"));
+    expect(pullbackTriggers.map((t) => t.alertId)).toEqual(["rule-w30"]);
+    coreWarm.close();
+
+    // Case B: Cold-start (sameBarExtreme === undefined) after rule armed mid-bar
+    const dfCold = new FakeDataFoundation([]);
+    const coreCold = new DeterministicCore({
+      dataFoundation: dfCold,
+      registry,
+      dbPath: ":memory:",
+      now: () => armTs,
+    });
+    for (const id of registry.list().map((p) => p.manifest.id)) {
+      await coreCold.setPluginConfig({ pluginId: id, enabled: false, params: {}, updatedTs: barOpenTs });
+    }
+    await coreCold.upsertOverlay({
+      overlayId: "ov-w30-cold",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "4h",
+      kind: "key_level",
+      source: "AI",
+      title: "Support 46168.9",
+      geometry: { kind: "key_level", price: assertDecimalStr("46168.9"), startTs: barOpenTs - 14_400_000 },
+      lineage: [],
+      createdTs: armTs,
+      updatedTs: armTs,
+      active: true,
+    });
+    await coreCold.upsertAlertRule({
+      alertId: "rule-w30-cold",
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "4h",
+      name: "Touch 46168.9",
+      condition: { kind: "overlay_touch", overlayId: "ov-w30-cold", toleranceTicks: 10 },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: armTs,
+      updatedTs: armTs,
+    });
+    expect(await coreCold.processMarketTick(make4hTick(armTs + 227, "46818.6"))).toEqual([]);
+    const coldPullback = await coreCold.processMarketTick(make4hTick(armTs + 60_000, "46169.5"));
+    expect(coldPullback.map((t) => t.alertId)).toEqual(["rule-w30-cold"]);
+    coreCold.close();
+  });
+
   it("forwards DataFoundation onBarsBackfilled events onto core.eventStream", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const registry = new PluginRegistry({ pluginsDir: path.resolve(here, "../../../plugins") });

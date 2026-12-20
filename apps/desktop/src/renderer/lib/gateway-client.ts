@@ -15,6 +15,7 @@ import type {
   AnalysisConclusionPage,
   AnomalyListFilter,
   AuditDecision,
+  AuditPrincipal,
   AuditRecord,
   BacktestJobRecord,
   BacktestJobSummary,
@@ -523,7 +524,7 @@ export interface TalariaGatewayClient {
     limit?: number,
     filter?: {
       readonly decision?: AuditDecision;
-      readonly principal?: Principal;
+      readonly principal?: AuditPrincipal;
     },
   ): Promise<readonly AuditRecord[]>;
   getSystemState(): Promise<{ readonly mode: SystemTradingMode; readonly tsUtc: number }>;
@@ -669,6 +670,7 @@ export class GatewayHttpError extends Error {
 
 export class HttpGatewayClient implements TalariaGatewayClient {
   private config: TalariaConnectionConfig;
+  private readonly eventReconnectors = new Set<() => void>();
 
   constructor(config: TalariaConnectionConfig) {
     this.config = config;
@@ -679,10 +681,23 @@ export class HttpGatewayClient implements TalariaGatewayClient {
   }
 
   updateConfig(config: TalariaConnectionConfig): void {
+    const prev = this.config;
     this.config = config;
+    if (prev.wsUrl !== config.wsUrl || prev.humanToken !== config.humanToken) {
+      for (const restart of this.eventReconnectors) {
+        restart();
+      }
+    }
   }
 
   private async requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+    if (!this.config.humanToken || this.config.humanToken.trim().length === 0) {
+      throw new GatewayHttpError(
+        401,
+        "MISSING_AUTH_TOKEN",
+        "Gateway bearer token is not initialized",
+      );
+    }
     const headers = new Headers(init.headers);
     headers.set("authorization", `Bearer ${this.config.humanToken}`);
     if (init.body !== undefined && !headers.has("content-type")) {
@@ -951,6 +966,13 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     filter: AnalysisConclusionListFilter,
     format: AnalysisConclusionExportFormat,
   ): Promise<AnalysisConclusionExportResult> {
+    if (!this.config.humanToken || this.config.humanToken.trim().length === 0) {
+      throw new GatewayHttpError(
+        401,
+        "MISSING_AUTH_TOKEN",
+        "Gateway bearer token is not initialized",
+      );
+    }
     const params = this.buildConclusionsQueryParams(filter);
     params.set("format", format);
     const headers = new Headers();
@@ -1130,7 +1152,7 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     limit = 20,
     filter?: {
       readonly decision?: AuditDecision;
-      readonly principal?: Principal;
+      readonly principal?: AuditPrincipal;
     },
   ): Promise<readonly AuditRecord[]> {
     const params = new URLSearchParams();
@@ -1680,19 +1702,24 @@ export class HttpGatewayClient implements TalariaGatewayClient {
 
     const connect = (): void => {
       if (closed) return;
+      if (!this.config.humanToken || this.config.humanToken.trim().length === 0) {
+        onStatus?.("disconnected");
+        return;
+      }
       onStatus?.("connecting");
       const url = new URL(this.config.wsUrl);
       url.searchParams.set("token", this.config.humanToken);
-      ws = new WebSocket(url.toString());
+      const activeWs = new WebSocket(url.toString());
+      ws = activeWs;
 
-      ws.addEventListener("open", () => {
-        if (!closed) {
+      activeWs.addEventListener("open", () => {
+        if (!closed && ws === activeWs) {
           onStatus?.("connected");
         }
       });
 
-      ws.addEventListener("message", (msg) => {
-        if (closed || typeof msg.data !== "string") return;
+      activeWs.addEventListener("message", (msg) => {
+        if (closed || ws !== activeWs || typeof msg.data !== "string") return;
         try {
           const parsed = JSON.parse(msg.data) as CoreEvent;
           onEvent(parsed);
@@ -1701,29 +1728,47 @@ export class HttpGatewayClient implements TalariaGatewayClient {
         }
       });
 
-      ws.addEventListener("close", () => {
-        if (closed) return;
+      activeWs.addEventListener("close", () => {
+        if (closed || ws !== activeWs) return;
         onStatus?.("disconnected");
         reconnectTimer = setTimeout(connect, 2_000);
       });
 
-      ws.addEventListener("error", () => {
-        if (!closed) {
+      activeWs.addEventListener("error", () => {
+        if (!closed && ws === activeWs) {
           onStatus?.("disconnected");
         }
       });
     };
 
+    const restart = (): void => {
+      if (closed) return;
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (ws) {
+        const old = ws;
+        ws = null;
+        old.close();
+      }
+      connect();
+    };
+    this.eventReconnectors.add(restart);
+
     connect();
 
     return () => {
       closed = true;
+      this.eventReconnectors.delete(restart);
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
       if (ws) {
-        ws.close();
+        const old = ws;
         ws = null;
+        old.close();
       }
       onStatus?.("disconnected");
     };

@@ -999,7 +999,12 @@ export const plugin = {
         overlaysBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] };
         alertsBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] };
       };
-      derivativesSummary: { latestByKind: { funding_rate?: { value: string } } };
+      derivativesSummary: {
+        latestByKind: { funding_rate?: { value: string } };
+        freshnessByKind?: {
+          funding_rate?: { tsEvent: number; tsAvailable: number; ageMs: number; stale: boolean };
+        };
+      };
     };
     expect(ctxPayload.analysisMode).toBe("BACKTEST");
     expect(ctxPayload.cutoffTs).toBe(backtestCutoff);
@@ -1014,6 +1019,9 @@ export const plugin = {
     expect(ctxPayload.annotations.alertsBySource.HUMAN.length).toBeGreaterThanOrEqual(1);
     // In BACKTEST mode, future funding_rate (0.0099 at tsAvailable > cutoffTs) MUST NOT leak
     expect(ctxPayload.derivativesSummary.latestByKind.funding_rate?.value).toBe("0.0005");
+    expect(ctxPayload.derivativesSummary.freshnessByKind?.funding_rate).toBeDefined();
+    expect(typeof ctxPayload.derivativesSummary.freshnessByKind?.funding_rate?.ageMs).toBe("number");
+    expect(typeof ctxPayload.derivativesSummary.freshnessByKind?.funding_rate?.stale).toBe("boolean");
 
     // Attempting to override a BACKTEST wakeup to LIVE mode is rejected
     const bypassRes = await client.callTool({

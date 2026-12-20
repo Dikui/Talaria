@@ -288,6 +288,16 @@ export const MARKET_REGIME_MANIFEST: PluginManifest = {
       direction: "neutral",
       description: "Confirmed hysteresis switch into clean +2 Trend Expansion.",
     },
+    regime_trend_moderate: {
+      label: "Regime -> Moderate Trend (+1)",
+      direction: "neutral",
+      description: "Confirmed hysteresis switch into +1 Moderate Trend.",
+    },
+    regime_wide_range: {
+      label: "Regime -> Wide Range (0)",
+      direction: "neutral",
+      description: "Confirmed hysteresis switch into 0 Wide Range.",
+    },
     regime_whipsaw_chop: {
       label: "Regime -> Whipsaw Chop (-2)",
       direction: "neutral",
@@ -620,6 +630,22 @@ export const marketRegimePlugin: TalariaPlugin<MarketRegimeParams> = {
         if (curReg === 2) {
           signals.push({
             signalName: "regime_trend_expansion",
+            tsEvent: bar.tsEvent,
+            price: closeStr,
+            direction: "neutral",
+            metadata: meta,
+          });
+        } else if (curReg === 1) {
+          signals.push({
+            signalName: "regime_trend_moderate",
+            tsEvent: bar.tsEvent,
+            price: closeStr,
+            direction: "neutral",
+            metadata: meta,
+          });
+        } else if (curReg === 0) {
+          signals.push({
+            signalName: "regime_wide_range",
             tsEvent: bar.tsEvent,
             price: closeStr,
             direction: "neutral",

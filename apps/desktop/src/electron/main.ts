@@ -724,8 +724,8 @@ export async function startElectronWorkbench(
           keepDaemonOnClose: manager.getKeepDaemonOnClose(),
           locale: currentLocale,
         };
-        setDaemonStatusState({ state: "running", restartAttempts: 0 });
         sendToRenderer(TALARIA_IPC_CHANNELS.CONNECTION_UPDATED, currentConnection);
+        setDaemonStatusState({ state: "running", restartAttempts: 0 });
         monitor.reconnectWithCurrentConnection();
         return currentConnection;
       } catch (err) {

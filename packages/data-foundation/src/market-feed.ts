@@ -189,6 +189,8 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly derivPollIntervalMs?: number;
   readonly periodicDerivBucketMs?: number;
   readonly periodicDerivSettleDelayMs?: number;
+  readonly fundingSettlementPollIntervalMs?: number;
+  readonly fundingSettlementDelayMs?: number;
   readonly proxyUrl?: string | null;
   readonly restTimeoutMs?: number;
   readonly visionTimeoutMs?: number;
@@ -219,6 +221,8 @@ const BINANCE_ZIP_CACHE_LIMIT = 24;
 const VISION_ZIP_CONCURRENCY = 4;
 const VISION_METRICS_CONCURRENCY = 8;
 const DEFAULT_POLL_MS = 60_000;
+const DEFAULT_FUNDING_SETTLEMENT_POLL_INTERVAL_MS = 30 * 60_000;
+const DEFAULT_FUNDING_SETTLEMENT_DELAY_MS = 15_000;
 const DEFAULT_FAPI_WEIGHT_LIMIT_1M = 2_400;
 const DEFAULT_SPOT_WEIGHT_LIMIT_1M = 6_000;
 const DEFAULT_WEIGHT_WARN_THRESHOLD_PCT = 60;
@@ -534,6 +538,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly derivPollIntervalMs: number;
   private readonly periodicDerivBucketMs: number;
   private readonly periodicDerivSettleDelayMs: number;
+  private readonly fundingSettlementPollIntervalMs: number;
+  private readonly fundingSettlementDelayMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
   private readonly inFlightZipFetches = new Map<
     string,
@@ -627,6 +633,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.periodicDerivSettleDelayMs = Math.max(
       0,
       options.periodicDerivSettleDelayMs ?? PERIODIC_DERIV_SETTLE_DELAY_MS,
+    );
+    this.fundingSettlementPollIntervalMs = Math.max(
+      1,
+      options.fundingSettlementPollIntervalMs ?? DEFAULT_FUNDING_SETTLEMENT_POLL_INTERVAL_MS,
+    );
+    this.fundingSettlementDelayMs = Math.max(
+      0,
+      options.fundingSettlementDelayMs ?? DEFAULT_FUNDING_SETTLEMENT_DELAY_MS,
     );
   }
 
@@ -2650,6 +2664,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       queue.push(rec);
       notifyWake();
     };
+    let lastObservedNextFundingTs: number | undefined;
+    let lastSettledFundingTs = 0;
+    let fundingRolloverPending = false;
+    let fundingWake: (() => void) | null = null;
+    const notifyFundingWake = (): void => {
+      const fn = fundingWake;
+      fundingWake = null;
+      fn?.();
+    };
 
     const emitMarkPriceUpdate = (params: {
       readonly markRaw: string | number | undefined;
@@ -2712,6 +2735,21 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         );
       }
       if (want.has("funding_rate") && hasValue(fundingRaw)) {
+        if (nextFundingTs !== undefined) {
+          if (
+            lastObservedNextFundingTs !== undefined &&
+            nextFundingTs > lastObservedNextFundingTs
+          ) {
+            fundingRolloverPending = true;
+            notifyFundingWake();
+          }
+          if (
+            lastObservedNextFundingTs === undefined ||
+            nextFundingTs > lastObservedNextFundingTs
+          ) {
+            lastObservedNextFundingTs = nextFundingTs;
+          }
+        }
         pushItem(
           DerivativeRecordSchema.parse({
             instrumentId: instrument.instrumentId,
@@ -2939,12 +2977,89 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       );
     }
 
+    if (want.has("funding_rate")) {
+      tasks.push(
+        (async () => {
+          const onStreamAbort = () => notifyFundingWake();
+          streamSignal.addEventListener("abort", onStreamAbort, { once: true });
+          try {
+            while (!streamSignal.aborted) {
+              // Wait first for a nextFundingTs rollover or the periodic settlement interval;
+              // never issue an immediate REST fetch at t=0ms on stream startup.
+              if (!fundingRolloverPending) {
+                await new Promise<void>((resolve) => {
+                  let settled = false;
+                  const finish = () => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    if (fundingWake === finish) {
+                      fundingWake = null;
+                    }
+                    resolve();
+                  };
+                  const timer = setTimeout(finish, this.fundingSettlementPollIntervalMs);
+                  timer.unref?.();
+                  fundingWake = finish;
+                });
+              }
+              if (streamSignal.aborted || this.closed) break;
+
+              if (fundingRolloverPending) {
+                fundingRolloverPending = false;
+                if (this.fundingSettlementDelayMs > 0) {
+                  await this.sleepFn(this.fundingSettlementDelayMs, streamSignal);
+                }
+                if (streamSignal.aborted || this.closed) break;
+              }
+
+              if (this.accessBlockedByScope.fapi !== null) {
+                continue;
+              }
+              const nowTs = this.now();
+              if (nowTs < this.rateLimitedUntilByScope.fapi) {
+                continue;
+              }
+              try {
+                const rows = await this.fetchHistoricalDerivatives(instrument, ["funding_rate"], {
+                  sinceTs:
+                    lastSettledFundingTs > 0 ? lastSettledFundingTs + 1 : nowTs - 24 * 3_600_000,
+                  untilTs: nowTs,
+                  limit: 5,
+                });
+                const settledRows = rows
+                  .filter(
+                    (r) =>
+                      r.kind === "funding_rate" &&
+                      r.granularity === "settlement" &&
+                      r.tsEvent > lastSettledFundingTs,
+                  )
+                  .sort((a, b) => a.tsEvent - b.tsEvent);
+                for (const rec of settledRows) {
+                  lastSettledFundingTs = rec.tsEvent;
+                  pushItem(rec);
+                }
+                if (settledRows.length > 0) {
+                  await waitForDrain();
+                }
+              } catch {
+                // Non-fatal: settled funding poller retries on next rollover or interval
+              }
+            }
+          } finally {
+            streamSignal.removeEventListener("abort", onStreamAbort);
+          }
+        })(),
+      );
+    }
+
     if (tasks.length === 0) {
       return;
     }
 
     const onAbort = () => {
       streamController.abort();
+      notifyFundingWake();
       notifyWake();
       notifyDrain();
     };

@@ -456,7 +456,9 @@ export class TalariaDataFoundation implements DataFoundation {
       this.reconcileLegacyArchivedInstruments();
     }
     this.duckSession = new DuckDbSession(
-      this.readOnly ? {} : { tempRootDir: path.join(this.dataDir, "runtime", "duckdb-tmp") },
+      !this.readOnly || existsSync(path.join(this.dataDir, "runtime"))
+        ? { tempRootDir: path.join(this.dataDir, "runtime", "duckdb-tmp") }
+        : {},
     );
     this.coldStore = new ColdStore(this.dataDir, this.duckSession);
     this.snapshotStore = new SnapshotStore(this.dataDir, this.duckSession, {
@@ -961,6 +963,7 @@ export class TalariaDataFoundation implements DataFoundation {
     derivatives: readonly DerivativeRecord[],
     desiredSinceTs: number,
     timeframe: Timeframe,
+    desiredUntilTs?: number,
   ): boolean {
     if (derivatives.length === 0) {
       return false;
@@ -984,6 +987,50 @@ export class TalariaDataFoundation implements DataFoundation {
     ) {
       return false;
     }
+    if (desiredUntilTs !== undefined && desiredUntilTs > desiredSinceTs + tolMs) {
+      const targetGran = resolveWarmupDerivativeGranularity(
+        timeframe,
+        desiredSinceTs,
+        desiredUntilTs,
+      );
+      const granMs = timeframeToMs(targetGran);
+      const expectedClosedTs = latestClosedBarEndTs(desiredUntilTs, targetGran) - granMs;
+      let latestTargetGranTs = Number.NEGATIVE_INFINITY;
+      let latestSettledFundingTs = Number.NEGATIVE_INFINITY;
+      for (const rec of derivatives) {
+        if (
+          rec.granularity === targetGran &&
+          (rec.kind === "mark_price" ||
+            rec.kind === "open_interest" ||
+            rec.kind === "open_interest_value")
+        ) {
+          if (rec.tsEvent > latestTargetGranTs) latestTargetGranTs = rec.tsEvent;
+        }
+        if (
+          rec.kind === "funding_rate" &&
+          rec.granularity !== "predicted" &&
+          rec.granularity !== "live"
+        ) {
+          if (rec.tsEvent > latestSettledFundingTs) latestSettledFundingTs = rec.tsEvent;
+        }
+      }
+      if (expectedClosedTs >= desiredSinceTs + granMs) {
+        if (Number.isFinite(latestTargetGranTs)) {
+          if (latestTargetGranTs < expectedClosedTs - Math.max(granMs, 30 * 60_000)) {
+            return false;
+          }
+        } else if (desiredUntilTs - desiredSinceTs >= DAY_MS) {
+          return false;
+        }
+      }
+      if (
+        desiredUntilTs - desiredSinceTs >= 12 * 3_600_000 &&
+        (!Number.isFinite(latestSettledFundingTs) ||
+          latestSettledFundingTs < desiredUntilTs - 9 * 3_600_000)
+      ) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -999,7 +1046,12 @@ export class TalariaDataFoundation implements DataFoundation {
     const spanMs = computeDerivativeWarmupSpanMs(timeframe, limitBars);
     const firstBarTs = view.bars[0]!.tsEvent;
     const desiredSinceTs = Math.max(firstBarTs, cutoffTs - spanMs);
-    return !this.hasDerivativeCoverageForRange(view.derivatives, desiredSinceTs, timeframe);
+    return !this.hasDerivativeCoverageForRange(
+      view.derivatives,
+      desiredSinceTs,
+      timeframe,
+      cutoffTs,
+    );
   }
 
   private computeBackwardHistorySince(
@@ -1021,6 +1073,7 @@ export class TalariaDataFoundation implements DataFoundation {
     timeframe: Timeframe,
     cutoffTs: number,
     limitBars: number,
+    existingDerivatives?: readonly DerivativeRecord[],
   ): void {
     if (this.closed || this.readOnly || instrument.contractType !== "perpetual") {
       return;
@@ -1035,8 +1088,39 @@ export class TalariaDataFoundation implements DataFoundation {
       return;
     }
     const spanMs = computeDerivativeWarmupSpanMs(timeframe, limitBars);
-    const sinceTs = Math.max(0, cutoffTs - spanMs);
-    const warmupGran = resolveWarmupDerivativeGranularity(timeframe, sinceTs, nowTs);
+    const defaultSinceTs = Math.max(0, cutoffTs - spanMs);
+    const warmupGran = resolveWarmupDerivativeGranularity(timeframe, defaultSinceTs, nowTs);
+    let sinceTs = defaultSinceTs;
+    if (
+      existingDerivatives &&
+      existingDerivatives.length > 0 &&
+      this.hasDerivativeCoverageForRange(existingDerivatives, defaultSinceTs, timeframe)
+    ) {
+      let latestTargetGranTs = Number.NEGATIVE_INFINITY;
+      let latestSettledFundingTs = Number.NEGATIVE_INFINITY;
+      for (const rec of existingDerivatives) {
+        if (
+          rec.granularity === warmupGran &&
+          (rec.kind === "mark_price" ||
+            rec.kind === "open_interest" ||
+            rec.kind === "open_interest_value")
+        ) {
+          if (rec.tsEvent > latestTargetGranTs) latestTargetGranTs = rec.tsEvent;
+        }
+        if (
+          rec.kind === "funding_rate" &&
+          rec.granularity !== "predicted" &&
+          rec.granularity !== "live"
+        ) {
+          if (rec.tsEvent > latestSettledFundingTs) latestSettledFundingTs = rec.tsEvent;
+        }
+      }
+      if (Number.isFinite(latestTargetGranTs) && Number.isFinite(latestSettledFundingTs)) {
+        const incrementalSince =
+          Math.min(latestTargetGranTs, latestSettledFundingTs) - timeframeToMs(warmupGran);
+        sinceTs = Math.min(cutoffTs, Math.max(defaultSinceTs, incrementalSince));
+      }
+    }
     const task = (async () => {
       try {
         const rawDerivs = await this.feed.fetchHistoricalDerivatives(instrument, DERIVATIVE_KINDS, {
@@ -2689,7 +2773,7 @@ export class TalariaDataFoundation implements DataFoundation {
         record.kind === "mark_price" ||
         record.kind === "index_price" ||
         record.kind === "premium_index" ||
-        record.kind === "funding_rate";
+        (record.kind === "funding_rate" && record.granularity !== "settlement");
       if (isHighFreqStreamKind) {
         const key = `${record.instrumentId}|${record.kind}`;
         const bucket = Math.floor(record.tsEvent / 60_000);
@@ -5119,6 +5203,7 @@ export class TalariaDataFoundation implements DataFoundation {
               resultView.derivatives,
               checkSince,
               parsed.timeframe,
+              Math.min(barEnd, resultView.cutoffTs),
             )
           ) {
             this.scheduleBackgroundDerivativeRangeWarmup(
@@ -5657,6 +5742,7 @@ export class TalariaDataFoundation implements DataFoundation {
           parsed.timeframe,
           parsed.cutoffTs,
           parsed.limitBars ?? 200,
+          initialView.derivatives,
         );
       }
       const needsDeepWarm = exceedsViewingRetention && initialView.bars.length < requestedLimit;
@@ -5867,6 +5953,7 @@ export class TalariaDataFoundation implements DataFoundation {
           parsed.timeframe,
           effectiveCutoffTs,
           parsed.limitBars ?? 200,
+          refreshed.derivatives,
         );
       }
       return refreshed;
@@ -5922,6 +6009,7 @@ export class TalariaDataFoundation implements DataFoundation {
         parsed.timeframe,
         resolveEffectiveCutoff(maxBackfilledTsAvailable),
         parsed.limitBars ?? 200,
+        currentView.derivatives,
       );
     }
     return currentView;
@@ -6117,6 +6205,7 @@ export class TalariaDataFoundation implements DataFoundation {
           parsed.timeframe,
           initialView.cutoffTs,
           parsed.limitBars ?? 200,
+          initialView.derivatives,
         );
       }
       const shouldRunCatchup =
@@ -6354,6 +6443,7 @@ export class TalariaDataFoundation implements DataFoundation {
         parsed.timeframe,
         currentView.cutoffTs,
         parsed.limitBars ?? 200,
+        currentView.derivatives,
       );
     }
     return currentView;

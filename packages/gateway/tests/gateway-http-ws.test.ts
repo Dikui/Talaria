@@ -365,8 +365,27 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` },
     });
     expect(auditRes.status).toBe(200);
-    const denials = (await auditRes.json()) as Array<{ decision: string }>;
+    const denials = (await auditRes.json()) as Array<{
+      decision: string;
+      principal: string;
+      action: string;
+    }>;
     expect(denials.length).toBeGreaterThanOrEqual(4);
+    const httpAuthDenials = denials.filter((d) => d.action === "http.auth");
+    expect(httpAuthDenials.length).toBeGreaterThanOrEqual(2);
+    expect(httpAuthDenials.every((d) => d.principal === "ANONYMOUS")).toBe(true);
+
+    const anonAuditRes = await fetch(
+      `${descriptor.baseUrl}/api/audit?principal=ANONYMOUS&decision=DENY`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(anonAuditRes.status).toBe(200);
+    const anonDenials = (await anonAuditRes.json()) as Array<{
+      principal: string;
+      action: string;
+    }>;
+    expect(anonDenials.length).toBeGreaterThanOrEqual(2);
+    expect(anonDenials.every((d) => d.principal === "ANONYMOUS")).toBe(true);
   });
 
   it("authenticates WS /ws/events and forwards CoreEventStream events", async () => {
@@ -381,6 +400,21 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
         badWs.on("error", () => resolve());
       }),
     ).resolves.toBeUndefined();
+
+    const wsAnonRes = await fetch(
+      `${descriptor.baseUrl}/api/audit?principal=ANONYMOUS&decision=DENY`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(wsAnonRes.status).toBe(200);
+    const wsAnonDenials = (await wsAnonRes.json()) as Array<{
+      principal: string;
+      resource: string;
+    }>;
+    expect(
+      wsAnonDenials.some(
+        (d) => d.principal === "ANONYMOUS" && d.resource === "ws:/ws/events",
+      ),
+    ).toBe(true);
 
     // Authenticated WS receives CoreEventStream updates
     const events: CoreEvent[] = [];

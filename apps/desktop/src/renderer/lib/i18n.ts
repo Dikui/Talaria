@@ -4,6 +4,7 @@ import type {
   AnomalySeverity,
   AnomalySourceLayer,
   AuditDecision,
+  AuditPrincipal,
   ChartOverlayKind,
   ComponentCheckStatus,
   ContractType,
@@ -477,7 +478,7 @@ export interface WorkbenchMessages {
   recentAuditsCount(count: number): string;
   readonly emptyAudits: string;
   readonly auditDecisions: Readonly<Record<AuditDecision, string>>;
-  localizeAuditPrincipal(principal: Principal): string;
+  localizeAuditPrincipal(principal: AuditPrincipal): string;
 
   readonly railChart: string;
   readonly railPlugins: string;
@@ -1694,10 +1695,11 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     DENY: "拒绝",
   },
   localizeAuditPrincipal: (principal) => {
-    const map: Record<Principal, string> = {
+    const map: Record<AuditPrincipal, string> = {
       HUMAN: "人工终端",
       EXTERNAL_AGENT: "外部智能体",
       RESEARCH_SCRIPT: "研究工具",
+      ANONYMOUS: "未鉴权请求",
     };
     return map[principal] ?? principal;
   },

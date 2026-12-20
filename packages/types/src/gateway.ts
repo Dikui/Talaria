@@ -6,6 +6,10 @@ export const PRINCIPALS = ["HUMAN", "EXTERNAL_AGENT", "RESEARCH_SCRIPT"] as cons
 export const PrincipalSchema = z.enum(PRINCIPALS);
 export type Principal = z.infer<typeof PrincipalSchema>;
 
+export const AUDIT_PRINCIPALS = [...PRINCIPALS, "ANONYMOUS"] as const;
+export const AuditPrincipalSchema = z.enum(AUDIT_PRINCIPALS);
+export type AuditPrincipal = z.infer<typeof AuditPrincipalSchema>;
+
 export const AUDIT_DECISIONS = ["ALLOW", "DENY"] as const;
 export const AuditDecisionSchema = z.enum(AUDIT_DECISIONS);
 export type AuditDecision = z.infer<typeof AuditDecisionSchema>;
@@ -13,7 +17,7 @@ export type AuditDecision = z.infer<typeof AuditDecisionSchema>;
 export const AuditRecordSchema = z.object({
   requestId: z.string().min(1),
   tsUtc: z.number().int().nonnegative(),
-  principal: PrincipalSchema,
+  principal: AuditPrincipalSchema,
   actorId: z.string().min(1),
   action: z.string().min(1),
   resource: z.string().min(1),

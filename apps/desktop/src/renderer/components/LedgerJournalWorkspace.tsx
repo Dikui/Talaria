@@ -8,9 +8,9 @@ import {
   type AnalysisConclusionVerdict,
   type AnalysisMode,
   type AuditDecision,
+  type AuditPrincipal,
   type LedgerTransferStatus,
   type OutputSource,
-  type Principal,
 } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import { triggerBrowserDownload } from "../lib/download.js";
@@ -24,7 +24,7 @@ type AuditSubTab = "journal" | "ledger" | "security" | "conclusions";
 type JournalComplianceFilter = "all" | "violation" | "compliant";
 type LedgerStatusFilter = "ALL" | LedgerTransferStatus;
 type SecurityDecisionFilter = "DENY" | "ALL" | AuditDecision;
-type SecurityPrincipalFilter = "ALL" | Principal;
+type SecurityPrincipalFilter = "ALL" | AuditPrincipal;
 type ConclusionSourceFilter = "ALL" | OutputSource;
 type ConclusionVerdictFilter = "ALL" | AnalysisConclusionVerdict;
 type ConclusionModeFilter = "ALL" | AnalysisMode;
@@ -603,6 +603,7 @@ export function LedgerJournalWorkspace() {
                   <option value="EXTERNAL_AGENT">EXTERNAL_AGENT</option>
                   <option value="HUMAN">HUMAN</option>
                   <option value="RESEARCH_SCRIPT">RESEARCH_SCRIPT</option>
+                  <option value="ANONYMOUS">ANONYMOUS</option>
                 </select>
               </div>
             </div>

@@ -311,9 +311,10 @@ function doesBarTouchOverlay(
   tick: MarketTickEvent,
   geometry: ChartOverlayGeometry,
   tolerance: DecimalStr,
+  effectiveRange?: { readonly low: DecimalStr; readonly high: DecimalStr },
 ): boolean {
-  const barLow = assertDecimalStr(tick.bar.low);
-  const barHigh = assertDecimalStr(tick.bar.high);
+  const barLow = effectiveRange?.low ?? assertDecimalStr(tick.bar.low);
+  const barHigh = effectiveRange?.high ?? assertDecimalStr(tick.bar.high);
 
   switch (geometry.kind) {
     case "key_level":
@@ -2346,6 +2347,7 @@ export class DeterministicCore implements DeterministicCorePort {
       const indicatorMatch = indicatorMatches.get(rule.alertId);
       const match = this.matchAlertCondition(
         rule.condition,
+        rule,
         tick,
         prevClose,
         sameBarExtreme,
@@ -2431,6 +2433,7 @@ export class DeterministicCore implements DeterministicCorePort {
 
   private matchAlertCondition(
     condition: AlertCondition,
+    rule: Pick<AlertRule, "createdTs" | "updatedTs">,
     tick: MarketTickEvent,
     prevClose: DecimalStr | undefined,
     sameBarExtreme: { readonly high: DecimalStr; readonly low: DecimalStr } | undefined,
@@ -2450,6 +2453,8 @@ export class DeterministicCore implements DeterministicCorePort {
     const barLow = assertDecimalStr(tick.bar.low);
     const barClose = assertDecimalStr(tick.bar.close);
     const refPrice = prevClose ?? barOpen;
+    const ruleArmedTs = Math.max(rule.createdTs, rule.updatedTs);
+    const armedMidUnclosedBar = !tick.isBarClosed && ruleArmedTs > tick.tsEvent;
 
     switch (condition.kind) {
       case "price_cross_above": {
@@ -2457,6 +2462,7 @@ export class DeterministicCore implements DeterministicCorePort {
           cmpDec(refPrice, condition.threshold) < 0 &&
           cmpDec(barClose, condition.threshold) >= 0;
         const newlyCrossedHigh =
+          !(armedMidUnclosedBar && sameBarExtreme === undefined) &&
           cmpDec(refPrice, condition.threshold) < 0 &&
           cmpDec(barHigh, condition.threshold) >= 0 &&
           (sameBarExtreme === undefined || cmpDec(sameBarExtreme.high, condition.threshold) < 0);
@@ -2481,6 +2487,7 @@ export class DeterministicCore implements DeterministicCorePort {
           cmpDec(refPrice, condition.threshold) > 0 &&
           cmpDec(barClose, condition.threshold) <= 0;
         const newlyCrossedLow =
+          !(armedMidUnclosedBar && sameBarExtreme === undefined) &&
           cmpDec(refPrice, condition.threshold) > 0 &&
           cmpDec(barLow, condition.threshold) <= 0 &&
           (sameBarExtreme === undefined || cmpDec(sameBarExtreme.low, condition.threshold) > 0);
@@ -2509,7 +2516,28 @@ export class DeterministicCore implements DeterministicCorePort {
           priceTick,
           assertDecimalStr(String(condition.toleranceTicks ?? 0)),
         );
-        const touched = doesBarTouchOverlay(tick, overlay.geometry, tolerance);
+        const effectiveArmedTs = Math.max(ruleArmedTs, overlay.updatedTs);
+        const armedAfterBarOpen = !tick.isBarClosed && effectiveArmedTs > tick.tsEvent;
+        let effectiveLow: DecimalStr;
+        let effectiveHigh: DecimalStr;
+        if (sameBarExtreme !== undefined) {
+          const anchor = prevClose ?? barClose;
+          const minSpan = cmpDec(anchor, barClose) <= 0 ? anchor : barClose;
+          const maxSpan = cmpDec(anchor, barClose) >= 0 ? anchor : barClose;
+          effectiveLow = cmpDec(barLow, sameBarExtreme.low) < 0 ? barLow : minSpan;
+          effectiveHigh = cmpDec(barHigh, sameBarExtreme.high) > 0 ? barHigh : maxSpan;
+        } else if (armedAfterBarOpen) {
+          const anchor = prevClose ?? barClose;
+          effectiveLow = cmpDec(anchor, barClose) <= 0 ? anchor : barClose;
+          effectiveHigh = cmpDec(anchor, barClose) >= 0 ? anchor : barClose;
+        } else {
+          effectiveLow = barLow;
+          effectiveHigh = barHigh;
+        }
+        const touched = doesBarTouchOverlay(tick, overlay.geometry, tolerance, {
+          low: effectiveLow,
+          high: effectiveHigh,
+        });
         return {
           matched: touched,
           overlayId: overlay.overlayId,

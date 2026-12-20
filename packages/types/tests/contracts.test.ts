@@ -36,6 +36,7 @@ import {
   PitQueryOptionsSchema,
   PluginDescriptorSchema,
   PluginInstanceDescriptorSchema,
+  PrincipalSchema,
   SetWebhookConfigInputSchema,
   TriggerWakeupInputSchema,
   UpdateWakeupStatusInputSchema,
@@ -986,5 +987,21 @@ describe("@talaria/types domain contracts and schemas", () => {
     });
     expect(scanReq.indicatorConditions).toHaveLength(1);
     expect(scanReq.parameterSets?.[0]?.indicatorConditions).toHaveLength(1);
+  });
+
+  it("allows ANONYMOUS in AuditRecordSchema without adding it to PrincipalSchema", () => {
+    expect(PrincipalSchema.safeParse("ANONYMOUS").success).toBe(false);
+    const audit = AuditRecordSchema.parse({
+      requestId: "req-anon-1",
+      tsUtc: 1_700_000_000_000,
+      principal: "ANONYMOUS",
+      actorId: "unauthenticated",
+      action: "http.auth",
+      resource: "http:GET:/api/instruments",
+      snapshotId: null,
+      decision: "DENY",
+      reason: "Missing or invalid bearer token",
+    });
+    expect(audit.principal).toBe("ANONYMOUS");
   });
 });

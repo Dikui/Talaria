@@ -177,8 +177,17 @@ export interface QueryMarketDataResult {
   readonly dataHealthNotice?: string;
 }
 
+export interface DerivativeFreshnessEntry {
+  readonly tsEvent: number;
+  readonly tsAvailable: number;
+  readonly granularity?: string;
+  readonly ageMs: number;
+  readonly stale: boolean;
+}
+
 export interface DerivativesSummaryPayload {
   readonly latestByKind: Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;
+  readonly freshnessByKind?: Readonly<Partial<Record<DerivativeKind, DerivativeFreshnessEntry>>>;
   readonly basis: DecimalStr | null;
   readonly latestTs: number | null;
   readonly recordCount: number;
@@ -772,9 +781,28 @@ function summarizeDerivatives(
   }
 
   const latestByKind: Partial<Record<DerivativeKind, DerivativeRecord>> = {};
+  const freshnessByKind: Partial<Record<DerivativeKind, DerivativeFreshnessEntry>> = {};
   let latestTs: number | null = null;
   for (const [kind, rec] of latestMap.entries()) {
     latestByKind[kind] = rec;
+    const ageMs = Math.max(0, cutoffTs - rec.tsEvent);
+    let thresholdMs = 15 * 60_000;
+    if (
+      kind === "funding_rate" &&
+      rec.granularity !== "predicted" &&
+      rec.granularity !== "live"
+    ) {
+      thresholdMs = 9 * 3_600_000;
+    } else if (rec.granularity !== undefined && TimeframeSchema.safeParse(rec.granularity).success) {
+      thresholdMs = Math.max(timeframeToMs(rec.granularity as Timeframe) * 2, 15 * 60_000);
+    }
+    freshnessByKind[kind] = {
+      tsEvent: rec.tsEvent,
+      tsAvailable: rec.tsAvailable,
+      ...(rec.granularity !== undefined ? { granularity: rec.granularity } : {}),
+      ageMs,
+      stale: ageMs > thresholdMs,
+    };
     if (latestTs === null || rec.tsEvent > latestTs) {
       latestTs = rec.tsEvent;
     }
@@ -786,6 +814,7 @@ function summarizeDerivatives(
 
   return {
     latestByKind,
+    freshnessByKind,
     basis,
     latestTs,
     recordCount,

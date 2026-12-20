@@ -428,6 +428,132 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     await foundation.close();
   });
 
+  it("polls settled funding_rate after nextFundingTs rollover without dropping it in 1-minute throttle", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const nextFunding1 = t0 + 1_000;
+    const nextFunding2 = nextFunding1 + 28_800_000;
+    let fundingRateRestCalls = 0;
+
+    const feed = new CcxtBinanceUsdmFeed({
+      fundingSettlementDelayMs: 5,
+      fetchFn: async (url) => {
+        if (url.includes("/fapi/v1/premiumIndex")) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { nextFundingTime: nextFunding2 };
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        if (url.includes("/fapi/v1/fundingRate")) {
+          fundingRateRestCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return [{ fundingTime: nextFunding1, fundingRate: "0.00025" }];
+            },
+            async arrayBuffer() {
+              return new ArrayBuffer(0);
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+      markPriceWsFactory: () => {
+        const mock = createMockNativeSocket();
+        setTimeout(() => {
+          mock.emit("message", {
+            data: JSON.stringify({
+              e: "markPriceUpdate",
+              E: t0,
+              s: "BTCUSDT",
+              p: "50000",
+              r: "0.00015",
+              T: nextFunding1,
+            }),
+          });
+          setTimeout(() => {
+            mock.emit("message", {
+              data: JSON.stringify({
+                e: "markPriceUpdate",
+                E: t0 + 2_000,
+                s: "BTCUSDT",
+                p: "50010",
+                r: "0.00015",
+                T: nextFunding2,
+              }),
+            });
+          }, 10);
+        }, 5);
+        return mock.socket;
+      },
+      now: () => t0 + 5_000,
+    });
+
+    const foundation = new TalariaDataFoundation({ dataDir, feed });
+    await foundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      tsEvent: t0,
+      tsAvailable: t0 + 60_000,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50050"),
+      low: assertDecimalStr("49950"),
+      close: assertDecimalStr("50010"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+    const ac = new AbortController();
+    const collected = [];
+    for await (const rec of foundation.subscribeDerivatives(
+      "BTC-USDT-PERP",
+      ["funding_rate"],
+      ac.signal,
+    )) {
+      collected.push(rec);
+      if (rec.granularity === "settlement") {
+        ac.abort();
+      }
+    }
+
+    expect(fundingRateRestCalls).toBe(1);
+    const settled = collected.find((r) => r.kind === "funding_rate" && r.granularity === "settlement");
+    expect(settled).toBeDefined();
+    expect(settled!.value).toBe("0.00025");
+    expect(isFundingSettlementRecord(settled!)).toBe(true);
+    // Both predicted and settlement records must be persisted (settlement bypasses 1m live throttle)
+    const pit = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: t0 + 60_000,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+    expect(
+      pit.derivatives.some((d) => d.kind === "funding_rate" && d.granularity === "settlement" && d.value === "0.00025"),
+    ).toBe(true);
+    expect(
+      pit.derivatives.some((d) => d.kind === "funding_rate" && d.granularity === "predicted" && d.value === "0.00015"),
+    ).toBe(true);
+
+    await foundation.close();
+  });
+
   it("emits all intermediate closed bars when native kline WS delivers sequential updates", async () => {
     const dataDir = makeTempDataDir();
     const t0 = 1_700_000_000_000;

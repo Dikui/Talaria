@@ -20,6 +20,7 @@ import {
 } from "../src/electron/main.js";
 import { acquireGlobalSingleInstance } from "../src/electron/single-instance.js";
 import { resolveConnectionConfig } from "../src/renderer/lib/connection.js";
+import { HttpGatewayClient } from "../src/renderer/lib/gateway-client.js";
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -865,5 +866,27 @@ describe("workbench window title", () => {
     });
     expect(fakeNativeTheme.themeSource).toBe("light");
     expect(setBackgroundColor).not.toHaveBeenCalled();
+  });
+
+  it("rejects empty humanToken locally in HttpGatewayClient without calling fetch", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      const client = new HttpGatewayClient({
+        baseUrl: "http://127.0.0.1:47821",
+        wsUrl: "ws://127.0.0.1:47821/ws/events",
+        humanToken: "   ",
+      });
+      await expect(client.getSystemState()).rejects.toMatchObject({
+        statusCode: 401,
+        code: "MISSING_AUTH_TOKEN",
+      });
+      await expect(client.exportConclusions({}, "json")).rejects.toMatchObject({
+        statusCode: 401,
+        code: "MISSING_AUTH_TOKEN",
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

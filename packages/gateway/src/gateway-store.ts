@@ -11,6 +11,7 @@ import {
   type AnalysisConclusionListFilter,
   type AnalysisConclusionPage,
   type AuditDecision,
+  type AuditPrincipal,
   type AuditRecord,
   type Principal,
   type ProposalDraft,
@@ -24,7 +25,7 @@ export interface GatewayStoreOptions {
 }
 
 export interface AuditListFilter {
-  readonly principal?: Principal;
+  readonly principal?: AuditPrincipal;
   readonly decision?: AuditDecision;
   readonly limit?: number;
 }

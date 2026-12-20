@@ -3550,6 +3550,15 @@ export function App({
         })
         .catch(() => {});
     }
+    let lastRecoveryRefreshTs = 0;
+    const triggerCoalescedRefresh = (): void => {
+      const now = Date.now();
+      if (now - lastRecoveryRefreshTs < 250) {
+        return;
+      }
+      lastRecoveryRefreshTs = now;
+      void refreshAllRef.current?.();
+    };
     if (bridge.onDaemonStatusChanged) {
       unsubs.push(
         bridge.onDaemonStatusChanged((nextStatus) => {
@@ -3557,7 +3566,21 @@ export function App({
           prevDaemonStateRef.current = nextStatus.state;
           setDaemonStatus(nextStatus);
           if (prev !== "running" && nextStatus.state === "running") {
-            void refreshAllRef.current?.();
+            if (typeof bridge.getConnectionConfig === "function") {
+              void bridge
+                .getConnectionConfig()
+                .then((freshConn) => {
+                  if (freshConn && freshConn.baseUrl && freshConn.wsUrl && freshConn.humanToken) {
+                    gatewayClient.updateConfig?.(freshConn);
+                  }
+                })
+                .catch(() => {})
+                .finally(() => {
+                  triggerCoalescedRefresh();
+                });
+            } else {
+              triggerCoalescedRefresh();
+            }
           }
         }),
       );
@@ -3569,7 +3592,7 @@ export function App({
           if (nextConn.keepDaemonOnClose !== undefined) {
             setKeepDaemonOnClose(nextConn.keepDaemonOnClose);
           }
-          void refreshAllRef.current?.();
+          triggerCoalescedRefresh();
         }),
       );
     }

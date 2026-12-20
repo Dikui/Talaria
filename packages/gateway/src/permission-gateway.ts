@@ -67,6 +67,7 @@ import {
   type AnalysisMode,
   type AnomalyListFilter,
   type AuditDecision,
+  type AuditPrincipal,
   type AuditRecord,
   type AutonomousInterventionKind,
   type BacktestJobRecord,
@@ -974,7 +975,11 @@ export class PermissionGateway {
   }
 
   private recordAudit(
-    ctx: GatewayCallerContext,
+    ctx: {
+      readonly principal: AuditPrincipal;
+      readonly actorId: string;
+      readonly reportedActor?: string;
+    },
     action: GatewayAction | string,
     resource: string,
     decision: AuditDecision,
@@ -1001,7 +1006,7 @@ export class PermissionGateway {
   }
 
   recordExternalDenial(
-    principal: Principal,
+    principal: AuditPrincipal,
     actorId: string,
     action: GatewayAction | string,
     resource: string,

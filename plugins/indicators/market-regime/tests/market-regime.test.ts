@@ -94,6 +94,82 @@ describe("@talaria/plugin-market-regime", () => {
     expect(sigNames.has("regime_compression")).toBe(true);
   });
 
+  it("emits regime_trend_moderate (+1) and regime_wide_range (0) on hysteresis transitions and preserves PIT invariance", () => {
+    const bars: { o: number; h: number; l: number; c: number }[] = [];
+    let px = 1000;
+    // Phase 1: steady moderate uptrend with slight overlap (+1 territory)
+    for (let i = 0; i < 60; i += 1) {
+      const o = px;
+      const c = px + 14;
+      bars.push({ o, h: c + 12, l: o - 8, c });
+      px = c;
+    }
+    // Phase 2: broad range oscillation (0 territory, moderate overlap)
+    for (let i = 0; i < 70; i += 1) {
+      const dir = i % 3 === 0 ? 1 : -1;
+      const o = px;
+      const c = o + dir * 22;
+      bars.push({ o, h: Math.max(o, c) + 18, l: Math.min(o, c) - 18, c });
+      px = c;
+    }
+    // Phase 3: mild drift to pull back through moderate trend / wide range boundary
+    for (let i = 0; i < 60; i += 1) {
+      const o = px;
+      const c = o + (i % 2 === 0 ? 10 : -4);
+      bars.push({ o, h: Math.max(o, c) + 12, l: Math.min(o, c) - 12, c });
+      px = c;
+    }
+    // Phase 4: clean strong trend expansion to ensure +1 transition is visited if not already
+    for (let i = 0; i < 40; i += 1) {
+      const o = px;
+      const c = o + 60;
+      bars.push({ o, h: c + 4, l: o - 2, c });
+      px = c;
+    }
+    // Phase 5: return to wide range oscillation
+    for (let i = 0; i < 60; i += 1) {
+      const dir = i % 4 < 2 ? 1 : -1;
+      const o = px;
+      const c = o + dir * 45;
+      bars.push({ o, h: Math.max(o, c) + 25, l: Math.min(o, c) - 25, c });
+      px = c;
+    }
+
+    const full = marketRegimePlugin.compute(createPluginReadonlyContext(makeViewFromOhlc(bars)), {});
+    const reg = full.series?.regimeCode?.map((pt) => Number(pt.value)) ?? [];
+    const sigs = full.signals ?? [];
+    const sigNames = new Set(sigs.map((s) => s.signalName));
+
+    // Every confirmed transition to +1 or 0 must emit its matching signal
+    for (let i = 1; i < reg.length; i += 1) {
+      const ts = 1_700_000_000_000 + i * 14_400_000;
+      if (reg[i] !== reg[i - 1] && reg[i] === 1) {
+        expect(sigs.some((s) => s.tsEvent === ts && s.signalName === "regime_trend_moderate")).toBe(true);
+      }
+      if (reg[i] !== reg[i - 1] && reg[i] === 0) {
+        expect(sigs.some((s) => s.tsEvent === ts && s.signalName === "regime_wide_range")).toBe(true);
+      }
+    }
+    expect(reg.includes(1) || reg.includes(0)).toBe(true);
+    if (reg.some((v, idx) => idx > 0 && v === 1 && reg[idx - 1] !== 1)) {
+      expect(sigNames.has("regime_trend_moderate")).toBe(true);
+    }
+    if (reg.some((v, idx) => idx > 0 && v === 0 && reg[idx - 1] !== 0)) {
+      expect(sigNames.has("regime_wide_range")).toBe(true);
+    }
+
+    // Check strict PIT invariance on prefix truncation
+    const cutoff = 180;
+    const prefix = marketRegimePlugin.compute(
+      createPluginReadonlyContext(makeViewFromOhlc(bars, cutoff)),
+      {},
+    );
+    const fullSigsUpToCutoff = sigs.filter(
+      (s) => s.tsEvent <= 1_700_000_000_000 + (cutoff - 1) * 14_400_000,
+    );
+    expect(fullSigsUpToCutoff).toEqual(prefix.signals ?? []);
+  });
+
   it("enforces strict PIT prefix-truncation invariance across cutoffs", () => {
     const bars: { o: number; h: number; l: number; c: number }[] = [];
     let px = 50000;

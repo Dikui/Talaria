@@ -16,6 +16,7 @@ import {
   AnomalySourceLayerSchema,
   AnomalyStatusSchema,
   AuditDecisionSchema,
+  AuditPrincipalSchema,
   ChartOverlayKindSchema,
   ContractTypeSchema,
   OutputSourceSchema,
@@ -38,6 +39,7 @@ import {
   type AnomalySourceLayer,
   type AnomalyStatus,
   type AuditDecision,
+  type AuditPrincipal,
   type BacktestRequest,
   type ChartOverlayKind,
   type ContractType,
@@ -830,7 +832,7 @@ export class GatewayServer {
       const reportedActor =
         actorHeader && actorHeader.trim().length > 0 ? actorHeader.trim() : undefined;
       this.gateway.recordExternalDenial(
-        "EXTERNAL_AGENT",
+        "ANONYMOUS",
         "unauthenticated",
         "http.auth",
         `http:${req.method ?? "GET"}:${pathname}`,
@@ -890,7 +892,7 @@ export class GatewayServer {
         const reportedActor =
           actorHeader && actorHeader.trim().length > 0 ? actorHeader.trim() : undefined;
         this.gateway.recordExternalDenial(
-          "EXTERNAL_AGENT",
+          "ANONYMOUS",
           "unauthenticated",
           "core.read",
           "ws:/ws/events",
@@ -2535,10 +2537,10 @@ export class GatewayServer {
 
       if (method === "GET" && pathname === "/api/audit") {
         const limit = parseOptionalPositiveInt(url.searchParams.get("limit"), "limit");
-        const principal = parseOptionalEnum<Principal>(
+        const principal = parseOptionalEnum<AuditPrincipal>(
           url.searchParams.get("principal"),
           "principal",
-          PrincipalSchema,
+          AuditPrincipalSchema,
         );
         const decision = parseOptionalEnum<AuditDecision>(
           url.searchParams.get("decision"),

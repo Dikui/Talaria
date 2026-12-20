@@ -88,4 +88,31 @@ describe("DuckDbSession resilient temp directory", () => {
     expect(existsSync(session.getTempDir()!)).toBe(true);
     session.close();
   });
+
+  it("retries once on a fresh tempDir when a mid-query temp-directory ENOENT error occurs", async () => {
+    const base = makeTempDir();
+    const nestedRoot = path.join(base, "runtime", "duckdb-tmp");
+    const session = new DuckDbSession({ tempRootDir: nestedRoot });
+
+    let calls = 0;
+    let firstTempDir: string | null = null;
+    const value = await session.withConnection(async (conn) => {
+      calls += 1;
+      if (calls === 1) {
+        firstTempDir = session.getTempDir();
+        rmSync(firstTempDir!, { recursive: true, force: true });
+        throw new Error(`IO Error: Cannot open temp_directory file ${firstTempDir}/duckdb.tmp: ENOENT`);
+      }
+      const reader = await conn.runAndReadAll("SELECT 123 AS answer");
+      const rows = reader.getRowObjectsJson() as Array<{ answer: number | string }>;
+      return Number(rows[0]?.answer);
+    });
+
+    expect(calls).toBe(2);
+    expect(value).toBe(123);
+    expect(firstTempDir).not.toBeNull();
+    expect(session.getTempDir()).not.toBe(firstTempDir);
+    expect(existsSync(session.getTempDir()!)).toBe(true);
+    session.close();
+  });
 });

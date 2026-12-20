@@ -1988,4 +1988,133 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
       await foundation.close();
     }
   });
+
+  it("detects stale derivative tails and triggers incremental warmup near the stale tail", async () => {
+    const dataDir = makeTempDir();
+    const hourMs = timeframeToMs("1h");
+    const dayMs = 24 * hourMs;
+    const endTs = Date.UTC(2026, 11, 19, 14, 0, 0);
+    const startTs = endTs - 10 * dayMs;
+    const staleTailTs = endTs - 30 * hourMs;
+    const perpId = "BINANCE:BTC-USDT-PERP";
+    const derivCalls: Array<{ sinceTs?: number; untilTs?: number; granularity?: string }> = [];
+
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        const tfMs = timeframeToMs(tf);
+        const out: BarRecord[] = [];
+        const s = opts?.sinceTs ?? startTs;
+        const u = opts?.untilTs ?? endTs;
+        for (let ts = Math.ceil(s / tfMs) * tfMs; ts <= u; ts += tfMs) {
+          out.push(makeBar(inst.instrumentId, tf, ts, endTs));
+        }
+        return out;
+      },
+      async fetchHistoricalDerivatives(inst, _kinds, opts) {
+        derivCalls.push({
+          sinceTs: opts?.sinceTs,
+          untilTs: opts?.untilTs,
+          granularity: opts?.granularity,
+        });
+        return [
+          {
+            instrumentId: inst.instrumentId,
+            kind: "open_interest",
+            granularity: opts?.granularity ?? "1h",
+            tsEvent: endTs - hourMs,
+            tsAvailable: endTs,
+            value: assertDecimalStr("1050"),
+          },
+          {
+            instrumentId: inst.instrumentId,
+            kind: "funding_rate",
+            granularity: "settlement",
+            tsEvent: endTs - 6 * hourMs,
+            tsAvailable: endTs,
+            value: assertDecimalStr("0.0001"),
+          },
+        ];
+      },
+      async *streamBars() {},
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      now: () => endTs,
+    });
+    await foundation.promoteToArchivedDataset(perpId, "manual_ingest");
+
+    // Seed contiguous 1h bars across the 10-day window
+    for (let ts = startTs; ts < endTs; ts += hourMs) {
+      await foundation.ingestBar(makeBar(perpId, "1h", ts, endTs));
+    }
+    // Seed head coverage + stale 1h derivative & settled funding tail (30h old), plus fresh live mark_price
+    await foundation.ingestDerivative({
+      instrumentId: perpId,
+      kind: "open_interest",
+      granularity: "1h",
+      tsEvent: startTs,
+      tsAvailable: endTs,
+      value: assertDecimalStr("1000"),
+    });
+    await foundation.ingestDerivative({
+      instrumentId: perpId,
+      kind: "open_interest",
+      granularity: "1h",
+      tsEvent: staleTailTs,
+      tsAvailable: endTs,
+      value: assertDecimalStr("1020"),
+    });
+    await foundation.ingestDerivative({
+      instrumentId: perpId,
+      kind: "mark_price",
+      granularity: "1h",
+      tsEvent: startTs,
+      tsAvailable: endTs,
+      value: assertDecimalStr("45000"),
+    });
+    await foundation.ingestDerivative({
+      instrumentId: perpId,
+      kind: "mark_price",
+      granularity: "1h",
+      tsEvent: staleTailTs,
+      tsAvailable: endTs,
+      value: assertDecimalStr("46000"),
+    });
+    await foundation.ingestDerivative({
+      instrumentId: perpId,
+      kind: "funding_rate",
+      granularity: "settlement",
+      tsEvent: staleTailTs,
+      tsAvailable: endTs,
+      value: assertDecimalStr("0.00012"),
+    });
+    await foundation.ingestDerivative({
+      instrumentId: perpId,
+      kind: "mark_price",
+      tsEvent: endTs - 60_000,
+      tsAvailable: endTs,
+      value: assertDecimalStr("47000"),
+    });
+
+    await foundation.queryPit({
+      instrumentId: perpId,
+      timeframe: "1h",
+      cutoffTs: endTs,
+      limitBars: 240,
+      includeDerivatives: true,
+    });
+    // Wait briefly for background warmup promise
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await foundation.close();
+
+    expect(derivCalls.length).toBeGreaterThanOrEqual(1);
+    const call = derivCalls[0]!;
+    expect(call.granularity).toBe("1h");
+    // Must be incremental near staleTailTs (within 2h before staleTailTs), NOT re-fetching all 10 days
+    expect(call.sinceTs).toBeGreaterThanOrEqual(staleTailTs - 2 * hourMs);
+    expect(call.sinceTs).toBeLessThanOrEqual(staleTailTs);
+  });
 });

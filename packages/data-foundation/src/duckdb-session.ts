@@ -116,6 +116,19 @@ function createResilientTempDir(preferredRoot?: string): string {
     : new Error("Failed to create DuckDB temporary directory");
 }
 
+function isDuckDbTempDirError(err: unknown, tempDir: string | null): boolean {
+  if (tempDir !== null && !existsSync(tempDir)) {
+    return true;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  return (
+    /(?:temp_directory|talaria-duckdb-|\.tmp\b).*(?:No such file|ENOENT|cannot open|IO Error)/i.test(
+      message,
+    ) ||
+    /(?:No such file|ENOENT).*(?:temp_directory|talaria-duckdb-|\.tmp\b)/i.test(message)
+  );
+}
+
 /**
  * Shared in-memory DuckDB instance lifecycle manager for ColdStore and SnapshotStore.
  */
@@ -169,14 +182,59 @@ export class DuckDbSession {
     return this.instancePromise;
   }
 
-  async withConnection<T>(fn: (conn: DuckDBConnection) => Promise<T>): Promise<T> {
-    const inst = await this.getInstance();
-    const conn = await inst.connect();
-    try {
-      return await fn(conn);
-    } finally {
-      conn.closeSync();
+  private resetInstance(expectedPromise?: Promise<DuckDBInstance> | null): void {
+    if (expectedPromise !== undefined && this.instancePromise !== expectedPromise) {
+      return;
     }
+    const stale = this.instancePromise;
+    const staleDir = this.tempDir;
+    this.instancePromise = null;
+    this.tempDir = null;
+    if (stale) {
+      void stale
+        .then((inst) => inst.closeSync())
+        .catch(() => {})
+        .finally(() => {
+          if (staleDir) {
+            try {
+              rmSync(staleDir, { recursive: true, force: true });
+            } catch {
+              // Ignore temp dir cleanup errors
+            }
+          }
+        });
+    } else if (staleDir) {
+      try {
+        rmSync(staleDir, { recursive: true, force: true });
+      } catch {
+        // Ignore temp dir cleanup errors
+      }
+    }
+  }
+
+  async withConnection<T>(fn: (conn: DuckDBConnection) => Promise<T>): Promise<T> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const inst = await this.getInstance();
+      const activePromise = this.instancePromise;
+      const activeTempDir = this.tempDir;
+      const conn = await inst.connect();
+      try {
+        return await fn(conn);
+      } catch (err) {
+        if (attempt === 0 && isDuckDbTempDirError(err, activeTempDir)) {
+          this.resetInstance(activePromise);
+          continue;
+        }
+        throw err;
+      } finally {
+        try {
+          conn.closeSync();
+        } catch {
+          // Ignore close errors on invalidated connection
+        }
+      }
+    }
+    throw new Error("DuckDB connection retry exhausted");
   }
 
   close(): void {

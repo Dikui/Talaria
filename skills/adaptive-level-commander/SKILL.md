@@ -136,7 +136,7 @@ description: >-
      - `payload`: `{ subAccountId?, instrumentId, snapshotId?, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop?: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct? ("0.4"~"0.5"), leverage?（默认省略走自动下单杠杆；仅长持或事件窗口时显式压低）, marginMode?: "isolated", validUntilTs, maxPriceDriftBps?, source?: "AI" }`
 3. **“位置 + 状态”双重预警闭环（`upsert_alert`）**：
    - **位置触达预警**（`overlay_touch` 或 `price_cross_above` / `price_cross_below`）：价格抵达 `1D/4H` 关键位立即唤醒 AI 检查下级周期 K 线反应；
-   - **气候变化唤醒预警**（`kind: "plugin_signal"`）：每条规则只接受 `{ kind: "plugin_signal", pluginId: "indicator.market-regime", signalName }` 单一信号名（按需为 `regime_trend_expansion`、`regime_whipsaw_chop`、`regime_compression`、`regime_bftr_low`、`regime_bftr_healthy` 分别建立规则），**不附 `evaluationMode`**（`evaluationMode: "on_bar_close"` 仅属于 `kind: "indicator_condition"`）；即使尚未到达边界价位，一旦盘面从铁丝网转晴或突破延续率跌破 `0.38`，立即唤醒 AI 调整全盘权重与止盈松紧。
+   - **气候变化唤醒预警**（`kind: "plugin_signal"`）：每条规则只接受 `{ kind: "plugin_signal", pluginId: "indicator.market-regime", signalName }` 单一信号名（按需为 `regime_trend_expansion`、`regime_trend_moderate`、`regime_wide_range`、`regime_whipsaw_chop`、`regime_compression`、`regime_bftr_low`、`regime_bftr_healthy` 分别建立规则），**不附 `evaluationMode`**（`evaluationMode: "on_bar_close"` 仅属于 `kind: "indicator_condition"`）；即使尚未到达边界价位，一旦盘面从铁丝网转晴或突破延续率跌破 `0.38`，立即唤醒 AI 调整全盘权重与止盈松紧。
 4. **`publish_briefing` 五段式实时决策简报模板**：
    - **① 三周期气候雷达（`indicator.market-regime`）**：`1D / 4H / 1H` 的 `regimeCode`、`bftr`、`cleanScore`、`volRatio` 及当前主战气候定性；
    - **② 关键位置图谱（`1D` 墙壁 + `4H` 战场 + `1H` 拆路径）**：各关键价位坐标与所处箱体位置；

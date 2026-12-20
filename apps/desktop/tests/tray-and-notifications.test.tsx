@@ -1039,4 +1039,64 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
     });
     expect(sendTestNotification).toHaveBeenCalledTimes(1);
   });
+
+  it("refreshes gatewayClient connection token before refreshing data on daemon running transition", async () => {
+    let daemonStatusListener: ((status: DesktopDaemonStatus) => void) | undefined;
+    const callOrder: string[] = [];
+    const refreshedConn = {
+      baseUrl: "http://127.0.0.1:47821",
+      wsUrl: "ws://127.0.0.1:47821/ws/events",
+      humanToken: "tok-recovered",
+      keepDaemonOnClose: true,
+    };
+
+    window.talariaBridge = {
+      getConnectionConfig: vi.fn(async () => {
+        callOrder.push("getConnectionConfig");
+        return refreshedConn;
+      }),
+      setKeepDaemonOnClose: vi.fn(async () => {}),
+      setLocale: vi.fn(async () => {}),
+      setUnreadAlertCount: vi.fn(async () => {}),
+      getDaemonStatus: async () => ({ state: "stopped", restartAttempts: 1 }),
+      recoverDaemon: vi.fn(async () => refreshedConn),
+      consumePendingNotificationNavigation: async () => null,
+      onDaemonStatusChanged: (cb) => {
+        daemonStatusListener = cb;
+        return () => {};
+      },
+    };
+
+    const client = makeMockGatewayClient();
+    const updateConfigSpy = vi.fn((next: typeof refreshedConn) => {
+      expect(next.humanToken).toBe("tok-recovered");
+      callOrder.push("updateConfig");
+    });
+    const origGetHealth = client.getSystemHealth;
+    const getHealthSpy = vi.fn(async () => {
+      callOrder.push("refresh");
+      return origGetHealth ? origGetHealth() : Promise.reject(new Error("missing"));
+    });
+    Object.assign(client, {
+      updateConfig: updateConfigSpy,
+      getSystemHealth: getHealthSpy,
+    });
+
+    render(<App gatewayClient={client} initialLocale="en" canMountWorkspace={() => false} />);
+    await waitFor(() => {
+      expect(daemonStatusListener).toBeTypeOf("function");
+    });
+    callOrder.length = 0;
+
+    act(() => {
+      daemonStatusListener?.({ state: "running", restartAttempts: 0 });
+    });
+
+    await waitFor(() => {
+      expect(updateConfigSpy).toHaveBeenCalledWith(refreshedConn);
+      expect(callOrder.includes("refresh")).toBe(true);
+    });
+    expect(callOrder.indexOf("getConnectionConfig")).toBeLessThan(callOrder.indexOf("updateConfig"));
+    expect(callOrder.indexOf("updateConfig")).toBeLessThan(callOrder.indexOf("refresh"));
+  });
 });
