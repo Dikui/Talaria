@@ -404,11 +404,10 @@ describe("App icon tooltips integration", () => {
     const client = makeMinimalGateway();
     render(<App gatewayClient={client} initialLocale="zh-CN" />);
 
-    const themeBtn = await screen.findByTestId("header-theme-btn");
+    const externalAiBtn = await screen.findByTestId("header-external-ai-btn");
     const settingsBtn = screen.getByTestId("header-settings-btn");
-    const localeBtn = screen.getByTestId("locale-toggle");
 
-    vi.spyOn(themeBtn, "getBoundingClientRect").mockReturnValue({
+    vi.spyOn(externalAiBtn, "getBoundingClientRect").mockReturnValue({
       left: 1060,
       top: 6,
       right: 1086,
@@ -430,33 +429,23 @@ describe("App icon tooltips integration", () => {
       y: 6,
       toJSON: () => ({}),
     });
-    vi.spyOn(localeBtn, "getBoundingClientRect").mockReturnValue({
-      left: 1140,
-      top: 6,
-      right: 1210,
-      bottom: 32,
-      width: 70,
-      height: 26,
-      x: 1140,
-      y: 6,
-      toJSON: () => ({}),
-    });
 
     vi.useFakeTimers();
 
-    fireEvent.mouseOver(themeBtn);
+    fireEvent.mouseOver(externalAiBtn);
     act(() => {
       vi.advanceTimersByTime(TOOLTIP_SHOW_DELAY_MS);
     });
-    expect(screen.getByRole("tooltip").textContent).toBe("浅色模式");
+    expect(screen.getByRole("tooltip").textContent).toContain("外部 AI");
     expect(screen.getByRole("tooltip").dataset.placement).toBe("bottom");
 
     fireEvent.mouseOver(settingsBtn);
     expect(screen.getByRole("tooltip").textContent).toBe("工作台设置");
     expect(screen.getByRole("tooltip").dataset.placement).toBe("bottom");
 
-    // Switching locale updates button tooltips to English
-    fireEvent.click(localeBtn);
+    // Switching locale via settings popover updates button tooltips to English
+    fireEvent.click(settingsBtn);
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     await act(async () => {
       await Promise.resolve();
     });
@@ -466,7 +455,7 @@ describe("App icon tooltips integration", () => {
     });
     expect(screen.getByRole("tooltip").textContent).toBe("Workbench settings");
 
-    fireEvent.mouseOver(themeBtn);
-    expect(screen.getByRole("tooltip").textContent).toBe("Light Mode");
+    fireEvent.mouseOver(externalAiBtn);
+    expect(screen.getByRole("tooltip").textContent).toContain("External AI");
   });
 });

@@ -764,7 +764,7 @@ describe("Defect 09: Sub-account switching race & ExecutionAccountPanel defensiv
       expect(within(container).getByTestId("execution-account-summary").textContent).toContain("11111");
     });
     expect(within(container).getByTestId("execution-round-card-round-A")).toBeTruthy();
-    expect(screen.getByTestId("header-market-ticker").textContent).toContain("11111");
+    expect(screen.getByTestId("header-account-equity").textContent).toContain("11111");
 
     // Step 1: Switch A -> B while B's summary is still pending -> A's state must clear IMMEDIATELY
     deferNextB = true;
@@ -777,7 +777,7 @@ describe("Defect 09: Sub-account switching race & ExecutionAccountPanel defensiv
     });
     expect(within(container).queryByTestId("execution-account-summary")).toBeNull();
     expect(within(container).queryByTestId("execution-round-card-round-A")).toBeNull();
-    expect(screen.getByTestId("header-market-ticker").textContent).not.toContain("11111");
+    expect(screen.queryByTestId("header-account-equity")).toBeNull();
 
     // Resolve B so B becomes active & rendered
     expect(deferredBSummaryCalls).toHaveLength(1);
@@ -812,7 +812,7 @@ describe("Defect 09: Sub-account switching race & ExecutionAccountPanel defensiv
       expect(within(container).getByTestId("execution-account-summary").textContent).toContain("22222");
       expect(within(container).getByTestId("execution-round-card-round-B")).toBeTruthy();
     });
-    expect(screen.getByTestId("header-market-ticker").textContent).toContain("22222");
+    expect(screen.getByTestId("header-account-equity").textContent).toContain("22222");
 
     // Step 3: Now resolve A's stale deferred Promises AFTER B has rendered!
     await act(async () => {
@@ -832,8 +832,8 @@ describe("Defect 09: Sub-account switching race & ExecutionAccountPanel defensiv
     expect(
       (within(container).getByTestId("execution-subaccount-select") as HTMLSelectElement).value,
     ).toBe("paper-beta");
-    expect(screen.getByTestId("header-market-ticker").textContent).toContain("22222");
-    expect(screen.getByTestId("header-market-ticker").textContent).not.toContain("11111");
+    expect(screen.getByTestId("header-account-equity").textContent).toContain("22222");
+    expect(screen.getByTestId("header-account-equity").textContent).not.toContain("11111");
 
     const execPanel = within(container).getByTestId("panel-execution");
     expect(within(execPanel).getByTestId("execution-current-mode").textContent).toBe("Active");

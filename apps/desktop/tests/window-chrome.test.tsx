@@ -185,7 +185,7 @@ describe("workbench window chrome", () => {
       />,
     );
 
-    await screen.findByTestId("header-theme-btn");
+    await screen.findByTestId("header-settings-btn");
     const shell = container.querySelector(".workbench-shell");
     expect(shell).not.toBeNull();
     expect(shell?.classList.contains("has-macos-titlebar-inset")).toBe(false);
@@ -225,7 +225,7 @@ describe("workbench window chrome", () => {
       />,
     );
 
-    const themeBtn = await screen.findByTestId("header-theme-btn");
+    const settingsBtn = await screen.findByTestId("header-settings-btn");
     const shell = container.querySelector(".workbench-shell")!;
 
     expect(shell.classList.contains("has-macos-titlebar-inset")).toBe(true);
@@ -249,7 +249,8 @@ describe("workbench window chrome", () => {
     });
     expect(shell.classList.contains("is-window-fullscreen")).toBe(false);
 
-    fireEvent.click(themeBtn);
+    fireEvent.click(settingsBtn);
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
     await waitFor(() => {
       expect(setTheme).toHaveBeenCalledWith("light");
     });

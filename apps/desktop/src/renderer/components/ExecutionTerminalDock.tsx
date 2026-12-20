@@ -56,7 +56,7 @@ export function ExecutionTerminalDock() {
 
   const bu = t.benchmarkUi;
   const ep = t.executionPanel;
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
   const [activeTab, setActiveTab] = useState<DockTab>("positions");
   const [stopInputs, setStopInputs] = useState<Record<string, string>>({});
   const [pendingWiden, setPendingWiden] = useState<{
@@ -76,6 +76,7 @@ export function ExecutionTerminalDock() {
     (sum, r) => sum + 1 + r.takeProfitTargets.length,
     0,
   );
+  const hasComplianceAlert = activeRounds.some((r) => r.complianceStatus !== "COMPLIANT");
   const ledgerSeq = accountSummary?.ledgerSeq ?? 0;
 
   const dispatchIntervention = async (
@@ -189,7 +190,10 @@ export function ExecutionTerminalDock() {
             role="tab"
             aria-selected={activeTab === "positions"}
             data-testid="dock-tab-positions"
-            className={activeTab === "positions" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+            data-highlighted={activeRounds.length > 0 ? "true" : undefined}
+            className={`${activeTab === "positions" ? "btn-primary" : "btn-secondary"} btn-xs${
+              activeRounds.length > 0 ? " has-count-highlight" : ""
+            }${hasComplianceAlert ? " has-compliance-alert" : ""}`}
             onClick={() => {
               setActiveTab("positions");
               setCollapsed(false);
@@ -202,7 +206,10 @@ export function ExecutionTerminalDock() {
             role="tab"
             aria-selected={activeTab === "orders"}
             data-testid="dock-tab-orders"
-            className={activeTab === "orders" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+            data-highlighted={protectiveOrderCount > 0 ? "true" : undefined}
+            className={`${activeTab === "orders" ? "btn-primary" : "btn-secondary"} btn-xs${
+              protectiveOrderCount > 0 ? " has-count-highlight" : ""
+            }`}
             onClick={() => {
               setActiveTab("orders");
               setCollapsed(false);
@@ -215,7 +222,10 @@ export function ExecutionTerminalDock() {
             role="tab"
             aria-selected={activeTab === "drafts"}
             data-testid="dock-tab-drafts"
-            className={activeTab === "drafts" ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
+            data-highlighted={pendingTradePlans.length > 0 ? "true" : undefined}
+            className={`${activeTab === "drafts" ? "btn-primary" : "btn-secondary"} btn-xs${
+              pendingTradePlans.length > 0 ? " has-count-highlight" : ""
+            }`}
             onClick={() => {
               setActiveTab("drafts");
               setCollapsed(false);
@@ -242,14 +252,8 @@ export function ExecutionTerminalDock() {
           {accountSummary && (
             <span
               className="dock-account-pill"
-              title={t.executionDock.accountTooltip(
-                accountSummary.equity,
-                accountSummary.balances.ASSET_AVAILABLE ?? "0",
-                accountSummary.balances.ASSET_MARGIN_LOCKED ?? "0",
-                accountSummary.compositeLeverage,
-              )}
+              title={`${ep.availableLabel}=${accountSummary.balances.ASSET_AVAILABLE ?? "0"} · ${ep.compositeLeverageLabel}=${accountSummary.compositeLeverage}x`}
             >
-              {ep.equityLabel}: <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong> ·{" "}
               {ep.availableLabel}:{" "}
               <strong>
                 {formatReadableDecimal(accountSummary.balances.ASSET_AVAILABLE ?? "0", 2)}

@@ -456,11 +456,12 @@ export class TalariaGatewayProvider implements DataProvider {
                   : inst.contractType === "equity"
                     ? "Equity"
                     : inst.contractType;
+        const tickLabel = this.locale === "zh-CN" ? `最小跳动 ${inst.priceTick}` : `Tick ${inst.priceTick}`;
         byTicker.set(key, {
           canonical,
           item: {
             ticker,
-            description: `${inst.baseAsset}/${inst.quoteAsset} · ${contractLabel} (${inst.symbol})`,
+            description: `${inst.baseAsset}/${inst.quoteAsset} · ${contractLabel} (${inst.symbol}) · ${tickLabel}`,
             type: mapContractTypeToSymbolType(inst.contractType),
             prefix,
             provider: this.venue,

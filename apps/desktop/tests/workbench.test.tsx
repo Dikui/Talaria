@@ -1388,10 +1388,12 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     // Visible Vela Apache-2.0 attribution
     const velaLink = document.querySelector('a[href="https://velacharts.dev"]');
     expect(velaLink).not.toBeNull();
-    expect(screen.getByTestId("vela-attribution").textContent).toContain("Apache-2.0");
+    expect(screen.getByTestId("statusbar-attribution").textContent).toContain("Apache-2.0");
 
-    // Theme toggle switches dark <-> light
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
+    // Theme toggle inside settings popover switches dark <-> light
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
     await waitFor(() => {
       expect(document.querySelector('[data-workbench-theme="light"]')).not.toBeNull();
       expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("light");
@@ -1767,7 +1769,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     expect(document.documentElement.lang).toBe("zh-CN");
     expect(document.querySelector('[data-workbench-locale="zh-CN"]')).not.toBeNull();
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("zh-Hans");
-    expect(screen.getByTestId("vela-attribution").textContent).toContain("图表引擎：");
+    expect(screen.getByTestId("statusbar-attribution").textContent).toContain("图表引擎：");
     expect(screen.getByTestId("vela-alerts-dock").textContent).toContain("预警与审计");
 
     // Chinese plugin display names
@@ -1792,15 +1794,16 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
 
     expect(await screen.findByRole("button", { name: "确认并升格" })).toBeTruthy();
 
-    // Switch live to English and verify persistence
-    const localeToggle = screen.getByTestId("locale-toggle");
-    expect(localeToggle.textContent).toBe("中文 → EN");
+    // Switch live to English and verify persistence via settings popover
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    const localeToggle = screen.getByTestId("settings-locale-btn");
+    expect(localeToggle.textContent).toContain("中文 → EN");
     fireEvent.click(localeToggle);
 
     await waitFor(() => {
       expect(document.documentElement.lang).toBe("en");
       expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("en");
-      expect(screen.getByTestId("vela-attribution").textContent).toContain("Charts powered by");
+      expect(screen.getByTestId("statusbar-attribution").textContent).toContain("Charts powered by");
     });
     expect(window.localStorage.getItem("talaria.locale")).toBe("en");
 
@@ -2483,7 +2486,10 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       });
     });
 
-    expect(screen.getByTestId("workbench-statusbar").textContent).toContain("BINANCE:BTC-USDT-PERP");
+    expect(screen.getByTestId("statusbar-venues").textContent).toContain("BINANCE");
+    expect(screen.getByTestId("statusbar-health-trigger").getAttribute("data-health-state")).toBe(
+      "healthy",
+    );
   });
 
   it("renders HUMAN/SCRIPT/AI badges, per-source visibility toggles, briefings, one-click AI cleanup, long titles, empty states, themes, locales, and 1440/390 viewports", async () => {
@@ -2579,8 +2585,9 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // Switch to light theme, English locale, and 390px viewport
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     setViewportWidth(390);
 
     await waitFor(() => {
@@ -2794,8 +2801,9 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // Switch to light theme, English locale, and 390px viewport
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     setViewportWidth(390);
 
     await waitFor(() => {
@@ -2901,13 +2909,14 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     );
 
     const localBadge = await screen.findByTestId("statusbar-local-conn");
-    const upstreamBadge = await screen.findByTestId("statusbar-upstream-feed");
+    const upstreamBadge = await screen.findByTestId("statusbar-health-trigger");
 
     await waitFor(() => {
       expect(localBadge.textContent).toBe("本地连接");
       expect(upstreamBadge.getAttribute("data-upstream-state")).toBe("RECONNECTING");
       expect(upstreamBadge.className).toContain("is-alert");
-      expect(upstreamBadge.textContent).toContain("⚠ 上游重连中 (480)");
+      expect(upstreamBadge.textContent).toContain("⚠ 降级");
+      expect(upstreamBadge.textContent).toContain("上游重连中 (480)");
       expect(upstreamBadge.textContent).toContain("read ECONNRESET");
       expect(screen.getByTestId("statusbar-gap-indicator").textContent).toContain(
         "⚠ 断层 1 处 · 缺 12 根",
@@ -3007,7 +3016,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(setMarketSpy).toHaveBeenCalledWith({ force: true });
       expect(screen.queryByTestId("statusbar-refresh-btn")).toBeNull();
       expect(screen.queryByTestId("statusbar-gap-indicator")).toBeNull();
-      expect(screen.getByTestId("statusbar-upstream-feed").getAttribute("data-upstream-state")).toBe(
+      expect(screen.getByTestId("statusbar-health-trigger").getAttribute("data-upstream-state")).toBe(
         "LIVE",
       );
     });
@@ -3151,7 +3160,8 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
 
     // 3. Switch to English & 390px mobile viewport and create RSI(14) > 70 constant alert
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     setViewportWidth(390);
     await waitFor(() => {
       expect(document.querySelector('[data-workbench-locale="en"]')).not.toBeNull();

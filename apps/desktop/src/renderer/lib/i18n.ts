@@ -50,7 +50,9 @@ import enVelaLocale from "@talaria/vela/locales/en";
 import zhHansVelaLocale from "@talaria/vela/locales/zh-Hans";
 import type { PersistentDrawingTool } from "../../chart/overlay-drawing-codec.js";
 export {
+  formatSubAccountModeLabel,
   formatSubAccountOptionLabel,
+  localizeSubAccountDisplayName,
   localizeAgentReplayOutcomeDetail,
   localizeAgentReplayRationale,
   localizeAlertTriggerMessage,
@@ -648,6 +650,17 @@ export interface WorkbenchMessages {
   readonly quickPluginsLabel: string;
   readonly quickSourcesLabel: string;
   readonly settingsBtnAria: string;
+  readonly settingsThemeLabel: string;
+  readonly settingsLocaleLabel: string;
+  readonly settingsNotificationsLabel: string;
+  readonly chartEngineAttributionPrefix: string;
+  readonly gatewayFallbackVenue: string;
+  readonly externalAiBtnAria: (status: "online" | "idle" | "disconnected", count: number) => string;
+  readonly statusbarHealthHealthyLabel: string;
+  readonly statusbarHealthDegradedLabel: string;
+  readonly statusbarHealthUnhealthyLabel: string;
+  readonly statusbarReconnectShort: (count: number) => string;
+  readonly daemonStatusBannerHint: (state: Exclude<DesktopDaemonState, "running">) => string;
   daemonStatusLabel(on: boolean): string;
   readonly backgroundModeOnBadge: string;
   readonly backgroundModeOffBadge: string;
@@ -1485,6 +1498,8 @@ export interface WorkbenchMessages {
     readonly pinnedEmpty: string;
   };
   readonly fundingRateShortLabel: string;
+  readonly nextFundingShortLabel: string;
+  readonly fundingOverlayAria: string;
   readonly priceTickLabel: string;
   readonly workspaceModesAria: string;
   readonly fundingIntervalLabel: (hours: number) => string;
@@ -2438,6 +2453,25 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   quickPluginsLabel: "图层",
   quickSourcesLabel: "来源",
   settingsBtnAria: "工作台设置",
+  settingsThemeLabel: "外观主题",
+  settingsLocaleLabel: "界面语言",
+  settingsNotificationsLabel: "通知设置",
+  chartEngineAttributionPrefix: "图表引擎：",
+  gatewayFallbackVenue: "权限网关",
+  externalAiBtnAria: (status, count) =>
+    status === "disconnected"
+      ? "外部 AI 接入（本地网关已断开）"
+      : status === "online"
+        ? `外部 AI 接入（${count} 个活跃连接）`
+        : "外部 AI 接入（空闲，点击打开配置）",
+  statusbarHealthHealthyLabel: "健康",
+  statusbarHealthDegradedLabel: "降级",
+  statusbarHealthUnhealthyLabel: "异常",
+  statusbarReconnectShort: (count) => `重连 ${count}`,
+  daemonStatusBannerHint: (state) =>
+    state === "recovering"
+      ? "后台守护进程正在自动恢复，期间实时行情与操作可能短暂中断。"
+      : "后台守护进程已停止，行情采集与预警监控暂停，请手动重启。",
   daemonStatusLabel: (on) => (on ? "后台常驻: 开" : "后台常驻: 关"),
   backgroundModeOnBadge: "后台常驻",
   backgroundModeOffBadge: "关窗退出",
@@ -3587,6 +3621,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     pinnedEmpty: "暂无后台常驻采集永续标的。",
   },
   fundingRateShortLabel: "费率",
+  nextFundingShortLabel: "结算",
+  fundingOverlayAria: "资金费率与下次结算",
   priceTickLabel: "最小跳动",
   workspaceModesAria: "工作区模式",
   fundingIntervalLabel: (hours) => ` · 每 ${hours} 小时`,
@@ -4579,6 +4615,25 @@ const EN_MESSAGES: WorkbenchMessages = {
   quickPluginsLabel: "Plugins",
   quickSourcesLabel: "Source",
   settingsBtnAria: "Workbench settings",
+  settingsThemeLabel: "Theme",
+  settingsLocaleLabel: "Language",
+  settingsNotificationsLabel: "Notifications",
+  chartEngineAttributionPrefix: "Charts powered by",
+  gatewayFallbackVenue: "Gateway",
+  externalAiBtnAria: (status, count) =>
+    status === "disconnected"
+      ? "External AI Connect (local gateway offline)"
+      : status === "online"
+        ? `External AI Connect (${count} active clients)`
+        : "External AI Connect (idle, click to configure)",
+  statusbarHealthHealthyLabel: "Healthy",
+  statusbarHealthDegradedLabel: "Degraded",
+  statusbarHealthUnhealthyLabel: "Unhealthy",
+  statusbarReconnectShort: (count) => `retry ${count}`,
+  daemonStatusBannerHint: (state) =>
+    state === "recovering"
+      ? "The background daemon is recovering; live feeds and actions may be briefly interrupted."
+      : "The background daemon has stopped; market feeds and alert monitoring are paused until restarted.",
   daemonStatusLabel: (on) => (on ? "Daemon: Keep" : "Daemon: Auto-exit"),
   backgroundModeOnBadge: "Background On",
   backgroundModeOffBadge: "Quit on Close",
@@ -5738,6 +5793,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     pinnedEmpty: "No active pinned perpetual collectors.",
   },
   fundingRateShortLabel: "FR",
+  nextFundingShortLabel: "Settle",
+  fundingOverlayAria: "Funding rate & next settlement",
   priceTickLabel: "Tick",
   workspaceModesAria: "Workspace modes",
   fundingIntervalLabel: (hours) => ` · ${hours}h`,
