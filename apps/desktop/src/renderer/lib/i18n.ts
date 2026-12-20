@@ -1204,6 +1204,80 @@ export interface WorkbenchMessages {
         readonly modeRec: string;
         readonly discrepancies: string;
       };
+      readonly auditTrajectory: {
+        readonly viewTrajectoryBtn: string;
+        readonly viewCardsBtn: string;
+        readonly blockedStageAll: string;
+        readonly blockedStagePrefix: string;
+        readonly pipelineTitle: string;
+        readonly pipelineModeSingle: string;
+        readonly pipelineModeFunnel: string;
+        readonly singleLegacyNotice: string;
+        readonly singleMissingStage: string;
+        readonly funnelSummary: (traced: number, legacy: number, total: number) => string;
+        readonly funnelSurvivalLabel: (survived: number, traced: number, pct: string) => string;
+        readonly funnelStagePassLabel: (pct: string) => string;
+        readonly funnelBlockedFilterBtn: (count: number) => string;
+        readonly funnelBlockedFilterActive: string;
+        readonly funnelEmptyNotice: string;
+        readonly conflictsTitle: (count: number) => string;
+        readonly conflictsAlignedNotice: string;
+        readonly conflictSeverityWarn: string;
+        readonly conflictSeverityDanger: string;
+        readonly conflictAffectedCount: (count: number) => string;
+        readonly conflictMessages: {
+          readonly MAX_COMPOSITE_LEVERAGE_EXCEEDED: (actual: string, expected: string) => string;
+          readonly DEFAULT_R_UNIT_EXCEEDED: (actual: string, expected: string) => string;
+          readonly MAX_SINGLE_R_EXCEEDED: (actual: string, expected: string) => string;
+          readonly MIN_NET_RR_BELOW_BASELINE: (actual: string, expected: string) => string;
+          readonly DAILY_LOSS_LIMIT_EXCEEDED: (actual: string, expected: string) => string;
+          readonly PEAK_DRAWDOWN_HARD_EXCEEDED: (actual: string, expected: string) => string;
+          readonly LIQ_SAFETY_BUFFER_BELOW_BASELINE: (actual: string, expected: string) => string;
+          readonly RECORDED_MIN_RR_MISMATCH: (actual: string, expected: string, count: number) => string;
+        };
+        readonly ruleContracts: {
+          readonly trigger: string;
+          readonly systemHealth: (modeLabel: string, dailyLoss: string, peakDd: string) => string;
+          readonly systemHealthNoAccount: (modeLabel: string, dailyLoss: string, peakDd: string) => string;
+          readonly regime: (highVolPct: string, riskScale: string) => string;
+          readonly structure: (minRr: string) => string;
+          readonly sizing: (maxLev: string, defaultR: string, maxSingleR: string, liqBuffer: string) => string;
+          readonly output: string;
+        };
+        readonly matrixTitle: string;
+        readonly matrixCols: {
+          readonly timeMarket: string;
+          readonly conclusion: string;
+          readonly gates: string;
+          readonly artifacts: string;
+        };
+        readonly legacyGateBadge: string;
+        readonly legacyGateTooltip: (stageLabel: string) => string;
+        readonly artifactsOverlayCount: (count: number) => string;
+        readonly artifactsAlertCount: (count: number) => string;
+        readonly artifactsGhostSetup: string;
+        readonly artifactsNone: string;
+        readonly detailTitle: string;
+        readonly detailEmpty: string;
+        readonly jumpToTradeBtn: string;
+        readonly consideredSetupTitle: string;
+        readonly opsSummaryTitle: string;
+        readonly counterfactualTitle: string;
+        readonly counterfactualNote: string;
+        readonly counterfactualLoading: string;
+        readonly counterfactualDirectionLong: string;
+        readonly counterfactualDirectionShort: string;
+        readonly counterfactualHorizonLabel: (hours: number) => string;
+        readonly counterfactualInsufficient: string;
+        readonly counterfactualInsufficientHint: string;
+        readonly counterfactualEntryLabel: string;
+        readonly counterfactualCloseLabel: string;
+        readonly counterfactualReturnLabel: string;
+        readonly counterfactualMfeLabel: string;
+        readonly counterfactualMaeLabel: string;
+        readonly counterfactualBarsLabel: (count: number) => string;
+        readonly legendLabel: string;
+      };
     };
   };
   readonly decisionTrace: {
@@ -2982,6 +3056,93 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
         modeRec: "建议模式",
         discrepancies: "差异项",
       },
+      auditTrajectory: {
+        viewTrajectoryBtn: "轨迹与门禁视图",
+        viewCardsBtn: "卡片列表",
+        blockedStageAll: "全部关卡",
+        blockedStagePrefix: "阻塞：",
+        pipelineTitle: "6 关决策流水线",
+        pipelineModeSingle: "单轮亮灯",
+        pipelineModeFunnel: "静态规矩与全周漏斗",
+        singleLegacyNotice: "该旧版结论未记录结构化决策轨迹，6 关状态显示为待补充；仍可查阅摘要、依据与快照。",
+        singleMissingStage: "未上报该关卡状态",
+        funnelSummary: (traced, legacy, total) =>
+          `共 ${total} 条结论：已追踪 ${traced} 条，旧版待补充 ${legacy} 条`,
+        funnelSurvivalLabel: (survived, traced, pct) => `留存 ${survived}/${traced}（${pct}%）`,
+        funnelStagePassLabel: (pct) => `本关通过率 ${pct}%`,
+        funnelBlockedFilterBtn: (count) => `筛选拦截 ${count}`,
+        funnelBlockedFilterActive: "取消拦截筛选",
+        funnelEmptyNotice: "当前无已追踪决策轨迹的结论，漏斗统计将在写入后自动汇聚。",
+        conflictsTitle: (count) => `检测到 ${count} 项子账户规矩与基线冲突`,
+        conflictsAlignedNotice: "当前子账户风控参数与默认安全基线及历史记录一致",
+        conflictSeverityWarn: "偏离预警",
+        conflictSeverityDanger: "高风险越界",
+        conflictAffectedCount: (count) => `涉及 ${count} 条结论`,
+        conflictMessages: {
+          MAX_COMPOSITE_LEVERAGE_EXCEEDED: (actual, expected) =>
+            `综合杠杆上限当前为 ${actual}x，高于默认安全基线 ${expected}x`,
+          DEFAULT_R_UNIT_EXCEEDED: (actual, expected) =>
+            `默认单笔风险比例当前为 ${actual}%，高于默认基线 ${expected}%`,
+          MAX_SINGLE_R_EXCEEDED: (actual, expected) =>
+            `单笔最大风险上限当前为 ${actual}%，高于默认安全基线 ${expected}%`,
+          MIN_NET_RR_BELOW_BASELINE: (actual, expected) =>
+            `最低净盈亏比门槛当前为 ${actual}，低于默认基线 ${expected}`,
+          DAILY_LOSS_LIMIT_EXCEEDED: (actual, expected) =>
+            `日内亏损熔断上限当前为 ${actual}%，高于默认基线 ${expected}%`,
+          PEAK_DRAWDOWN_HARD_EXCEEDED: (actual, expected) =>
+            `峰值回撤硬停止线当前为 ${actual}%，高于默认基线 ${expected}%`,
+          LIQ_SAFETY_BUFFER_BELOW_BASELINE: (actual, expected) =>
+            `强平安全缓冲当前为 ${actual}%，低于默认基线 ${expected}%`,
+          RECORDED_MIN_RR_MISMATCH: (actual, expected, count) =>
+            `${count} 条历史结论记录的最低盈亏比门槛为 ${expected}，与当前子账户配置 ${actual} 不一致`,
+        },
+        ruleContracts: {
+          trigger: "仅在有效唤醒事件与收线锚点触发，过滤无锚空转",
+          systemHealth: (modeLabel, dailyLoss, peakDd) =>
+            `模式：${modeLabel} · 日亏熔断 ≤ ${dailyLoss}% · 硬回撤 ≤ ${peakDd}%`,
+          systemHealthNoAccount: (modeLabel, dailyLoss, peakDd) =>
+            `模式：${modeLabel} · 默认日亏 ≤ ${dailyLoss}% · 默认硬回撤 ≤ ${peakDd}%`,
+          regime: (highVolPct, riskScale) =>
+            `高波动阈值 ${highVolPct}% 分位 · 降档系数 ×${riskScale}`,
+          structure: (minRr) => `候选计划净盈亏比需 ≥ ${minRr}，否则仅留幽灵框参考`,
+          sizing: (maxLev, defaultR, maxSingleR, liqBuffer) =>
+            `杠杆 ≤ ${maxLev}x · 默认 ${defaultR}% / 上限 ${maxSingleR}% · 强平缓冲 ≥ ${liqBuffer}%`,
+          output: "结论只追加不可变落盘，画线与预警按来源隔离",
+        },
+        matrixTitle: "迷你 6 灯阵轨迹表",
+        matrixCols: {
+          timeMarket: "时间 / 标的（周期）",
+          conclusion: "结论与标签",
+          gates: "6 关灯阵",
+          artifacts: "产物概要",
+        },
+        legacyGateBadge: "待补充",
+        legacyGateTooltip: (stageLabel) => `${stageLabel} · 旧版记录待补充`,
+        artifactsOverlayCount: (count) => `画线 ${count}`,
+        artifactsAlertCount: (count) => `预警 ${count}`,
+        artifactsGhostSetup: "幽灵框",
+        artifactsNone: "—",
+        detailTitle: "选中轮次详情",
+        detailEmpty: "请选择一条结论查看详情与零前视反事实标尺。",
+        jumpToTradeBtn: "在主图精确定位 ↗",
+        consideredSetupTitle: "评估放弃的候选计划",
+        opsSummaryTitle: "执行与操作统计",
+        counterfactualTitle: "零前视事后标尺（+4h / +24h）",
+        counterfactualNote: "严格从锚点之后的下一根完整 K 线开盘价起算，排除盘中未收线前视。",
+        counterfactualLoading: "正在读取后续行情...",
+        counterfactualDirectionLong: "按多头口径",
+        counterfactualDirectionShort: "按空头口径",
+        counterfactualHorizonLabel: (hours) => `+${hours} 小时`,
+        counterfactualInsufficient: "样本不足",
+        counterfactualInsufficientHint: "锚点后缺少完整覆盖该窗口的已收盘行情。",
+        counterfactualEntryLabel: "基准开盘",
+        counterfactualCloseLabel: "窗口收盘",
+        counterfactualReturnLabel: "涨跌",
+        counterfactualMfeLabel: "最大浮盈",
+        counterfactualMaeLabel: "最大回撤",
+        counterfactualBarsLabel: (count) => `完整 K 线 ${count} 根`,
+        legendLabel: "灯色：绿通过 · 黄告警 · 红拦截 · 灰跳过 / 待补充",
+      },
     },
   },
   decisionTrace: {
@@ -4758,6 +4919,101 @@ const EN_MESSAGES: WorkbenchMessages = {
         status: "Status",
         modeRec: "Mode Rec",
         discrepancies: "Discrepancies",
+      },
+      auditTrajectory: {
+        viewTrajectoryBtn: "Trajectory & Gates",
+        viewCardsBtn: "Card List",
+        blockedStageAll: "All Stages",
+        blockedStagePrefix: "Blocked: ",
+        pipelineTitle: "6-Gate Decision Pipeline",
+        pipelineModeSingle: "Single Run",
+        pipelineModeFunnel: "Rules & Funnel",
+        singleLegacyNotice:
+          "Legacy conclusion without structured decision trace; 6 gates display pending state while preserving summary, rationale, and snapshot links.",
+        singleMissingStage: "Stage not reported",
+        funnelSummary: (traced, legacy, total) =>
+          `${total} conclusions: ${traced} traced, ${legacy} legacy pending`,
+        funnelSurvivalLabel: (survived, traced, pct) =>
+          `Survived ${survived}/${traced} (${pct}%)`,
+        funnelStagePassLabel: (pct) => `Stage pass ${pct}%`,
+        funnelBlockedFilterBtn: (count) => `Filter ${count} blocked`,
+        funnelBlockedFilterActive: "Clear stage filter",
+        funnelEmptyNotice:
+          "No traced conclusions in this set yet. Funnel metrics populate automatically once decision traces are recorded.",
+        conflictsTitle: (count) =>
+          `${count} Sub-Account Rule Conflict${count === 1 ? "" : "s"} Detected`,
+        conflictsAlignedNotice:
+          "Active sub-account risk guardrails align with Talaria defaults and recorded conclusions",
+        conflictSeverityWarn: "Deviation",
+        conflictSeverityDanger: "Guardrail Breach",
+        conflictAffectedCount: (count) =>
+          `${count} conclusion${count === 1 ? "" : "s"} affected`,
+        conflictMessages: {
+          MAX_COMPOSITE_LEVERAGE_EXCEEDED: (actual, expected) =>
+            `Max composite leverage is ${actual}x, exceeding default guardrail ${expected}x`,
+          DEFAULT_R_UNIT_EXCEEDED: (actual, expected) =>
+            `Default R unit is ${actual}%, exceeding baseline ${expected}%`,
+          MAX_SINGLE_R_EXCEEDED: (actual, expected) =>
+            `Max single-trade risk is ${actual}%, exceeding default guardrail ${expected}%`,
+          MIN_NET_RR_BELOW_BASELINE: (actual, expected) =>
+            `Minimum net R:R is ${actual}, below baseline ${expected}`,
+          DAILY_LOSS_LIMIT_EXCEEDED: (actual, expected) =>
+            `Daily loss limit is ${actual}%, exceeding baseline ${expected}%`,
+          PEAK_DRAWDOWN_HARD_EXCEEDED: (actual, expected) =>
+            `Peak drawdown hard stop is ${actual}%, exceeding baseline ${expected}%`,
+          LIQ_SAFETY_BUFFER_BELOW_BASELINE: (actual, expected) =>
+            `Liquidation safety buffer is ${actual}%, below baseline ${expected}%`,
+          RECORDED_MIN_RR_MISMATCH: (actual, expected, count) =>
+            `${count} recorded conclusion${count === 1 ? "" : "s"} used min R:R ${expected}, conflicting with active sub-account setting ${actual}`,
+        },
+        ruleContracts: {
+          trigger: "Fires on valid wakeup events and closed-bar anchors",
+          systemHealth: (modeLabel, dailyLoss, peakDd) =>
+            `Mode: ${modeLabel} · Daily loss ≤ ${dailyLoss}% · Hard DD ≤ ${peakDd}%`,
+          systemHealthNoAccount: (modeLabel, dailyLoss, peakDd) =>
+            `Mode: ${modeLabel} · Default daily ≤ ${dailyLoss}% · Hard DD ≤ ${peakDd}%`,
+          regime: (highVolPct, riskScale) =>
+            `High-vol ≥ p${highVolPct} · Risk scale ×${riskScale}`,
+          structure: (minRr) => `Candidate setup net R:R ≥ ${minRr}, otherwise ghost preview only`,
+          sizing: (maxLev, defaultR, maxSingleR, liqBuffer) =>
+            `Lev ≤ ${maxLev}x · Default ${defaultR}% / Max ${maxSingleR}% · Liq buf ≥ ${liqBuffer}%`,
+          output: "Append-only immutable conclusions; overlays & alerts isolated by source",
+        },
+        matrixTitle: "6-LED Trajectory Matrix",
+        matrixCols: {
+          timeMarket: "Time / Market (TF)",
+          conclusion: "Conclusion & Badges",
+          gates: "6-Gate LEDs",
+          artifacts: "Artifacts",
+        },
+        legacyGateBadge: "Pending",
+        legacyGateTooltip: (stageLabel) => `${stageLabel} · Legacy record pending trace`,
+        artifactsOverlayCount: (count) => `Overlays ${count}`,
+        artifactsAlertCount: (count) => `Alerts ${count}`,
+        artifactsGhostSetup: "Ghost",
+        artifactsNone: "—",
+        detailTitle: "Selected Conclusion Detail",
+        detailEmpty: "Select a conclusion to inspect its details and zero-lookahead rulers.",
+        jumpToTradeBtn: "Locate on Chart ↗",
+        consideredSetupTitle: "Rejected Candidate Setup",
+        opsSummaryTitle: "Operation Summary",
+        counterfactualTitle: "Zero-Lookahead Counterfactual (+4h / +24h)",
+        counterfactualNote:
+          "Strictly starts at the first full bar open at or after the anchor timestamp (no intrabar lookahead).",
+        counterfactualLoading: "Loading subsequent bars...",
+        counterfactualDirectionLong: "Long basis",
+        counterfactualDirectionShort: "Short basis",
+        counterfactualHorizonLabel: (hours) => `+${hours}h`,
+        counterfactualInsufficient: "Insufficient sample",
+        counterfactualInsufficientHint:
+          "Not enough closed bars after the anchor to cover the full window.",
+        counterfactualEntryLabel: "Entry Open",
+        counterfactualCloseLabel: "Window Close",
+        counterfactualReturnLabel: "Return",
+        counterfactualMfeLabel: "Max Favorable",
+        counterfactualMaeLabel: "Max Drawdown",
+        counterfactualBarsLabel: (count) => `${count} complete bars`,
+        legendLabel: "LEDs: Green Pass · Amber Warn · Red Block · Gray Skip / Pending",
       },
     },
   },

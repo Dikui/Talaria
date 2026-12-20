@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Download, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Crosshair, Download, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
 import {
   ANALYSIS_CONCLUSION_VERDICTS,
   type AnalysisConclusion,
@@ -9,9 +9,11 @@ import {
   type AnalysisMode,
   type AuditDecision,
   type AuditPrincipal,
+  type DecisionGateStage,
   type LedgerTransferStatus,
   type OutputSource,
 } from "@talaria/types";
+import { STAGE_ORDER, matchesBlockedGateFilter } from "../../chart/audit-trajectory.js";
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import { triggerBrowserDownload } from "../lib/download.js";
 import {
@@ -24,6 +26,7 @@ import {
   localizeLedgerPurpose,
   type WorkbenchMessages,
 } from "../lib/i18n.js";
+import { AuditConclusionsTrajectoryView } from "./AuditConclusionsTrajectoryView.js";
 
 type AuditSubTab = "journal" | "ledger" | "security" | "conclusions";
 type JournalComplianceFilter = "all" | "violation" | "compliant";
@@ -33,6 +36,8 @@ type SecurityPrincipalFilter = "ALL" | AuditPrincipal;
 type ConclusionSourceFilter = "ALL" | OutputSource;
 type ConclusionVerdictFilter = "ALL" | AnalysisConclusionVerdict;
 type ConclusionModeFilter = "ALL" | AnalysisMode;
+type ConclusionBlockedStageFilter = "ALL" | DecisionGateStage;
+type ConclusionsViewMode = "trajectory" | "cards";
 
 function formatConclusionsFallbackExport(
   items: readonly AnalysisConclusion[],
@@ -107,6 +112,11 @@ function areAmountsZeroSum(amounts: readonly string[]): boolean {
 export function LedgerJournalWorkspace() {
   const {
     messages: t,
+    locale,
+    timeframe,
+    bars = [],
+    systemMode = "ACTIVE",
+    subAccounts = [],
     activeSubAccountId = "paper-default",
     accountSummary = null,
     ledgerTransfers = [],
@@ -118,9 +128,12 @@ export function LedgerJournalWorkspace() {
     conclusionsTotalCount,
     conclusionsNextCursor = null,
     conclusionsLoading = false,
+    focusedConclusionId = null,
     refreshConclusions,
     loadMoreConclusions,
     exportConclusions,
+    queryCounterfactualBars,
+    focusConclusionInTrade,
     inspectSnapshot,
     setActiveWorkspaceMode,
     reconcileExecutionVenue,
@@ -129,8 +142,15 @@ export function LedgerJournalWorkspace() {
   const ep = t.executionPanel;
   const bu = t.benchmarkUi;
   const au = bu.audit;
+  const at = au.auditTrajectory;
 
-  const [activeTab, setActiveTab] = useState<AuditSubTab>("journal");
+  const [activeTab, setActiveTab] = useState<AuditSubTab>(() =>
+    focusedConclusionId ? "conclusions" : "journal",
+  );
+  const [conclusionsView, setConclusionsView] = useState<ConclusionsViewMode>("trajectory");
+  const [selectedConclusionId, setSelectedConclusionId] = useState<string | null>(
+    focusedConclusionId,
+  );
   const [journalFilter, setJournalFilter] = useState<JournalComplianceFilter>("all");
   const [ledgerStatusFilter, setLedgerStatusFilter] = useState<LedgerStatusFilter>("ALL");
   const [decisionFilter, setDecisionFilter] = useState<SecurityDecisionFilter>("DENY");
@@ -141,8 +161,21 @@ export function LedgerJournalWorkspace() {
     useState<ConclusionVerdictFilter>("ALL");
   const [conclusionModeFilter, setConclusionModeFilter] =
     useState<ConclusionModeFilter>("ALL");
+  const [conclusionBlockedStageFilter, setConclusionBlockedStageFilter] =
+    useState<ConclusionBlockedStageFilter>("ALL");
   const [conclusionSearch, setConclusionSearch] = useState<string>("");
   const [reconciling, setReconciling] = useState(false);
+
+  useEffect(() => {
+    if (!focusedConclusionId) return;
+    setActiveTab("conclusions");
+    setSelectedConclusionId(focusedConclusionId);
+  }, [focusedConclusionId]);
+
+  const activeSubAccount = useMemo(
+    () => subAccounts.find((s) => s.subAccountId === activeSubAccountId) ?? subAccounts[0] ?? null,
+    [activeSubAccountId, subAccounts],
+  );
 
   const conservationSummary = useMemo(() => {
     let unbalancedCount = 0;
@@ -212,6 +245,9 @@ export function LedgerJournalWorkspace() {
       if (conclusionModeFilter !== "ALL" && item.analysisMode !== conclusionModeFilter) {
         return false;
       }
+      if (!matchesBlockedGateFilter(item, conclusionBlockedStageFilter)) {
+        return false;
+      }
       if (q) {
         const hay = [
           item.title,
@@ -228,6 +264,7 @@ export function LedgerJournalWorkspace() {
       return true;
     });
   }, [
+    conclusionBlockedStageFilter,
     conclusionModeFilter,
     conclusionSearch,
     conclusionSourceFilter,
@@ -269,6 +306,26 @@ export function LedgerJournalWorkspace() {
     }
     const fallback = formatConclusionsFallbackExport(filteredConclusions, format, t);
     triggerBrowserDownload(fallback.filename, fallback.content, fallback.mimeType);
+  };
+
+  const handleJumpToTrade = (conclusion: AnalysisConclusion) => {
+    if (focusConclusionInTrade) {
+      void focusConclusionInTrade(conclusion);
+      return;
+    }
+    setActiveWorkspaceMode?.("trade");
+    const snapId = conclusion.snapshotIds[0];
+    if (snapId) {
+      void inspectSnapshot(snapId, {
+        triggerTs: conclusion.cutoffTs ?? conclusion.createdTs,
+        triggerLabel: conclusion.title,
+      });
+    }
+  };
+
+  const handleInspectConclusionSnapshot = (conclusion: AnalysisConclusion, snapId: string) => {
+    setActiveWorkspaceMode?.("trade");
+    void inspectSnapshot(snapId, { triggerLabel: conclusion.title });
   };
 
   const handleReconcile = async () => {
@@ -738,6 +795,30 @@ export function LedgerJournalWorkspace() {
               </span>
             </div>
             <div className="audit-filter-row">
+              <div className="audit-segmented-toggle" role="group" aria-label={bu.audit.conclusionsTab}>
+                <button
+                  type="button"
+                  data-testid="conclusions-view-trajectory"
+                  aria-pressed={conclusionsView === "trajectory"}
+                  className={
+                    conclusionsView === "trajectory" ? "btn-primary btn-xs" : "btn-secondary btn-xs"
+                  }
+                  onClick={() => setConclusionsView("trajectory")}
+                >
+                  {at.viewTrajectoryBtn}
+                </button>
+                <button
+                  type="button"
+                  data-testid="conclusions-view-cards"
+                  aria-pressed={conclusionsView === "cards"}
+                  className={
+                    conclusionsView === "cards" ? "btn-primary btn-xs" : "btn-secondary btn-xs"
+                  }
+                  onClick={() => setConclusionsView("cards")}
+                >
+                  {at.viewCardsBtn}
+                </button>
+              </div>
               <button
                 type="button"
                 className="btn-secondary btn-xs"
@@ -814,6 +895,23 @@ export function LedgerJournalWorkspace() {
               <option value="LIVE">{au.analysisModes.LIVE}</option>
               <option value="BACKTEST">{au.analysisModes.BACKTEST}</option>
             </select>
+            <select
+              className="compact-input audit-principal-select"
+              data-testid="conclusions-filter-blocked-stage"
+              aria-label={at.blockedStagePrefix}
+              value={conclusionBlockedStageFilter}
+              onChange={(e) =>
+                setConclusionBlockedStageFilter(e.target.value as ConclusionBlockedStageFilter)
+              }
+            >
+              <option value="ALL">{at.blockedStageAll}</option>
+              {STAGE_ORDER.map((stage) => (
+                <option key={stage} value={stage}>
+                  {at.blockedStagePrefix}
+                  {t.decisionTrace.gateStages[stage]}
+                </option>
+              ))}
+            </select>
             <input
               type="search"
               className="compact-input conclusions-search-input"
@@ -828,12 +926,31 @@ export function LedgerJournalWorkspace() {
             <div className="terminal-empty mono-small" data-testid="conclusions-empty">
               {bu.audit.emptyConclusions}
             </div>
+          ) : conclusionsView === "trajectory" ? (
+            <AuditConclusionsTrajectoryView
+              allConclusions={conclusions}
+              filteredConclusions={filteredConclusions}
+              selectedConclusionId={selectedConclusionId}
+              focusedConclusionId={focusedConclusionId}
+              onSelectConclusion={setSelectedConclusionId}
+              blockedStageFilter={conclusionBlockedStageFilter}
+              onBlockedStageFilterChange={setConclusionBlockedStageFilter}
+              activeSubAccount={activeSubAccount}
+              systemMode={systemMode}
+              locale={locale}
+              messages={t}
+              bars={bars}
+              activeTimeframe={timeframe}
+              queryCounterfactualBars={queryCounterfactualBars}
+              onJumpToTrade={handleJumpToTrade}
+              onInspectSnapshot={handleInspectConclusionSnapshot}
+            />
           ) : (
             <div className="conclusions-list" data-testid="conclusions-list">
               {filteredConclusions.map((item) => (
                 <article
                   key={item.conclusionId}
-                  className="item-card conclusion-card"
+                  className={`item-card conclusion-card${focusedConclusionId === item.conclusionId ? " is-focused" : ""}`}
                   data-testid={`conclusion-card-${item.conclusionId}`}
                 >
                   <div className="item-row">
@@ -883,16 +1000,21 @@ export function LedgerJournalWorkspace() {
                   )}
 
                   <div className="conclusion-links-row">
+                    <button
+                      type="button"
+                      className="btn-secondary btn-xs audit-jump-btn"
+                      data-testid={`conclusion-card-jump-${item.conclusionId}`}
+                      onClick={() => handleJumpToTrade(item)}
+                    >
+                      <Crosshair size={11} aria-hidden="true" /> {at.jumpToTradeBtn}
+                    </button>
                     {item.snapshotIds.map((snapId) => (
                       <button
                         key={`${item.conclusionId}-${snapId}`}
                         type="button"
                         className="snapshot-link-btn"
                         data-testid={`conclusion-snapshot-${snapId}`}
-                        onClick={() => {
-                          setActiveWorkspaceMode?.("trade");
-                          void inspectSnapshot(snapId, { triggerLabel: item.title });
-                        }}
+                        onClick={() => handleInspectConclusionSnapshot(item, snapId)}
                       >
                         {t.snapshotBtn(snapId)}
                       </button>

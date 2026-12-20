@@ -160,6 +160,7 @@ export interface PendingTrajectoryFocus {
   readonly snapshotId?: string;
   readonly centerTs: number;
   readonly instrumentId?: string;
+  readonly timeframe?: Timeframe;
   readonly nonce: number;
 }
 
@@ -287,6 +288,12 @@ export interface WorkbenchContextValue {
   setBriefingsIncludeArchived?(include: boolean): void;
   refreshConclusions?(filter?: AnalysisConclusionListFilter): Promise<void>;
   loadMoreConclusions?(): Promise<void>;
+  queryCounterfactualBars?(input: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly cutoffTs?: number;
+    readonly limitBars?: number;
+  }): Promise<readonly BarRecord[]>;
   exportConclusions?(
     filter?: AnalysisConclusionListFilter,
     format?: AnalysisConclusionExportFormat,

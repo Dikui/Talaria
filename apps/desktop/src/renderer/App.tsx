@@ -5,6 +5,7 @@ import {
   MAX_PINNED_COLLECTORS,
   NOOP_HEALTH_READER,
   OUTPUT_SOURCES,
+  TIMEFRAMES,
   assertDecimalStr,
   resolveAlertStatus,
   type AgentReplayDecisionInput,
@@ -2638,19 +2639,48 @@ export function App({
     setPendingTrajectoryFocus(null);
   }, []);
 
+  const queryCounterfactualBars = useCallback(
+    async (input: {
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly cutoffTs?: number;
+      readonly limitBars?: number;
+    }): Promise<readonly BarRecord[]> => {
+      const view = await gatewayClient.queryBars(
+        input.instrumentId,
+        input.timeframe,
+        input.cutoffTs,
+        input.limitBars ?? 60,
+        false,
+      );
+      return view.bars;
+    },
+    [gatewayClient],
+  );
+
   const focusConclusionInTrade = useCallback(
     async (conclusion: AnalysisConclusion) => {
       const targetInstrument = conclusion.instrumentIds[0];
+      const rawTimeframe = conclusion.timeframes[0];
+      const targetTimeframe =
+        rawTimeframe && TIMEFRAMES.includes(rawTimeframe) ? rawTimeframe : undefined;
       const centerTs = conclusion.cutoffTs ?? conclusion.createdTs;
       const snapshotId = conclusion.snapshotIds[0];
       setFocusedConclusionId(conclusion.conclusionId);
       setActiveWorkspaceMode("trade");
-      if (
-        !snapshotId &&
-        targetInstrument &&
-        targetInstrument !== activeMarketRef.current.instrumentId
-      ) {
-        setInstrumentId(targetInstrument);
+      if (!snapshotId) {
+        if (
+          targetInstrument &&
+          targetInstrument !== activeMarketRef.current.instrumentId
+        ) {
+          setInstrumentId(targetInstrument);
+        }
+        if (
+          targetTimeframe &&
+          targetTimeframe !== activeMarketRef.current.timeframe
+        ) {
+          setTimeframe(targetTimeframe);
+        }
       }
       trajectoryFocusSeqRef.current += 1;
       setPendingTrajectoryFocus({
@@ -2658,6 +2688,7 @@ export function App({
         ...(snapshotId ? { snapshotId } : {}),
         centerTs,
         ...(targetInstrument ? { instrumentId: targetInstrument } : {}),
+        ...(targetTimeframe ? { timeframe: targetTimeframe } : {}),
         nonce: trajectoryFocusSeqRef.current,
       });
       if (snapshotId) {
@@ -2667,7 +2698,7 @@ export function App({
         });
       }
     },
-    [inspectSnapshot],
+    [inspectSnapshot, setInstrumentId, setTimeframe],
   );
 
   const openConclusionInAudit = useCallback((conclusionId: string) => {
@@ -4009,6 +4040,7 @@ export function App({
     setFocusedConclusionId,
     pendingTrajectoryFocus,
     clearPendingTrajectoryFocus,
+    queryCounterfactualBars,
     focusConclusionInTrade,
     openConclusionInAudit,
     refreshExecutionState,
