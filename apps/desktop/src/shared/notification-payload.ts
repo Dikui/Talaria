@@ -2,6 +2,8 @@ import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
   resolveAlertSource,
   resolveAlertStatus,
+  resolveWatchlistAlertSource,
+  resolveWatchlistAlertStatus,
   type AnomalySeverity,
   type ChartOverlay,
   type CoreEvent,
@@ -43,9 +45,11 @@ export interface AnomalyNotificationTrackState {
 
 export interface NotificationDedupState {
   readonly triggerIds: Set<string>;
+  readonly watchlistBatchIds: Set<string>;
   readonly overlayIds: Set<string>;
   readonly briefingIds: Set<string>;
   readonly alertIds: Set<string>;
+  readonly watchlistAlertIds: Set<string>;
   readonly completedWakeupIds: Set<string>;
   readonly pluginReloadKeys: Set<string>;
   readonly anomalyStates: Map<string, AnomalyNotificationTrackState>;
@@ -100,9 +104,11 @@ function setBoundedMapEntry<K, V>(
 export function createNotificationDedupState(): NotificationDedupState {
   return {
     triggerIds: new Set<string>(),
+    watchlistBatchIds: new Set<string>(),
     overlayIds: new Set<string>(),
     briefingIds: new Set<string>(),
     alertIds: new Set<string>(),
+    watchlistAlertIds: new Set<string>(),
     completedWakeupIds: new Set<string>(),
     pluginReloadKeys: new Set<string>(),
     anomalyStates: new Map<string, AnomalyNotificationTrackState>(),
@@ -182,6 +188,58 @@ export function buildDesktopNotificationPayload(
         eventId: trig.triggerId,
         snapshotId: trig.snapshotId,
         ts: trig.triggerBar?.tsEvent ?? trig.tsTriggered,
+      },
+    });
+  }
+
+  if (event.type === "watchlist_alert.triggered") {
+    const batch = event.batch;
+    if (!addBoundedId(dedup.watchlistBatchIds, batch.batchId)) {
+      return null;
+    }
+    const primary = batch.hits[0]!;
+    const isSingle = batch.hits.length === 1;
+    const title = isSingle
+      ? isZh
+        ? `清单预警触发 · ${primary.instrumentId}`
+        : `Watchlist Alert · ${primary.instrumentId}`
+      : isZh
+        ? `清单预警批量命中 · ${batch.hits.length} 个标的`
+        : `Watchlist Alert Batch · ${batch.hits.length} symbols`;
+    const body = isSingle
+      ? `${batch.watchlistAlertName}: ${localizeAlertTriggerMessage(primary.message, locale)} (${batch.timeframe} @ ${primary.triggerPrice})`
+      : (() => {
+          const preview = batch.hits
+            .slice(0, 5)
+            .map((h) => h.instrumentId)
+            .join(", ");
+          const overflow =
+            batch.hits.length > 5
+              ? isZh
+                ? ` 等 ${batch.hits.length} 个标的`
+                : ` +${batch.hits.length - 5} more`
+              : "";
+          const suppressed =
+            batch.suppressedCount > 0
+              ? isZh
+                ? `（已抑制 ${batch.suppressedCount} 次）`
+                : ` (${batch.suppressedCount} suppressed)`
+              : "";
+          return isZh
+            ? `${batch.watchlistAlertName}：命中 ${preview}${overflow}${suppressed}`
+            : `${batch.watchlistAlertName}: ${preview}${overflow}${suppressed}`;
+        })();
+    return finalizeDesktopNotificationPayload("trading_alerts", config, {
+      title,
+      body,
+      target: {
+        kind: "alert_triggered",
+        instrumentId: primary.instrumentId,
+        timeframe: batch.timeframe,
+        panel: "triggers",
+        eventId: batch.batchId,
+        snapshotId: primary.snapshotId,
+        ts: primary.triggerBar?.tsEvent ?? primary.tsTriggered,
       },
     });
   }
@@ -273,6 +331,44 @@ export function buildDesktopNotificationPayload(
         timeframe: rule.timeframe,
         panel: "alerts",
         eventId: rule.alertId,
+        ...(rule.snapshotId !== undefined ? { snapshotId: rule.snapshotId } : {}),
+        ts: rule.createdTs,
+      },
+    });
+  }
+
+  if (event.type === "watchlist_alert.updated") {
+    const rule = event.watchlistAlert;
+    const isNew = addBoundedId(dedup.watchlistAlertIds, rule.watchlistAlertId);
+    if (
+      !isNew ||
+      resolveWatchlistAlertSource(rule) !== "AI" ||
+      resolveWatchlistAlertStatus(rule) !== "active" ||
+      rule.createdTs !== rule.updatedTs
+    ) {
+      return null;
+    }
+    const targetLabel =
+      rule.target.kind === "dynamic_candidate_pool"
+        ? isZh
+          ? "动态候选池"
+          : "Dynamic Candidate Pool"
+        : isZh
+          ? `观察清单 ${rule.target.watchlistId}`
+          : `Watchlist ${rule.target.watchlistId}`;
+    const title = isZh
+      ? `AI 新增清单预警 · ${targetLabel}`
+      : `New AI Watchlist Alert · ${targetLabel}`;
+    const body = `${rule.name} (${rule.timeframe})`;
+    return finalizeDesktopNotificationPayload("ai_updates", config, {
+      title,
+      body,
+      target: {
+        kind: "ai_alert_created",
+        instrumentId: "",
+        timeframe: rule.timeframe,
+        panel: "alerts",
+        eventId: rule.watchlistAlertId,
         ...(rule.snapshotId !== undefined ? { snapshotId: rule.snapshotId } : {}),
         ts: rule.createdTs,
       },

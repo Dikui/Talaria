@@ -51,6 +51,7 @@ export {
   type HistoricalScanHandler,
   type HistoricalScanInput,
   type PatchAlertRuleInput,
+  type PatchWatchlistAlertRuleInput,
   type PatchWatchlistInput,
   type PermissionGatewayOptions,
   type PluginDescriptor,
@@ -65,6 +66,7 @@ export {
   type ScreenInstrumentsResult,
   type SubmitDraftInput,
   type UpsertAlertRuleInput,
+  type UpsertWatchlistAlertRuleInput,
   type UpsertWatchlistInput,
 } from "./permission-gateway.js";
 export {

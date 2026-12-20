@@ -35,7 +35,7 @@ const ONE_MINUTE_MS = 60_000;
 const MAX_PENDING_BUCKETS_PER_STREAM = 4;
 const ZERO_DEC = assertDecimalStr("0");
 
-function isConsolidatableTimeframe(tf: Timeframe): tf is ConsolidatableTimeframe {
+export function isConsolidatableTimeframe(tf: Timeframe): tf is ConsolidatableTimeframe {
   return tf in MINUTES_BY_TF;
 }
 

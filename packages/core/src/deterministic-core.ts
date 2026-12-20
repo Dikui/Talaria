@@ -13,6 +13,7 @@ import {
   cmpDec,
   mulDec,
   resolveAlertStatus,
+  resolveWatchlistAlertStatus,
   subDec,
   type AlertCondition,
   type AlertRule,
@@ -53,6 +54,10 @@ import {
   type SystemTradingModeTransition,
   type Timeframe,
   type UpdateScannerConfigInput,
+  type WatchlistAlertBatchEvent,
+  type WatchlistAlertCondition,
+  type WatchlistAlertHit,
+  type WatchlistAlertRule,
 } from "@talaria/types";
 import {
   createPluginReadonlyContext,
@@ -63,6 +68,8 @@ import {
 } from "@talaria/plugin-sdk";
 import {
   BarConsolidator,
+  isConsolidatableTimeframe,
+  type ConsolidatableTimeframe,
 } from "./bar-consolidator.js";
 import {
   isClassicPlugin,
@@ -82,7 +89,9 @@ import {
   type BriefingListFilter,
   type HumanOverlayEditPatch,
   type OverlayListFilter,
+  type WatchlistAlertRuleListFilter,
 } from "./core-state-store.js";
+import { WatchlistAlertAggregator } from "./watchlist-alert-aggregator.js";
 import type { WatchlistListFilter } from "./watchlist-store.js";
 import { CoreEventStreamImpl } from "./event-stream.js";
 import { DisabledExecutionSeam } from "./execution-seam.js";
@@ -437,6 +446,13 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly barConsolidator = new BarConsolidator();
   private readonly lazyWarmupInFlight = new Map<string, Promise<number>>();
   private synthesizedBaseInstruments = new Set<string>();
+  private explicitSynthesizedTargets = new Map<string, Set<ConsolidatableTimeframe>>();
+  private watchlistSynthesizedTargets = new Map<string, Set<ConsolidatableTimeframe>>();
+  private watchlistDirectStreamTargets = new Map<
+    string,
+    { readonly instrumentId: string; readonly timeframe: Timeframe }
+  >();
+  private readonly watchlistAlertAggregator: WatchlistAlertAggregator;
   private readonly foundationUnsubscribers: Array<() => void> = [];
   private executionRoundUnsubscribe: (() => void) | null = null;
   private lastActiveRoundInstrumentKey = "";
@@ -471,6 +487,10 @@ export class DeterministicCore implements DeterministicCorePort {
     this.enableMarketScanner = options.enableMarketScanner === true;
     this.scannerConfig = this.store.getScannerConfig();
     this.latestCandidatePool = createEmptyDynamicCandidatePool(this.scannerConfig, this.now());
+    this.watchlistAlertAggregator = new WatchlistAlertAggregator({
+      now: this.now,
+      onFlushBatch: (batch) => this.handleWatchlistAlertBatchFlushed(batch),
+    });
     const executionEnabled = options.execution?.enabled !== false;
     if (executionEnabled) {
       const ledgerDbPath =
@@ -689,6 +709,7 @@ export class DeterministicCore implements DeterministicCorePort {
     this.activeStreams.clear();
     this.barConsolidator.clear();
     this.lazyWarmupInFlight.clear();
+    this.watchlistAlertAggregator.close();
     this.executionEngine?.close();
     this.store.close();
   }
@@ -727,6 +748,10 @@ export class DeterministicCore implements DeterministicCorePort {
     }
     this.scannerConfig = this.store.getScannerConfig();
     this.latestCandidatePool = createEmptyDynamicCandidatePool(this.scannerConfig, initTs);
+    this.watchlistAlertAggregator.loadInitialCooldowns(
+      this.store.getLatestTriggerTsByWatchlistAlertInstrument(),
+    );
+    await this.syncWatchlistAlertSubscriptions();
     if (this.enableMarketScanner && this.scannerConfig.enabled) {
       this.startMarketScannerLoop();
     }
@@ -765,6 +790,9 @@ export class DeterministicCore implements DeterministicCorePort {
       tsUtc: nowTs,
       pool: nextPool,
     });
+    if (!this.isClosed) {
+      void this.syncWatchlistAlertSubscriptions().catch(() => {});
+    }
     return nextPool;
   }
 
@@ -1317,6 +1345,7 @@ export class DeterministicCore implements DeterministicCorePort {
       tsUtc: this.now(),
       watchlist: saved,
     });
+    await this.syncWatchlistAlertSubscriptions();
     return saved;
   }
 
@@ -1330,7 +1359,179 @@ export class DeterministicCore implements DeterministicCorePort {
       tsUtc: this.now(),
       watchlist: deactivated,
     });
+    await this.syncWatchlistAlertSubscriptions();
     return deactivated;
+  }
+
+  getWatchlistAlertRule(watchlistAlertId: string): WatchlistAlertRule | null {
+    return this.store.getWatchlistAlertRule(watchlistAlertId);
+  }
+
+  async listWatchlistAlertRules(
+    filter?: WatchlistAlertRuleListFilter,
+  ): Promise<readonly WatchlistAlertRule[]> {
+    return this.store.listWatchlistAlertRules(filter);
+  }
+
+  async upsertWatchlistAlertRule(rule: WatchlistAlertRule): Promise<WatchlistAlertRule> {
+    const saved = this.store.upsertWatchlistAlertRule(rule);
+    if (resolveWatchlistAlertStatus(saved) !== "active" || !saved.enabled) {
+      this.watchlistAlertAggregator.clearRule(saved.watchlistAlertId);
+    }
+    this.eventStreamImpl.emit({
+      type: "watchlist_alert.updated",
+      tsUtc: this.now(),
+      watchlistAlert: saved,
+    });
+    await this.syncWatchlistAlertSubscriptions();
+    return saved;
+  }
+
+  async setWatchlistAlertRuleStatus(
+    watchlistAlertId: string,
+    status: AlertRuleStatus,
+    allowedSources?: readonly OutputSource[],
+  ): Promise<WatchlistAlertRule> {
+    const updated = this.store.setWatchlistAlertRuleStatus(
+      watchlistAlertId,
+      status,
+      this.now(),
+      allowedSources,
+    );
+    if (status !== "active") {
+      this.watchlistAlertAggregator.clearRule(watchlistAlertId);
+    }
+    this.eventStreamImpl.emit({
+      type: "watchlist_alert.updated",
+      tsUtc: this.now(),
+      watchlistAlert: updated,
+    });
+    await this.syncWatchlistAlertSubscriptions();
+    return updated;
+  }
+
+  async listWatchlistAlertBatches(
+    limit = 100,
+    watchlistAlertId?: string,
+  ): Promise<readonly WatchlistAlertBatchEvent[]> {
+    return this.store.listWatchlistAlertBatches(limit, watchlistAlertId);
+  }
+
+  flushWatchlistAlertBatches(): readonly WatchlistAlertBatchEvent[] {
+    return this.watchlistAlertAggregator.flushAll();
+  }
+
+  getWatchlistAlertSuppressedCount(watchlistAlertId: string): number {
+    return this.watchlistAlertAggregator.getSuppressedCount(watchlistAlertId);
+  }
+
+  private handleWatchlistAlertBatchFlushed(batch: WatchlistAlertBatchEvent): void {
+    if (this.isClosed) {
+      return;
+    }
+    const saved = this.store.recordWatchlistAlertBatch(batch);
+    this.eventStreamImpl.emit({
+      type: "watchlist_alert.triggered",
+      tsUtc: this.now(),
+      batch: saved,
+    });
+  }
+
+  private resolveWatchlistAlertInstruments(rule: WatchlistAlertRule): readonly string[] {
+    if (rule.target.kind === "dynamic_candidate_pool") {
+      return this.latestCandidatePool.entries.map((entry) => entry.instrumentId);
+    }
+    const wl = this.store.getWatchlist(rule.target.watchlistId);
+    if (!wl || !wl.active) {
+      return [];
+    }
+    return wl.instrumentIds;
+  }
+
+  private conditionNeedsHistoricalWarmup(condition: WatchlistAlertCondition): boolean {
+    return condition.kind === "indicator_condition" || condition.kind === "plugin_signal";
+  }
+
+  async syncWatchlistAlertSubscriptions(): Promise<void> {
+    if (this.isClosed) {
+      return;
+    }
+    const activeRules = this.store
+      .listWatchlistAlertRules()
+      .filter((r) => resolveWatchlistAlertStatus(r) === "active" && r.enabled);
+    const nextSynth = new Map<string, Set<ConsolidatableTimeframe>>();
+    const nextDirect = new Map<
+      string,
+      { readonly instrumentId: string; readonly timeframe: Timeframe }
+    >();
+    const warmupPairs = new Map<
+      string,
+      { readonly instrumentId: string; readonly timeframe: Timeframe }
+    >();
+
+    for (const rule of activeRules) {
+      const targetIds = this.resolveWatchlistAlertInstruments(rule);
+      const needsWarmup = this.conditionNeedsHistoricalWarmup(rule.condition);
+      for (const instrumentId of targetIds) {
+        if (!this.dataFoundation.instruments.get(instrumentId)) {
+          continue;
+        }
+        if (isConsolidatableTimeframe(rule.timeframe)) {
+          const set = nextSynth.get(instrumentId) ?? new Set<ConsolidatableTimeframe>();
+          set.add(rule.timeframe);
+          nextSynth.set(instrumentId, set);
+        } else {
+          nextDirect.set(`${instrumentId}:${rule.timeframe}`, {
+            instrumentId,
+            timeframe: rule.timeframe,
+          });
+        }
+        if (needsWarmup) {
+          warmupPairs.set(`${instrumentId}|${rule.timeframe}`, {
+            instrumentId,
+            timeframe: rule.timeframe,
+          });
+        }
+      }
+    }
+
+    this.watchlistSynthesizedTargets = nextSynth;
+    this.watchlistDirectStreamTargets = nextDirect;
+    await this.applyCombinedSynthesizedTargets();
+
+    for (const pair of warmupPairs.values()) {
+      void this.requestLazyWarmup(pair.instrumentId, pair.timeframe, 250).catch(() => {});
+    }
+  }
+
+  private async applyCombinedSynthesizedTargets(): Promise<void> {
+    const combined = new Map<string, Set<ConsolidatableTimeframe>>();
+    for (const [instrumentId, tfs] of this.explicitSynthesizedTargets.entries()) {
+      const set = combined.get(instrumentId) ?? new Set<ConsolidatableTimeframe>();
+      for (const tf of tfs) set.add(tf);
+      if (set.size > 0) combined.set(instrumentId, set);
+    }
+    for (const [instrumentId, tfs] of this.watchlistSynthesizedTargets.entries()) {
+      const set = combined.get(instrumentId) ?? new Set<ConsolidatableTimeframe>();
+      for (const tf of tfs) set.add(tf);
+      if (set.size > 0) combined.set(instrumentId, set);
+    }
+
+    const nextBases = new Set<string>();
+    const prevBases = this.synthesizedBaseInstruments;
+    for (const [instrumentId, tfs] of combined.entries()) {
+      this.barConsolidator.setTargetTimeframes(instrumentId, Array.from(tfs));
+      if (this.barConsolidator.getTargetTimeframes(instrumentId).length > 0) {
+        nextBases.add(instrumentId);
+      }
+    }
+    for (const oldId of prevBases) {
+      if (!nextBases.has(oldId)) {
+        this.barConsolidator.clearInstrument(oldId);
+      }
+    }
+    this.synthesizedBaseInstruments = nextBases;
+    await this.refreshManagedStreams();
   }
 
   getManagedStreamKeys(): readonly string[] {
@@ -1344,21 +1545,20 @@ export class DeterministicCore implements DeterministicCorePort {
   async setSynthesizedStreamTargets(
     targets: readonly { readonly instrumentId: string; readonly timeframes: readonly Timeframe[] }[],
   ): Promise<void> {
-    const nextBases = new Set<string>();
-    const prevBases = this.synthesizedBaseInstruments;
+    const nextExplicit = new Map<string, Set<ConsolidatableTimeframe>>();
     for (const target of targets) {
-      this.barConsolidator.setTargetTimeframes(target.instrumentId, target.timeframes);
-      if (this.barConsolidator.getTargetTimeframes(target.instrumentId).length > 0) {
-        nextBases.add(target.instrumentId);
+      const set = nextExplicit.get(target.instrumentId) ?? new Set<ConsolidatableTimeframe>();
+      for (const tf of target.timeframes) {
+        if (isConsolidatableTimeframe(tf)) {
+          set.add(tf);
+        }
+      }
+      if (set.size > 0) {
+        nextExplicit.set(target.instrumentId, set);
       }
     }
-    for (const oldId of prevBases) {
-      if (!nextBases.has(oldId)) {
-        this.barConsolidator.clearInstrument(oldId);
-      }
-    }
-    this.synthesizedBaseInstruments = nextBases;
-    await this.refreshManagedStreams();
+    this.explicitSynthesizedTargets = nextExplicit;
+    await this.applyCombinedSynthesizedTargets();
   }
 
   async requestLazyWarmup(
@@ -1535,6 +1735,11 @@ export class DeterministicCore implements DeterministicCorePort {
           instrumentId,
           timeframe: "1m",
         });
+      }
+    }
+    for (const [key, target] of this.watchlistDirectStreamTargets.entries()) {
+      if (this.dataFoundation.instruments.get(target.instrumentId)) {
+        desiredBars.set(key, target);
       }
     }
     return desiredBars;
@@ -2454,6 +2659,7 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     const triggered = await this.evaluateAlertsForTick(tick, projection);
+    await this.evaluateWatchlistAlertsForTick(tick, projection);
     if (this.executionEngine) {
       const currentFinest = this.executionTickTimeframeByInstrument.get(tick.instrumentId);
       if (
@@ -2722,8 +2928,199 @@ export class DeterministicCore implements DeterministicCorePort {
     return triggered;
   }
 
+  private async evaluateWatchlistAlertsForTick(
+    tick: MarketTickEvent,
+    projection: ChartStateProjection | null,
+  ): Promise<void> {
+    const rules = this.store
+      .listWatchlistAlertRules()
+      .filter(
+        (r) =>
+          resolveWatchlistAlertStatus(r) === "active" &&
+          r.enabled &&
+          r.timeframe === tick.timeframe &&
+          this.resolveWatchlistAlertInstruments(r).includes(tick.instrumentId),
+      );
+    if (rules.length === 0) {
+      return;
+    }
+
+    const instrumentHealth = this.healthReader.getInstrumentHealth(tick.instrumentId);
+    if (instrumentHealth.pauseAlerts) {
+      return;
+    }
+
+    const eligibleRules = rules.filter(
+      (r) => !this.watchlistAlertAggregator.isInCooldown(r, tick.instrumentId, tick.tsAvailable),
+    );
+    if (eligibleRules.length === 0) {
+      return;
+    }
+
+    const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
+    const prevClose = this.lastCloseByStream.get(streamKey);
+    const prevExtreme = this.lastBarExtremeByStream.get(streamKey);
+    const sameBarExtreme =
+      prevExtreme !== undefined && prevExtreme.tsEvent === tick.tsEvent ? prevExtreme : undefined;
+    const instrument = this.dataFoundation.instruments.get(tick.instrumentId);
+    const priceTick = instrument?.priceTick ?? assertDecimalStr("0");
+    const emptyOverlays = new Map<string, ChartOverlay>();
+
+    const indicatorRulesToEvaluate = tick.isBarClosed
+      ? eligibleRules.filter((r) => r.condition.kind === "indicator_condition")
+      : [];
+    const indicatorMatches =
+      indicatorRulesToEvaluate.length > 0
+        ? await evaluateIndicatorAlertRules({
+            rules: indicatorRulesToEvaluate.map((r) => ({
+              alertId: r.watchlistAlertId,
+              condition: r.condition,
+              source: r.source,
+            })),
+            tick,
+            registry: this.registry,
+            dataFoundation: this.dataFoundation,
+            attachExtraTimeframeBars: this.attachExtraTimeframeBars.bind(this),
+            defaultLimitBars: this.defaultLimitBars,
+          })
+        : new Map<string, IndicatorRuleEvaluationMatch>();
+
+    const pluginSignalRulesToEvaluate = tick.isBarClosed
+      ? eligibleRules.filter((r) => r.condition.kind === "plugin_signal")
+      : [];
+    const computedPluginIds = new Set(
+      (projection?.instances ?? []).map((inst) => inst.pluginId),
+    );
+    const missingSignalPluginIds = [
+      ...new Set(
+        pluginSignalRulesToEvaluate
+          .map((r) => (r.condition.kind === "plugin_signal" ? r.condition.pluginId : ""))
+          .filter((pid) => pid.length > 0 && !computedPluginIds.has(pid)),
+      ),
+    ];
+    const extraSignalProjection =
+      missingSignalPluginIds.length > 0
+        ? await this.computeChartStateInternal(
+            tick.instrumentId,
+            tick.timeframe,
+            tick.tsAvailable,
+            {
+              persistOverlays: false,
+              strictCutoff: true,
+              pluginIds: missingSignalPluginIds,
+            },
+          )
+        : null;
+    const combinedSignals: readonly EmittedPluginSignal[] = extraSignalProjection
+      ? [...(projection?.signals ?? []), ...extraSignalProjection.signals]
+      : (projection?.signals ?? []);
+    const extraPluginEntriesById = new Map<string, SnapshotPluginContextEntry[]>();
+    for (const inst of extraSignalProjection?.instances ?? []) {
+      const regPlugin = this.registry.get(inst.pluginId);
+      const isClassic = regPlugin ? isClassicPlugin(regPlugin) : inst.classic === true;
+      const entry: SnapshotPluginContextEntry = {
+        pluginId: inst.pluginId,
+        ...(inst.instanceId !== inst.pluginId ? { instanceId: inst.instanceId } : {}),
+        version: inst.version,
+        enabled: true,
+        params: inst.params,
+        ...(isClassic
+          ? {
+              classic: true,
+              displayName: inst.displayName,
+              source: "SCRIPT" as const,
+            }
+          : {}),
+      };
+      const existingList = extraPluginEntriesById.get(inst.pluginId);
+      if (existingList) {
+        existingList.push(entry);
+      } else {
+        extraPluginEntriesById.set(inst.pluginId, [entry]);
+      }
+    }
+
+    for (const rule of eligibleRules) {
+      const indicatorMatch = indicatorMatches.get(rule.watchlistAlertId);
+      const match = this.matchAlertCondition(
+        rule.condition,
+        rule,
+        tick,
+        prevClose,
+        sameBarExtreme,
+        emptyOverlays,
+        priceTick,
+        combinedSignals,
+        indicatorMatch,
+      );
+      if (!match.matched) {
+        continue;
+      }
+      if (!this.watchlistAlertAggregator.tryConsumeRateLimit(rule, tick.tsAvailable)) {
+        continue;
+      }
+
+      const basePluginContext = this.collectPluginContext();
+      const extraSignalEntries =
+        match.pluginId !== undefined ? extraPluginEntriesById.get(match.pluginId) : undefined;
+      let pluginContext: readonly SnapshotPluginContextEntry[] = basePluginContext;
+      if (indicatorMatch && indicatorMatch.triggeredEntries.length > 0) {
+        pluginContext = sortSnapshotPluginContextEntries([
+          ...pluginContext,
+          ...indicatorMatch.triggeredEntries.filter(
+            (entry) =>
+              !pluginContext.some(
+                (existing) =>
+                  existing.pluginId === entry.pluginId &&
+                  existing.instanceId === entry.instanceId,
+              ),
+          ),
+        ]);
+      }
+      if (extraSignalEntries && extraSignalEntries.length > 0 && match.pluginId !== undefined) {
+        const matchedPluginId = match.pluginId;
+        const overriddenInstanceIds = new Set(
+          extraSignalEntries.map((entry) => entry.instanceId),
+        );
+        pluginContext = sortSnapshotPluginContextEntries([
+          ...pluginContext.filter(
+            (existing) =>
+              existing.pluginId !== matchedPluginId ||
+              !overriddenInstanceIds.has(existing.instanceId),
+          ),
+          ...extraSignalEntries,
+        ]);
+      }
+
+      const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
+        {
+          instrumentId: tick.instrumentId,
+          timeframe: tick.timeframe,
+          cutoffTs: tick.tsAvailable,
+          limitBars: this.defaultLimitBars,
+          includeDerivatives: true,
+        },
+        "ALERT_TRIGGER",
+        { pluginContext },
+      );
+
+      const hit: WatchlistAlertHit = {
+        triggerId: `wtrig-${randomUUID()}`,
+        instrumentId: tick.instrumentId,
+        snapshotId: snapshot.snapshotId,
+        triggerPrice: match.triggerPrice ?? assertDecimalStr(tick.bar.close),
+        tsTriggered: tick.tsAvailable,
+        message: match.message,
+        triggerBar: tick.bar,
+        ...(prevClose !== undefined ? { prevClose } : {}),
+        ...(match.pluginId ? { pluginId: match.pluginId } : {}),
+      };
+      this.watchlistAlertAggregator.enqueueHit(rule, hit);
+    }
+  }
+
   private matchAlertCondition(
-    condition: AlertCondition,
+    condition: AlertCondition | WatchlistAlertCondition,
     rule: Pick<AlertRule, "createdTs" | "updatedTs">,
     tick: MarketTickEvent,
     prevClose: DecimalStr | undefined,

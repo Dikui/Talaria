@@ -1,0 +1,552 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type CoreEvent,
+  type DataFoundationPort,
+  type EvidenceSnapshot,
+  type Instrument,
+  type MarketTickEvent,
+  type MarketTickerSnapshot,
+  type ObservationWatchlist,
+  type PointInTimeView,
+  type Timeframe,
+  type WatchlistAlertBatchEvent,
+  type WatchlistAlertRule,
+} from "@talaria/types";
+import {
+  CrossSourceMutationError,
+  DeterministicCore,
+  WatchlistAlertRuleDeactivatedError,
+} from "../src/index.js";
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-walert-core-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  vi.useRealTimers();
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeInstrument(id: string, venue: "binance" | "okx", base: string): Instrument {
+  return {
+    instrumentId: id,
+    venue,
+    symbol: `${base}/USDT:USDT`,
+    baseAsset: base,
+    quoteAsset: "USDT",
+    contractType: "perpetual",
+    priceTick: assertDecimalStr("0.01"),
+    qtyStep: assertDecimalStr("0.001"),
+    priceScale: 2,
+    qtyScale: 3,
+    active: true,
+  };
+}
+
+function makeBar(
+  instrumentId: string,
+  timeframe: Timeframe,
+  tsEvent: number,
+  open: string,
+  high: string,
+  low: string,
+  close: string,
+  isClosed = true,
+  durationMs = 60_000,
+): BarRecord {
+  return {
+    instrumentId,
+    timeframe,
+    tsEvent,
+    tsAvailable: tsEvent + durationMs,
+    open: assertDecimalStr(open),
+    high: assertDecimalStr(high),
+    low: assertDecimalStr(low),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("10"),
+    quoteVolume: assertDecimalStr("1000"),
+    isClosed,
+  };
+}
+
+function makeTick(
+  instrumentId: string,
+  timeframe: Timeframe,
+  tsEvent: number,
+  open: string,
+  high: string,
+  low: string,
+  close: string,
+  isBarClosed = true,
+  durationMs = 60_000,
+): MarketTickEvent {
+  const bar = makeBar(instrumentId, timeframe, tsEvent, open, high, low, close, isBarClosed, durationMs);
+  return {
+    instrumentId,
+    timeframe,
+    tsEvent,
+    tsAvailable: bar.tsAvailable,
+    isBarClosed,
+    bar,
+  };
+}
+
+interface StubFoundationState {
+  readonly promoteCalls: Array<{ instrumentId: string; reason: string }>;
+  readonly warmupCalls: Array<{ instrumentId: string; timeframe: Timeframe; limitBars: number }>;
+  readonly snapshotCalls: Array<{ instrumentId: string; timeframe: Timeframe; cutoffTs: number }>;
+  readonly barsByKey: Map<string, BarRecord[]>;
+  tickers: MarketTickerSnapshot[];
+}
+
+function createStubDataFoundation(instruments: readonly Instrument[]): {
+  df: DataFoundationPort;
+  state: StubFoundationState;
+} {
+  const state: StubFoundationState = {
+    promoteCalls: [],
+    warmupCalls: [],
+    snapshotCalls: [],
+    barsByKey: new Map(),
+    tickers: [],
+  };
+  let snapSeq = 0;
+
+  const catalog = {
+    list: () => instruments,
+    get: (id: string) => instruments.find((i) => i.instrumentId === id) ?? null,
+    require: (id: string) => {
+      const found = instruments.find((i) => i.instrumentId === id);
+      if (!found) throw new Error(`Unknown instrument: ${id}`);
+      return found;
+    },
+    register: () => {},
+  };
+
+  const df: DataFoundationPort = {
+    instruments: catalog as unknown as DataFoundationPort["instruments"],
+    getLatestMarketTickers: () => state.tickers,
+    promoteToArchivedDataset: async (instrumentId: string, reason: string) => {
+      state.promoteCalls.push({ instrumentId, reason });
+      return true;
+    },
+    isArchivedInstrument: () => false,
+    warmupViewingHistory: async (instrumentId: string, timeframe: Timeframe, limitBars = 250) => {
+      state.warmupCalls.push({ instrumentId, timeframe, limitBars });
+      return 0;
+    },
+    async *subscribeRealtime(_instId: string, _tf: Timeframe, signal?: AbortSignal) {
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+    async *subscribeDerivatives(
+      _instId: string,
+      _opts: unknown,
+      signal?: AbortSignal,
+    ) {
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+    },
+    getEvidenceSnapshot: async () => null,
+    queryPit: async (query): Promise<PointInTimeView> => {
+      const instrument = catalog.require(query.instrumentId);
+      const bars = (state.barsByKey.get(`${query.instrumentId}:${query.timeframe}`) ?? []).filter(
+        (b) => b.tsAvailable <= query.cutoffTs,
+      );
+      return {
+        instrument,
+        timeframe: query.timeframe,
+        cutoffTs: query.cutoffTs,
+        bars,
+        derivatives: [],
+      };
+    },
+    freezeEvidenceSnapshot: async (query): Promise<EvidenceSnapshot> => {
+      snapSeq += 1;
+      state.snapshotCalls.push({
+        instrumentId: query.instrumentId,
+        timeframe: query.timeframe,
+        cutoffTs: query.cutoffTs,
+      });
+      return {
+        snapshotId: `snap-${snapSeq}-${query.instrumentId}`,
+        instrumentId: query.instrumentId,
+        timeframe: query.timeframe,
+        cutoffTs: query.cutoffTs,
+        reason: "ALERT_TRIGGER",
+        sha256: "0".repeat(64),
+        createdTs: query.cutoffTs,
+        barCount: 1,
+        derivativeCount: 0,
+      };
+    },
+  };
+
+  return { df, state };
+}
+
+function makeRule(overrides: Partial<WatchlistAlertRule> = {}): WatchlistAlertRule {
+  return {
+    watchlistAlertId: "walert-1",
+    name: "Breakout watch",
+    target: { kind: "watchlist", watchlistId: "wl-1" },
+    timeframe: "1m",
+    condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+    source: "HUMAN",
+    status: "active",
+    enabled: true,
+    perInstrumentCooldownMs: 900_000,
+    batchWindowMs: 10_000,
+    rateLimitWindowMs: 180_000,
+    maxTriggersPerWindow: 30,
+    createdTs: 1_700_000_000_000,
+    updatedTs: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+function makeWatchlist(
+  id: string,
+  instrumentIds: readonly string[],
+  source: "HUMAN" | "AI" = "HUMAN",
+): ObservationWatchlist {
+  return {
+    watchlistId: id,
+    name: `WL ${id}`,
+    source,
+    instrumentIds: [...instrumentIds],
+    active: true,
+    createdTs: 1_700_000_000_000,
+    updatedTs: 1_700_000_000_000,
+  };
+}
+
+describe("WatchlistAlert engine", () => {
+  it("enforces SQLite persistence, 3-source isolation, and soft-deactivation immutability", async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, "core_state.sqlite");
+    const insts = [makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC")];
+    const { df, state } = createStubDataFoundation(insts);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath,
+      includeClassicIndicators: false,
+      now: () => 1_700_000_000_000,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    await core.upsertWatchlist(makeWatchlist("wl-1", ["BINANCE:BTC-USDT-PERP"]));
+    const saved = await core.upsertWatchlistAlertRule(makeRule());
+    expect(saved.source).toBe("HUMAN");
+    expect(saved.status).toBe("active");
+
+    await expect(
+      core.upsertWatchlistAlertRule(makeRule({ source: "AI", name: "hijack" })),
+    ).rejects.toBeInstanceOf(CrossSourceMutationError);
+
+    await expect(
+      core.setWatchlistAlertRuleStatus("walert-1", "paused", ["AI"]),
+    ).rejects.toBeInstanceOf(CrossSourceMutationError);
+
+    const paused = await core.setWatchlistAlertRuleStatus("walert-1", "paused", ["HUMAN"]);
+    expect(paused.status).toBe("paused");
+    expect(paused.enabled).toBe(false);
+
+    const deactivated = await core.setWatchlistAlertRuleStatus("walert-1", "deactivated", ["HUMAN"]);
+    expect(deactivated.status).toBe("deactivated");
+
+    expect(await core.listWatchlistAlertRules()).toHaveLength(0);
+    expect(await core.listWatchlistAlertRules({ includeDeactivated: true })).toHaveLength(1);
+
+    await expect(
+      core.setWatchlistAlertRuleStatus("walert-1", "active", ["HUMAN"]),
+    ).rejects.toBeInstanceOf(WatchlistAlertRuleDeactivatedError);
+
+    await expect(core.upsertWatchlistAlertRule(makeRule({ name: "revive" }))).rejects.toBeInstanceOf(
+      WatchlistAlertRuleDeactivatedError,
+    );
+
+    expect(state.promoteCalls).toEqual([]);
+  });
+
+  it("auto-mounts/unmounts streams on watchlist edits and scanner pool refreshes with zero cold promotion", async () => {
+    const dir = makeTempDir();
+    const insts = [
+      makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC"),
+      makeInstrument("BINANCE:ETH-USDT-PERP", "binance", "ETH"),
+      makeInstrument("OKX:SOL-USDT-PERP", "okx", "SOL"),
+    ];
+    const { df, state } = createStubDataFoundation(insts);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => 1_700_000_000_000,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    await core.upsertWatchlist(makeWatchlist("wl-1", ["BINANCE:BTC-USDT-PERP"]));
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-wl",
+        target: { kind: "watchlist", watchlistId: "wl-1" },
+        timeframe: "15m",
+      }),
+    );
+
+    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:BTC-USDT-PERP:1m"]);
+    expect(core.getBarConsolidator().getTargetTimeframes("BINANCE:BTC-USDT-PERP")).toEqual(["15m"]);
+
+    // Add ETH to watchlist -> auto-mounted
+    await core.upsertWatchlist(
+      makeWatchlist("wl-1", ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"]),
+    );
+    expect(core.getManagedStreamKeys()).toEqual([
+      "BINANCE:BTC-USDT-PERP:1m",
+      "BINANCE:ETH-USDT-PERP:1m",
+    ]);
+
+    // Remove BTC from watchlist -> auto-unmounted
+    await core.upsertWatchlist(makeWatchlist("wl-1", ["BINANCE:ETH-USDT-PERP"]));
+    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:ETH-USDT-PERP:1m"]);
+
+    // Dynamic Candidate Pool rule auto-mounts SOL when scanner refreshes
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-pool",
+        target: { kind: "dynamic_candidate_pool" },
+        timeframe: "1d",
+      }),
+    );
+    state.tickers = [
+      {
+        instrumentId: "OKX:SOL-USDT-PERP",
+        venue: "okx",
+        symbol: "SOL/USDT:USDT",
+        contractType: "perpetual",
+        lastPrice: assertDecimalStr("200"),
+        priceChangePct24h: assertDecimalStr("12"),
+        quoteVolume24h: assertDecimalStr("50000000"),
+        tsEvent: 1_700_000_000_000,
+        tsAvailable: 1_700_000_000_000,
+      },
+    ];
+    core.refreshMarketScannerNow();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(core.getManagedStreamKeys()).toEqual([
+      "BINANCE:ETH-USDT-PERP:1m",
+      "OKX:SOL-USDT-PERP:1d",
+    ]);
+
+    // Remove SOL from tickers -> scanner drops it -> auto-unmounted
+    state.tickers = [];
+    core.refreshMarketScannerNow();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:ETH-USDT-PERP:1m"]);
+
+    // Zero promotion to Archived Dataset and zero warmup calls for price_cross_above
+    expect(state.promoteCalls).toEqual([]);
+    expect(state.warmupCalls).toEqual([]);
+  });
+
+  it("triggers 15m WatchlistAlert via local 1m->15m bar consolidation without direct 15m subscription", async () => {
+    const dir = makeTempDir();
+    const insts = [makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC")];
+    const { df, state } = createStubDataFoundation(insts);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => 1_700_000_900_000,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    const batches: WatchlistAlertBatchEvent[] = [];
+    core.eventStream.subscribe((e: CoreEvent) => {
+      if (e.type === "watchlist_alert.triggered") batches.push(e.batch);
+    });
+
+    await core.upsertWatchlist(makeWatchlist("wl-1", ["BINANCE:BTC-USDT-PERP"]));
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        timeframe: "15m",
+        batchWindowMs: 0,
+        condition: { kind: "price_cross_above", threshold: assertDecimalStr("105") },
+      }),
+    );
+
+    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:BTC-USDT-PERP:1m"]);
+
+    const base = 1_700_000_100_000;
+    const aligned = base - (base % 900_000);
+    for (let i = 0; i < 15; i += 1) {
+      const ts = aligned + i * 60_000;
+      const close = i === 14 ? "106" : "100";
+      const high = i === 14 ? "107" : "101";
+      await core.processMarketTick(
+        makeTick("BINANCE:BTC-USDT-PERP", "1m", ts, "100", high, "99", close, true, 60_000),
+      );
+    }
+
+    expect(batches).toHaveLength(1);
+    expect(batches[0]!.timeframe).toBe("15m");
+    expect(batches[0]!.hits).toHaveLength(1);
+    expect(batches[0]!.hits[0]!.instrumentId).toBe("BINANCE:BTC-USDT-PERP");
+    expect(state.promoteCalls).toEqual([]);
+  });
+
+  it("triggers lazy bounded warmup (250 bars) ONLY for indicator_condition/plugin_signal rules", async () => {
+    const dir = makeTempDir();
+    const insts = [
+      makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC"),
+      makeInstrument("BINANCE:ETH-USDT-PERP", "binance", "ETH"),
+    ];
+    const { df, state } = createStubDataFoundation(insts);
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: true,
+      now: () => 1_700_000_000_000,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    await core.upsertWatchlist(makeWatchlist("wl-price", ["BINANCE:BTC-USDT-PERP"]));
+    await core.upsertWatchlist(makeWatchlist("wl-ind", ["BINANCE:ETH-USDT-PERP"]));
+
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-price",
+        target: { kind: "watchlist", watchlistId: "wl-price" },
+        condition: { kind: "price_cross_above", threshold: assertDecimalStr("999") },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    expect(state.warmupCalls).toEqual([]);
+
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        watchlistAlertId: "walert-ind",
+        target: { kind: "watchlist", watchlistId: "wl-ind" },
+        timeframe: "15m",
+        condition: {
+          kind: "indicator_condition",
+          evaluationMode: "on_bar_close",
+          lhs: { kind: "price", field: "close" },
+          op: "cross_above",
+          rhs: { kind: "constant", value: assertDecimalStr("100") },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(state.warmupCalls).toEqual([
+      { instrumentId: "BINANCE:ETH-USDT-PERP", timeframe: "15m", limitBars: 250 },
+    ]);
+    expect(state.promoteCalls).toEqual([]);
+  });
+
+  it("applies per-instrument cooldown, 10s cross-instrument batching, and 3m rate-limit suppression", async () => {
+    vi.useFakeTimers();
+    const dir = makeTempDir();
+    const insts = [
+      makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC"),
+      makeInstrument("BINANCE:ETH-USDT-PERP", "binance", "ETH"),
+      makeInstrument("OKX:SOL-USDT-PERP", "okx", "SOL"),
+    ];
+    const { df, state } = createStubDataFoundation(insts);
+    let nowTs = 1_700_000_000_000;
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => nowTs,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+
+    const batches: WatchlistAlertBatchEvent[] = [];
+    core.eventStream.subscribe((e: CoreEvent) => {
+      if (e.type === "watchlist_alert.triggered") batches.push(e.batch);
+    });
+
+    await core.upsertWatchlist(
+      makeWatchlist("wl-1", [
+        "BINANCE:BTC-USDT-PERP",
+        "BINANCE:ETH-USDT-PERP",
+        "OKX:SOL-USDT-PERP",
+      ]),
+    );
+    await core.upsertWatchlistAlertRule(
+      makeRule({
+        perInstrumentCooldownMs: 900_000,
+        batchWindowMs: 10_000,
+        rateLimitWindowMs: 180_000,
+        maxTriggersPerWindow: 2,
+      }),
+    );
+
+    // Seed prevClose below threshold
+    const t0 = nowTs - 60_000;
+    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t0, "99", "99", "98", "99"));
+    await core.processMarketTick(makeTick("BINANCE:ETH-USDT-PERP", "1m", t0, "99", "99", "98", "99"));
+    await core.processMarketTick(makeTick("OKX:SOL-USDT-PERP", "1m", t0, "99", "99", "98", "99"));
+
+    // Cross above on BTC, ETH (hits 1 & 2) and SOL (exceeds maxTriggersPerWindow=2 -> suppressed)
+    const t1 = nowTs;
+    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1, "99", "102", "99", "101"));
+    // Duplicate BTC cross inside 15m cooldown -> ignored (not even counted as suppressed)
+    await core.processMarketTick(makeTick("BINANCE:BTC-USDT-PERP", "1m", t1 + 60_000, "99", "103", "99", "102"));
+    await core.processMarketTick(makeTick("BINANCE:ETH-USDT-PERP", "1m", t1 + 2_000, "99", "104", "99", "103"));
+    await core.processMarketTick(makeTick("OKX:SOL-USDT-PERP", "1m", t1 + 3_000, "99", "105", "99", "104"));
+
+    // Still inside 10s batch window -> not emitted yet
+    expect(batches).toHaveLength(0);
+
+    // Advance past 10s batch window -> single aggregated batch with 2 distinct snapshotIds & suppressedCount=1
+    nowTs += 10_000;
+    vi.advanceTimersByTime(10_000);
+
+    expect(batches).toHaveLength(1);
+    expect(batches[0]!.hits).toHaveLength(2);
+    expect(batches[0]!.hits.map((h) => h.instrumentId)).toEqual([
+      "BINANCE:BTC-USDT-PERP",
+      "BINANCE:ETH-USDT-PERP",
+    ]);
+    expect(new Set(batches[0]!.hits.map((h) => h.snapshotId)).size).toBe(2);
+    expect(batches[0]!.suppressedCount).toBe(1);
+    expect(batches[0]!.summaryMessage).toContain("1 suppressed");
+    expect(core.getWatchlistAlertSuppressedCount("walert-1")).toBe(1);
+    expect(state.snapshotCalls).toHaveLength(2);
+    expect(state.promoteCalls).toEqual([]);
+  });
+});

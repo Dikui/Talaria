@@ -14,10 +14,12 @@ import {
   type SetWebhookConfigInput,
   type Timeframe,
   type WakeupAnchor,
+  type WakeupBatchHit,
   type WakeupEvent,
   type WakeupFocusState,
   type WakeupSource,
   type WakeupStatus,
+  type WatchlistAlertBatchEvent,
   type WebhookConfig,
   type WebhookDeliveryRecord,
   type WebhookState,
@@ -45,6 +47,10 @@ interface WakeupRow {
   readonly status: string;
   readonly alert_id: string | null;
   readonly trigger_id: string | null;
+  readonly watchlist_alert_id: string | null;
+  readonly batch_id: string | null;
+  readonly batch_hits_json: string | null;
+  readonly suppressed_count: number | null;
   readonly created_ts: number;
   readonly updated_ts: number;
   readonly read_ts: number | null;
@@ -123,6 +129,16 @@ function rowToWakeupEvent(row: WakeupRow): WakeupEvent {
     status: row.status as WakeupStatus,
     ...(row.alert_id !== null ? { alertId: row.alert_id } : {}),
     ...(row.trigger_id !== null ? { triggerId: row.trigger_id } : {}),
+    ...(row.watchlist_alert_id !== null && row.watchlist_alert_id !== undefined
+      ? { watchlistAlertId: row.watchlist_alert_id }
+      : {}),
+    ...(row.batch_id !== null && row.batch_id !== undefined ? { batchId: row.batch_id } : {}),
+    ...(row.batch_hits_json !== null && row.batch_hits_json !== undefined
+      ? { batchHits: JSON.parse(row.batch_hits_json) as WakeupBatchHit[] }
+      : {}),
+    ...(row.suppressed_count !== null && row.suppressed_count !== undefined
+      ? { suppressedCount: row.suppressed_count }
+      : {}),
     createdTs: row.created_ts,
     updatedTs: row.updated_ts,
     ...(row.read_ts !== null ? { readTs: row.read_ts } : {}),
@@ -204,6 +220,10 @@ export function initWakeupSchema(db: DatabaseSync): void {
       status TEXT NOT NULL CHECK (status IN ('WAITING_AGENT', 'READ_BY_AGENT', 'COMPLETED')),
       alert_id TEXT,
       trigger_id TEXT,
+      watchlist_alert_id TEXT,
+      batch_id TEXT,
+      batch_hits_json TEXT,
+      suppressed_count INTEGER,
       created_ts INTEGER NOT NULL,
       updated_ts INTEGER NOT NULL,
       read_ts INTEGER,
@@ -252,6 +272,18 @@ export function initWakeupSchema(db: DatabaseSync): void {
     db.exec(
       "ALTER TABLE wakeup_events ADD COLUMN closed_without_conclusion INTEGER NOT NULL DEFAULT 0;",
     );
+  }
+  if (!colNames.has("watchlist_alert_id")) {
+    db.exec("ALTER TABLE wakeup_events ADD COLUMN watchlist_alert_id TEXT;");
+  }
+  if (!colNames.has("batch_id")) {
+    db.exec("ALTER TABLE wakeup_events ADD COLUMN batch_id TEXT;");
+  }
+  if (!colNames.has("batch_hits_json")) {
+    db.exec("ALTER TABLE wakeup_events ADD COLUMN batch_hits_json TEXT;");
+  }
+  if (!colNames.has("suppressed_count")) {
+    db.exec("ALTER TABLE wakeup_events ADD COLUMN suppressed_count INTEGER;");
   }
 }
 
@@ -304,6 +336,10 @@ export class WakeupHub {
       readonly note?: string;
       readonly alertId?: string;
       readonly triggerId?: string;
+      readonly watchlistAlertId?: string;
+      readonly batchId?: string;
+      readonly batchHits?: readonly WakeupBatchHit[];
+      readonly suppressedCount?: number;
     },
     options: { readonly setActive?: boolean } = {},
   ): { readonly wakeup: WakeupEvent; readonly webhookQueued: boolean } {
@@ -323,6 +359,14 @@ export class WakeupHub {
       status: "WAITING_AGENT",
       ...(input.alertId !== undefined ? { alertId: input.alertId } : {}),
       ...(input.triggerId !== undefined ? { triggerId: input.triggerId } : {}),
+      ...(input.watchlistAlertId !== undefined
+        ? { watchlistAlertId: input.watchlistAlertId }
+        : {}),
+      ...(input.batchId !== undefined ? { batchId: input.batchId } : {}),
+      ...(input.batchHits !== undefined && input.batchHits.length > 0
+        ? { batchHits: input.batchHits }
+        : {}),
+      ...(input.suppressedCount !== undefined ? { suppressedCount: input.suppressedCount } : {}),
       createdTs: ts,
       updatedTs: ts,
     });
@@ -332,8 +376,9 @@ export class WakeupHub {
         `INSERT INTO wakeup_events (
            wakeup_id, source, instrument_id, timeframe, snapshot_id,
            cutoff_ts, analysis_mode, anchor_json, note, status,
-           alert_id, trigger_id, created_ts, updated_ts
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           alert_id, trigger_id, watchlist_alert_id, batch_id, batch_hits_json,
+           suppressed_count, created_ts, updated_ts
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         wakeup.wakeupId,
@@ -348,6 +393,10 @@ export class WakeupHub {
         wakeup.status,
         wakeup.alertId ?? null,
         wakeup.triggerId ?? null,
+        wakeup.watchlistAlertId ?? null,
+        wakeup.batchId ?? null,
+        wakeup.batchHits !== undefined ? JSON.stringify(wakeup.batchHits) : null,
+        wakeup.suppressedCount ?? null,
         wakeup.createdTs,
         wakeup.updatedTs,
       );
@@ -394,6 +443,53 @@ export class WakeupHub {
         note: trigger.message,
         alertId: trigger.alertId,
         triggerId: trigger.triggerId,
+      },
+      { setActive: !preserveHumanFocus },
+    );
+    return wakeup;
+  }
+
+  handleWatchlistAlertBatch(batch: WatchlistAlertBatchEvent): WakeupEvent {
+    const activeId = this.getActiveWakeupId();
+    const active = activeId ? this.getWakeup(activeId) : null;
+    const preserveHumanFocus =
+      active !== null &&
+      active.source === "HUMAN" &&
+      (active.status === "WAITING_AGENT" || active.status === "READ_BY_AGENT");
+
+    const primary = batch.hits[0]!;
+    const barTs = primary.triggerBar?.tsEvent ?? primary.tsTriggered;
+    const batchHits: WakeupBatchHit[] = batch.hits.map((hit) => ({
+      triggerId: hit.triggerId,
+      instrumentId: hit.instrumentId,
+      snapshotId: hit.snapshotId,
+      triggerPrice: hit.triggerPrice,
+      tsTriggered: hit.tsTriggered,
+      message: hit.message,
+    }));
+
+    const { wakeup } = this.createWakeup(
+      {
+        source: "SCRIPT",
+        instrumentId: primary.instrumentId,
+        timeframe: batch.timeframe,
+        snapshotId: primary.snapshotId,
+        cutoffTs: primary.tsTriggered,
+        analysisMode: "LIVE",
+        anchor: {
+          kind: "single_bar",
+          startTs: barTs,
+          endTs: barTs,
+          barCount: 1,
+          price: primary.triggerPrice,
+          label: batch.summaryMessage,
+        },
+        note: batch.summaryMessage,
+        triggerId: primary.triggerId,
+        watchlistAlertId: batch.watchlistAlertId,
+        batchId: batch.batchId,
+        batchHits,
+        suppressedCount: batch.suppressedCount,
       },
       { setActive: !preserveHumanFocus },
     );

@@ -11,4 +11,5 @@ export * from "./indicator-alert-evaluator.js";
 export * from "./market-scanner.js";
 export * from "./plugin-registry.js";
 export * from "./plugin-validator.js";
+export * from "./watchlist-alert-aggregator.js";
 export * from "./watchlist-store.js";

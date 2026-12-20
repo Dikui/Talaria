@@ -13,9 +13,16 @@ import {
   PluginConfigSchema,
   resolveAlertSource,
   resolveAlertStatus,
+  resolveWatchlistAlertSource,
+  resolveWatchlistAlertStatus,
   ScannerConfigSchema,
   SystemTradingModeSchema,
   SystemTradingModeTransitionSchema,
+  WatchlistAlertBatchEventSchema,
+  WatchlistAlertConditionSchema,
+  WatchlistAlertHitSchema,
+  WatchlistAlertRuleSchema,
+  WatchlistAlertTargetSchema,
   type AlertRule,
   type AlertRuleStatus,
   type AlertTriggerEvent,
@@ -32,6 +39,9 @@ import {
   type SystemTradingModeInterval,
   type SystemTradingModeTransition,
   type Timeframe,
+  type WatchlistAlertBatchEvent,
+  type WatchlistAlertTargetKind,
+  type WatchlistAlertRule,
 } from "@talaria/types";
 import { WatchlistStore, type WatchlistListFilter } from "./watchlist-store.js";
 
@@ -57,6 +67,95 @@ export interface AlertRuleListFilter {
   readonly outputSources?: readonly OutputSource[];
   readonly statuses?: readonly AlertRuleStatus[];
   readonly includeDeactivated?: boolean;
+}
+
+export interface WatchlistAlertRuleListFilter {
+  readonly outputSources?: readonly OutputSource[];
+  readonly statuses?: readonly AlertRuleStatus[];
+  readonly includeDeactivated?: boolean;
+  readonly targetKind?: WatchlistAlertTargetKind;
+  readonly watchlistId?: string;
+}
+
+interface WatchlistAlertRuleRow {
+  readonly watchlist_alert_id: string;
+  readonly name: string;
+  readonly target_json: string;
+  readonly timeframe: string;
+  readonly condition_json: string;
+  readonly source: string | null;
+  readonly status: string | null;
+  readonly enabled: number;
+  readonly per_instrument_cooldown_ms: number;
+  readonly batch_window_ms: number;
+  readonly rate_limit_window_ms: number;
+  readonly max_triggers_per_window: number;
+  readonly actor_id: string | null;
+  readonly snapshot_id: string | null;
+  readonly trace_ref: string | null;
+  readonly created_ts: number;
+  readonly updated_ts: number;
+}
+
+interface WatchlistAlertBatchRow {
+  readonly batch_id: string;
+  readonly watchlist_alert_id: string;
+  readonly watchlist_alert_name: string;
+  readonly target_json: string;
+  readonly timeframe: string;
+  readonly source: string;
+  readonly window_started_ts: number;
+  readonly window_ended_ts: number;
+  readonly hits_json: string;
+  readonly suppressed_count: number;
+  readonly summary_message: string;
+}
+
+function rowToWatchlistAlertRule(row: WatchlistAlertRuleRow): WatchlistAlertRule {
+  const status =
+    row.status !== null && row.status !== undefined
+      ? AlertRuleStatusSchema.parse(row.status)
+      : row.enabled === 1
+        ? "active"
+        : "paused";
+  const source = row.source ? migrateLegacyOutputSource(row.source) : "HUMAN";
+  return WatchlistAlertRuleSchema.parse({
+    watchlistAlertId: row.watchlist_alert_id,
+    name: row.name,
+    target: WatchlistAlertTargetSchema.parse(JSON.parse(row.target_json)),
+    timeframe: row.timeframe,
+    condition: WatchlistAlertConditionSchema.parse(JSON.parse(row.condition_json)),
+    source,
+    status,
+    enabled: status === "active",
+    perInstrumentCooldownMs: row.per_instrument_cooldown_ms,
+    batchWindowMs: row.batch_window_ms,
+    rateLimitWindowMs: row.rate_limit_window_ms,
+    maxTriggersPerWindow: row.max_triggers_per_window,
+    ...(row.actor_id !== null ? { actorId: row.actor_id } : {}),
+    ...(row.snapshot_id !== null ? { snapshotId: row.snapshot_id } : {}),
+    ...(row.trace_ref !== null ? { traceRef: row.trace_ref } : {}),
+    createdTs: row.created_ts,
+    updatedTs: row.updated_ts,
+  });
+}
+
+function rowToWatchlistAlertBatch(row: WatchlistAlertBatchRow): WatchlistAlertBatchEvent {
+  const rawHits = JSON.parse(row.hits_json) as unknown[];
+  const hits = rawHits.map((h) => WatchlistAlertHitSchema.parse(h));
+  return WatchlistAlertBatchEventSchema.parse({
+    batchId: row.batch_id,
+    watchlistAlertId: row.watchlist_alert_id,
+    watchlistAlertName: row.watchlist_alert_name,
+    target: WatchlistAlertTargetSchema.parse(JSON.parse(row.target_json)),
+    timeframe: row.timeframe,
+    source: migrateLegacyOutputSource(row.source),
+    windowStartedTs: row.window_started_ts,
+    windowEndedTs: row.window_ended_ts,
+    hits,
+    suppressedCount: row.suppressed_count,
+    summaryMessage: row.summary_message,
+  });
 }
 
 export interface HumanOverlayEditPatch {
@@ -308,6 +407,28 @@ export class AlertRuleDeactivatedError extends Error {
   }
 }
 
+export class WatchlistAlertRuleNotFoundError extends Error {
+  readonly watchlistAlertId: string;
+
+  constructor(watchlistAlertId: string) {
+    super(`Watchlist alert rule not found: ${watchlistAlertId}`);
+    this.name = "WatchlistAlertRuleNotFoundError";
+    this.watchlistAlertId = watchlistAlertId;
+  }
+}
+
+export class WatchlistAlertRuleDeactivatedError extends Error {
+  readonly watchlistAlertId: string;
+
+  constructor(watchlistAlertId: string) {
+    super(
+      `Watchlist alert rule '${watchlistAlertId}' is soft-deactivated and cannot be modified or resumed`,
+    );
+    this.name = "WatchlistAlertRuleDeactivatedError";
+    this.watchlistAlertId = watchlistAlertId;
+  }
+}
+
 export class CrossSourceMutationError extends Error {
   readonly entityId: string;
   readonly existingSource: OutputSource;
@@ -420,6 +541,46 @@ export class CoreStateStore {
 
       CREATE INDEX IF NOT EXISTS idx_alert_triggers_ts
         ON alert_triggers (ts_triggered DESC);
+
+      CREATE TABLE IF NOT EXISTS watchlist_alert_rules (
+        watchlist_alert_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        target_json TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        condition_json TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'HUMAN',
+        status TEXT NOT NULL DEFAULT 'active',
+        enabled INTEGER NOT NULL,
+        per_instrument_cooldown_ms INTEGER NOT NULL,
+        batch_window_ms INTEGER NOT NULL,
+        rate_limit_window_ms INTEGER NOT NULL,
+        max_triggers_per_window INTEGER NOT NULL,
+        actor_id TEXT,
+        snapshot_id TEXT,
+        trace_ref TEXT,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_watchlist_alert_rules_status
+        ON watchlist_alert_rules (status, enabled);
+
+      CREATE TABLE IF NOT EXISTS watchlist_alert_batches (
+        batch_id TEXT PRIMARY KEY,
+        watchlist_alert_id TEXT NOT NULL,
+        watchlist_alert_name TEXT NOT NULL,
+        target_json TEXT NOT NULL,
+        timeframe TEXT NOT NULL,
+        source TEXT NOT NULL,
+        window_started_ts INTEGER NOT NULL,
+        window_ended_ts INTEGER NOT NULL,
+        hits_json TEXT NOT NULL,
+        suppressed_count INTEGER NOT NULL DEFAULT 0,
+        summary_message TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_watchlist_alert_batches_ts
+        ON watchlist_alert_batches (window_ended_ts DESC, batch_id DESC);
 
       CREATE TABLE IF NOT EXISTS pinned_collectors (
         instrument_id TEXT PRIMARY KEY,
@@ -1896,5 +2057,264 @@ export class CoreStateStore {
     allowedSources?: readonly OutputSource[],
   ): ObservationWatchlist {
     return this.watchlists.deactivateWatchlist(watchlistId, updatedTs, allowedSources);
+  }
+
+  getWatchlistAlertRule(watchlistAlertId: string): WatchlistAlertRule | null {
+    const row = this.db
+      .prepare("SELECT * FROM watchlist_alert_rules WHERE watchlist_alert_id = ?")
+      .get(watchlistAlertId) as unknown as WatchlistAlertRuleRow | undefined;
+    return row ? rowToWatchlistAlertRule(row) : null;
+  }
+
+  listWatchlistAlertRules(
+    filter: WatchlistAlertRuleListFilter = {},
+  ): readonly WatchlistAlertRule[] {
+    const conditions: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (filter.statuses && filter.statuses.length > 0) {
+      const placeholders = filter.statuses.map(() => "?").join(", ");
+      conditions.push(`status IN (${placeholders})`);
+      params.push(...filter.statuses);
+    } else if (!filter.includeDeactivated) {
+      conditions.push("status != 'deactivated'");
+    }
+
+    if (filter.outputSources && filter.outputSources.length > 0) {
+      const placeholders = filter.outputSources.map(() => "?").join(", ");
+      conditions.push(`source IN (${placeholders})`);
+      params.push(...filter.outputSources);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const sql = `SELECT * FROM watchlist_alert_rules ${where} ORDER BY created_ts ASC, watchlist_alert_id ASC`;
+    const rows = this.db.prepare(sql).all(...params) as unknown as WatchlistAlertRuleRow[];
+    let rules = rows.map(rowToWatchlistAlertRule);
+    if (filter.targetKind !== undefined) {
+      rules = rules.filter((r) => r.target.kind === filter.targetKind);
+    }
+    if (filter.watchlistId !== undefined) {
+      rules = rules.filter(
+        (r) => r.target.kind === "watchlist" && r.target.watchlistId === filter.watchlistId,
+      );
+    }
+    return rules;
+  }
+
+  private writeWatchlistAlertRuleRow(
+    rule: WatchlistAlertRule,
+    source: OutputSource,
+    status: AlertRuleStatus,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO watchlist_alert_rules (
+           watchlist_alert_id, name, target_json, timeframe, condition_json,
+           source, status, enabled, per_instrument_cooldown_ms, batch_window_ms,
+           rate_limit_window_ms, max_triggers_per_window, actor_id, snapshot_id,
+           trace_ref, created_ts, updated_ts
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(watchlist_alert_id) DO UPDATE SET
+           name = excluded.name,
+           target_json = excluded.target_json,
+           timeframe = excluded.timeframe,
+           condition_json = excluded.condition_json,
+           source = excluded.source,
+           status = excluded.status,
+           enabled = excluded.enabled,
+           per_instrument_cooldown_ms = excluded.per_instrument_cooldown_ms,
+           batch_window_ms = excluded.batch_window_ms,
+           rate_limit_window_ms = excluded.rate_limit_window_ms,
+           max_triggers_per_window = excluded.max_triggers_per_window,
+           actor_id = excluded.actor_id,
+           snapshot_id = excluded.snapshot_id,
+           trace_ref = excluded.trace_ref,
+           updated_ts = excluded.updated_ts`,
+      )
+      .run(
+        rule.watchlistAlertId,
+        rule.name,
+        JSON.stringify(rule.target),
+        rule.timeframe,
+        JSON.stringify(rule.condition),
+        source,
+        status,
+        status === "active" ? 1 : 0,
+        rule.perInstrumentCooldownMs,
+        rule.batchWindowMs,
+        rule.rateLimitWindowMs,
+        rule.maxTriggersPerWindow,
+        rule.actorId ?? null,
+        rule.snapshotId ?? null,
+        rule.traceRef ?? null,
+        rule.createdTs,
+        rule.updatedTs,
+      );
+  }
+
+  upsertWatchlistAlertRule(rule: WatchlistAlertRule): WatchlistAlertRule {
+    const parsed = WatchlistAlertRuleSchema.parse(rule);
+    return this.runInTransaction(() => {
+      const existing = this.getWatchlistAlertRule(parsed.watchlistAlertId);
+      const resolvedSource = resolveWatchlistAlertSource(parsed);
+      if (existing) {
+        const existingSource = resolveWatchlistAlertSource(existing);
+        if (existingSource !== resolvedSource) {
+          throw new CrossSourceMutationError(
+            parsed.watchlistAlertId,
+            existingSource,
+            resolvedSource,
+          );
+        }
+        if (resolveWatchlistAlertStatus(existing) === "deactivated") {
+          throw new WatchlistAlertRuleDeactivatedError(parsed.watchlistAlertId);
+        }
+      }
+      const resolvedStatus = resolveWatchlistAlertStatus(parsed);
+      const resolvedEnabled = resolvedStatus === "active";
+      const toWrite = WatchlistAlertRuleSchema.parse({
+        ...parsed,
+        source: resolvedSource,
+        status: resolvedStatus,
+        enabled: resolvedEnabled,
+        createdTs: existing?.createdTs ?? parsed.createdTs,
+        ...(parsed.snapshotId !== undefined
+          ? { snapshotId: parsed.snapshotId }
+          : existing?.snapshotId !== undefined
+            ? { snapshotId: existing.snapshotId }
+            : {}),
+        ...(parsed.actorId !== undefined
+          ? { actorId: parsed.actorId }
+          : existing?.actorId !== undefined
+            ? { actorId: existing.actorId }
+            : {}),
+        ...(parsed.traceRef !== undefined
+          ? { traceRef: parsed.traceRef }
+          : existing?.traceRef !== undefined
+            ? { traceRef: existing.traceRef }
+            : {}),
+      });
+      this.writeWatchlistAlertRuleRow(toWrite, resolvedSource, resolvedStatus);
+      return toWrite;
+    });
+  }
+
+  setWatchlistAlertRuleStatus(
+    watchlistAlertId: string,
+    nextStatus: AlertRuleStatus,
+    updatedTs: number,
+    allowedSources?: readonly OutputSource[],
+  ): WatchlistAlertRule {
+    return this.runInTransaction(() => {
+      const existing = this.getWatchlistAlertRule(watchlistAlertId);
+      if (!existing) {
+        throw new WatchlistAlertRuleNotFoundError(watchlistAlertId);
+      }
+      const existingSource = resolveWatchlistAlertSource(existing);
+      if (allowedSources && !allowedSources.includes(existingSource)) {
+        throw new CrossSourceMutationError(
+          watchlistAlertId,
+          existingSource,
+          allowedSources[0] ?? "AI",
+        );
+      }
+      const currentStatus = resolveWatchlistAlertStatus(existing);
+      if (currentStatus === "deactivated") {
+        if (nextStatus === "deactivated") {
+          return existing;
+        }
+        throw new WatchlistAlertRuleDeactivatedError(watchlistAlertId);
+      }
+      const updated = WatchlistAlertRuleSchema.parse({
+        ...existing,
+        source: existingSource,
+        status: nextStatus,
+        enabled: nextStatus === "active",
+        updatedTs,
+      });
+      this.writeWatchlistAlertRuleRow(updated, existingSource, nextStatus);
+      return updated;
+    });
+  }
+
+  recordWatchlistAlertBatch(batch: WatchlistAlertBatchEvent): WatchlistAlertBatchEvent {
+    const parsed = WatchlistAlertBatchEventSchema.parse(batch);
+    this.db
+      .prepare(
+        `INSERT INTO watchlist_alert_batches (
+           batch_id, watchlist_alert_id, watchlist_alert_name, target_json,
+           timeframe, source, window_started_ts, window_ended_ts,
+           hits_json, suppressed_count, summary_message
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        parsed.batchId,
+        parsed.watchlistAlertId,
+        parsed.watchlistAlertName,
+        JSON.stringify(parsed.target),
+        parsed.timeframe,
+        parsed.source,
+        parsed.windowStartedTs,
+        parsed.windowEndedTs,
+        JSON.stringify(parsed.hits),
+        parsed.suppressedCount,
+        parsed.summaryMessage,
+      );
+    return parsed;
+  }
+
+  listWatchlistAlertBatches(
+    limit = 100,
+    watchlistAlertId?: string,
+  ): readonly WatchlistAlertBatchEvent[] {
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new RangeError(`limit must be a positive integer, got: ${limit}`);
+    }
+    if (watchlistAlertId !== undefined) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM watchlist_alert_batches
+           WHERE watchlist_alert_id = ?
+           ORDER BY window_ended_ts DESC, rowid DESC
+           LIMIT ?`,
+        )
+        .all(watchlistAlertId, limit) as unknown as WatchlistAlertBatchRow[];
+      return rows.map(rowToWatchlistAlertBatch);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM watchlist_alert_batches
+         ORDER BY window_ended_ts DESC, rowid DESC
+         LIMIT ?`,
+      )
+      .all(limit) as unknown as WatchlistAlertBatchRow[];
+    return rows.map(rowToWatchlistAlertBatch);
+  }
+
+  getLatestTriggerTsByWatchlistAlertInstrument(): Map<string, number> {
+    const rows = this.db
+      .prepare("SELECT watchlist_alert_id, hits_json FROM watchlist_alert_batches")
+      .all() as Array<{ watchlist_alert_id: string; hits_json: string }>;
+    const map = new Map<string, number>();
+    for (const row of rows) {
+      const rawHits = JSON.parse(row.hits_json) as Array<{
+        instrumentId?: unknown;
+        tsTriggered?: unknown;
+      }>;
+      for (const hit of rawHits) {
+        if (
+          typeof hit.instrumentId === "string" &&
+          typeof hit.tsTriggered === "number" &&
+          Number.isFinite(hit.tsTriggered)
+        ) {
+          const key = `${row.watchlist_alert_id}|${hit.instrumentId}`;
+          const prev = map.get(key);
+          if (prev === undefined || hit.tsTriggered > prev) {
+            map.set(key, hit.tsTriggered);
+          }
+        }
+      }
+    }
+    return map;
   }
 }

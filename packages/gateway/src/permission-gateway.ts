@@ -166,6 +166,8 @@ import {
   type WakeupFocusState,
   type WakeupSource,
   type WakeupStatus,
+  type WatchlistAlertBatchEvent,
+  type WatchlistAlertRule,
   type WebhookState,
 } from "@talaria/types";
 import {
@@ -184,6 +186,7 @@ import {
   type HumanOverlayEditPatch,
   type OverlayListFilter,
   type PluginReloadSummary,
+  type WatchlistAlertRuleListFilter,
   type WatchlistListFilter,
 } from "@talaria/core";
 import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
@@ -205,17 +208,24 @@ import {
   deactivateWatchlistForGateway,
   getWatchlistForGateway,
   listAlertRulesForGateway,
+  listWatchlistAlertBatchesForGateway,
+  listWatchlistAlertRulesForGateway,
   listWatchlistsForGateway,
   patchAlertRuleForGateway,
+  patchWatchlistAlertRuleForGateway,
   patchWatchlistForGateway,
   removePinnedCollectorsForGateway,
   setAlertRuleStatusForGateway,
+  setWatchlistAlertRuleStatusForGateway,
   upsertAlertRuleForGateway,
+  upsertWatchlistAlertRuleForGateway,
   upsertWatchlistForGateway,
   type AlertWatchlistHost,
   type PatchAlertRuleInput,
+  type PatchWatchlistAlertRuleInput,
   type PatchWatchlistInput,
   type UpsertAlertRuleInput,
+  type UpsertWatchlistAlertRuleInput,
   type UpsertWatchlistInput,
 } from "./alert-watchlist-service.js";
 import { authorizeAction } from "./authz.js";
@@ -336,6 +346,7 @@ export type {
   CoverageReport,
   GetAggregatedContextInput,
   PatchAlertRuleInput,
+  PatchWatchlistAlertRuleInput,
   PatchWatchlistInput,
   PluginDescriptor,
   QueryMarketDataInput,
@@ -346,6 +357,7 @@ export type {
   ScreenInstrumentsInput,
   ScreenInstrumentsResult,
   UpsertAlertRuleInput,
+  UpsertWatchlistAlertRuleInput,
   UpsertWatchlistInput,
 };
 
@@ -811,6 +823,8 @@ export class PermissionGateway {
     this.gatewayEventStream = new GatewayEventStream(this.core.eventStream, (event) => {
       if (event.type === "alert.triggered") {
         this.wakeupHub.handleAlertTriggered(event.trigger);
+      } else if (event.type === "watchlist_alert.triggered") {
+        this.wakeupHub.handleWatchlistAlertBatch(event.batch);
       } else if (event.type === "execution.round_updated") {
         this.handleExecutionRoundEventForWakeup(event.round, event.tsUtc);
       } else if (event.type === "system.mode_changed") {
@@ -3343,6 +3357,82 @@ export class PermissionGateway {
 
   async disableAlertRule(ctx: GatewayCallerContext, alertId: string): Promise<AlertRule> {
     return this.deactivateAlertRule(ctx, alertId);
+  }
+
+  async listWatchlistAlertRules(
+    ctx: GatewayCallerContext,
+    filter?: WatchlistAlertRuleListFilter,
+  ): Promise<readonly WatchlistAlertRule[]> {
+    return listWatchlistAlertRulesForGateway(this.getAlertWatchlistHost(), ctx, filter);
+  }
+
+  async listWatchlistAlertBatches(
+    ctx: GatewayCallerContext,
+    limit = 100,
+    watchlistAlertId?: string,
+  ): Promise<readonly WatchlistAlertBatchEvent[]> {
+    return listWatchlistAlertBatchesForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      limit,
+      watchlistAlertId,
+    );
+  }
+
+  async upsertWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    rule: WatchlistAlertRule | UpsertWatchlistAlertRuleInput,
+  ): Promise<WatchlistAlertRule> {
+    return upsertWatchlistAlertRuleForGateway(this.getAlertWatchlistHost(), ctx, rule);
+  }
+
+  async patchWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    watchlistAlertId: string,
+    patch: PatchWatchlistAlertRuleInput,
+  ): Promise<WatchlistAlertRule> {
+    return patchWatchlistAlertRuleForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      watchlistAlertId,
+      patch,
+    );
+  }
+
+  async pauseWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    watchlistAlertId: string,
+  ): Promise<WatchlistAlertRule> {
+    return setWatchlistAlertRuleStatusForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      watchlistAlertId,
+      "paused",
+    );
+  }
+
+  async resumeWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    watchlistAlertId: string,
+  ): Promise<WatchlistAlertRule> {
+    return setWatchlistAlertRuleStatusForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      watchlistAlertId,
+      "active",
+    );
+  }
+
+  async deactivateWatchlistAlertRule(
+    ctx: GatewayCallerContext,
+    watchlistAlertId: string,
+  ): Promise<WatchlistAlertRule> {
+    return setWatchlistAlertRuleStatusForGateway(
+      this.getAlertWatchlistHost(),
+      ctx,
+      watchlistAlertId,
+      "deactivated",
+    );
   }
 
   async listWatchlists(

@@ -48,6 +48,9 @@ import {
   TrailingStopConfigSchema,
   WakeupSourceSchema,
   WakeupStatusSchema,
+  WatchlistAlertConditionSchema,
+  WatchlistAlertTargetKindSchema,
+  WatchlistAlertTargetSchema,
   resolveDownloadJobSource,
   type AgentReplaySessionRecord,
 } from "@talaria/types";
@@ -83,6 +86,9 @@ export const MCP_TOOL_NAMES = [
   "list_alerts",
   "upsert_alert",
   "control_alert",
+  "list_watchlist_alerts",
+  "upsert_watchlist_alert",
+  "control_watchlist_alert",
   "list_watchlists",
   "update_watchlist",
   "get_market_scanner",
@@ -1063,6 +1069,104 @@ export function createMcpServer(
           return gateway.resumeAlertRule(ctx, args.alertId);
         }
         return gateway.deactivateAlertRule(ctx, args.alertId);
+      }),
+  );
+
+  server.registerTool(
+    "list_watchlist_alerts",
+    {
+      description:
+        "List WatchlistAlertRules bound to watchlists or the Dynamic Candidate Pool across HUMAN, SCRIPT, and AI sources.",
+      inputSchema: {
+        outputSources: z.array(OutputSourceSchema).optional(),
+        statuses: z.array(AlertRuleStatusSchema).optional(),
+        includeDeactivated: z.boolean().optional(),
+        targetKind: WatchlistAlertTargetKindSchema.optional(),
+        watchlistId: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.listWatchlistAlertRules(ctxFor(), {
+          ...(args.outputSources !== undefined ? { outputSources: args.outputSources } : {}),
+          ...(args.statuses !== undefined ? { statuses: args.statuses } : {}),
+          ...(args.includeDeactivated !== undefined
+            ? { includeDeactivated: args.includeDeactivated }
+            : {}),
+          ...(args.targetKind !== undefined ? { targetKind: args.targetKind } : {}),
+          ...(args.watchlistId !== undefined ? { watchlistId: args.watchlistId } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "upsert_watchlist_alert",
+    {
+      description:
+        "Create or modify an AI-sourced WatchlistAlertRule targeting an ObservationWatchlist or the Dynamic Candidate Pool (uses Viewing Cache only; never promotes symbols to Archived Dataset).",
+      inputSchema: {
+        watchlistAlertId: z.string().min(1).optional(),
+        name: z.string().min(1),
+        target: WatchlistAlertTargetSchema,
+        timeframe: TimeframeSchema,
+        condition: WatchlistAlertConditionSchema,
+        status: z.enum(["active", "paused"]).optional(),
+        perInstrumentCooldownMs: z.number().int().nonnegative().optional(),
+        batchWindowMs: z.number().int().nonnegative().optional(),
+        rateLimitWindowMs: z.number().int().positive().optional(),
+        maxTriggersPerWindow: z.number().int().positive().optional(),
+        snapshotId: z.string().min(1).optional(),
+        traceRef: z.string().min(1).optional(),
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        gateway.upsertWatchlistAlertRule(ctxFor(), {
+          ...(args.watchlistAlertId !== undefined
+            ? { watchlistAlertId: args.watchlistAlertId }
+            : {}),
+          name: args.name,
+          target: args.target,
+          timeframe: args.timeframe,
+          condition: args.condition,
+          source: "AI",
+          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.perInstrumentCooldownMs !== undefined
+            ? { perInstrumentCooldownMs: args.perInstrumentCooldownMs }
+            : {}),
+          ...(args.batchWindowMs !== undefined ? { batchWindowMs: args.batchWindowMs } : {}),
+          ...(args.rateLimitWindowMs !== undefined
+            ? { rateLimitWindowMs: args.rateLimitWindowMs }
+            : {}),
+          ...(args.maxTriggersPerWindow !== undefined
+            ? { maxTriggersPerWindow: args.maxTriggersPerWindow }
+            : {}),
+          ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
+          ...(args.traceRef !== undefined ? { traceRef: args.traceRef } : {}),
+        }),
+      ),
+  );
+
+  server.registerTool(
+    "control_watchlist_alert",
+    {
+      description:
+        "Pause, resume, or soft-deactivate an AI-sourced WatchlistAlertRule (rejects HUMAN or SCRIPT rules with FORBIDDEN).",
+      inputSchema: {
+        watchlistAlertId: z.string().min(1),
+        action: z.enum(["pause", "resume", "deactivate"]),
+      },
+    },
+    async (args) =>
+      runTool(() => {
+        const ctx = ctxFor();
+        if (args.action === "pause") {
+          return gateway.pauseWatchlistAlertRule(ctx, args.watchlistAlertId);
+        }
+        if (args.action === "resume") {
+          return gateway.resumeWatchlistAlertRule(ctx, args.watchlistAlertId);
+        }
+        return gateway.deactivateWatchlistAlertRule(ctx, args.watchlistAlertId);
       }),
   );
 
