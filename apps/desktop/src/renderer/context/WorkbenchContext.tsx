@@ -58,6 +58,7 @@ import type {
   SystemAnomalyRecord,
   SystemHealthSummary,
   SystemTradingMode,
+  SystemTradingModeInterval,
   Timeframe,
   TradeJournalEntry,
   TradeJournalSummary,
@@ -154,6 +155,14 @@ export type OverlayKindFilterGroup =
 
 export type WorkbenchWorkspaceMode = "trade" | "lab" | "audit";
 
+export interface PendingTrajectoryFocus {
+  readonly conclusionId: string;
+  readonly snapshotId?: string;
+  readonly centerTs: number;
+  readonly instrumentId?: string;
+  readonly nonce: number;
+}
+
 export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly ChartOverlayKind[]> = {
   KEY_LEVEL: ["key_level"],
   MARKET_STRUCTURE: ["zone", "confluence_band"],
@@ -176,6 +185,7 @@ export interface WorkbenchContextValue {
   readonly messages: WorkbenchMessages;
   readonly wsStatus: WsConnectionStatus;
   readonly systemMode: SystemTradingMode;
+  readonly systemModeIntervals?: readonly SystemTradingModeInterval[];
   readonly systemHealth?: SystemHealthSummary;
   readonly systemAnomalies?: readonly SystemAnomalyRecord[];
   readonly systemHealthPanelOpen?: boolean;
@@ -237,6 +247,12 @@ export interface WorkbenchContextValue {
   readonly activeBacktestReplay?: BacktestReport | null;
   readonly activeWorkspaceMode?: WorkbenchWorkspaceMode;
   setActiveWorkspaceMode?(mode: WorkbenchWorkspaceMode): void;
+  readonly focusedConclusionId?: string | null;
+  setFocusedConclusionId?(id: string | null): void;
+  readonly pendingTrajectoryFocus?: PendingTrajectoryFocus | null;
+  clearPendingTrajectoryFocus?(): void;
+  focusConclusionInTrade?(conclusion: AnalysisConclusion): Promise<void> | void;
+  openConclusionInAudit?(conclusionId: string): void;
 
   setInstrumentId(id: string): void;
   setTimeframe(tf: Timeframe): void;

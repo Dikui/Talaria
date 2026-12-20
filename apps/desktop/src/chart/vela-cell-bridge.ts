@@ -1,4 +1,13 @@
-import type { InputValue, SerializedDrawing, Vela } from "@talaria/vela";
+import type {
+  Background,
+  InputValue,
+  MarkClickEvent,
+  MarkGroup,
+  PriceLine,
+  SerializedDrawing,
+  TimelineMark,
+  Vela,
+} from "@talaria/vela";
 import {
   msg,
   registerDrawingAction,
@@ -42,6 +51,10 @@ import {
   type TalariaGatewayClient,
 } from "../renderer/lib/gateway-client.js";
 import type { MarketDataSubpaneKey } from "../renderer/lib/market-data-subpanes.js";
+import {
+  isAgentTrajectoryGroupId,
+  isGhostSetupDrawingId,
+} from "./agent-trajectory.js";
 import {
   DrawingBridge,
   type CreateCanvasOverlayInput,
@@ -589,6 +602,15 @@ export class VelaCellBridgeCoordinator {
     (selection: ChartWakeupSelection | null) => void
   >();
   private readonly wakeupPickModeListeners = new Set<(mode: WakeupPickMode) => void>();
+  private readonly trajectoryMarkClickListeners = new Set<(event: MarkClickEvent) => void>();
+  private activeGhostSetupDrawing: SerializedDrawing | null = null;
+  private activeGhostSetupCellId: string | null = null;
+  private activeGhostSetupDrawingId: string | null = null;
+  private trajectoryMarks: readonly TimelineMark[] = [];
+  private trajectoryMarkGroups: readonly MarkGroup[] = [];
+  private trajectoryGroupVisibility: Readonly<Record<string, boolean>> = {};
+  private trajectoryBackgrounds: readonly Background[] = [];
+  private trajectoryPriceLines: readonly PriceLine[] = [];
   private unregisterDrawingActionFn: (() => void) | null = null;
   private unregisterWakeAiDrawingActionFn: (() => void) | null = null;
   private unregisterTradePlanDrawingActionFn: (() => void) | null = null;
@@ -926,6 +948,153 @@ export class VelaCellBridgeCoordinator {
         this.projectionController.setActiveExecutionRounds(id, rounds);
       }
     }
+  }
+
+  subscribeTrajectoryMarkClick(listener: (event: MarkClickEvent) => void): () => void {
+    this.trajectoryMarkClickListeners.add(listener);
+    return () => {
+      this.trajectoryMarkClickListeners.delete(listener);
+    };
+  }
+
+  setTrajectoryMarks(
+    marks: readonly TimelineMark[],
+    groups: readonly MarkGroup[],
+    groupVisibility: Readonly<Record<string, boolean>> = {},
+  ): void {
+    this.trajectoryMarks = [...marks];
+    this.trajectoryMarkGroups = [...groups];
+    this.trajectoryGroupVisibility = { ...groupVisibility };
+    for (const binding of this.cellBindings.values()) {
+      this.applyTrajectoryMarksToCell(binding);
+    }
+  }
+
+  setTrajectoryGroupVisible(groupId: string, visible: boolean): void {
+    this.trajectoryGroupVisibility = {
+      ...this.trajectoryGroupVisibility,
+      [groupId]: visible,
+    };
+    for (const binding of this.cellBindings.values()) {
+      const marksApi = binding.cell.chart.marks;
+      if (!marksApi || marksApi.supported === false) continue;
+      try {
+        marksApi.setGroupVisible(groupId, visible);
+      } catch {
+        // Ignore mock charts without marks feature
+      }
+    }
+  }
+
+  setTrajectoryOverlay(
+    backgrounds: readonly Background[],
+    priceLines: readonly PriceLine[],
+    cellId?: string,
+  ): void {
+    this.trajectoryBackgrounds = [...backgrounds];
+    this.trajectoryPriceLines = [...priceLines];
+    const target = cellId ? this.resolveTargetCell(cellId) : null;
+    if (target) {
+      this.projectionController.setTrajectoryOverlay(target.id, backgrounds, priceLines);
+    } else {
+      for (const id of this.cellBindings.keys()) {
+        this.projectionController.setTrajectoryOverlay(id, backgrounds, priceLines);
+      }
+    }
+  }
+
+  setGhostSetupDrawing(drawing: SerializedDrawing | null, cellId?: string): void {
+    this.removeActiveGhostSetupDrawing();
+    this.activeGhostSetupDrawing = drawing ? { ...drawing } : null;
+    if (!drawing) return;
+    const target = this.resolveTargetCell(cellId);
+    if (!target) return;
+    this.applyGhostSetupDrawingToCell(target, drawing);
+  }
+
+  getVisibleRange(cellId?: string): { readonly from: number; readonly to: number } | null {
+    const target = this.resolveTargetCell(cellId);
+    const chart = target?.chart;
+    if (!chart) return null;
+    const maybeGet = chart as unknown as {
+      getVisibleRange?: () => { from: number; to: number } | null;
+    };
+    if (typeof maybeGet.getVisibleRange !== "function") return null;
+    try {
+      const range = maybeGet.getVisibleRange();
+      if (
+        range &&
+        Number.isFinite(range.from) &&
+        Number.isFinite(range.to) &&
+        range.to > range.from
+      ) {
+        return { from: range.from, to: range.to };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  centerOnTimestamp(ts: number, spanMs = 24 * 3_600_000, cellId?: string): void {
+    const target = this.resolveTargetCell(cellId);
+    const chart = target?.chart;
+    if (!chart || typeof chart.setVisibleRange !== "function" || !Number.isFinite(ts)) {
+      return;
+    }
+    const half = Math.max(Math.floor(spanMs / 2), 60_000);
+    chart.setVisibleRange({
+      from: Math.max(0, Math.round(ts - half)),
+      to: Math.round(ts + half),
+    });
+  }
+
+  private applyTrajectoryMarksToCell(record: CellBindingRecord): void {
+    const marksApi = record.cell.chart.marks;
+    if (!marksApi) return;
+    try {
+      for (const group of this.trajectoryMarkGroups) {
+        marksApi.defineGroup(group);
+      }
+      const existing = typeof marksApi.all === "function" ? marksApi.all() : [];
+      const preserved = existing.filter(
+        (m) => !isAgentTrajectoryGroupId(m.group) && !isGhostSetupDrawingId(m.id),
+      );
+      if (typeof marksApi.set === "function") {
+        marksApi.set([...preserved, ...this.trajectoryMarks]);
+      } else {
+        for (const m of this.trajectoryMarks) {
+          marksApi.add(m);
+        }
+      }
+      if (marksApi.supported !== false && typeof marksApi.setGroupVisible === "function") {
+        for (const [groupId, visible] of Object.entries(this.trajectoryGroupVisibility)) {
+          marksApi.setGroupVisible(groupId, visible);
+        }
+      }
+    } catch {
+      // Ignore mock chart marks failures
+    }
+  }
+
+  private removeActiveGhostSetupDrawing(): void {
+    const prevCellId = this.activeGhostSetupCellId;
+    this.activeGhostSetupCellId = null;
+    this.activeGhostSetupDrawingId = null;
+    if (!prevCellId) return;
+    const binding = this.cellBindings.get(prevCellId);
+    binding?.drawingBridge.setGhostSetupDrawing(null);
+  }
+
+  private applyGhostSetupDrawingToCell(
+    cell: VelaWorkspaceCellLike,
+    drawing: SerializedDrawing,
+  ): void {
+    const binding = this.cellBindings.get(cell.id);
+    if (!binding) return;
+    const addedId = binding.drawingBridge.setGhostSetupDrawing(drawing);
+    this.activeGhostSetupCellId = cell.id;
+    this.activeGhostSetupDrawingId = addedId;
   }
 
   async enterSnapshotReplay(
@@ -1281,6 +1450,7 @@ export class VelaCellBridgeCoordinator {
     this.destroyed = true;
 
     this.setWakeupPickMode("off");
+    this.removeActiveGhostSetupDrawing();
     this.rangePickAnchorTs = null;
     this.rangePickAnchorCellId = null;
 
@@ -1327,6 +1497,7 @@ export class VelaCellBridgeCoordinator {
     this.snapshotListeners.clear();
     this.wakeupSelectionListeners.clear();
     this.wakeupPickModeListeners.clear();
+    this.trajectoryMarkClickListeners.clear();
   }
 
   private attach(): void {
@@ -1492,10 +1663,36 @@ export class VelaCellBridgeCoordinator {
           this.handleCellMarketChanged(record);
         }),
       );
+      record.unsubs.push(
+        (
+          cell.chart.on as (
+            event: string,
+            handler: (payload: unknown) => void,
+          ) => () => void
+        )("mark:click", (payload) => {
+          const ev = payload as MarkClickEvent | undefined;
+          if (!ev || !ev.id) return;
+          if (ev.group && !isAgentTrajectoryGroupId(ev.group)) return;
+          if (!ev.group && ev.id.startsWith("snapshot-trigger:")) return;
+          for (const listener of this.trajectoryMarkClickListeners) {
+            listener(ev);
+          }
+        }),
+      );
     }
     this.bindWakeupInteractionListeners(record);
 
     this.cellBindings.set(cell.id, record);
+    if (this.trajectoryMarkGroups.length > 0 || this.trajectoryMarks.length > 0) {
+      this.applyTrajectoryMarksToCell(record);
+    }
+    if (this.trajectoryBackgrounds.length > 0 || this.trajectoryPriceLines.length > 0) {
+      this.projectionController.setTrajectoryOverlay(
+        cell.id,
+        this.trajectoryBackgrounds,
+        this.trajectoryPriceLines,
+      );
+    }
     if (this.wakeupPickMode !== "off") {
       this.applyWakeupPickModeToCell(record, this.wakeupPickMode);
     }
@@ -1989,6 +2186,12 @@ export class VelaCellBridgeCoordinator {
 
     record.drawingBridge.syncOverlays(editable, context);
     this.projectionController.syncOverlays(record.cell.id, readOnlyProjected);
+    if (
+      this.activeGhostSetupDrawing &&
+      (this.activeGhostSetupCellId === null || this.activeGhostSetupCellId === record.cell.id)
+    ) {
+      this.applyGhostSetupDrawingToCell(record.cell, this.activeGhostSetupDrawing);
+    }
   }
 
   private buildDrawingContext(
@@ -3246,6 +3449,21 @@ export interface VelaCoreBridgeHandle {
   enterBacktestTradeReplay(report: BacktestReport, cellId?: string): void;
   exitBacktestTradeReplay(): void;
   setActiveExecutionRounds(rounds: readonly PositionRound[], cellId?: string): void;
+  setTrajectoryMarks(
+    marks: readonly TimelineMark[],
+    groups: readonly MarkGroup[],
+    groupVisibility?: Readonly<Record<string, boolean>>,
+  ): void;
+  setTrajectoryGroupVisible(groupId: string, visible: boolean): void;
+  setTrajectoryOverlay(
+    backgrounds: readonly Background[],
+    priceLines: readonly PriceLine[],
+    cellId?: string,
+  ): void;
+  setGhostSetupDrawing(drawing: SerializedDrawing | null, cellId?: string): void;
+  subscribeTrajectoryMarkClick(listener: (event: MarkClickEvent) => void): () => void;
+  getVisibleRange(cellId?: string): { readonly from: number; readonly to: number } | null;
+  centerOnTimestamp(ts: number, spanMs?: number, cellId?: string): void;
   getSnapshotReplayState(): SnapshotReplayState;
   subscribeSnapshotReplay(listener: (state: SnapshotReplayState) => void): () => void;
   startBarReplay(options: WorkspaceReplayStartOptions): Promise<StartBarReplayResult>;
@@ -3330,6 +3548,19 @@ export function attachVelaCoreBridge(
     exitBacktestTradeReplay: () => cellBridge.exitBacktestTradeReplay(),
     setActiveExecutionRounds: (rounds, cellId) =>
       cellBridge.setActiveExecutionRounds(rounds, cellId),
+    setTrajectoryMarks: (marks, groups, groupVisibility) =>
+      cellBridge.setTrajectoryMarks(marks, groups, groupVisibility),
+    setTrajectoryGroupVisible: (groupId, visible) =>
+      cellBridge.setTrajectoryGroupVisible(groupId, visible),
+    setTrajectoryOverlay: (backgrounds, priceLines, cellId) =>
+      cellBridge.setTrajectoryOverlay(backgrounds, priceLines, cellId),
+    setGhostSetupDrawing: (drawing, cellId) =>
+      cellBridge.setGhostSetupDrawing(drawing, cellId),
+    subscribeTrajectoryMarkClick: (listener) =>
+      cellBridge.subscribeTrajectoryMarkClick(listener),
+    getVisibleRange: (cellId) => cellBridge.getVisibleRange(cellId),
+    centerOnTimestamp: (ts, spanMs, cellId) =>
+      cellBridge.centerOnTimestamp(ts, spanMs, cellId),
     getSnapshotReplayState: () => cellBridge.getSnapshotReplayState(),
     subscribeSnapshotReplay: (listener) => cellBridge.subscribeSnapshotReplay(listener),
     startBarReplay: (options) => cellBridge.startBarReplay(options),

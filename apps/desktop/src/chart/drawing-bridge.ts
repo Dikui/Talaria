@@ -11,6 +11,7 @@ import type {
   ChartOverlayKind,
   OutputSource,
 } from "@talaria/types";
+import { isGhostSetupDrawingId } from "./agent-trajectory.js";
 import {
   areOverlayGeometriesEquivalent,
   buildDefaultOverlayTitle,
@@ -101,6 +102,7 @@ export class DrawingBridge {
   private readonly knownOverlayByDrawingId = new Map<string, ChartOverlay>();
   private readonly syncedOverlayMeta = new Map<string, SyncedOverlayRecord>();
   private readonly pendingCreatedDrawingIds = new Set<string>();
+  private ghostDrawingId: string | null = null;
   private readonly toolbarListeners = new Set<(state: DrawingToolStateSnapshot) => void>();
 
   private selectedDrawingIds: string[] = [];
@@ -701,8 +703,63 @@ export class DrawingBridge {
     this.ensureHumanToolDefaults();
   }
 
+  private isIgnoredGhostDrawingId(drawingId: string): boolean {
+    return (
+      isGhostSetupDrawingId(drawingId) ||
+      (this.ghostDrawingId !== null && drawingId === this.ghostDrawingId)
+    );
+  }
+
+  /**
+   * Renders or clears a temporary read-only ghost `PositionTool` drawing without
+   * persisting it to Gateway / SQLite or polluting undo/redo history.
+   */
+  setGhostSetupDrawing(drawing: SerializedDrawing | null): string | null {
+    if (!this.chart) {
+      this.ghostDrawingId = null;
+      return null;
+    }
+    const prevId = this.ghostDrawingId;
+    this.ghostDrawingId = null;
+    let addedId: string | null = null;
+    this.runWithCoreGuard(() => {
+      if (prevId) {
+        try {
+          this.chart?.drawings.remove(prevId);
+        } catch {
+          // Ignore if already cleared
+        }
+      }
+      if (!drawing || !this.chart) return;
+      try {
+        const result = this.chart.drawings.add(drawing.type, {
+          paneId: drawing.paneId,
+          anchors: drawing.anchors,
+          style: drawing.style,
+          ...(drawing.text ? { text: drawing.text } : {}),
+          ...(drawing.props !== undefined ? { props: drawing.props } : {}),
+        });
+        const id =
+          result && typeof result === "object" && typeof result.id === "string" && result.id.length > 0
+            ? result.id
+            : typeof result === "string" && (result as string).length > 0
+              ? (result as string)
+              : null;
+        if (id) {
+          addedId = id;
+          this.chart.drawings.update(id, { locked: true });
+        }
+      } catch {
+        addedId = null;
+      }
+    });
+    this.ghostDrawingId = addedId;
+    return addedId;
+  }
+
   private handleDrawingCreated(drawingId: string): void {
     if (this.isSyncingFromCore || this.readOnly || !this.chart) return;
+    if (this.isIgnoredGhostDrawingId(drawingId)) return;
     if (this.drawingIdToOverlayId.has(drawingId)) return;
 
     const drawing = this.chart.drawings.all().find((d) => d.id === drawingId);
@@ -787,6 +844,7 @@ export class DrawingBridge {
 
   private handleDrawingEdited(drawingId: string): void {
     if (this.isSyncingFromCore || this.readOnly || !this.chart) return;
+    if (this.isIgnoredGhostDrawingId(drawingId)) return;
     const drawing = this.chart.drawings.all().find((d) => d.id === drawingId);
     if (!drawing) return;
 
@@ -878,6 +936,7 @@ export class DrawingBridge {
 
   private handleDrawingRemoved(drawingId: string): void {
     if (this.isSyncingFromCore || this.readOnly) return;
+    if (this.isIgnoredGhostDrawingId(drawingId)) return;
     if (this.pendingCreatedDrawingIds.has(drawingId)) {
       this.pendingCreatedDrawingIds.delete(drawingId);
       this.notifyToolbarListeners();
@@ -927,6 +986,7 @@ export class DrawingBridge {
     const presentOverlayIds = new Set<string>();
 
     for (const drawing of currentDrawings) {
+      if (this.isIgnoredGhostDrawingId(drawing.id)) continue;
       const known = this.knownOverlayByDrawingId.get(drawing.id);
       if (!known) {
         this.commitNewDrawing(drawing);
@@ -1054,15 +1114,16 @@ export class DrawingBridge {
   }
 
   private handleSelectionChanged(drawingIds: readonly string[]): void {
-    this.selectedDrawingIds = [...drawingIds];
+    const nonGhostIds = drawingIds.filter((id) => !this.isIgnoredGhostDrawingId(id));
+    this.selectedDrawingIds = nonGhostIds;
     if (this.isSyncingFromCore || this.readOnly) return;
     const overlayIds: string[] = [];
-    for (const dId of drawingIds) {
+    for (const dId of nonGhostIds) {
       const ovId = this.drawingIdToOverlayId.get(dId);
       if (ovId) overlayIds.push(ovId);
     }
     this.desiredSelectedOverlayIds = overlayIds;
-    this.lastAppliedDrawingSelection = [...drawingIds];
+    this.lastAppliedDrawingSelection = nonGhostIds;
     this.callbacks.onSelectionChanged?.(overlayIds);
   }
 }
