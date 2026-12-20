@@ -112,6 +112,7 @@ import { ViewingCacheStore } from "./viewing-cache-store.js";
 export interface TalariaDataFoundationOptions {
   readonly dataDir: string;
   readonly feed?: MarketFeed;
+  readonly coldStore?: ColdStore;
   readonly flushThreshold?: number;
   readonly autoBackfillOnEmpty?: boolean;
   readonly readOnly?: boolean;
@@ -488,7 +489,7 @@ export class TalariaDataFoundation implements DataFoundation {
         ? { tempRootDir: path.join(this.dataDir, "runtime", "duckdb-tmp") }
         : {},
     );
-    this.coldStore = new ColdStore(this.dataDir, this.duckSession);
+    this.coldStore = options.coldStore ?? new ColdStore(this.dataDir, this.duckSession);
     this.snapshotStore = new SnapshotStore(this.dataDir, this.duckSession, {
       readOnly: this.readOnly,
     });
@@ -7374,6 +7375,7 @@ export class TalariaDataFoundation implements DataFoundation {
     this.hotStore.close();
     this.viewingCache.close();
     this.coldStore.close();
+    this.duckSession.close();
   }
 }
 

@@ -987,7 +987,7 @@ export async function upsertWatchlistForGateway(
     ...(parsed.data.snapshotId !== undefined ? { snapshotId: parsed.data.snapshotId } : {}),
     actorId: ctx.reportedActor ?? ctx.actorId,
     createdTs: latest?.createdTs ?? nowTs,
-    updatedTs: nowTs,
+    updatedTs: latest ? Math.max(nowTs, latest.updatedTs + 1) : nowTs,
     active: true,
   });
 
@@ -1128,7 +1128,7 @@ export async function patchWatchlistForGateway(
     ...(parsed.data.snapshotId !== undefined ? { snapshotId: parsed.data.snapshotId } : {}),
     instrumentIds: validInstrumentIds,
     actorId: ctx.reportedActor ?? ctx.actorId,
-    updatedTs: host.now(),
+    updatedTs: Math.max(host.now(), latest.updatedTs + 1),
     active: latest.active,
   });
 

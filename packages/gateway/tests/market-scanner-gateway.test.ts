@@ -453,5 +453,12 @@ describe("Market Scanner Gateway HTTP, WS, and MCP", () => {
       updatedTs: 1,
     });
     expect(r2.updatedTs).toBeGreaterThan(r1.updatedTs);
+
+    // C12/13: Two same-ms patchWatchlist calls and deactivateWatchlist bump updatedTs monotonically
+    const p1 = await gateway.patchWatchlist(humanCtx, "wl-add-rm", { name: "Same-ms 1" });
+    const p2 = await gateway.patchWatchlist(humanCtx, "wl-add-rm", { name: "Same-ms 2" });
+    expect(p2.updatedTs).toBeGreaterThan(p1.updatedTs);
+    const deact = await gateway.deactivateWatchlist(humanCtx, "wl-add-rm");
+    expect(deact.updatedTs).toBeGreaterThan(p2.updatedTs);
   });
 });

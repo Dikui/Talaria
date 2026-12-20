@@ -1041,8 +1041,15 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
       res.statusCode = 404;
       res.end();
     });
+    let onFstreamConnect: (() => void) | null = null;
     proxyServer.on("connect", (req, socket) => {
-      connectTargets.push(req.url ?? "");
+      const target = req.url ?? "";
+      connectTargets.push(target);
+      if (target === "fstream.binance.com:443" && onFstreamConnect) {
+        const notify = onFstreamConnect;
+        onFstreamConnect = null;
+        notify();
+      }
       socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
       socket.destroy();
     });
@@ -1050,16 +1057,38 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
 
     try {
       const port = (proxyServer.address() as AddressInfo).port;
+      const proxyUrl = `http://127.0.0.1:${port}`;
       const feed = new CcxtBinanceUsdmFeed({
-        proxyUrl: `http://127.0.0.1:${port}`,
+        proxyUrl,
         restTimeoutMs: 1_500,
       });
 
       await expect(feed.fetchHistoricalBars(btc, "1h", { limit: 1 })).rejects.toThrow();
       expect(connectTargets).toContain("fapi.binance.com:443");
 
-      const iter = feed.streamBars(btc, "1m")[Symbol.asyncIterator]();
+      // Default combined mux routes through proxyUrl and keeps reconnecting on opaque undici 1006 close
+      const muxConnectP = new Promise<void>((resolve) => {
+        onFstreamConnect = resolve;
+      });
+      const muxAc = new AbortController();
+      const muxIter = feed.streamBars(btc, "1m", muxAc.signal)[Symbol.asyncIterator]();
+      const muxNextP = muxIter.next();
+      await muxConnectP;
+      muxAc.abort();
+      await muxNextP;
+      await feed.close();
+      expect(connectTargets).toContain("fstream.binance.com:443");
+
+      // Native WS fails immediately when proxy rejects CONNECT
+      connectTargets.length = 0;
+      const nativeFeed = new CcxtBinanceUsdmFeed({
+        proxyUrl,
+        restTimeoutMs: 1_500,
+        useCombinedStreams: false,
+      });
+      const iter = nativeFeed.streamBars(btc, "1m")[Symbol.asyncIterator]();
       await expect(iter.next()).rejects.toThrow();
+      await nativeFeed.close();
       expect(connectTargets).toContain("fstream.binance.com:443");
     } finally {
       await new Promise<void>((resolve) => proxyServer.close(() => resolve()));

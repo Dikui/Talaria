@@ -16,11 +16,7 @@ export interface WatchlistAlertAggregatorOptions {
     batch: WatchlistAlertBatchEvent,
     remainingSuppressedCarry: number,
   ) => void;
-  readonly hasPendingQueuedTickInWindow?: (
-    windowStartedTs: number,
-    lastHitTs: number,
-    batchWindowMs: number,
-  ) => boolean;
+  readonly getMinPendingQueuedTickTs?: () => number | null;
   readonly onCarriedSuppressedChanged?: (watchlistAlertId: string, persistedCount: number) => void;
 }
 
@@ -28,27 +24,29 @@ export interface WatchlistHitReservation {
   readonly watchlistAlertId: string;
   readonly instrumentId: string;
   readonly tsTriggered: number;
-  readonly batch: PendingBatch;
-}
-
-interface PendingBatch {
-  readonly watchlistAlertId: string;
-  readonly watchlistAlertName: string;
   readonly ruleVersion: number;
   readonly batchWindowMs: number;
-  readonly target: WatchlistAlertTarget;
-  readonly timeframe: Timeframe;
-  readonly source: OutputSource;
-  windowStartedTs: number;
-  lastHitTs: number;
-  readonly hits: WatchlistAlertHit[];
-  readonly reservedInstruments: Map<string, number>;
-  readonly activeReservations: Set<WatchlistHitReservation>;
-  inFlightCount: number;
-  timerExpired: boolean;
-  cancelled: boolean;
-  suppressedCount: number;
+  readonly immediate: boolean;
+}
+
+interface CommittedHitEntry {
+  readonly rule: WatchlistAlertRule;
+  readonly ruleVersion: number;
+  readonly batchWindowMs: number;
+  readonly hit: WatchlistAlertHit;
+  readonly consumeRateLimit: boolean;
+  readonly enforceCooldown: boolean;
+  readonly seq: number;
+}
+
+interface RuleEventBuffer {
+  readonly watchlistAlertId: string;
+  readonly pendingReservations: Set<WatchlistHitReservation>;
+  readonly committedHits: CommittedHitEntry[];
+  latestRuleVersion: number;
   timer: ReturnType<typeof setTimeout> | null;
+  armedWindowEndTs: number | null;
+  expiredUntilTs: number | null;
 }
 
 function cooldownKey(watchlistAlertId: string, instrumentId: string): string {
@@ -85,27 +83,23 @@ export class WatchlistAlertAggregator {
     batch: WatchlistAlertBatchEvent,
     remainingSuppressedCarry: number,
   ) => void;
-  private readonly hasPendingQueuedTickInWindow?: (
-    windowStartedTs: number,
-    lastHitTs: number,
-    batchWindowMs: number,
-  ) => boolean;
+  private readonly getMinPendingQueuedTickTs?: () => number | null;
   private readonly onCarriedSuppressedChanged?: (
     watchlistAlertId: string,
     persistedCount: number,
   ) => void;
   private readonly lastTriggerTsByRuleInstrument = new Map<string, number>();
   private readonly rateWindowTimestampsByRule = new Map<string, number[]>();
-  private readonly pendingByRule = new Map<string, PendingBatch[]>();
-  private readonly drainingBatches = new Set<PendingBatch>();
+  private readonly buffersByRule = new Map<string, RuleEventBuffer>();
   private readonly carriedSuppressedByRule = new Map<string, number>();
   private readonly totalSuppressedByRule = new Map<string, number>();
+  private nextCommitSeq = 0;
   private closed = false;
 
   constructor(options: WatchlistAlertAggregatorOptions) {
     this.now = options.now;
     this.onFlushBatch = options.onFlushBatch;
-    this.hasPendingQueuedTickInWindow = options.hasPendingQueuedTickInWindow;
+    this.getMinPendingQueuedTickTs = options.getMinPendingQueuedTickTs;
     this.onCarriedSuppressedChanged = options.onCarriedSuppressedChanged;
   }
 
@@ -127,61 +121,52 @@ export class WatchlistAlertAggregator {
     }
   }
 
-  private removePendingBatch(batch: PendingBatch): void {
-    const list = this.pendingByRule.get(batch.watchlistAlertId);
-    if (!list) return;
-    const idx = list.indexOf(batch);
-    if (idx >= 0) {
-      list.splice(idx, 1);
+  private getOrCreateBuffer(watchlistAlertId: string, ruleVersion: number): RuleEventBuffer {
+    const existing = this.buffersByRule.get(watchlistAlertId);
+    if (existing) {
+      if (ruleVersion > existing.latestRuleVersion) {
+        existing.latestRuleVersion = ruleVersion;
+      }
+      return existing;
     }
-    if (list.length === 0) {
-      this.pendingByRule.delete(batch.watchlistAlertId);
+    const created: RuleEventBuffer = {
+      watchlistAlertId,
+      pendingReservations: new Set(),
+      committedHits: [],
+      latestRuleVersion: ruleVersion,
+      timer: null,
+      armedWindowEndTs: null,
+      expiredUntilTs: null,
+    };
+    this.buffersByRule.set(watchlistAlertId, created);
+    return created;
+  }
+
+  private clearBufferTimer(buffer: RuleEventBuffer): void {
+    if (buffer.timer !== null) {
+      clearTimeout(buffer.timer);
+      buffer.timer = null;
+    }
+    buffer.armedWindowEndTs = null;
+  }
+
+  private deleteBufferIfIdle(buffer: RuleEventBuffer): void {
+    if (buffer.committedHits.length === 0 && buffer.pendingReservations.size === 0) {
+      this.clearBufferTimer(buffer);
+      buffer.expiredUntilTs = null;
+      this.buffersByRule.delete(buffer.watchlistAlertId);
     }
   }
 
   onQueuedTickSettled(): void {
     if (this.closed) return;
-    const snapshot: PendingBatch[] = [];
-    for (const list of this.pendingByRule.values()) {
-      for (const batch of list) {
-        snapshot.push(batch);
-      }
+    for (const buffer of Array.from(this.buffersByRule.values())) {
+      this.drainRuleBuffer(buffer, false);
     }
-    for (const batch of snapshot) {
-      if (batch.cancelled) continue;
-      if (batch.timerExpired && batch.inFlightCount === 0 && !this.hasQueuedInWindow(batch)) {
-        this.flushBatch(batch);
-      }
-    }
-  }
-
-  private hasQueuedInWindow(batch: PendingBatch): boolean {
-    if (batch.batchWindowMs <= 0 || !this.hasPendingQueuedTickInWindow) {
-      return false;
-    }
-    return this.hasPendingQueuedTickInWindow(
-      batch.windowStartedTs,
-      batch.lastHitTs,
-      batch.batchWindowMs,
-    );
   }
 
   private computePersistedSuppressed(watchlistAlertId: string): number {
-    let total = this.carriedSuppressedByRule.get(watchlistAlertId) ?? 0;
-    const pendingList = this.pendingByRule.get(watchlistAlertId);
-    if (pendingList) {
-      for (const pending of pendingList) {
-        if (!pending.cancelled) {
-          total += pending.suppressedCount;
-        }
-      }
-    }
-    for (const batch of this.drainingBatches) {
-      if (batch.watchlistAlertId === watchlistAlertId && !batch.cancelled) {
-        total += batch.suppressedCount;
-      }
-    }
-    return total;
+    return this.carriedSuppressedByRule.get(watchlistAlertId) ?? 0;
   }
 
   private notifyPersistedSuppressed(watchlistAlertId: string): void {
@@ -194,85 +179,55 @@ export class WatchlistAlertAggregator {
     );
   }
 
-  private armBatchTimer(batch: PendingBatch): void {
-    if (batch.timer !== null) {
-      clearTimeout(batch.timer);
-      batch.timer = null;
-    }
-    if (batch.cancelled || batch.timerExpired || this.closed || batch.batchWindowMs <= 0) {
-      return;
-    }
-    const delayMs = Math.max(
-      0,
-      Math.min(batch.batchWindowMs, batch.windowStartedTs + batch.batchWindowMs - this.now()),
-    );
-    const timer = setTimeout(() => {
-      batch.timer = null;
-      batch.timerExpired = true;
-      if (batch.batchWindowMs > 0 && this.hasQueuedInWindow(batch)) {
-        return;
-      }
-      this.retireActiveBatch(batch);
-    }, delayMs);
-    timer.unref?.();
-    batch.timer = timer;
-  }
-
-  private carryBackSuppressedFromBatch(batch: PendingBatch): void {
-    if (!batch.cancelled && batch.suppressedCount > 0) {
-      const ruleId = batch.watchlistAlertId;
-      this.carriedSuppressedByRule.set(
-        ruleId,
-        (this.carriedSuppressedByRule.get(ruleId) ?? 0) + batch.suppressedCount,
-      );
-      batch.suppressedCount = 0;
+  private recordTriggerCooldown(watchlistAlertId: string, instrumentId: string, ts: number): void {
+    const key = cooldownKey(watchlistAlertId, instrumentId);
+    const prev = this.lastTriggerTsByRuleInstrument.get(key);
+    if (prev === undefined || ts > prev) {
+      this.lastTriggerTsByRuleInstrument.set(key, ts);
     }
   }
 
-  private discardEmptyBatch(batch: PendingBatch): void {
-    this.removePendingBatch(batch);
-    this.drainingBatches.delete(batch);
-    if (batch.timer !== null) {
-      clearTimeout(batch.timer);
-      batch.timer = null;
-    }
-    this.carryBackSuppressedFromBatch(batch);
-    this.notifyPersistedSuppressed(batch.watchlistAlertId);
-  }
-
-  isInCooldown(rule: WatchlistAlertRule, instrumentId: string, tsAvailable: number): boolean {
+  private isInEmittedCooldown(
+    rule: WatchlistAlertRule,
+    instrumentId: string,
+    tsAvailable: number,
+  ): boolean {
     const lastTs = this.lastTriggerTsByRuleInstrument.get(
       cooldownKey(rule.watchlistAlertId, instrumentId),
     );
     return lastTs !== undefined && tsAvailable - lastTs < rule.perInstrumentCooldownMs;
   }
 
-  private tryConsumeRateLimitIntoBatch(
-    rule: WatchlistAlertRule,
-    tsAvailable: number,
-    targetBatch?: PendingBatch,
-  ): boolean {
+  isInCooldown(rule: WatchlistAlertRule, instrumentId: string, tsAvailable: number): boolean {
+    if (this.isInEmittedCooldown(rule, instrumentId, tsAvailable)) {
+      return true;
+    }
+    if (rule.perInstrumentCooldownMs <= 0) {
+      return false;
+    }
+    const buffer = this.buffersByRule.get(rule.watchlistAlertId);
+    if (!buffer) {
+      return false;
+    }
+    for (const entry of buffer.committedHits) {
+      if (
+        entry.hit.instrumentId === instrumentId &&
+        tsAvailable >= entry.hit.tsTriggered &&
+        tsAvailable - entry.hit.tsTriggered < rule.perInstrumentCooldownMs
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private tryConsumeRateLimitDirect(rule: WatchlistAlertRule, tsAvailable: number): boolean {
     const ruleId = rule.watchlistAlertId;
     const cutoff = tsAvailable - rule.rateLimitWindowMs;
     const existing = this.rateWindowTimestampsByRule.get(ruleId) ?? [];
     const active = existing.filter((ts) => ts > cutoff);
     if (active.length >= rule.maxTriggersPerWindow) {
       this.rateWindowTimestampsByRule.set(ruleId, active);
-      const pending =
-        targetBatch ?? this.pendingByRule.get(ruleId)?.find((b) => !b.cancelled);
-      if (pending && !pending.cancelled) {
-        pending.suppressedCount += 1;
-      } else {
-        this.carriedSuppressedByRule.set(
-          ruleId,
-          (this.carriedSuppressedByRule.get(ruleId) ?? 0) + 1,
-        );
-      }
-      this.totalSuppressedByRule.set(
-        ruleId,
-        (this.totalSuppressedByRule.get(ruleId) ?? 0) + 1,
-      );
-      this.notifyPersistedSuppressed(ruleId);
       return false;
     }
     active.push(tsAvailable);
@@ -281,7 +236,20 @@ export class WatchlistAlertAggregator {
   }
 
   tryConsumeRateLimit(rule: WatchlistAlertRule, tsAvailable: number): boolean {
-    return this.tryConsumeRateLimitIntoBatch(rule, tsAvailable);
+    const allowed = this.tryConsumeRateLimitDirect(rule, tsAvailable);
+    if (!allowed) {
+      const ruleId = rule.watchlistAlertId;
+      this.carriedSuppressedByRule.set(
+        ruleId,
+        (this.carriedSuppressedByRule.get(ruleId) ?? 0) + 1,
+      );
+      this.totalSuppressedByRule.set(
+        ruleId,
+        (this.totalSuppressedByRule.get(ruleId) ?? 0) + 1,
+      );
+      this.notifyPersistedSuppressed(ruleId);
+    }
+    return allowed;
   }
 
   getSuppressedCount(watchlistAlertId: string): number {
@@ -297,108 +265,19 @@ export class WatchlistAlertAggregator {
       return null;
     }
     const ruleId = rule.watchlistAlertId;
-    if (rule.batchWindowMs === 0) {
-      const carried = this.takeCarriedSuppressed(ruleId);
-      const batch: PendingBatch = {
-        watchlistAlertId: ruleId,
-        watchlistAlertName: rule.name,
-        ruleVersion: rule.updatedTs,
-        batchWindowMs: 0,
-        target: rule.target,
-        timeframe: rule.timeframe,
-        source: resolveWatchlistAlertSource(rule),
-        windowStartedTs: tsTriggered,
-        lastHitTs: tsTriggered,
-        hits: [],
-        reservedInstruments: new Map([[instrumentId, 1]]),
-        activeReservations: new Set(),
-        inFlightCount: 1,
-        timerExpired: true,
-        cancelled: false,
-        suppressedCount: carried,
-        timer: null,
-      };
-      const reservation: WatchlistHitReservation = {
-        watchlistAlertId: ruleId,
-        instrumentId,
-        tsTriggered,
-        batch,
-      };
-      batch.activeReservations.add(reservation);
-      this.drainingBatches.add(batch);
-      return reservation;
-    }
-
-    const existingList = this.pendingByRule.get(ruleId) ?? [];
-    for (const existing of existingList) {
-      if (existing.cancelled || existing.ruleVersion !== rule.updatedTs) {
-        continue;
-      }
-      const nextStart = Math.min(existing.windowStartedTs, tsTriggered);
-      const nextEnd = Math.max(existing.lastHitTs, tsTriggered);
-      if (nextEnd - nextStart < rule.batchWindowMs) {
-        existing.windowStartedTs = nextStart;
-        existing.lastHitTs = nextEnd;
-        existing.inFlightCount += 1;
-        existing.reservedInstruments.set(
-          instrumentId,
-          (existing.reservedInstruments.get(instrumentId) ?? 0) + 1,
-        );
-        const reservation: WatchlistHitReservation = {
-          watchlistAlertId: ruleId,
-          instrumentId,
-          tsTriggered,
-          batch: existing,
-        };
-        existing.activeReservations.add(reservation);
-        return reservation;
-      }
-    }
-    for (const existing of Array.from(existingList)) {
-      if (existing.ruleVersion !== rule.updatedTs) {
-        this.retireActiveBatch(existing);
-      } else if (
-        !this.hasQueuedInWindow(existing) &&
-        (existing.timerExpired || tsTriggered >= existing.windowStartedTs + existing.batchWindowMs)
-      ) {
-        this.retireActiveBatch(existing);
-      }
-    }
-
-    const carried = this.takeCarriedSuppressed(ruleId);
-    const pending: PendingBatch = {
-      watchlistAlertId: ruleId,
-      watchlistAlertName: rule.name,
-      ruleVersion: rule.updatedTs,
-      batchWindowMs: rule.batchWindowMs,
-      target: rule.target,
-      timeframe: rule.timeframe,
-      source: resolveWatchlistAlertSource(rule),
-      windowStartedTs: tsTriggered,
-      lastHitTs: tsTriggered,
-      hits: [],
-      reservedInstruments: new Map([[instrumentId, 1]]),
-      activeReservations: new Set(),
-      inFlightCount: 1,
-      timerExpired: false,
-      cancelled: false,
-      suppressedCount: carried,
-      timer: null,
-    };
+    const buffer = this.getOrCreateBuffer(ruleId, rule.updatedTs);
     const reservation: WatchlistHitReservation = {
       watchlistAlertId: ruleId,
       instrumentId,
       tsTriggered,
-      batch: pending,
+      ruleVersion: rule.updatedTs,
+      batchWindowMs: rule.batchWindowMs,
+      immediate: rule.batchWindowMs === 0,
     };
-    pending.activeReservations.add(reservation);
-    const nextList = this.pendingByRule.get(ruleId);
-    if (nextList) {
-      nextList.push(pending);
-    } else {
-      this.pendingByRule.set(ruleId, [pending]);
+    buffer.pendingReservations.add(reservation);
+    if (!reservation.immediate) {
+      this.syncBufferTimer(buffer);
     }
-    this.armBatchTimer(pending);
     return reservation;
   }
 
@@ -406,124 +285,110 @@ export class WatchlistAlertAggregator {
     reservation: WatchlistHitReservation,
     latestRule: WatchlistAlertRule,
     hit: WatchlistAlertHit,
-    options?: { readonly consumeRateLimit?: boolean },
+    options?: { readonly consumeRateLimit?: boolean; readonly enforceCooldown?: boolean },
   ): WatchlistAlertBatchEvent | null {
-    const batch = reservation.batch;
-    this.decrementReservation(batch, reservation);
-
-    if (!this.closed && !batch.cancelled && batch.ruleVersion === latestRule.updatedTs) {
-      const dupIdx = batch.hits.findIndex((h) => h.instrumentId === hit.instrumentId);
-      if (dupIdx >= 0) {
-        batch.hits[dupIdx] = hit;
-        const key = cooldownKey(latestRule.watchlistAlertId, hit.instrumentId);
-        const prev = this.lastTriggerTsByRuleInstrument.get(key);
-        if (prev === undefined || hit.tsTriggered > prev) {
-          this.lastTriggerTsByRuleInstrument.set(key, hit.tsTriggered);
-        }
-      } else {
-        const shouldConsume = options?.consumeRateLimit !== false;
-        const allowed = shouldConsume
-          ? this.tryConsumeRateLimitIntoBatch(latestRule, hit.tsTriggered, batch)
-          : true;
-        if (allowed) {
-          batch.hits.push(hit);
-          const key = cooldownKey(latestRule.watchlistAlertId, hit.instrumentId);
-          const prev = this.lastTriggerTsByRuleInstrument.get(key);
-          if (prev === undefined || hit.tsTriggered > prev) {
-            this.lastTriggerTsByRuleInstrument.set(key, hit.tsTriggered);
-          }
-        }
-      }
+    const buffer = this.buffersByRule.get(reservation.watchlistAlertId);
+    if (!buffer || !buffer.pendingReservations.delete(reservation)) {
+      return null;
     }
-
-    if (batch.hits.length === 0 && batch.inFlightCount === 0) {
-      this.discardEmptyBatch(batch);
+    if (latestRule.updatedTs > buffer.latestRuleVersion) {
+      buffer.latestRuleVersion = latestRule.updatedTs;
+    }
+    if (this.closed || reservation.ruleVersion !== latestRule.updatedTs) {
+      this.drainRuleBuffer(buffer, false);
       return null;
     }
 
-    if (batch.inFlightCount === 0 && batch.timerExpired && !this.hasQueuedInWindow(batch)) {
-      return this.flushBatch(batch);
+    const consumeRateLimit = options?.consumeRateLimit !== false;
+    const enforceCooldown = options?.enforceCooldown !== false;
+    if (reservation.immediate) {
+      if (
+        enforceCooldown &&
+        this.isInEmittedCooldown(latestRule, hit.instrumentId, hit.tsTriggered)
+      ) {
+        this.deleteBufferIfIdle(buffer);
+        return null;
+      }
+      if (consumeRateLimit && !this.tryConsumeRateLimit(latestRule, hit.tsTriggered)) {
+        this.deleteBufferIfIdle(buffer);
+        return null;
+      }
+      this.recordTriggerCooldown(latestRule.watchlistAlertId, hit.instrumentId, hit.tsTriggered);
+      const carried = this.takeCarriedSuppressed(latestRule.watchlistAlertId);
+      const batch = WatchlistAlertBatchEventSchema.parse({
+        batchId: `wbatch-${randomUUID()}`,
+        watchlistAlertId: latestRule.watchlistAlertId,
+        watchlistAlertName: latestRule.name,
+        target: latestRule.target,
+        timeframe: latestRule.timeframe,
+        source: resolveWatchlistAlertSource(latestRule),
+        windowStartedTs: hit.tsTriggered,
+        windowEndedTs: Math.max(this.now(), hit.tsTriggered),
+        hits: [hit],
+        suppressedCount: carried,
+        summaryMessage: buildSummaryMessage(latestRule.name, [hit], carried),
+      });
+      const remainingCarry = this.computePersistedSuppressed(latestRule.watchlistAlertId);
+      this.onFlushBatch(batch, remainingCarry);
+      this.deleteBufferIfIdle(buffer);
+      return batch;
     }
-    return null;
+
+    buffer.committedHits.push({
+      rule: latestRule,
+      ruleVersion: latestRule.updatedTs,
+      batchWindowMs: latestRule.batchWindowMs,
+      hit,
+      consumeRateLimit,
+      enforceCooldown,
+      seq: ++this.nextCommitSeq,
+    });
+    return this.drainRuleBuffer(buffer, false);
   }
 
   cancelReservation(reservation: WatchlistHitReservation): void {
-    const batch = reservation.batch;
-    this.decrementReservation(batch, reservation);
-    if (batch.hits.length === 0 && batch.inFlightCount === 0) {
-      this.discardEmptyBatch(batch);
+    const buffer = this.buffersByRule.get(reservation.watchlistAlertId);
+    if (!buffer || !buffer.pendingReservations.delete(reservation)) {
       return;
     }
-    if (batch.hits.length === 0 && batch.activeReservations.size > 0) {
-      let minTs = Number.POSITIVE_INFINITY;
-      let maxTs = Number.NEGATIVE_INFINITY;
-      for (const active of batch.activeReservations) {
-        if (active.tsTriggered < minTs) minTs = active.tsTriggered;
-        if (active.tsTriggered > maxTs) maxTs = active.tsTriggered;
-      }
-      if (Number.isFinite(minTs) && Number.isFinite(maxTs)) {
-        const startChanged = minTs !== batch.windowStartedTs;
-        batch.windowStartedTs = minTs;
-        batch.lastHitTs = maxTs;
-        if (startChanged && !batch.timerExpired && !batch.cancelled) {
-          this.armBatchTimer(batch);
-        }
-      }
+    if (buffer.committedHits.length === 0 && buffer.pendingReservations.size === 0) {
+      this.deleteBufferIfIdle(buffer);
+      return;
     }
-    if (batch.inFlightCount === 0 && batch.timerExpired && !this.hasQueuedInWindow(batch)) {
-      this.flushBatch(batch);
-    }
+    this.drainRuleBuffer(buffer, false);
   }
 
   enqueueHit(rule: WatchlistAlertRule, hit: WatchlistAlertHit): WatchlistAlertBatchEvent | null {
-    const key = cooldownKey(rule.watchlistAlertId, hit.instrumentId);
-    const prev = this.lastTriggerTsByRuleInstrument.get(key);
-    if (prev === undefined || hit.tsTriggered > prev) {
-      this.lastTriggerTsByRuleInstrument.set(key, hit.tsTriggered);
-    }
     if (this.closed) {
       return null;
     }
-    const reservation = this.reserveHit({ ...rule, perInstrumentCooldownMs: 0 }, hit.instrumentId, hit.tsTriggered);
+    const reservation = this.reserveHit(
+      { ...rule, perInstrumentCooldownMs: 0 },
+      hit.instrumentId,
+      hit.tsTriggered,
+    );
     if (!reservation) {
       return null;
     }
-    return this.commitHit(reservation, rule, hit, { consumeRateLimit: false });
+    return this.commitHit(reservation, rule, hit, {
+      consumeRateLimit: false,
+      enforceCooldown: false,
+    });
   }
 
   flushRule(watchlistAlertId: string): WatchlistAlertBatchEvent | null {
-    const list = this.pendingByRule.get(watchlistAlertId);
-    if (!list || list.length === 0) {
+    const buffer = this.buffersByRule.get(watchlistAlertId);
+    if (!buffer) {
       return null;
     }
-    let last: WatchlistAlertBatchEvent | null = null;
-    for (const pending of Array.from(list)) {
-      const emitted = this.flushBatch(pending);
-      if (emitted) {
-        last = emitted;
-      }
-    }
-    return last;
+    return this.drainRuleBuffer(buffer, true);
   }
 
   flushAll(): readonly WatchlistAlertBatchEvent[] {
-    const pendingSnapshot: PendingBatch[] = [];
-    for (const list of this.pendingByRule.values()) {
-      for (const pending of list) {
-        pendingSnapshot.push(pending);
-      }
-    }
-    const draining = Array.from(this.drainingBatches);
     const emitted: WatchlistAlertBatchEvent[] = [];
-    for (const pending of pendingSnapshot) {
-      const batch = this.flushBatch(pending);
-      if (batch) {
-        emitted.push(batch);
-      }
-    }
-    for (const pending of draining) {
-      const batch = this.flushBatch(pending);
-      if (batch) {
+    for (const buffer of Array.from(this.buffersByRule.values())) {
+      const batches = this.drainRuleBufferAll(buffer, true);
+      for (const batch of batches) {
         emitted.push(batch);
       }
     }
@@ -531,113 +396,233 @@ export class WatchlistAlertAggregator {
   }
 
   clearRule(watchlistAlertId: string): void {
-    const list = this.pendingByRule.get(watchlistAlertId);
-    if (list) {
-      for (const pending of list) {
-        this.carryBackSuppressedFromBatch(pending);
-        pending.cancelled = true;
-        if (pending.timer !== null) {
-          clearTimeout(pending.timer);
-          pending.timer = null;
-        }
-      }
-      this.pendingByRule.delete(watchlistAlertId);
-    }
-    for (const batch of Array.from(this.drainingBatches)) {
-      if (batch.watchlistAlertId === watchlistAlertId) {
-        this.carryBackSuppressedFromBatch(batch);
-        batch.cancelled = true;
-        if (batch.timer !== null) {
-          clearTimeout(batch.timer);
-          batch.timer = null;
-        }
-        this.drainingBatches.delete(batch);
-      }
+    const buffer = this.buffersByRule.get(watchlistAlertId);
+    if (buffer) {
+      this.clearBufferTimer(buffer);
+      buffer.expiredUntilTs = null;
+      this.buffersByRule.delete(watchlistAlertId);
     }
     this.notifyPersistedSuppressed(watchlistAlertId);
   }
 
   close(): void {
     this.closed = true;
-    for (const list of this.pendingByRule.values()) {
-      for (const pending of list) {
-        pending.cancelled = true;
-        if (pending.timer !== null) {
-          clearTimeout(pending.timer);
-          pending.timer = null;
+    for (const buffer of this.buffersByRule.values()) {
+      this.clearBufferTimer(buffer);
+    }
+    this.buffersByRule.clear();
+  }
+
+  private getMinPendingTsForRuleVersion(buffer: RuleEventBuffer, ruleVersion: number): number | null {
+    let minTs: number | null = null;
+    for (const reservation of buffer.pendingReservations) {
+      if (!reservation.immediate && reservation.ruleVersion === ruleVersion) {
+        if (minTs === null || reservation.tsTriggered < minTs) {
+          minTs = reservation.tsTriggered;
         }
       }
     }
-    this.pendingByRule.clear();
-    for (const batch of this.drainingBatches) {
-      batch.cancelled = true;
-      if (batch.timer !== null) {
-        clearTimeout(batch.timer);
-        batch.timer = null;
+    if (ruleVersion === buffer.latestRuleVersion && this.getMinPendingQueuedTickTs) {
+      const minQueuedTs = this.getMinPendingQueuedTickTs();
+      if (minQueuedTs !== null && (minTs === null || minQueuedTs < minTs)) {
+        minTs = minQueuedTs;
       }
     }
-    this.drainingBatches.clear();
+    return minTs;
   }
 
-  private decrementReservation(batch: PendingBatch, reservation: WatchlistHitReservation): void {
-    if (!batch.activeReservations.delete(reservation)) {
+  private syncBufferTimer(buffer: RuleEventBuffer): void {
+    if (this.closed) {
+      this.clearBufferTimer(buffer);
       return;
     }
-    batch.inFlightCount = Math.max(0, batch.inFlightCount - 1);
-    const prevCount = batch.reservedInstruments.get(reservation.instrumentId) ?? 0;
-    if (prevCount <= 1) {
-      batch.reservedInstruments.delete(reservation.instrumentId);
-    } else {
-      batch.reservedInstruments.set(reservation.instrumentId, prevCount - 1);
-    }
-  }
+    let earliestVersion = Number.POSITIVE_INFINITY;
+    let earliestTs = Number.POSITIVE_INFINITY;
+    let earliestWindowMs = 0;
 
-  private retireActiveBatch(batch: PendingBatch): void {
-    this.removePendingBatch(batch);
-    if (batch.timer !== null) {
-      clearTimeout(batch.timer);
-      batch.timer = null;
+    for (const entry of buffer.committedHits) {
+      if (
+        entry.ruleVersion < earliestVersion ||
+        (entry.ruleVersion === earliestVersion && entry.hit.tsTriggered < earliestTs)
+      ) {
+        earliestVersion = entry.ruleVersion;
+        earliestTs = entry.hit.tsTriggered;
+        earliestWindowMs = entry.batchWindowMs;
+      }
     }
-    batch.timerExpired = true;
-    if (batch.inFlightCount > 0 && !batch.cancelled && !this.closed) {
-      this.drainingBatches.add(batch);
+    for (const reservation of buffer.pendingReservations) {
+      if (reservation.immediate) {
+        continue;
+      }
+      if (
+        reservation.ruleVersion < earliestVersion ||
+        (reservation.ruleVersion === earliestVersion && reservation.tsTriggered < earliestTs)
+      ) {
+        earliestVersion = reservation.ruleVersion;
+        earliestTs = reservation.tsTriggered;
+        earliestWindowMs = reservation.batchWindowMs;
+      }
+    }
+
+    if (!Number.isFinite(earliestTs)) {
+      this.clearBufferTimer(buffer);
+      buffer.expiredUntilTs = null;
+      this.deleteBufferIfIdle(buffer);
       return;
     }
-    this.flushBatch(batch);
+
+    const desiredWindowEndTs = earliestTs + earliestWindowMs;
+    if (buffer.expiredUntilTs !== null && buffer.expiredUntilTs >= desiredWindowEndTs) {
+      this.clearBufferTimer(buffer);
+      return;
+    }
+    if (buffer.timer !== null && buffer.armedWindowEndTs === desiredWindowEndTs) {
+      return;
+    }
+
+    this.clearBufferTimer(buffer);
+    const delayMs = Math.max(0, Math.min(earliestWindowMs, desiredWindowEndTs - this.now()));
+    buffer.armedWindowEndTs = desiredWindowEndTs;
+    const timer = setTimeout(() => {
+      buffer.timer = null;
+      buffer.armedWindowEndTs = null;
+      buffer.expiredUntilTs =
+        buffer.expiredUntilTs === null
+          ? desiredWindowEndTs
+          : Math.max(buffer.expiredUntilTs, desiredWindowEndTs);
+      this.drainRuleBuffer(buffer, false);
+    }, delayMs);
+    timer.unref?.();
+    buffer.timer = timer;
   }
 
-  private flushBatch(pending: PendingBatch): WatchlistAlertBatchEvent | null {
-    this.removePendingBatch(pending);
-    this.drainingBatches.delete(pending);
-    if (pending.timer !== null) {
-      clearTimeout(pending.timer);
-      pending.timer = null;
+  private drainRuleBuffer(
+    buffer: RuleEventBuffer,
+    forceFlush: boolean,
+  ): WatchlistAlertBatchEvent | null {
+    const emitted = this.drainRuleBufferAll(buffer, forceFlush);
+    return emitted.length > 0 ? emitted[emitted.length - 1]! : null;
+  }
+
+  private drainRuleBufferAll(
+    buffer: RuleEventBuffer,
+    forceFlush: boolean,
+  ): WatchlistAlertBatchEvent[] {
+    if (this.closed) {
+      this.clearBufferTimer(buffer);
+      this.buffersByRule.delete(buffer.watchlistAlertId);
+      return [];
     }
-    if (this.closed || pending.cancelled || pending.hits.length === 0) {
-      this.carryBackSuppressedFromBatch(pending);
-      this.notifyPersistedSuppressed(pending.watchlistAlertId);
-      return null;
+    buffer.committedHits.sort(
+      (a, b) =>
+        a.ruleVersion - b.ruleVersion ||
+        a.hit.tsTriggered - b.hit.tsTriggered ||
+        a.seq - b.seq,
+    );
+
+    const emitted: WatchlistAlertBatchEvent[] = [];
+    while (buffer.committedHits.length > 0) {
+      const front = buffer.committedHits[0]!;
+      const wStart = front.hit.tsTriggered;
+      const wEnd = wStart + front.batchWindowMs;
+
+      if (!forceFlush) {
+        const minPendingTs = this.getMinPendingTsForRuleVersion(buffer, front.ruleVersion);
+        if (minPendingTs !== null && minPendingTs < wEnd) {
+          break;
+        }
+        const timerExpired = buffer.expiredUntilTs !== null && buffer.expiredUntilTs >= wEnd;
+        const hasLaterWindowOrVersion = buffer.committedHits.some(
+          (e) => e.ruleVersion !== front.ruleVersion || e.hit.tsTriggered >= wEnd,
+        );
+        if (!timerExpired && !hasLaterWindowOrVersion) {
+          break;
+        }
+      }
+
+      let extractCount = 0;
+      while (
+        extractCount < buffer.committedHits.length &&
+        buffer.committedHits[extractCount]!.ruleVersion === front.ruleVersion &&
+        buffer.committedHits[extractCount]!.hit.tsTriggered < wEnd
+      ) {
+        extractCount += 1;
+      }
+      const extracted = buffer.committedHits.splice(0, extractCount);
+      const deduped: CommittedHitEntry[] = [];
+      const idxByInstrument = new Map<string, number>();
+      let windowMaxTs = wStart;
+      for (const entry of extracted) {
+        if (entry.hit.tsTriggered > windowMaxTs) {
+          windowMaxTs = entry.hit.tsTriggered;
+        }
+        const existingIdx = idxByInstrument.get(entry.hit.instrumentId);
+        if (existingIdx !== undefined) {
+          deduped[existingIdx] = entry;
+        } else {
+          idxByInstrument.set(entry.hit.instrumentId, deduped.length);
+          deduped.push(entry);
+        }
+      }
+
+      const emittedHits: WatchlistAlertHit[] = [];
+      let windowSuppressed = 0;
+      for (const entry of deduped) {
+        if (
+          entry.enforceCooldown &&
+          this.isInEmittedCooldown(entry.rule, entry.hit.instrumentId, entry.hit.tsTriggered)
+        ) {
+          continue;
+        }
+        if (
+          entry.consumeRateLimit &&
+          !this.tryConsumeRateLimitDirect(entry.rule, entry.hit.tsTriggered)
+        ) {
+          windowSuppressed += 1;
+          this.totalSuppressedByRule.set(
+            buffer.watchlistAlertId,
+            (this.totalSuppressedByRule.get(buffer.watchlistAlertId) ?? 0) + 1,
+          );
+          continue;
+        }
+        emittedHits.push(entry.hit);
+        this.recordTriggerCooldown(
+          buffer.watchlistAlertId,
+          entry.hit.instrumentId,
+          entry.hit.tsTriggered,
+        );
+      }
+
+      const carried = this.takeCarriedSuppressed(buffer.watchlistAlertId);
+      const totalWindowSuppressed = carried + windowSuppressed;
+      if (emittedHits.length === 0) {
+        if (totalWindowSuppressed > 0) {
+          this.carriedSuppressedByRule.set(buffer.watchlistAlertId, totalWindowSuppressed);
+          this.notifyPersistedSuppressed(buffer.watchlistAlertId);
+        }
+        continue;
+      }
+
+      const batch = WatchlistAlertBatchEventSchema.parse({
+        batchId: `wbatch-${randomUUID()}`,
+        watchlistAlertId: front.rule.watchlistAlertId,
+        watchlistAlertName: front.rule.name,
+        target: front.rule.target,
+        timeframe: front.rule.timeframe,
+        source: resolveWatchlistAlertSource(front.rule),
+        windowStartedTs: wStart,
+        windowEndedTs: Math.max(this.now(), windowMaxTs),
+        hits: emittedHits,
+        suppressedCount: totalWindowSuppressed,
+        summaryMessage: buildSummaryMessage(front.rule.name, emittedHits, totalWindowSuppressed),
+      });
+      const remainingCarry = this.computePersistedSuppressed(buffer.watchlistAlertId);
+      this.onFlushBatch(batch, remainingCarry);
+      emitted.push(batch);
     }
-    const batch = WatchlistAlertBatchEventSchema.parse({
-      batchId: `wbatch-${randomUUID()}`,
-      watchlistAlertId: pending.watchlistAlertId,
-      watchlistAlertName: pending.watchlistAlertName,
-      target: pending.target,
-      timeframe: pending.timeframe,
-      source: pending.source,
-      windowStartedTs: pending.windowStartedTs,
-      windowEndedTs: Math.max(this.now(), pending.lastHitTs),
-      hits: pending.hits,
-      suppressedCount: pending.suppressedCount,
-      summaryMessage: buildSummaryMessage(
-        pending.watchlistAlertName,
-        pending.hits,
-        pending.suppressedCount,
-      ),
-    });
-    const remainingCarry = this.computePersistedSuppressed(pending.watchlistAlertId);
-    this.onFlushBatch(batch, remainingCarry);
-    return batch;
+
+    this.syncBufferTimer(buffer);
+    return emitted;
   }
 
   private takeCarriedSuppressed(watchlistAlertId: string): number {

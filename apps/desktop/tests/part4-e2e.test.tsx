@@ -980,7 +980,7 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
 
     const toolsListRpc = await mcp.request("tools/list");
     const tools = (toolsListRpc.result?.tools ?? []) as Array<{ name: string }>;
-    expect(tools).toHaveLength(56);
+    expect(tools).toHaveLength(62);
     expect(tools.some((t) => t.name === "create_agent_replay_session")).toBe(true);
     expect(tools.some((t) => t.name === "record_analysis_conclusion")).toBe(true);
     expect(tools.some((t) => t.name === "list_analysis_conclusions")).toBe(true);

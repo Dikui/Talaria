@@ -510,15 +510,14 @@ export class DeterministicCore implements DeterministicCorePort {
       now: this.now,
       onFlushBatch: (batch, remainingCarry) =>
         this.handleWatchlistAlertBatchFlushed(batch, remainingCarry),
-      hasPendingQueuedTickInWindow: (windowStartedTs, lastHitTs, batchWindowMs) => {
+      getMinPendingQueuedTickTs: () => {
+        let minTs: number | null = null;
         for (const entry of this.queuedTicks) {
-          const nextStart = Math.min(windowStartedTs, entry.tsAvailable);
-          const nextEnd = Math.max(lastHitTs, entry.tsAvailable);
-          if (nextEnd - nextStart < batchWindowMs) {
-            return true;
+          if (minTs === null || entry.tsAvailable < minTs) {
+            minTs = entry.tsAvailable;
           }
         }
-        return false;
+        return minTs;
       },
       onCarriedSuppressedChanged: (watchlistAlertId, persistedCount) => {
         if (!this.isClosed) {

@@ -8,6 +8,8 @@ import {
   type PositionRound,
 } from "@talaria/types";
 import {
+  applyVersionedCandidatePool,
+  applyVersionedScannerConfig,
   mergeWatchlistAlertBatches,
   mergeWatchlistAlertsList,
   mergeWatchlistsList,
@@ -646,6 +648,37 @@ describe("WatchlistPanel", () => {
     const tieStaleCfgPool = { ...newerPool, config: staleCfg, totalUniverseCount: 8 };
     expect(pickLatestCandidatePool(newerPool, stalePool)?.totalUniverseCount).toBe(1);
     expect(pickLatestCandidatePool(newerPool, tieStaleCfgPool)?.totalUniverseCount).toBe(1);
+
+    // Failed concurrent refresh (seq=2 never calls apply) must not drop updateScannerConfig's v2 pool (seq=1)
+    let cfgState = applyVersionedScannerConfig(
+      { value: staleCfg, appliedSeq: 0 },
+      newerCfg,
+      1,
+    );
+    let poolState = applyVersionedCandidatePool(
+      { value: stalePool, appliedSeq: 0 },
+      newerPool,
+      1,
+    );
+    expect(cfgState.value?.updatedTs).toBe(5_000);
+    expect(poolState.value?.refreshedTs).toBe(10_000);
+    expect(poolState.appliedSeq).toBe(1);
+
+    // Tie on equal server version rejects lower incomingSeq, while strictly newer version wins even with lower seq
+    const tiedCfg = { ...newerCfg, maxPoolSize: 77 };
+    const tiedPool = { ...newerPool, totalUniverseCount: 77 };
+    cfgState = applyVersionedScannerConfig(cfgState, tiedCfg, 2);
+    poolState = applyVersionedCandidatePool(poolState, tiedPool, 2);
+    expect(cfgState.appliedSeq).toBe(2);
+    expect(poolState.appliedSeq).toBe(2);
+    const staleTieCfg = { ...newerCfg, maxPoolSize: 12 };
+    const staleTiePool = { ...newerPool, totalUniverseCount: 12 };
+    expect(applyVersionedScannerConfig(cfgState, staleTieCfg, 1).value?.maxPoolSize).toBe(77);
+    expect(applyVersionedCandidatePool(poolState, staleTiePool, 1).value?.totalUniverseCount).toBe(77);
+    const v3Cfg = { ...newerCfg, updatedTs: 6_000, maxPoolSize: 44 };
+    const v3Pool = { ...newerPool, refreshedTs: 11_000, totalUniverseCount: 44 };
+    expect(applyVersionedScannerConfig(cfgState, v3Cfg, 1).value?.maxPoolSize).toBe(44);
+    expect(applyVersionedCandidatePool(poolState, v3Pool, 1).value?.totalUniverseCount).toBe(44);
   });
 
   it("prevents stale watchlist lists from resurrecting deactivated watchlists and merges alert batches by batchId", () => {
@@ -673,6 +706,25 @@ describe("WatchlistPanel", () => {
     expect(reconciled).toHaveLength(1);
     expect(reconciled[0]!.watchlistId).toBe("wl-1");
     expect(reconciled[0]!.name).toBe("Newer");
+
+    // Monotonic same-ms patch (updatedTs bumped by +1) resists stale pre-patch snapshot
+    const patchedSameMs: ObservationWatchlist = {
+      ...activeNewer,
+      name: "Patched",
+      instrumentIds: ["BINANCE:BTC-USDT-PERP", "OKX:SOL-USDT-PERP"],
+      updatedTs: 3_001,
+    };
+    const mergedSameMs = mergeWatchlistsList([patchedSameMs], [activeNewer], new Map());
+    expect(mergedSameMs[0]!.instrumentIds).toEqual(["BINANCE:BTC-USDT-PERP", "OKX:SOL-USDT-PERP"]);
+    const reconciledSameMs = reconcileAuthoritativeWatchlists(
+      [patchedSameMs],
+      [activeNewer],
+      new Map(),
+    );
+    expect(reconciledSameMs[0]!.instrumentIds).toEqual([
+      "BINANCE:BTC-USDT-PERP",
+      "OKX:SOL-USDT-PERP",
+    ]);
 
     const olderBatch = {
       batchId: "b-old",

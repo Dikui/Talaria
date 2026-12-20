@@ -166,6 +166,7 @@ export class WatchlistStore {
         ? ObservationWatchlistSchema.parse({
             ...parsed,
             createdTs: existing.createdTs,
+            updatedTs: Math.max(parsed.updatedTs, existing.updatedTs + 1),
           })
         : parsed;
       this.writeWatchlistRow(toWrite);
@@ -195,7 +196,7 @@ export class WatchlistStore {
       }
       const deactivated = ObservationWatchlistSchema.parse({
         ...existing,
-        updatedTs,
+        updatedTs: Math.max(updatedTs, existing.updatedTs + 1),
         active: false,
       });
       this.writeWatchlistRow(deactivated);

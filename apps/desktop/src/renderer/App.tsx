@@ -391,12 +391,25 @@ function pickLatestWebhookState(
   return next;
 }
 
+export interface VersionedSelectionState<T> {
+  readonly value: T | null;
+  readonly appliedSeq: number;
+}
+
 export function pickLatestScannerConfig(
   prev: ScannerConfig | null,
   next: ScannerConfig | null,
+  options?: { readonly incomingSeq?: number; readonly appliedSeq?: number },
 ): ScannerConfig | null {
   if (!next) return prev;
-  if (prev && prev.updatedTs > next.updatedTs) {
+  if (!prev) return next;
+  if (next.updatedTs > prev.updatedTs) return next;
+  if (next.updatedTs < prev.updatedTs) return prev;
+  if (
+    options?.incomingSeq !== undefined &&
+    options?.appliedSeq !== undefined &&
+    options.incomingSeq < options.appliedSeq
+  ) {
     return prev;
   }
   return next;
@@ -405,19 +418,60 @@ export function pickLatestScannerConfig(
 export function pickLatestCandidatePool(
   prev: DynamicCandidatePool | null,
   next: DynamicCandidatePool | null,
+  options?: { readonly incomingSeq?: number; readonly appliedSeq?: number },
 ): DynamicCandidatePool | null {
   if (!next) return prev;
-  if (prev && prev.refreshedTs > next.refreshedTs) {
-    return prev;
-  }
+  if (!prev) return next;
+  if (next.refreshedTs > prev.refreshedTs) return next;
+  if (next.refreshedTs < prev.refreshedTs) return prev;
+  if (next.config.updatedTs > prev.config.updatedTs) return next;
+  if (next.config.updatedTs < prev.config.updatedTs) return prev;
   if (
-    prev &&
-    prev.refreshedTs === next.refreshedTs &&
-    prev.config.updatedTs > next.config.updatedTs
+    options?.incomingSeq !== undefined &&
+    options?.appliedSeq !== undefined &&
+    options.incomingSeq < options.appliedSeq
   ) {
     return prev;
   }
   return next;
+}
+
+export function applyVersionedScannerConfig(
+  state: VersionedSelectionState<ScannerConfig>,
+  incoming: ScannerConfig | null,
+  incomingSeq: number,
+): VersionedSelectionState<ScannerConfig> {
+  if (!incoming) return state;
+  const picked = pickLatestScannerConfig(state.value, incoming, {
+    incomingSeq,
+    appliedSeq: state.appliedSeq,
+  });
+  if (picked === state.value) {
+    return state;
+  }
+  return {
+    value: picked,
+    appliedSeq: Math.max(state.appliedSeq, incomingSeq),
+  };
+}
+
+export function applyVersionedCandidatePool(
+  state: VersionedSelectionState<DynamicCandidatePool>,
+  incoming: DynamicCandidatePool | null,
+  incomingSeq: number,
+): VersionedSelectionState<DynamicCandidatePool> {
+  if (!incoming) return state;
+  const picked = pickLatestCandidatePool(state.value, incoming, {
+    incomingSeq,
+    appliedSeq: state.appliedSeq,
+  });
+  if (picked === state.value) {
+    return state;
+  }
+  return {
+    value: picked,
+    appliedSeq: Math.max(state.appliedSeq, incomingSeq),
+  };
 }
 
 export function upsertWatchlistAlertInList(
@@ -832,16 +886,55 @@ export function App({
     useState<IndicatorAlertPrefill | null>(null);
   const indicatorAlertPrefillSeqRef = useRef<number>(0);
   const [scannerConfig, setScannerConfig] = useState<ScannerConfig | null>(null);
-  const scannerConfigVersionRef = useRef<number>(0);
+  const scannerConfigStateRef = useRef<VersionedSelectionState<ScannerConfig>>({
+    value: null,
+    appliedSeq: 0,
+  });
   const scannerConfigReqSeqRef = useRef<number>(0);
   const [candidatePool, setCandidatePool] = useState<DynamicCandidatePool | null>(null);
-  const candidatePoolVersionRef = useRef<number>(0);
+  const candidatePoolStateRef = useRef<VersionedSelectionState<DynamicCandidatePool>>({
+    value: null,
+    appliedSeq: 0,
+  });
   const candidatePoolReqSeqRef = useRef<number>(0);
   const [marketTickers, setMarketTickers] = useState<readonly MarketTickerSnapshot[]>([]);
   const [watchlistAlerts, setWatchlistAlerts] = useState<readonly WatchlistAlertRule[]>([]);
   const watchlistAlertsVersionRef = useRef<number>(0);
   const deactivatedWatchlistAlertVersionsRef = useRef<Map<string, number>>(new Map());
   const marketTickersReqSeqRef = useRef<number>(0);
+  const marketTickersAppliedSeqRef = useRef<number>(0);
+  const commitScannerConfig = useCallback(
+    (incoming: ScannerConfig | null, incomingSeq?: number): void => {
+      if (!incoming) return;
+      const prevState = scannerConfigStateRef.current;
+      const nextState = applyVersionedScannerConfig(
+        prevState,
+        incoming,
+        incomingSeq ?? prevState.appliedSeq,
+      );
+      if (nextState !== prevState) {
+        scannerConfigStateRef.current = nextState;
+        setScannerConfig(nextState.value);
+      }
+    },
+    [],
+  );
+  const commitCandidatePool = useCallback(
+    (incoming: DynamicCandidatePool | null, incomingSeq?: number): void => {
+      if (!incoming) return;
+      const prevState = candidatePoolStateRef.current;
+      const nextState = applyVersionedCandidatePool(
+        prevState,
+        incoming,
+        incomingSeq ?? prevState.appliedSeq,
+      );
+      if (nextState !== prevState) {
+        candidatePoolStateRef.current = nextState;
+        setCandidatePool(nextState.value);
+      }
+    },
+    [],
+  );
   const [watchlistAlertBatches, setWatchlistAlertBatches] = useState<
     readonly WatchlistAlertBatchEvent[]
   >([]);
@@ -1439,8 +1532,8 @@ export function App({
       const initAlertsGen = watchlistAlertsVersionRef.current;
       const initWatchlistsGen = watchlistsVersionRef.current;
       const initTickerSeq = ++marketTickersReqSeqRef.current;
-      const initScannerConfigGen = scannerConfigVersionRef.current;
-      const initCandidatePoolGen = candidatePoolVersionRef.current;
+      const initScannerConfigSeq = ++scannerConfigReqSeqRef.current;
+      const initCandidatePoolSeq = ++candidatePoolReqSeqRef.current;
 
       // Fire slow analytical/dataset queries in parallel without blocking lightweight bootstrap metadata.
       const barsPromise = gatewayClient.queryBars(
@@ -1630,14 +1723,11 @@ export function App({
         }
       }
       if (scannerStateRes) {
-        if (scannerConfigVersionRef.current === initScannerConfigGen) {
-          setScannerConfig((prev) => pickLatestScannerConfig(prev, scannerStateRes.config));
-        }
-        if (candidatePoolVersionRef.current === initCandidatePoolGen) {
-          setCandidatePool((prev) => pickLatestCandidatePool(prev, scannerStateRes.pool));
-        }
+        commitScannerConfig(scannerStateRes.config, initScannerConfigSeq);
+        commitCandidatePool(scannerStateRes.pool, initCandidatePoolSeq);
       }
-      if (marketTickerList !== null && initTickerSeq === marketTickersReqSeqRef.current) {
+      if (marketTickerList !== null && initTickerSeq >= marketTickersAppliedSeqRef.current) {
+        marketTickersAppliedSeqRef.current = initTickerSeq;
         setMarketTickers(marketTickerList);
       }
       if (watchlistAlertList !== null) {
@@ -1905,22 +1995,21 @@ export function App({
             upsertWatchlistInList(prev, wl, deactivatedWatchlistVersionsRef.current),
           );
         } else if (event.type === "scanner.pool_updated") {
-          candidatePoolVersionRef.current += 1;
-          setCandidatePool((prev) => pickLatestCandidatePool(prev, event.pool));
+          commitCandidatePool(event.pool);
           if (gatewayClient.getMarketTickers) {
             const tickerSeq = ++marketTickersReqSeqRef.current;
             void gatewayClient
               .getMarketTickers()
               .then((list) => {
-                if (tickerSeq === marketTickersReqSeqRef.current) {
+                if (tickerSeq >= marketTickersAppliedSeqRef.current) {
+                  marketTickersAppliedSeqRef.current = tickerSeq;
                   setMarketTickers(list);
                 }
               })
               .catch(() => {});
           }
         } else if (event.type === "scanner.config_updated") {
-          scannerConfigVersionRef.current += 1;
-          setScannerConfig((prev) => pickLatestScannerConfig(prev, event.config));
+          commitScannerConfig(event.config);
         } else if (event.type === "watchlist_alert.updated") {
           watchlistAlertsVersionRef.current += 1;
           const rule = event.watchlistAlert;
@@ -3420,14 +3509,8 @@ export function App({
           const configSeq = ++scannerConfigReqSeqRef.current;
           const poolSeq = ++candidatePoolReqSeqRef.current;
           const res = await gatewayClient.updateScannerConfig!(patch);
-          scannerConfigVersionRef.current += 1;
-          candidatePoolVersionRef.current += 1;
-          if (scannerConfigReqSeqRef.current === configSeq) {
-            setScannerConfig((prev) => pickLatestScannerConfig(prev, res.config));
-          }
-          if (candidatePoolReqSeqRef.current === poolSeq) {
-            setCandidatePool((prev) => pickLatestCandidatePool(prev, res.pool));
-          }
+          commitScannerConfig(res.config, configSeq);
+          commitCandidatePool(res.pool, poolSeq);
         },
         { rethrow: true },
       );
@@ -3436,7 +3519,8 @@ export function App({
           ? (() => {
               const tickerSeq = ++marketTickersReqSeqRef.current;
               return gatewayClient.getMarketTickers().then((list) => {
-                if (tickerSeq === marketTickersReqSeqRef.current) {
+                if (tickerSeq >= marketTickersAppliedSeqRef.current) {
+                  marketTickersAppliedSeqRef.current = tickerSeq;
                   setMarketTickers(list);
                 }
               });
@@ -3445,7 +3529,7 @@ export function App({
         gatewayClient.listAuditRecords(20).then(setAudits),
       ]);
     },
-    [gatewayClient, runMutation],
+    [commitCandidatePool, commitScannerConfig, gatewayClient, runMutation],
   );
 
   const refreshMarketScanner = useCallback(async (): Promise<void> => {
@@ -3453,20 +3537,18 @@ export function App({
     await runMutation(async () => {
       const poolSeq = ++candidatePoolReqSeqRef.current;
       const pool = await gatewayClient.refreshMarketScanner!();
-      candidatePoolVersionRef.current += 1;
-      if (candidatePoolReqSeqRef.current === poolSeq) {
-        setCandidatePool((prev) => pickLatestCandidatePool(prev, pool));
-      }
+      commitCandidatePool(pool, poolSeq);
       if (gatewayClient.getMarketTickers) {
         const tickerSeq = ++marketTickersReqSeqRef.current;
         const list = await gatewayClient.getMarketTickers();
-        if (tickerSeq === marketTickersReqSeqRef.current) {
+        if (tickerSeq >= marketTickersAppliedSeqRef.current) {
+          marketTickersAppliedSeqRef.current = tickerSeq;
           setMarketTickers(list);
         }
       }
       setAudits(await gatewayClient.listAuditRecords(20));
     });
-  }, [gatewayClient, runMutation]);
+  }, [commitCandidatePool, gatewayClient, runMutation]);
 
   const applyWatchlistAlertMutationResult = useCallback((rule: WatchlistAlertRule): number => {
     watchlistAlertsVersionRef.current += 1;

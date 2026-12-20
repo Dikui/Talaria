@@ -10,7 +10,7 @@ import {
   type WatchlistAlertBatchEvent,
   type WatchlistAlertRule,
 } from "@talaria/types";
-import { FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
+import { ColdStore, FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
 import { DeterministicCore, PluginRegistry } from "@talaria/core";
 import { GatewayServer } from "../src/http-server.js";
 import { createMcpServer } from "../src/mcp-server.js";
@@ -1171,29 +1171,70 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     expect(catchupsA).toHaveLength(0);
     expect(dfA.listDownloadJobs()).toHaveLength(0);
 
-    // (b) Normal gap heal cancelled while filterUnchangedPersistedHotBars (cold dedup) awaits
+    // (b) Normal gap heal cancelled while real overlapping cold-partition dedup read awaits
     const dirB = makeTempDir();
     const nowB = Date.UTC(2026, 2, 1, 2, 0, 0);
-    let releaseDedup!: () => void;
-    let dedupStarted!: () => void;
-    const dedupStartedP = new Promise<void>((r) => {
-      dedupStarted = r;
+    let releaseColdRead!: () => void;
+    let coldReadStarted!: () => void;
+    const coldReadStartedP = new Promise<void>((r) => {
+      coldReadStarted = r;
     });
+    let releaseTick2!: () => void;
+    const tick2Gate = new Promise<void>((r) => {
+      releaseTick2 = r;
+    });
+    class DelayedColdStore extends ColdStore {
+      pauseNextQueryPit = false;
+      pausedQueryCount = 0;
+
+      public override async queryPit(
+        ...args: Parameters<ColdStore["queryPit"]>
+      ): ReturnType<ColdStore["queryPit"]> {
+        if (this.pauseNextQueryPit) {
+          this.pauseNextQueryPit = false;
+          this.pausedQueryCount += 1;
+          coldReadStarted();
+          await new Promise<void>((r) => {
+            releaseColdRead = r;
+          });
+        }
+        return super.queryPit(...args);
+      }
+    }
+    const coldStoreB = new DelayedColdStore(dirB);
     const feedB = new FixtureMarketFeed({ bars: [] });
-    feedB.fetchHistoricalBars = async () => [
-      {
-        instrumentId: "BINANCE:BTC-USDT-PERP",
-        timeframe: "1m",
-        tsEvent: nowB + 60_000,
-        tsAvailable: nowB + 120_000,
-        open: assertDecimalStr("100"),
-        high: assertDecimalStr("101"),
-        low: assertDecimalStr("99"),
-        close: assertDecimalStr("100"),
-        volume: assertDecimalStr("1"),
-        isClosed: true,
-      },
-    ];
+    feedB.fetchHistoricalBars = async (_inst, _tf, opts) => {
+      if (opts?.sinceTs === nowB + 120_000) {
+        return [
+          {
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            timeframe: "1m",
+            tsEvent: nowB + 120_000,
+            tsAvailable: nowB + 180_000,
+            open: assertDecimalStr("101"),
+            high: assertDecimalStr("102"),
+            low: assertDecimalStr("100"),
+            close: assertDecimalStr("101"),
+            volume: assertDecimalStr("1"),
+            isClosed: true,
+          },
+        ];
+      }
+      return [
+        {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1m",
+          tsEvent: nowB + 60_000,
+          tsAvailable: nowB + 120_000,
+          open: assertDecimalStr("100"),
+          high: assertDecimalStr("106"),
+          low: assertDecimalStr("99"),
+          close: assertDecimalStr("105"),
+          volume: assertDecimalStr("1"),
+          isClosed: true,
+        },
+      ];
+    };
     feedB.streamBars = async function* (inst, tf, signal) {
       yield {
         instrumentId: inst.instrumentId,
@@ -1214,6 +1255,7 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
           isClosed: true,
         },
       };
+      await tick2Gate;
       yield {
         instrumentId: inst.instrumentId,
         timeframe: tf,
@@ -1240,39 +1282,246 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     const dfB = new TalariaDataFoundation({
       dataDir: dirB,
       feed: feedB,
+      coldStore: coldStoreB,
       now: () => nowB + 180_000,
     });
     cleanups.push(() => dfB.close());
     await dfB.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
-    const dfBInternal = dfB as unknown as {
-      filterUnchangedPersistedHotBars: (...args: unknown[]) => Promise<unknown>;
-    };
-    const origFilter = dfBInternal.filterUnchangedPersistedHotBars.bind(dfB);
-    let pauseNextFilter = false;
-    dfBInternal.filterUnchangedPersistedHotBars = async (...args: unknown[]) => {
-      if (pauseNextFilter) {
-        pauseNextFilter = false;
-        dedupStarted();
-        await new Promise<void>((r) => {
-          releaseDedup = r;
-        });
-      }
-      return origFilter(...args);
-    };
     const acB = new AbortController();
     const iterB = dfB.subscribeRealtime("BINANCE:BTC-USDT-PERP", "1m", {
       signal: acB.signal,
     })[Symbol.asyncIterator]();
     await iterB.next();
+    await dfB.backfill({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      sinceTs: nowB + 120_000,
+      untilTs: nowB + 120_000,
+      strictSince: true,
+    });
+    await dfB.flushColdStore();
     const hotBeforeB = dfB.getHotStats().hotBarCount;
-    pauseNextFilter = true;
+    coldStoreB.pauseNextQueryPit = true;
+    releaseTick2();
     void iterB.next();
-    await dedupStartedP;
+    await coldReadStartedP;
     acB.abort();
     await iterB.return?.();
-    releaseDedup();
+    releaseColdRead();
     await new Promise((r) => setTimeout(r, 50));
+    expect(coldStoreB.pausedQueryCount).toBe(1);
     expect(dfB.getHotStats().hotBarCount).toBe(hotBeforeB);
+    const pitAfterB = await dfB.queryPit({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1m",
+      cutoffTs: nowB + 180_000,
+      limitBars: 10,
+      includeDerivatives: false,
+      localOnly: true,
+    });
+    expect(pitAfterB.bars.some((b) => b.tsEvent === nowB + 60_000)).toBe(false);
+  });
+
+  it("groups out-of-order 5-symbol hits chronologically by event time into [X], [A, B], [C, D]", async () => {
+    const dir = makeTempDir();
+    const baseTs = 1_700_000_000_000;
+    const pushByInst = new Map<string, (tsEvent: number, close: string, availOffset: number) => void>();
+    const feed = new FixtureMarketFeed({ bars: [] });
+    feed.fetchHistoricalBars = async () => [];
+    feed.streamBars = async function* (inst, tf, signal) {
+      const queue: Array<{ tsEvent: number; close: string; availOffset: number }> = [];
+      let wake: (() => void) | null = null;
+      pushByInst.set(inst.instrumentId, (tsEvent, close, availOffset) => {
+        queue.push({ tsEvent, close, availOffset });
+        wake?.();
+        wake = null;
+      });
+      const onAbort = () => {
+        wake?.();
+        wake = null;
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        while (!signal?.aborted) {
+          if (queue.length === 0) {
+            await new Promise<void>((r) => {
+              wake = r;
+            });
+            continue;
+          }
+          const item = queue.shift()!;
+          yield {
+            instrumentId: inst.instrumentId,
+            timeframe: tf,
+            tsEvent: item.tsEvent,
+            tsAvailable: item.tsEvent + item.availOffset,
+            isBarClosed: true,
+            bar: {
+              instrumentId: inst.instrumentId,
+              timeframe: tf,
+              tsEvent: item.tsEvent,
+              tsAvailable: item.tsEvent + item.availOffset,
+              open: assertDecimalStr("98"),
+              high: assertDecimalStr(item.close),
+              low: assertDecimalStr("97"),
+              close: assertDecimalStr(item.close),
+              volume: assertDecimalStr("1"),
+              isClosed: true,
+            },
+          };
+        }
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+      }
+    };
+
+    const df = new TalariaDataFoundation({ dataDir: dir, feed, now: () => baseTs });
+    cleanups.push(() => df.close());
+    for (const [id, venue, base] of [
+      ["BINANCE:XRP-USDT-PERP", "binance", "XRP"],
+      ["OKX:SOL-USDT-PERP", "okx", "SOL"],
+      ["OKX:DOGE-USDT-PERP", "okx", "DOGE"],
+    ] as const) {
+      df.registerInstrument({
+        instrumentId: id,
+        venue,
+        symbol: `${base}/USDT:USDT`,
+        baseAsset: base,
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.01"),
+        qtyStep: assertDecimalStr("0.1"),
+        priceScale: 2,
+        qtyScale: 1,
+        active: true,
+      });
+    }
+    const origFreeze = df.freezeEvidenceSnapshot.bind(df);
+    let slowFirst = true;
+    df.freezeEvidenceSnapshot = async (opts, reason, fOpts) => {
+      if (slowFirst) {
+        slowFirst = false;
+        await new Promise((r) => setTimeout(r, 130));
+      }
+      return origFreeze(opts, reason, fOpts);
+    };
+
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      dbPath: path.join(dir, "core_state.sqlite"),
+      includeClassicIndicators: false,
+      now: () => baseTs,
+    });
+    await core.initialize();
+    cleanups.push(() => core.close());
+    const batches: WatchlistAlertBatchEvent[] = [];
+    core.eventStream.subscribe((e) => {
+      if (e.type === "watchlist_alert.triggered") batches.push(e.batch);
+    });
+
+    const allIds = [
+      "BINANCE:XRP-USDT-PERP",
+      "BINANCE:BTC-USDT-PERP",
+      "BINANCE:ETH-USDT-PERP",
+      "OKX:SOL-USDT-PERP",
+      "OKX:DOGE-USDT-PERP",
+    ];
+    await core.upsertWatchlist({
+      watchlistId: "wl-5sym",
+      name: "Five Symbols",
+      source: "HUMAN",
+      instrumentIds: allIds,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+      active: true,
+    });
+    await core.upsertWatchlistAlertRule({
+      watchlistAlertId: "walert-5sym",
+      name: "Cross 100",
+      source: "HUMAN",
+      target: { kind: "watchlist", watchlistId: "wl-5sym" },
+      timeframe: "1m",
+      condition: { kind: "price_cross_above", threshold: assertDecimalStr("100") },
+      enabled: true,
+      status: "active",
+      perInstrumentCooldownMs: 0,
+      batchWindowMs: 50,
+      rateLimitWindowMs: 180_000,
+      maxTriggersPerWindow: 10,
+      createdTs: baseTs,
+      updatedTs: baseTs,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const pushA = pushByInst.get("BINANCE:BTC-USDT-PERP")!;
+    pushA(baseTs - 180_000, "98", 60_000);
+    for (const id of [
+      "BINANCE:XRP-USDT-PERP",
+      "BINANCE:ETH-USDT-PERP",
+      "OKX:SOL-USDT-PERP",
+      "OKX:DOGE-USDT-PERP",
+    ]) {
+      await core.processMarketTick({
+        instrumentId: id,
+        timeframe: "1m",
+        tsEvent: baseTs - 180_000,
+        tsAvailable: baseTs - 120_000,
+        isBarClosed: true,
+        bar: {
+          instrumentId: id,
+          timeframe: "1m",
+          tsEvent: baseTs - 180_000,
+          tsAvailable: baseTs - 120_000,
+          open: assertDecimalStr("98"),
+          high: assertDecimalStr("99"),
+          low: assertDecimalStr("97"),
+          close: assertDecimalStr("98"),
+          volume: assertDecimalStr("1"),
+          isClosed: true,
+        },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+
+    const directTick = (id: string, tsEvent: number, tsAvailable: number, close: string) =>
+      core.processMarketTick({
+        instrumentId: id,
+        timeframe: "1m",
+        tsEvent,
+        tsAvailable,
+        isBarClosed: true,
+        bar: {
+          instrumentId: id,
+          timeframe: "1m",
+          tsEvent,
+          tsAvailable,
+          open: assertDecimalStr("98"),
+          high: assertDecimalStr(close),
+          low: assertDecimalStr("97"),
+          close: assertDecimalStr(close),
+          volume: assertDecimalStr("1"),
+          isClosed: true,
+        },
+      });
+
+    // X (-100ms) freezes 130ms; A pushes non-match (+0ms) blocking A's match (+5ms) in DF queue;
+    // B (+40ms), C (+70ms), D (+105ms) enter Core ahead of A (+5ms).
+    const xP = directTick("BINANCE:XRP-USDT-PERP", baseTs - 120_000, baseTs - 100, "104");
+    await new Promise((r) => setTimeout(r, 10));
+    pushA(baseTs - 120_000, "99", 120_000);
+    pushA(baseTs - 60_000, "104", 60_005);
+    const bP = directTick("BINANCE:ETH-USDT-PERP", baseTs - 60_000, baseTs + 40, "104");
+    const cP = directTick("OKX:SOL-USDT-PERP", baseTs - 60_000, baseTs + 70, "104");
+    const dP = directTick("OKX:DOGE-USDT-PERP", baseTs - 60_000, baseTs + 105, "104");
+    await Promise.all([xP, bP, cP, dP]);
+    await new Promise((r) => setTimeout(r, 250));
+
+    expect(batches).toHaveLength(3);
+    expect(batches.map((b) => b.hits.map((h) => h.instrumentId).sort())).toEqual([
+      ["BINANCE:XRP-USDT-PERP"],
+      ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"],
+      ["OKX:DOGE-USDT-PERP", "OKX:SOL-USDT-PERP"],
+    ]);
   });
 
   it("keeps [A, B] together and isolates C into its own batch when C arrives out-of-order across windows while B is buffered behind a non-match", async () => {
