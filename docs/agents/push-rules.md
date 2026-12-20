@@ -45,4 +45,9 @@ apps/desktop/tests/subaccount-switch-race.test.tsx  humanToken: "test-token",$
 apps/desktop/tests/system-mode-bands.test.ts  humanToken: "test-token",$
 apps/desktop/tests/agent-trajectory-trade.test.tsx  humanToken: "test-token",$
 packages/core/src/deterministic-core.ts  const token = (list\.shift\(\)!|this\.takeOrCreateQueuedTickToken\(tick\));$
+apps/desktop/tests/trim-rows-layout.test.tsx  externalAgentToken: "tok-ext-1234567890",$
+apps/desktop/src/renderer/components/TaskBannerStack.tsx  (data-testid="task-banner-return-top-btn"|className=\{`task-banner-switcher-item\$\{isCurrent \? " is-current" : ""\}`\}|<span className="task-banner-switcher-(summary|current)">)
+apps/desktop/src/renderer/styles.css  ^\.task-banner-switcher-(item|summary|current)
+apps/desktop/tests/banners-unified.test.tsx  task-banner-(switch-(snapshot|wakeup)|return-top-btn)
+apps/desktop/tests/vela-workbench-host.test.tsx  task-banner-switch-wakeup
 ```
