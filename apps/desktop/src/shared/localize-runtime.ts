@@ -262,6 +262,21 @@ export function localizeWakeupMessage(
       : `[System Mode] ${actor} transitioned ${prev} -> ${next}: ${reason}`;
   }
 
+  const batchMatch =
+    /^(.+?)\s+matched\s+(\d+)\s+instruments\s+\(([^)]+)\)(?:\s+\((\d+)\s+suppressed\))?$/.exec(
+      text,
+    );
+  if (batchMatch) {
+    const count = batchMatch[2]!;
+    const symbols = batchMatch[3]!;
+    const suppressed = batchMatch[4];
+    if (isZh) {
+      const supText = suppressed ? `（已抑制 ${suppressed} 次）` : "";
+      return `批量命中 ${count} 个标的：${symbols}${supText}`;
+    }
+    return text;
+  }
+
   return text;
 }
 

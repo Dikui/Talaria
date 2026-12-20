@@ -28,6 +28,7 @@ import type {
   DerivativeKind,
   DerivativeRecord,
   DownloadJob,
+  DynamicCandidatePool,
   EvidenceSnapshot,
   ExecutionIntervention,
   ExecutionInterventionReceipt,
@@ -39,6 +40,7 @@ import type {
   LedgerTransfer,
   LocalDatasetSummary,
   MarketBriefing,
+  MarketTickerSnapshot,
   ObservationWatchlist,
   OutputSource,
   PluginInstanceDescriptor,
@@ -49,6 +51,7 @@ import type {
   ResearchScanJobRecord,
   ResearchScanJobRequest,
   ResearchScanJobSummary,
+  ScannerConfig,
   SetWebhookConfigInput,
   SizingDecision,
   SizingPreviewRequest,
@@ -66,11 +69,15 @@ import type {
   TriggerWakeupInput,
   TriggerWakeupResult,
   UpdateWakeupStatusInput,
+  UpdateScannerConfigInput,
   VenueDataCapability,
   VenueDescriptor,
   ViewingCacheStats,
   WakeupEvent,
   WakeupFocusState,
+  WatchlistAlertBatchEvent,
+  WatchlistAlertRule,
+  WatchlistAlertTarget,
   WebhookState,
 } from "@talaria/types";
 import type {
@@ -82,6 +89,7 @@ import type {
   PatchWatchlistPayload,
   PluginDescriptor,
   ReviewDraftOptions,
+  UpsertWatchlistAlertPayload,
   WsConnectionStatus,
 } from "../lib/gateway-client.js";
 import type { WorkbenchLocale, WorkbenchMessages } from "../lib/i18n.js";
@@ -127,6 +135,12 @@ export interface IndicatorAlertPrefill {
   readonly name?: string;
   readonly displayName?: string;
   readonly nonce?: number;
+}
+
+export interface WatchlistAlertPrefill {
+  readonly target: WatchlistAlertTarget;
+  readonly suggestedName?: string;
+  readonly nonce: number;
 }
 
 export interface SnapshotReplayTriggerMeta {
@@ -211,6 +225,12 @@ export interface WorkbenchContextValue {
   readonly derivatives?: readonly DerivativeRecord[];
   readonly pinnedCollectors: readonly string[];
   readonly watchlists?: readonly ObservationWatchlist[];
+  readonly scannerConfig?: ScannerConfig | null;
+  readonly candidatePool?: DynamicCandidatePool | null;
+  readonly marketTickers?: readonly MarketTickerSnapshot[];
+  readonly watchlistAlerts?: readonly WatchlistAlertRule[];
+  readonly watchlistAlertBatches?: readonly WatchlistAlertBatchEvent[];
+  readonly watchlistAlertPrefill?: WatchlistAlertPrefill | null;
   readonly feedStatuses: readonly FeedStreamStatus[];
   readonly downloadJobs: readonly DownloadJob[];
   readonly localDatasets: readonly LocalDatasetSummary[];
@@ -346,6 +366,14 @@ export interface WorkbenchContextValue {
     patch: PatchWatchlistPayload,
   ): Promise<ObservationWatchlist | null>;
   deactivateHumanWatchlist?(watchlistId: string): Promise<void>;
+  updateScannerConfig?(patch: UpdateScannerConfigInput): Promise<void>;
+  refreshMarketScanner?(): Promise<void>;
+  createWatchlistAlertRule?(input: UpsertWatchlistAlertPayload): Promise<void>;
+  pauseWatchlistAlertRule?(watchlistAlertId: string): Promise<void>;
+  resumeWatchlistAlertRule?(watchlistAlertId: string): Promise<void>;
+  deactivateWatchlistAlertRule?(watchlistAlertId: string): Promise<void>;
+  openWatchlistAlertComposer?(prefill: Omit<WatchlistAlertPrefill, "nonce">): void;
+  clearWatchlistAlertPrefill?(): void;
   refreshAll(): Promise<void>;
   loadMoreHistory?(beforeTs?: number): Promise<void>;
   submitResearchJob?(request: ResearchScanJobRequest): Promise<ResearchScanJobRecord>;

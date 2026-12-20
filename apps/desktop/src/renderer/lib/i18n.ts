@@ -746,6 +746,8 @@ export interface WorkbenchMessages {
     readonly barRangeTag: (count: number) => string;
     readonly overlayTag: string;
     readonly cutoffLabel: string;
+    readonly batchWakeupBadge: (count: number) => string;
+    readonly suppressedWakeupBadge: (count: number) => string;
   };
   readonly systemHealthUi: {
     readonly pillLabels: Readonly<Record<HealthState, string>>;
@@ -1424,6 +1426,77 @@ export interface WorkbenchMessages {
     readonly emptyWatchlist: string;
     readonly pinnedSectionTitle: (count: number, max: number) => string;
     readonly pinnedEmpty: string;
+    readonly viewOpportunities: string;
+    readonly viewMyWatchlist: string;
+    readonly viewPermanentArchive: string;
+    readonly viewingCacheBadge: string;
+    readonly viewingCacheHint: string;
+    readonly permanentArchiveBadge: string;
+    readonly permanentArchiveHint: string;
+    readonly pinActionBtn: string;
+    readonly unpinActionBtn: string;
+    readonly archiveCurrentBtn: string;
+    readonly archiveOpenPosHint: string;
+    readonly scannerNextRefreshLabel: (seconds: number) => string;
+    readonly scannerPausedLabel: string;
+    readonly scannerRefreshNowBtn: string;
+    readonly scannerConfigToggleBtn: string;
+    readonly scannerUniverseSummary: (poolCount: number, totalCount: number) => string;
+    readonly scannerSilentNote: string;
+    readonly scannerDisabledEmpty: string;
+    readonly scannerQuickEnableBtn: string;
+    readonly scannerEmptyPool: string;
+    readonly attachPoolAlertBtn: string;
+    readonly attachWatchlistAlertBtn: string;
+    readonly addToWatchlistBtn: string;
+    readonly inWatchlistBadge: string;
+    readonly reasonLabels: Readonly<Record<string, string>>;
+    readonly venueLabels: Readonly<Record<string, string>>;
+    readonly cfgEnabled: string;
+    readonly cfgVenues: string;
+    readonly cfgRefreshIntervalMin: string;
+    readonly cfgTopVolumeCount: string;
+    readonly cfgAnomalyCount: string;
+    readonly cfgMaxPoolSize: string;
+    readonly cfgMinQuoteVolM: string;
+    readonly cfgMinPriceChangePct: string;
+    readonly cfgMinFundingPct: string;
+    readonly cfgSaveBtn: string;
+    readonly cfgSavingBtn: string;
+    readonly cfgSavedHint: string;
+    readonly cfgVenuesRequiredError: string;
+  };
+  readonly watchlistAlerts: {
+    readonly singleSymbolTab: string;
+    readonly watchlistAlertsTab: string;
+    readonly storageBoundaryBadge: string;
+    readonly storageBoundaryHint: string;
+    readonly namePlaceholder: string;
+    readonly targetLabel: string;
+    readonly targetDynamicPool: string;
+    readonly targetWatchlistPrefix: string;
+    readonly timeframeLabel: string;
+    readonly conditionLabel: string;
+    readonly cooldownMinLabel: string;
+    readonly batchWindowSecLabel: string;
+    readonly rateLimitMaxLabel: string;
+    readonly createBtn: string;
+    readonly emptyRules: string;
+    readonly cooldownChip: (min: number) => string;
+    readonly batchWindowChip: (sec: number) => string;
+    readonly rateCapChip: (max: number, min: number) => string;
+    readonly targetPoolBadge: string;
+    readonly targetWatchlistBadge: (name: string) => string;
+    readonly batchTriggersTitle: string;
+    readonly singleHitBadge: string;
+    readonly multiHitBadge: (count: number) => string;
+    readonly suppressedBadge: (count: number) => string;
+    readonly replaySnapshotBtn: string;
+    readonly emptyBatchTriggers: string;
+    readonly noWatchlistsForTargetHint: string;
+    readonly prefillBadge: string;
+    readonly clearPrefillBtn: string;
+    readonly requiredError: string;
   };
   readonly fundingRateShortLabel: string;
   readonly priceTickLabel: string;
@@ -2541,6 +2614,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     barRangeTag: (count) => `${count} 根区间`,
     overlayTag: "图表画线",
     cutoffLabel: "截断",
+    batchWakeupBadge: (count) => `批量命中 ${count} 个标的`,
+    suppressedWakeupBadge: (count) => `已抑制 ${count} 次`,
   },
   systemHealthUi: {
     pillLabels: {
@@ -3454,6 +3529,86 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     emptyWatchlist: "暂无关注标的。点击顶栏「关注」或在上方搜索加入。",
     pinnedSectionTitle: (count, max) => `后台常驻采集 (${count}/${max})`,
     pinnedEmpty: "暂无后台常驻采集永续标的。",
+    viewOpportunities: "机会榜",
+    viewMyWatchlist: "我的观察",
+    viewPermanentArchive: "永久归档",
+    viewingCacheBadge: "临时缓存（自动淘汰）",
+    viewingCacheHint: "加入观察清单仅保留在临时浏览缓存中，不会自动写入永久历史归档冷库。",
+    permanentArchiveBadge: "永久归档",
+    permanentArchiveHint: "仅在此显式钉选的永续合约会持续拉取 1m 历史并写入永久归档冷库；活跃持仓标的也会自动保活。",
+    pinActionBtn: "设为永久归档",
+    unpinActionBtn: "取消归档",
+    archiveCurrentBtn: "将当前永续加入永久归档",
+    archiveOpenPosHint: "该标的当前有活跃持仓，系统正在自动保活 1m 数据。",
+    scannerNextRefreshLabel: (seconds) => `下次刷新 ${seconds} 秒`,
+    scannerPausedLabel: "扫描已暂停",
+    scannerRefreshNowBtn: "立即刷新",
+    scannerConfigToggleBtn: "扫描参数",
+    scannerUniverseSummary: (poolCount, totalCount) => `候选 ${poolCount} / 覆盖 ${totalCount} 永续`,
+    scannerSilentNote: "全市场粗筛仅静默刷新候选池，不会弹窗或唤醒 AI。",
+    scannerDisabledEmpty: "全市场机会扫描已暂停。开启后将自动监测币安与欧易永续异动。",
+    scannerQuickEnableBtn: "开启全市场扫描",
+    scannerEmptyPool: "当前筛选条件下暂无入选永续合约，可点击立即刷新或放宽阈值。",
+    attachPoolAlertBtn: "给热池挂预警",
+    attachWatchlistAlertBtn: "挂清单预警",
+    addToWatchlistBtn: "+ 关注",
+    inWatchlistBadge: "已关注",
+    reasonLabels: {
+      top_volume: "成交额前列",
+      price_mover: "涨跌异动",
+      extreme_funding: "极端费率",
+      volume_spike: "成交放量",
+      oi_mover: "持仓异动",
+    },
+    venueLabels: {
+      binance: "币安",
+      okx: "欧易",
+    },
+    cfgEnabled: "启用全市场扫描",
+    cfgVenues: "扫描交易所",
+    cfgRefreshIntervalMin: "刷新周期 (分钟)",
+    cfgTopVolumeCount: "成交额前 N 名",
+    cfgAnomalyCount: "异动前 N 名",
+    cfgMaxPoolSize: "热池上限",
+    cfgMinQuoteVolM: "最小 24h 成交额 (百万 U)",
+    cfgMinPriceChangePct: "最小 24h 涨跌幅 (%)",
+    cfgMinFundingPct: "最小资金费率 (%)",
+    cfgSaveBtn: "保存并刷新",
+    cfgSavingBtn: "保存中...",
+    cfgSavedHint: "配置已保存",
+    cfgVenuesRequiredError: "请至少选择一个交易所。",
+  },
+  watchlistAlerts: {
+    singleSymbolTab: "单币预警",
+    watchlistAlertsTab: "清单预警",
+    storageBoundaryBadge: "临时缓存（自动淘汰）",
+    storageBoundaryHint: "清单与热池预警仅使用临时缓存与按需短窗口预热，绝不将动态标的升格写入永久冷库。",
+    namePlaceholder: "预警规则名称（如 15m 放量突破）",
+    targetLabel: "监控目标",
+    targetDynamicPool: "动态候选热池",
+    targetWatchlistPrefix: "清单",
+    timeframeLabel: "周期",
+    conditionLabel: "触发条件",
+    cooldownMinLabel: "单币冷却 (分钟)",
+    batchWindowSecLabel: "合并窗口 (秒)",
+    rateLimitMaxLabel: "3 分钟上限 (次)",
+    createBtn: "创建清单预警",
+    emptyRules: "暂无清单预警规则。可绑定观察清单或动态候选热池，多币同时命中会自动合并通知。",
+    cooldownChip: (min) => `冷却 ${min} 分钟`,
+    batchWindowChip: (sec) => `合并 ${sec} 秒`,
+    rateCapChip: (max, min) => `限流 ${max} 次/${min} 分钟`,
+    targetPoolBadge: "动态候选热池",
+    targetWatchlistBadge: (name) => `清单：${name}`,
+    batchTriggersTitle: "清单批量触发与证据回放",
+    singleHitBadge: "单币命中",
+    multiHitBadge: (count) => `批量命中 ${count} 币`,
+    suppressedBadge: (count) => `已抑制 ${count} 次`,
+    replaySnapshotBtn: "回放快照",
+    emptyBatchTriggers: "暂无清单预警触发记录。",
+    noWatchlistsForTargetHint: "当前暂无活跃观察清单，请先新建或改选动态候选热池。",
+    prefillBadge: "已从观察面板预填目标",
+    clearPrefillBtn: "清除预填",
+    requiredError: "请填写规则名称与有效阈值。",
   },
   fundingRateShortLabel: "费率",
   priceTickLabel: "最小跳动",
@@ -4612,6 +4767,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     barRangeTag: (count) => `${count} Bars`,
     overlayTag: "Overlay",
     cutoffLabel: "Cutoff",
+    batchWakeupBadge: (count) => `${count} symbols hit`,
+    suppressedWakeupBadge: (count) => `${count} suppressed`,
   },
   systemHealthUi: {
     pillLabels: {
@@ -5532,6 +5689,86 @@ const EN_MESSAGES: WorkbenchMessages = {
     emptyWatchlist: "No watched instruments yet. Click Watch in the topbar or search above.",
     pinnedSectionTitle: (count, max) => `Pinned Collectors (${count}/${max})`,
     pinnedEmpty: "No active pinned perpetual collectors.",
+    viewOpportunities: "Opportunities",
+    viewMyWatchlist: "My Watchlist",
+    viewPermanentArchive: "Permanent Archive",
+    viewingCacheBadge: "Temp Cache (Auto-Evict)",
+    viewingCacheHint: "Watched symbols stay in the rolling viewing cache and are never promoted to permanent archive storage.",
+    permanentArchiveBadge: "Permanent Archive",
+    permanentArchiveHint: "Only perpetuals explicitly pinned here record 1m history into permanent cold storage. Open positions are kept alive automatically.",
+    pinActionBtn: "Archive",
+    unpinActionBtn: "Unpin",
+    archiveCurrentBtn: "Pin current perpetual to archive",
+    archiveOpenPosHint: "This symbol has an active position and is kept alive automatically.",
+    scannerNextRefreshLabel: (seconds) => `Next refresh ${seconds}s`,
+    scannerPausedLabel: "Scanner paused",
+    scannerRefreshNowBtn: "Refresh",
+    scannerConfigToggleBtn: "Scanner Rules",
+    scannerUniverseSummary: (poolCount, totalCount) => `${poolCount} hot / ${totalCount} perps`,
+    scannerSilentNote: "Full-market scan refreshes the pool silently without popups or AI wakeups.",
+    scannerDisabledEmpty: "Market scanner is paused. Enable it to monitor Binance and OKX perpetuals.",
+    scannerQuickEnableBtn: "Enable Scanner",
+    scannerEmptyPool: "No perpetuals matched the current thresholds. Refresh or relax the filters.",
+    attachPoolAlertBtn: "Alert Pool",
+    attachWatchlistAlertBtn: "Alert List",
+    addToWatchlistBtn: "+ Watch",
+    inWatchlistBadge: "Watching",
+    reasonLabels: {
+      top_volume: "Top Volume",
+      price_mover: "Price Mover",
+      extreme_funding: "Extreme Funding",
+      volume_spike: "Volume Spike",
+      oi_mover: "OI Mover",
+    },
+    venueLabels: {
+      binance: "Binance",
+      okx: "OKX",
+    },
+    cfgEnabled: "Enable market scanner",
+    cfgVenues: "Venues",
+    cfgRefreshIntervalMin: "Refresh interval (min)",
+    cfgTopVolumeCount: "Top volume count",
+    cfgAnomalyCount: "Anomaly count",
+    cfgMaxPoolSize: "Pool max size",
+    cfgMinQuoteVolM: "Min 24h volume ($M)",
+    cfgMinPriceChangePct: "Min 24h change (%)",
+    cfgMinFundingPct: "Min funding rate (%)",
+    cfgSaveBtn: "Save & Refresh",
+    cfgSavingBtn: "Saving...",
+    cfgSavedHint: "Saved",
+    cfgVenuesRequiredError: "Select at least one venue.",
+  },
+  watchlistAlerts: {
+    singleSymbolTab: "Single Symbol",
+    watchlistAlertsTab: "Watchlist Alerts",
+    storageBoundaryBadge: "Temp Cache (Auto-Evict)",
+    storageBoundaryHint: "Watchlist and hot-pool alerts use rolling cache and bounded lazy warmup only—never promoting symbols into cold archive storage.",
+    namePlaceholder: "Rule name (e.g. 15m breakout)",
+    targetLabel: "Target",
+    targetDynamicPool: "Dynamic Candidate Pool",
+    targetWatchlistPrefix: "List",
+    timeframeLabel: "Timeframe",
+    conditionLabel: "Condition",
+    cooldownMinLabel: "Cooldown (min)",
+    batchWindowSecLabel: "Batch window (sec)",
+    rateLimitMaxLabel: "Cap per 3m",
+    createBtn: "Create Rule",
+    emptyRules: "No watchlist alert rules yet. Bind one to a watchlist or the dynamic candidate pool to aggregate multi-symbol hits.",
+    cooldownChip: (min) => `Cooldown ${min}m`,
+    batchWindowChip: (sec) => `Batch ${sec}s`,
+    rateCapChip: (max, min) => `Cap ${max}/${min}m`,
+    targetPoolBadge: "Dynamic Pool",
+    targetWatchlistBadge: (name) => `List: ${name}`,
+    batchTriggersTitle: "Watchlist Batch Triggers & Replay",
+    singleHitBadge: "Single Hit",
+    multiHitBadge: (count) => `${count}-symbol batch`,
+    suppressedBadge: (count) => `${count} suppressed`,
+    replaySnapshotBtn: "Replay",
+    emptyBatchTriggers: "No watchlist alert triggers yet.",
+    noWatchlistsForTargetHint: "No active watchlists yet. Create one first or target the dynamic candidate pool.",
+    prefillBadge: "Target prefilled from Watchlist",
+    clearPrefillBtn: "Clear",
+    requiredError: "Rule name and valid threshold are required.",
   },
   fundingRateShortLabel: "FR",
   priceTickLabel: "Tick",

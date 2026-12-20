@@ -239,9 +239,208 @@ describe("WatchlistPanel", () => {
     fireEvent.click(screen.getByTestId("watchlist-select-BINANCE:BTC-USDT-PERP"));
     expect(onSelectInstrument).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP");
 
-    // Toggle Pinned Collector via pinned section chip or row button
+    // Temp cache boundary badge is shown in My Watchlist
+    expect(screen.getByTestId("watchlist-cache-boundary")).toBeTruthy();
+
+    // Switch to Permanent Archive tab and toggle Pinned Collector via chip
+    fireEvent.click(screen.getByTestId("watchlist-view-archive"));
+    expect(screen.getByTestId("watchlist-archive-boundary")).toBeTruthy();
     fireEvent.click(screen.getByTestId("watchlist-unpin-chip-BINANCE:BTC-USDT-PERP"));
     expect(togglePinnedCollector).toHaveBeenCalledWith("BINANCE:BTC-USDT-PERP");
+  });
+
+  it("renders Opportunity Board with localized reason pills, inline config editor, watch without pinning, and pool alert prefill", () => {
+    const toggleWatchInstrument = vi.fn(async () => {});
+    const togglePinnedCollector = vi.fn(async () => {});
+    const updateScannerConfig = vi.fn(async () => {});
+    const refreshMarketScanner = vi.fn(async () => {});
+    const openWatchlistAlertComposer = vi.fn();
+
+    render(
+      <WorkbenchContext.Provider
+        value={makeContext({
+          toggleWatchInstrument,
+          togglePinnedCollector,
+          updateScannerConfig,
+          refreshMarketScanner,
+          openWatchlistAlertComposer,
+          scannerConfig: {
+            enabled: true,
+            venues: ["binance", "okx"],
+            refreshIntervalMs: 300_000,
+            topVolumeCount: 30,
+            anomalyCount: 20,
+            maxPoolSize: 50,
+            minQuoteVolume24h: assertDecimalStr("5000000"),
+            minAbsPriceChangePct24h: assertDecimalStr("5"),
+            minAbsFundingRate: assertDecimalStr("0.0005"),
+            updatedTs: 1_700_000_000_000,
+          },
+          candidatePool: {
+            refreshedTs: 1_700_000_000_000,
+            nextRefreshTs: 1_700_000_300_000,
+            config: {
+              enabled: true,
+              venues: ["binance", "okx"],
+              refreshIntervalMs: 300_000,
+              topVolumeCount: 30,
+              anomalyCount: 20,
+              maxPoolSize: 50,
+              minQuoteVolume24h: assertDecimalStr("5000000"),
+              minAbsPriceChangePct24h: assertDecimalStr("5"),
+              minAbsFundingRate: assertDecimalStr("0.0005"),
+              updatedTs: 1_700_000_000_000,
+            },
+            entries: [
+              {
+                instrumentId: "BINANCE:ETH-USDT-PERP",
+                venue: "binance",
+                symbol: "ETH/USDT:USDT",
+                reasons: ["top_volume", "extreme_funding"],
+                rank: 1,
+                score: assertDecimalStr("100"),
+                snapshot: {
+                  instrumentId: "BINANCE:ETH-USDT-PERP",
+                  venue: "binance",
+                  symbol: "ETH/USDT:USDT",
+                  contractType: "perpetual",
+                  lastPrice: assertDecimalStr("3500"),
+                  priceChangePct24h: assertDecimalStr("8.25"),
+                  quoteVolume24h: assertDecimalStr("950000000"),
+                  fundingRate: assertDecimalStr("0.001"),
+                  tsEvent: 1_700_000_000_000,
+                  tsAvailable: 1_700_000_000_000,
+                },
+                enteredPoolTs: 1_700_000_000_000,
+                lastSeenTs: 1_700_000_000_000,
+              },
+            ],
+            totalUniverseCount: 180,
+            addedInstrumentIds: ["BINANCE:ETH-USDT-PERP"],
+            removedInstrumentIds: [],
+          },
+          marketTickers: [
+            {
+              instrumentId: "BINANCE:BTC-USDT-PERP",
+              venue: "binance",
+              symbol: "BTC/USDT:USDT",
+              contractType: "perpetual",
+              lastPrice: assertDecimalStr("95120"),
+              priceChangePct24h: assertDecimalStr("4.2"),
+              quoteVolume24h: assertDecimalStr("1500000000"),
+              tsEvent: 1_700_000_000_000,
+              tsAvailable: 1_700_000_000_000,
+            },
+          ],
+        })}
+      >
+        <WatchlistPanel />
+      </WorkbenchContext.Provider>,
+    );
+
+    // Live ticker displayed in My Watchlist
+    expect(screen.getByTestId("watchlist-ticker-BINANCE:BTC-USDT-PERP").textContent).toContain(
+      "95120",
+    );
+
+    // Open Opportunity Board
+    fireEvent.click(screen.getByTestId("watchlist-view-opportunities"));
+    const oppRow = screen.getByTestId("opportunity-row-BINANCE:ETH-USDT-PERP");
+    expect(oppRow.textContent).toContain("成交额前列");
+    expect(oppRow.textContent).toContain("极端费率");
+    expect(oppRow.textContent).not.toContain("top_volume");
+    expect(oppRow.textContent).not.toContain("extreme_funding");
+
+    // Clicking "+ Watch" must NOT call togglePinnedCollector
+    fireEvent.click(screen.getByTestId("opportunity-watch-btn-BINANCE:ETH-USDT-PERP"));
+    expect(toggleWatchInstrument).toHaveBeenCalledWith("BINANCE:ETH-USDT-PERP");
+    expect(togglePinnedCollector).not.toHaveBeenCalled();
+
+    // Refresh pool
+    fireEvent.click(screen.getByTestId("scanner-refresh-btn"));
+    expect(refreshMarketScanner).toHaveBeenCalledTimes(1);
+
+    // Attach alert to dynamic pool
+    fireEvent.click(screen.getByTestId("scanner-attach-alert-btn"));
+    expect(openWatchlistAlertComposer).toHaveBeenCalledWith(
+      expect.objectContaining({ target: { kind: "dynamic_candidate_pool" } }),
+    );
+
+    // Expand and save scanner config
+    fireEvent.click(screen.getByTestId("scanner-config-toggle"));
+    fireEvent.change(screen.getByTestId("scanner-cfg-max-pool"), { target: { value: "40" } });
+    fireEvent.click(screen.getByTestId("scanner-cfg-save"));
+    expect(updateScannerConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ maxPoolSize: 40, venues: ["binance", "okx"] }),
+    );
+  });
+
+  it("shows disabled and empty states on Opportunity Board cleanly", () => {
+    const { rerender } = render(
+      <WorkbenchContext.Provider
+        value={makeContext({
+          scannerConfig: {
+            enabled: false,
+            venues: ["binance", "okx"],
+            refreshIntervalMs: 300_000,
+            topVolumeCount: 30,
+            anomalyCount: 20,
+            maxPoolSize: 50,
+            minQuoteVolume24h: assertDecimalStr("5000000"),
+            minAbsPriceChangePct24h: assertDecimalStr("5"),
+            minAbsFundingRate: assertDecimalStr("0.0005"),
+            updatedTs: 1_700_000_000_000,
+          },
+        })}
+      >
+        <WatchlistPanel />
+      </WorkbenchContext.Provider>,
+    );
+
+    fireEvent.click(screen.getByTestId("watchlist-view-opportunities"));
+    expect(screen.getByTestId("scanner-disabled-empty")).toBeTruthy();
+
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeContext({
+          scannerConfig: {
+            enabled: true,
+            venues: ["binance", "okx"],
+            refreshIntervalMs: 300_000,
+            topVolumeCount: 30,
+            anomalyCount: 20,
+            maxPoolSize: 50,
+            minQuoteVolume24h: assertDecimalStr("5000000"),
+            minAbsPriceChangePct24h: assertDecimalStr("5"),
+            minAbsFundingRate: assertDecimalStr("0.0005"),
+            updatedTs: 1_700_000_000_000,
+          },
+          candidatePool: {
+            refreshedTs: 1_700_000_000_000,
+            nextRefreshTs: 1_700_000_300_000,
+            config: {
+              enabled: true,
+              venues: ["binance", "okx"],
+              refreshIntervalMs: 300_000,
+              topVolumeCount: 30,
+              anomalyCount: 20,
+              maxPoolSize: 50,
+              minQuoteVolume24h: assertDecimalStr("5000000"),
+              minAbsPriceChangePct24h: assertDecimalStr("5"),
+              minAbsFundingRate: assertDecimalStr("0.0005"),
+              updatedTs: 1_700_000_000_000,
+            },
+            entries: [],
+            totalUniverseCount: 100,
+            addedInstrumentIds: [],
+            removedInstrumentIds: [],
+          },
+        })}
+      >
+        <WatchlistPanel />
+      </WorkbenchContext.Provider>,
+    );
+    expect(screen.getByTestId("scanner-empty-pool")).toBeTruthy();
   });
 
   it("enforces read-only mode on AI watchlists (no remove/search inputs)", () => {

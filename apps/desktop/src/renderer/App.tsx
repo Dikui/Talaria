@@ -35,6 +35,7 @@ import {
   type DerivativeRecord,
   type DesktopNotificationConfig,
   type DownloadJob,
+  type DynamicCandidatePool,
   type EvidenceSnapshot,
   type ExecutionIntervention,
   type ExecutionInterventionReceipt,
@@ -45,6 +46,7 @@ import {
   type LedgerTransfer,
   type LocalDatasetSummary,
   type MarketBriefing,
+  type MarketTickerSnapshot,
   type NotificationDomain,
   type ObservationWatchlist,
   type OutputSource,
@@ -57,6 +59,7 @@ import {
   type ResearchScanJobRecord,
   type ResearchScanJobRequest,
   type ResearchScanJobSummary,
+  type ScannerConfig,
   type SetWebhookConfigInput,
   type SizingDecision,
   type SizingPreviewRequest,
@@ -73,12 +76,15 @@ import {
   type TradePlanPayload,
   type TriggerWakeupInput,
   type TriggerWakeupResult,
+  type UpdateScannerConfigInput,
   type UpdateWakeupStatusInput,
   type VenueDataCapability,
   type VenueDescriptor,
   type ViewingCacheStats,
   type WakeupEvent,
   type WakeupFocusState,
+  type WatchlistAlertBatchEvent,
+  type WatchlistAlertRule,
   type WebhookState,
 } from "@talaria/types";
 import type {
@@ -112,6 +118,7 @@ import {
   type PendingTrajectoryFocus,
   type PluginConfigToggleUpdate,
   type SnapshotReplayTriggerMeta,
+  type WatchlistAlertPrefill,
   type WorkbenchContextValue,
   type WorkbenchTheme,
   type StrategyLabMode,
@@ -139,6 +146,7 @@ import {
   type PluginDescriptor,
   type ReviewDraftOptions,
   type TalariaGatewayClient,
+  type UpsertWatchlistAlertPayload,
   type WsConnectionStatus,
 } from "./lib/gateway-client.js";
 import {
@@ -643,6 +651,16 @@ export function App({
   const [indicatorAlertPrefill, setIndicatorAlertPrefill] =
     useState<IndicatorAlertPrefill | null>(null);
   const indicatorAlertPrefillSeqRef = useRef<number>(0);
+  const [scannerConfig, setScannerConfig] = useState<ScannerConfig | null>(null);
+  const [candidatePool, setCandidatePool] = useState<DynamicCandidatePool | null>(null);
+  const [marketTickers, setMarketTickers] = useState<readonly MarketTickerSnapshot[]>([]);
+  const [watchlistAlerts, setWatchlistAlerts] = useState<readonly WatchlistAlertRule[]>([]);
+  const [watchlistAlertBatches, setWatchlistAlertBatches] = useState<
+    readonly WatchlistAlertBatchEvent[]
+  >([]);
+  const [watchlistAlertPrefill, setWatchlistAlertPrefill] =
+    useState<WatchlistAlertPrefill | null>(null);
+  const watchlistAlertPrefillSeqRef = useRef<number>(0);
   const chartIndicatorInstancesGetterRef = useRef<
     (() => readonly PluginInstanceDescriptor[]) | null
   >(null);
@@ -1290,6 +1308,10 @@ export function App({
         notifRoutingStateRes,
         conclusionPageRes,
         sysModeIntervalsRes,
+        scannerStateRes,
+        marketTickerList,
+        watchlistAlertList,
+        watchlistBatchList,
       ] = await Promise.all([
         gatewayClient.listVenues(),
         gatewayClient.listVenueCapabilities
@@ -1367,6 +1389,20 @@ export function App({
         gatewayClient.getSystemModeIntervals
           ? gatewayClient.getSystemModeIntervals().catch(() => null)
           : Promise.resolve(null),
+        gatewayClient.getMarketScanner
+          ? gatewayClient.getMarketScanner().catch(() => null)
+          : Promise.resolve(null),
+        gatewayClient.getMarketTickers
+          ? gatewayClient.getMarketTickers().catch(() => [] as readonly MarketTickerSnapshot[])
+          : Promise.resolve([] as readonly MarketTickerSnapshot[]),
+        gatewayClient.listWatchlistAlertRules
+          ? gatewayClient.listWatchlistAlertRules().catch(() => [] as readonly WatchlistAlertRule[])
+          : Promise.resolve([] as readonly WatchlistAlertRule[]),
+        gatewayClient.listWatchlistAlertBatches
+          ? gatewayClient
+              .listWatchlistAlertBatches(50)
+              .catch(() => [] as readonly WatchlistAlertBatchEvent[])
+          : Promise.resolve([] as readonly WatchlistAlertBatchEvent[]),
       ]);
       if (reqSeq !== marketReqSeqRef.current) {
         return;
@@ -1383,6 +1419,13 @@ export function App({
       }
       setPinnedCollectors(pinnedState.instrumentIds);
       setWatchlists(watchlistList);
+      if (scannerStateRes) {
+        setScannerConfig(scannerStateRes.config);
+        setCandidatePool(scannerStateRes.pool);
+      }
+      setMarketTickers(marketTickerList);
+      setWatchlistAlerts(watchlistAlertList);
+      setWatchlistAlertBatches(watchlistBatchList);
       setWakeupFocus(wakeupFocusRes);
       setRecentWakeups(wakeupListRes);
       setWebhookState((prev) => pickLatestWebhookState(prev, webhookStateRes));
@@ -1624,6 +1667,39 @@ export function App({
             }
             return [event.watchlist, ...prev];
           });
+        } else if (event.type === "scanner.pool_updated") {
+          setCandidatePool(event.pool);
+          if (gatewayClient.getMarketTickers) {
+            void gatewayClient.getMarketTickers().then(setMarketTickers).catch(() => {});
+          }
+        } else if (event.type === "scanner.config_updated") {
+          setScannerConfig(event.config);
+        } else if (event.type === "watchlist_alert.updated") {
+          setWatchlistAlerts((prev) => {
+            const rule = event.watchlistAlert;
+            if (rule.status === "deactivated") {
+              return prev.filter((item) => item.watchlistAlertId !== rule.watchlistAlertId);
+            }
+            const idx = prev.findIndex(
+              (item) => item.watchlistAlertId === rule.watchlistAlertId,
+            );
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = rule;
+              return next;
+            }
+            return [...prev, rule];
+          });
+        } else if (event.type === "watchlist_alert.triggered") {
+          setWatchlistAlertBatches((prev) => {
+            if (prev.some((b) => b.batchId === event.batch.batchId)) {
+              return prev;
+            }
+            return [event.batch, ...prev].slice(0, 50);
+          });
+          if (gatewayClient.listSnapshots) {
+            void gatewayClient.listSnapshots({ limit: 50 }).then(setSnapshots).catch(() => {});
+          }
         } else if (event.type === "feed.status") {
           setFeedStatuses((prev) => {
             const idx = prev.findIndex((s) => s.streamKey === event.status.streamKey);
@@ -3086,6 +3162,122 @@ export function App({
     [gatewayClient, runMutation, upsertWatchlistState],
   );
 
+  const updateScannerConfig = useCallback(
+    async (patch: UpdateScannerConfigInput): Promise<void> => {
+      if (!gatewayClient.updateScannerConfig) return;
+      await runMutation(async () => {
+        const res = await gatewayClient.updateScannerConfig!(patch);
+        setScannerConfig(res.config);
+        setCandidatePool(res.pool);
+        if (gatewayClient.getMarketTickers) {
+          setMarketTickers(await gatewayClient.getMarketTickers());
+        }
+        setAudits(await gatewayClient.listAuditRecords(20));
+      });
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const refreshMarketScanner = useCallback(async (): Promise<void> => {
+    if (!gatewayClient.refreshMarketScanner) return;
+    await runMutation(async () => {
+      const pool = await gatewayClient.refreshMarketScanner!();
+      setCandidatePool(pool);
+      if (gatewayClient.getMarketTickers) {
+        setMarketTickers(await gatewayClient.getMarketTickers());
+      }
+      setAudits(await gatewayClient.listAuditRecords(20));
+    });
+  }, [gatewayClient, runMutation]);
+
+  const createWatchlistAlertRule = useCallback(
+    async (input: UpsertWatchlistAlertPayload): Promise<void> => {
+      if (!gatewayClient.upsertWatchlistAlertRule) return;
+      await runMutation(async () => {
+        await gatewayClient.upsertWatchlistAlertRule!(input);
+        const [rules, auditList] = await Promise.all([
+          gatewayClient.listWatchlistAlertRules
+            ? gatewayClient.listWatchlistAlertRules()
+            : Promise.resolve([] as readonly WatchlistAlertRule[]),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setWatchlistAlerts(rules);
+        setAudits(auditList);
+      });
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const pauseWatchlistAlertRule = useCallback(
+    async (watchlistAlertId: string): Promise<void> => {
+      if (!gatewayClient.pauseWatchlistAlertRule) return;
+      await runMutation(async () => {
+        await gatewayClient.pauseWatchlistAlertRule!(watchlistAlertId);
+        const [rules, auditList] = await Promise.all([
+          gatewayClient.listWatchlistAlertRules
+            ? gatewayClient.listWatchlistAlertRules()
+            : Promise.resolve([] as readonly WatchlistAlertRule[]),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setWatchlistAlerts(rules);
+        setAudits(auditList);
+      });
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const resumeWatchlistAlertRule = useCallback(
+    async (watchlistAlertId: string): Promise<void> => {
+      if (!gatewayClient.resumeWatchlistAlertRule) return;
+      await runMutation(async () => {
+        await gatewayClient.resumeWatchlistAlertRule!(watchlistAlertId);
+        const [rules, auditList] = await Promise.all([
+          gatewayClient.listWatchlistAlertRules
+            ? gatewayClient.listWatchlistAlertRules()
+            : Promise.resolve([] as readonly WatchlistAlertRule[]),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setWatchlistAlerts(rules);
+        setAudits(auditList);
+      });
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const deactivateWatchlistAlertRule = useCallback(
+    async (watchlistAlertId: string): Promise<void> => {
+      if (!gatewayClient.deactivateWatchlistAlertRule) return;
+      await runMutation(async () => {
+        await gatewayClient.deactivateWatchlistAlertRule!(watchlistAlertId);
+        const [rules, auditList] = await Promise.all([
+          gatewayClient.listWatchlistAlertRules
+            ? gatewayClient.listWatchlistAlertRules()
+            : Promise.resolve([] as readonly WatchlistAlertRule[]),
+          gatewayClient.listAuditRecords(20),
+        ]);
+        setWatchlistAlerts(rules);
+        setAudits(auditList);
+      });
+    },
+    [gatewayClient, runMutation],
+  );
+
+  const openWatchlistAlertComposer = useCallback(
+    (prefill: Omit<WatchlistAlertPrefill, "nonce">) => {
+      watchlistAlertPrefillSeqRef.current += 1;
+      setWatchlistAlertPrefill({
+        ...prefill,
+        nonce: watchlistAlertPrefillSeqRef.current,
+      });
+      panelNavigatorRef.current?.("alerts");
+    },
+    [],
+  );
+
+  const clearWatchlistAlertPrefill = useCallback(() => {
+    setWatchlistAlertPrefill(null);
+  }, []);
+
   const loadMoreHistory = useCallback(
     async (explicitBeforeTs?: number) => {
       if (focusedReplayRef.current) return;
@@ -3899,6 +4091,12 @@ export function App({
     derivatives: focusedEffectiveDerivatives,
     pinnedCollectors,
     watchlists,
+    scannerConfig,
+    candidatePool,
+    marketTickers,
+    watchlistAlerts,
+    watchlistAlertBatches,
+    watchlistAlertPrefill,
     feedStatuses,
     downloadJobs,
     localDatasets,
@@ -3978,6 +4176,14 @@ export function App({
     createHumanWatchlist,
     updateHumanWatchlist,
     deactivateHumanWatchlist,
+    updateScannerConfig,
+    refreshMarketScanner,
+    createWatchlistAlertRule,
+    pauseWatchlistAlertRule,
+    resumeWatchlistAlertRule,
+    deactivateWatchlistAlertRule,
+    openWatchlistAlertComposer,
+    clearWatchlistAlertPrefill,
     refreshAll,
     loadMoreHistory,
     submitResearchJob,
