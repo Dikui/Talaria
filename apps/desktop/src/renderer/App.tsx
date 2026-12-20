@@ -391,6 +391,35 @@ function pickLatestWebhookState(
   return next;
 }
 
+export function pickLatestScannerConfig(
+  prev: ScannerConfig | null,
+  next: ScannerConfig | null,
+): ScannerConfig | null {
+  if (!next) return prev;
+  if (prev && prev.updatedTs > next.updatedTs) {
+    return prev;
+  }
+  return next;
+}
+
+export function pickLatestCandidatePool(
+  prev: DynamicCandidatePool | null,
+  next: DynamicCandidatePool | null,
+): DynamicCandidatePool | null {
+  if (!next) return prev;
+  if (prev && prev.refreshedTs > next.refreshedTs) {
+    return prev;
+  }
+  if (
+    prev &&
+    prev.refreshedTs === next.refreshedTs &&
+    prev.config.updatedTs > next.config.updatedTs
+  ) {
+    return prev;
+  }
+  return next;
+}
+
 export function upsertWatchlistAlertInList(
   prev: readonly WatchlistAlertRule[],
   rule: WatchlistAlertRule,
@@ -718,7 +747,9 @@ export function App({
     useState<IndicatorAlertPrefill | null>(null);
   const indicatorAlertPrefillSeqRef = useRef<number>(0);
   const [scannerConfig, setScannerConfig] = useState<ScannerConfig | null>(null);
+  const scannerConfigVersionRef = useRef<number>(0);
   const [candidatePool, setCandidatePool] = useState<DynamicCandidatePool | null>(null);
+  const candidatePoolVersionRef = useRef<number>(0);
   const [marketTickers, setMarketTickers] = useState<readonly MarketTickerSnapshot[]>([]);
   const [watchlistAlerts, setWatchlistAlerts] = useState<readonly WatchlistAlertRule[]>([]);
   const watchlistAlertsVersionRef = useRef<number>(0);
@@ -1320,6 +1351,8 @@ export function App({
       const cutoffTs = Date.now();
       const initAlertsGen = watchlistAlertsVersionRef.current;
       const initTickerSeq = ++marketTickersReqSeqRef.current;
+      const initScannerConfigGen = scannerConfigVersionRef.current;
+      const initCandidatePoolGen = candidatePoolVersionRef.current;
 
       // Fire slow analytical/dataset queries in parallel without blocking lightweight bootstrap metadata.
       const barsPromise = gatewayClient.queryBars(
@@ -1424,8 +1457,8 @@ export function App({
           ? gatewayClient.listPinnedCollectors().catch(() => ({ instrumentIds: [] }))
           : Promise.resolve({ instrumentIds: [] as readonly string[] }),
         gatewayClient.listWatchlists
-          ? gatewayClient.listWatchlists().catch(() => [] as readonly ObservationWatchlist[])
-          : Promise.resolve([] as readonly ObservationWatchlist[]),
+          ? gatewayClient.listWatchlists().catch(() => null as readonly ObservationWatchlist[] | null)
+          : Promise.resolve(null as readonly ObservationWatchlist[] | null),
         gatewayClient.getActiveWakeupFocus
           ? gatewayClient.getActiveWakeupFocus(false).catch(() => ({
               status: "IDLE" as const,
@@ -1464,16 +1497,16 @@ export function App({
           ? gatewayClient.getMarketScanner().catch(() => null)
           : Promise.resolve(null),
         gatewayClient.getMarketTickers
-          ? gatewayClient.getMarketTickers().catch(() => [] as readonly MarketTickerSnapshot[])
-          : Promise.resolve([] as readonly MarketTickerSnapshot[]),
+          ? gatewayClient.getMarketTickers().catch(() => null as readonly MarketTickerSnapshot[] | null)
+          : Promise.resolve(null as readonly MarketTickerSnapshot[] | null),
         gatewayClient.listWatchlistAlertRules
-          ? gatewayClient.listWatchlistAlertRules().catch(() => [] as readonly WatchlistAlertRule[])
-          : Promise.resolve([] as readonly WatchlistAlertRule[]),
+          ? gatewayClient.listWatchlistAlertRules().catch(() => null as readonly WatchlistAlertRule[] | null)
+          : Promise.resolve(null as readonly WatchlistAlertRule[] | null),
         gatewayClient.listWatchlistAlertBatches
           ? gatewayClient
               .listWatchlistAlertBatches(50)
-              .catch(() => [] as readonly WatchlistAlertBatchEvent[])
-          : Promise.resolve([] as readonly WatchlistAlertBatchEvent[]),
+              .catch(() => null as readonly WatchlistAlertBatchEvent[] | null)
+          : Promise.resolve(null as readonly WatchlistAlertBatchEvent[] | null),
       ]);
       if (reqSeq !== marketReqSeqRef.current) {
         return;
@@ -1489,32 +1522,42 @@ export function App({
         setInstrumentId(instrumentList[0]!.instrumentId);
       }
       setPinnedCollectors(pinnedState.instrumentIds);
-      setWatchlists(watchlistList);
-      if (scannerStateRes) {
-        setScannerConfig(scannerStateRes.config);
-        setCandidatePool(scannerStateRes.pool);
+      if (watchlistList !== null) {
+        setWatchlists(watchlistList);
       }
-      if (initTickerSeq === marketTickersReqSeqRef.current) {
+      if (scannerStateRes) {
+        if (scannerConfigVersionRef.current === initScannerConfigGen) {
+          setScannerConfig((prev) => pickLatestScannerConfig(prev, scannerStateRes.config));
+        }
+        if (candidatePoolVersionRef.current === initCandidatePoolGen) {
+          setCandidatePool((prev) => pickLatestCandidatePool(prev, scannerStateRes.pool));
+        }
+      }
+      if (marketTickerList !== null && initTickerSeq === marketTickersReqSeqRef.current) {
         setMarketTickers(marketTickerList);
       }
-      if (watchlistAlertsVersionRef.current === initAlertsGen) {
-        setWatchlistAlerts((prev) =>
-          reconcileAuthoritativeWatchlistAlerts(
-            prev,
-            watchlistAlertList,
-            deactivatedWatchlistAlertVersionsRef.current,
-          ),
-        );
-      } else {
-        setWatchlistAlerts((prev) =>
-          mergeWatchlistAlertsList(
-            prev,
-            watchlistAlertList,
-            deactivatedWatchlistAlertVersionsRef.current,
-          ),
-        );
+      if (watchlistAlertList !== null) {
+        if (watchlistAlertsVersionRef.current === initAlertsGen) {
+          setWatchlistAlerts((prev) =>
+            reconcileAuthoritativeWatchlistAlerts(
+              prev,
+              watchlistAlertList,
+              deactivatedWatchlistAlertVersionsRef.current,
+            ),
+          );
+        } else {
+          setWatchlistAlerts((prev) =>
+            mergeWatchlistAlertsList(
+              prev,
+              watchlistAlertList,
+              deactivatedWatchlistAlertVersionsRef.current,
+            ),
+          );
+        }
       }
-      setWatchlistAlertBatches(watchlistBatchList);
+      if (watchlistBatchList !== null) {
+        setWatchlistAlertBatches(watchlistBatchList);
+      }
       setWakeupFocus(wakeupFocusRes);
       setRecentWakeups(wakeupListRes);
       setWebhookState((prev) => pickLatestWebhookState(prev, webhookStateRes));
@@ -1757,7 +1800,8 @@ export function App({
             return [event.watchlist, ...prev];
           });
         } else if (event.type === "scanner.pool_updated") {
-          setCandidatePool(event.pool);
+          candidatePoolVersionRef.current += 1;
+          setCandidatePool((prev) => pickLatestCandidatePool(prev, event.pool));
           if (gatewayClient.getMarketTickers) {
             const tickerSeq = ++marketTickersReqSeqRef.current;
             void gatewayClient
@@ -1770,7 +1814,8 @@ export function App({
               .catch(() => {});
           }
         } else if (event.type === "scanner.config_updated") {
-          setScannerConfig(event.config);
+          scannerConfigVersionRef.current += 1;
+          setScannerConfig((prev) => pickLatestScannerConfig(prev, event.config));
         } else if (event.type === "watchlist_alert.updated") {
           watchlistAlertsVersionRef.current += 1;
           const rule = event.watchlistAlert;
@@ -3273,8 +3318,10 @@ export function App({
       await runMutation(
         async () => {
           const res = await gatewayClient.updateScannerConfig!(patch);
-          setScannerConfig(res.config);
-          setCandidatePool(res.pool);
+          scannerConfigVersionRef.current += 1;
+          candidatePoolVersionRef.current += 1;
+          setScannerConfig((prev) => pickLatestScannerConfig(prev, res.config));
+          setCandidatePool((prev) => pickLatestCandidatePool(prev, res.pool));
         },
         { rethrow: true },
       );
@@ -3299,7 +3346,8 @@ export function App({
     if (!gatewayClient.refreshMarketScanner) return;
     await runMutation(async () => {
       const pool = await gatewayClient.refreshMarketScanner!();
-      setCandidatePool(pool);
+      candidatePoolVersionRef.current += 1;
+      setCandidatePool((prev) => pickLatestCandidatePool(prev, pool));
       if (gatewayClient.getMarketTickers) {
         const tickerSeq = ++marketTickersReqSeqRef.current;
         const list = await gatewayClient.getMarketTickers();

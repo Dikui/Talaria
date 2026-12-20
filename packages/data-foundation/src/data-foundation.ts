@@ -3022,10 +3022,16 @@ export class TalariaDataFoundation implements DataFoundation {
     return channel;
   }
 
-  private broadcastTick(tick: MarketTickEvent): void {
+  private broadcastTick(tick: MarketTickEvent, expectedChannel?: ChannelState): void {
     const key = `${tick.instrumentId}:${tick.timeframe}`;
     const channel = this.channels.get(key);
     if (!channel) {
+      return;
+    }
+    if (
+      expectedChannel &&
+      (channel !== expectedChannel || expectedChannel.abortController.signal.aborted)
+    ) {
       return;
     }
     channel.latestTick = tick;
@@ -4261,12 +4267,6 @@ export class TalariaDataFoundation implements DataFoundation {
     if (!streamFn) {
       return;
     }
-    const persistTarget: "hot" | "viewing" =
-      options?.persistTarget === "viewing"
-        ? "viewing"
-        : this.isArchivedInstrument(instrumentId)
-          ? "hot"
-          : "viewing";
     yield* this.runSupervisedStream(
       `deriv:${instrumentId}`,
       instrument,
@@ -4276,7 +4276,11 @@ export class TalariaDataFoundation implements DataFoundation {
         this.persistDerivativeForTier(
           DerivativeRecordSchema.parse(record),
           true,
-          persistTarget,
+          options?.persistTarget === "viewing"
+            ? "viewing"
+            : this.isArchivedInstrument(instrumentId)
+              ? "hot"
+              : "viewing",
         ),
       signal as AbortSignal | undefined,
       (record) =>
@@ -4562,6 +4566,7 @@ export class TalariaDataFoundation implements DataFoundation {
         const listener = (tick: MarketTickEvent) => {
           if (cleanedUp) return;
           queue.push(tick);
+          options?.onTickBuffered?.(tick);
           wake();
         };
         const onClose = () => {
@@ -4586,7 +4591,14 @@ export class TalariaDataFoundation implements DataFoundation {
           if (channel.subscribers.size === 0) {
             channel.latestTick = undefined;
             channel.abortController.abort();
-            self.channels.delete(key);
+            if (self.channels.get(key) === channel) {
+              self.channels.delete(key);
+            }
+          }
+          if (options?.onTickDiscarded && queue.length > 0) {
+            for (const discarded of queue) {
+              options.onTickDiscarded(discarded);
+            }
           }
           queue.length = 0;
           streamDone = true;
@@ -4605,11 +4617,16 @@ export class TalariaDataFoundation implements DataFoundation {
           !self.closed
         ) {
           queue.push(channel.latestTick);
+          options?.onTickBuffered?.(channel.latestTick);
         }
 
         if (!channel.pumpStarted) {
           channel.pumpStarted = true;
           void (async () => {
+            const isChannelActive = (): boolean =>
+              !self.closed &&
+              !channel.abortController.signal.aborted &&
+              self.channels.get(key) === channel;
             const shouldWriteArchive = (): boolean =>
               channel.archivePersistRefCount > 0 && self.isArchivedInstrument(instrumentId);
             const shouldHealPreSubGap = (): boolean => channel.preSubGapHealRefCount > 0;
@@ -4626,7 +4643,7 @@ export class TalariaDataFoundation implements DataFoundation {
             const pendingGapWindows: Array<{ sinceTs: number; untilTs: number }> = [];
 
             const flushPendingGaps = async (): Promise<void> => {
-              while (pendingGapWindows.length > 0 && !channel.abortController.signal.aborted && !self.closed) {
+              while (pendingGapWindows.length > 0 && isChannelActive()) {
                 const win = pendingGapWindows[0]!;
                 self.updateFeedStatus(key, {
                   instrumentId,
@@ -4662,6 +4679,9 @@ export class TalariaDataFoundation implements DataFoundation {
                     },
                     writeArchive ? "hot" : "viewing",
                   );
+                  if (!isChannelActive()) {
+                    return;
+                  }
                   if (!res.degraded) {
                     pendingGapWindows.shift();
                   }
@@ -4688,6 +4708,9 @@ export class TalariaDataFoundation implements DataFoundation {
             };
 
             const enqueueGapAndFlush = async (tickTsEvent: number): Promise<void> => {
+              if (!isChannelActive()) {
+                return;
+              }
               const rawStart = barCloseTs(lastClosedTsEvent, timeframe);
               const targetTs = stepBarWindowStart(
                 alignBarOpenFloor(tickTsEvent, timeframe),
@@ -4717,6 +4740,9 @@ export class TalariaDataFoundation implements DataFoundation {
                   });
                 }
                 await flushPendingGaps();
+                if (!isChannelActive()) {
+                  return;
+                }
                 if (bridgeJobRange) {
                   await self.enqueueGapBridgeJob(
                     instrument,
@@ -4776,7 +4802,7 @@ export class TalariaDataFoundation implements DataFoundation {
                 return woken;
               };
 
-              while (!channel.abortController.signal.aborted && !self.closed) {
+              while (isChannelActive()) {
                 const mode: FeedConnectionMode =
                   reconnectAttempt > 0 ? "RECONNECTING" : self.feedMode;
                 self.updateFeedStatus(key, {
@@ -4818,11 +4844,7 @@ export class TalariaDataFoundation implements DataFoundation {
 
                 if (self.feedMode === "LIVE" && self.barStreamWatchdogIntervalMs > 0) {
                   watchdogTimer = setInterval(() => {
-                    if (
-                      channel.abortController.signal.aborted ||
-                      self.closed ||
-                      attemptController.signal.aborted
-                    ) {
+                    if (!isChannelActive() || attemptController.signal.aborted) {
                       return;
                     }
                     const nowTs = self.now();
@@ -4962,11 +4984,7 @@ export class TalariaDataFoundation implements DataFoundation {
                     timeframe,
                     attemptController.signal,
                   )) {
-                    if (
-                      channel.abortController.signal.aborted ||
-                      self.closed ||
-                      attemptController.signal.aborted
-                    ) {
+                    if (!isChannelActive() || attemptController.signal.aborted) {
                       break;
                     }
                     reconnectAttempt = 0;
@@ -5006,12 +5024,18 @@ export class TalariaDataFoundation implements DataFoundation {
                       } else if (pendingGapWindows.length > 0) {
                         await flushPendingGaps();
                       }
+                      if (!isChannelActive() || attemptController.signal.aborted) {
+                        break;
+                      }
 
                       const parsedClosedBar = BarRecordSchema.parse(tick.bar);
                       await self.persistClosedBarForTier(
                         parsedClosedBar,
                         shouldWriteArchive() ? "hot" : "viewing",
                       );
+                      if (!isChannelActive() || attemptController.signal.aborted) {
+                        break;
+                      }
                       if (tick.tsEvent > lastClosedTsEvent) {
                         lastClosedTsEvent = tick.tsEvent;
                       }
@@ -5023,8 +5047,14 @@ export class TalariaDataFoundation implements DataFoundation {
                     ) {
                       lastIntraBarGapCheckTsEvent = tick.tsEvent;
                       await enqueueGapAndFlush(tick.tsEvent);
+                      if (!isChannelActive() || attemptController.signal.aborted) {
+                        break;
+                      }
                     }
 
+                    if (!isChannelActive() || attemptController.signal.aborted) {
+                      break;
+                    }
                     self.updateFeedStatus(key, {
                       instrumentId,
                       timeframe,
@@ -5035,7 +5065,7 @@ export class TalariaDataFoundation implements DataFoundation {
                       reconnectAttempt: 0,
                       gapCount,
                     });
-                    self.broadcastTick(tick);
+                    self.broadcastTick(tick, channel);
                   }
                   exitedCleanly = true;
                 } catch (error) {
@@ -5049,7 +5079,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   channel.abortController.signal.removeEventListener("abort", forwardAbort);
                 }
 
-                if (channel.abortController.signal.aborted || self.closed) {
+                if (!isChannelActive()) {
                   break;
                 }
 
@@ -5074,6 +5104,9 @@ export class TalariaDataFoundation implements DataFoundation {
                         includeDerivatives: shouldHealDerivs(),
                       })
                       .catch(() => {});
+                    if (!isChannelActive()) {
+                      break;
+                    }
                     const refreshedMaxTs = shouldWriteArchive()
                       ? self.getMaxPersistedBarTs(instrumentId, timeframe)
                       : self.viewingCache.getMaxBarTsEvent(instrumentId, timeframe);
@@ -5084,6 +5117,9 @@ export class TalariaDataFoundation implements DataFoundation {
                     const closedEndTs = latestClosedBarEndTs(self.now(), timeframe);
                     if (closedEndTs > barCloseTs(lastClosedTsEvent, timeframe)) {
                       await enqueueGapAndFlush(closedEndTs).catch(() => {});
+                      if (!isChannelActive()) {
+                        break;
+                      }
                     }
                     const refreshedMaxTs = shouldWriteArchive()
                       ? self.getMaxPersistedBarTs(instrumentId, timeframe)
@@ -5098,6 +5134,9 @@ export class TalariaDataFoundation implements DataFoundation {
                     self.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
                   );
                   const woken = await sleepBackoff(backoff);
+                  if (!isChannelActive()) {
+                    break;
+                  }
                   if (woken) {
                     reconnectAttempt = 0;
                     if (shouldHealPreSubGap() || sessionLiveInitialized) {
@@ -5119,6 +5158,9 @@ export class TalariaDataFoundation implements DataFoundation {
                 reconnectAttempt += 1;
                 const message =
                   attemptError instanceof Error ? attemptError.message : String(attemptError);
+                if (!isChannelActive()) {
+                  break;
+                }
                 if (isExchangeAccessBlockedError(attemptError)) {
                   self.updateFeedStatus(key, {
                     instrumentId,
@@ -5147,6 +5189,9 @@ export class TalariaDataFoundation implements DataFoundation {
                   self.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
                 );
                 const woken = await sleepBackoff(backoff);
+                if (!isChannelActive()) {
+                  break;
+                }
                 if (woken) {
                   reconnectAttempt = 0;
                   if (shouldHealPreSubGap() || sessionLiveInitialized) {
@@ -5651,11 +5696,16 @@ export class TalariaDataFoundation implements DataFoundation {
       viewingBars.length > 0 || sessionBars.length > 0
         ? [...viewingBars, ...hotBars, ...sessionBars]
         : hotBars;
+    const viewingDerivs = parsed.includeDerivatives
+      ? this.viewingCache.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
+      : [];
     const hotDerivs = parsed.includeDerivatives
       ? this.hotStore.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
       : [];
     const mergedHotDerivs =
-      sessionDerivs.length > 0 ? [...hotDerivs, ...sessionDerivs] : hotDerivs;
+      viewingDerivs.length > 0 || sessionDerivs.length > 0
+        ? [...viewingDerivs, ...hotDerivs, ...sessionDerivs]
+        : hotDerivs;
 
     this.activeColdQueryCount += 1;
     try {

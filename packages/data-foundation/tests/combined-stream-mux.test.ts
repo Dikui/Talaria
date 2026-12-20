@@ -854,11 +854,13 @@ describe("warmupViewingHistory", () => {
     expect(fetchStarts).toHaveLength(2);
     expect(fetchStarts[1]! - fetchStarts[0]!).toBeGreaterThanOrEqual(30);
 
-    // 2. Watchdog timeout on archived pure-price watchlist stream does NOT backfill history/derivatives/hot/jobs
+    // 2. LIVE Watchdog timeout on archived pure-price watchlist stream reconnects without historical/derivative/hot/job backfill
     const dirWd = makeTempDir();
     const march1Ts = Date.UTC(2026, 2, 1, 0, 0, 0);
+    const startRealWd = Date.now();
     const wdBarCalls: Array<{ sinceTs?: number; untilTs?: number; limit?: number }> = [];
     let wdDerivCalls = 0;
+    let wdStreamAttempts = 0;
     const wdFeed = new FixtureMarketFeed({ bars: [] });
     wdFeed.fetchHistoricalBars = async (_inst, _tf, opts) => {
       wdBarCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs, limit: opts?.limit });
@@ -869,6 +871,7 @@ describe("warmupViewingHistory", () => {
       return [];
     };
     wdFeed.streamBars = async function* (_inst, _tf, signal) {
+      wdStreamAttempts += 1;
       await new Promise<void>((r) => {
         signal?.addEventListener("abort", () => r(), { once: true });
       });
@@ -876,9 +879,11 @@ describe("warmupViewingHistory", () => {
     const dfWd = new TalariaDataFoundation({
       dataDir: dirWd,
       feed: wdFeed,
+      feedMode: "LIVE",
       barStreamWatchdogIntervalMs: 15,
       barStreamInitialTickTimeoutMs: 25,
-      now: () => march1Ts,
+      initialBackoffMs: 10,
+      now: () => march1Ts + (Date.now() - startRealWd),
     });
     cleanups.push(() => dfWd.close());
     dfWd.registerInstrument({
@@ -905,13 +910,100 @@ describe("warmupViewingHistory", () => {
       signal: acWd.signal,
     })[Symbol.asyncIterator]();
     void iterWd.next();
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 150));
     acWd.abort();
     await iterWd.return?.();
+    expect(wdStreamAttempts).toBeGreaterThanOrEqual(2);
     expect(wdBarCalls).toEqual([]);
     expect(wdDerivCalls).toBe(0);
     expect(dfWd.getHotStats().hotBarCount).toBe(hotBeforeWd);
     expect(dfWd.listDownloadJobs()).toHaveLength(0);
+
+    // 2b. LIVE Watchdog after 1 closed bar missing exactly 1 bar heals ONLY that 1 session bar into viewing (no derivatives/hot/jobs)
+    const dirWdGap = makeTempDir();
+    let wdGapClock = march1Ts + 60_000;
+    const wdGapBarCalls: Array<{ sinceTs?: number; untilTs?: number; limit?: number }> = [];
+    let wdGapDerivCalls = 0;
+    let wdGapAttempts = 0;
+    const wdGapFeed = new FixtureMarketFeed({ bars: [] });
+    wdGapFeed.fetchHistoricalBars = async (_inst, _tf, opts) => {
+      wdGapBarCalls.push({ sinceTs: opts?.sinceTs, untilTs: opts?.untilTs, limit: opts?.limit });
+      return [];
+    };
+    wdGapFeed.fetchHistoricalDerivatives = async () => {
+      wdGapDerivCalls += 1;
+      return [];
+    };
+    wdGapFeed.streamBars = async function* (inst, tf, signal) {
+      wdGapAttempts += 1;
+      if (wdGapAttempts === 1) {
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: march1Ts,
+          tsAvailable: march1Ts + 60_000,
+          isBarClosed: true,
+          bar: {
+            instrumentId: inst.instrumentId,
+            timeframe: tf,
+            tsEvent: march1Ts,
+            tsAvailable: march1Ts + 60_000,
+            open: assertDecimalStr("100"),
+            high: assertDecimalStr("101"),
+            low: assertDecimalStr("99"),
+            close: assertDecimalStr("100"),
+            volume: assertDecimalStr("1"),
+            isClosed: true,
+          },
+        };
+      }
+      await new Promise<void>((r) => {
+        signal?.addEventListener("abort", () => r(), { once: true });
+      });
+    };
+    const dfWdGap = new TalariaDataFoundation({
+      dataDir: dirWdGap,
+      feed: wdGapFeed,
+      feedMode: "LIVE",
+      barStreamWatchdogIntervalMs: 15,
+      barStreamCloseGraceMs: 10,
+      initialBackoffMs: 10,
+      now: () => wdGapClock,
+    });
+    cleanups.push(() => dfWdGap.close());
+    dfWdGap.registerInstrument({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    });
+    await dfWdGap.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
+    const hotBeforeGap = dfWdGap.getHotStats().hotBarCount;
+    const acWdGap = new AbortController();
+    const iterWdGap = dfWdGap.subscribeRealtime("BINANCE:BTC-USDT-PERP", "1m", {
+      persistTarget: "viewing",
+      healPreSubscriptionGap: false,
+      healDerivatives: false,
+      signal: acWdGap.signal,
+    })[Symbol.asyncIterator]();
+    await iterWdGap.next();
+    wdGapClock = march1Ts + 120_020; // misses exactly 1 closed bar (march1Ts + 60_000)
+    await new Promise((r) => setTimeout(r, 80));
+    acWdGap.abort();
+    await iterWdGap.return?.();
+    expect(wdGapAttempts).toBeGreaterThanOrEqual(2);
+    expect(wdGapBarCalls).toHaveLength(1);
+    expect(wdGapBarCalls[0]!.limit).toBe(1);
+    expect(wdGapDerivCalls).toBe(0);
+    expect(dfWdGap.getHotStats().hotBarCount).toBe(hotBeforeGap);
+    expect(dfWdGap.listDownloadJobs()).toHaveLength(0);
 
     // 3. 1M first live tick on 2026-03-01 must NOT trigger backwards gap heal (02-01..01-30)
     const monthBarCalls: Array<{ sinceTs?: number; untilTs?: number }> = [];
@@ -972,5 +1064,49 @@ describe("warmupViewingHistory", () => {
     acM.abort();
     await iterM.return?.();
     expect(monthBarCalls).toEqual([]);
+  });
+
+  it("counts rotating in-flight/acked streams toward shard capacity even after old-socket UNSUBSCRIBE ACK", async () => {
+    const sockets: FakeMuxSocket[] = [];
+    const mux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      maxStreamsPerConnection: 2,
+      maxStreamsPerControlFrame: 2,
+      controlPaceMs: 10,
+      maxConnectionLifetimeMs: 50,
+      reconnectBaseMs: 50,
+      wsFactory: (url) => {
+        const ws = new FakeMuxSocket(url, { autoAck: false });
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => mux.close());
+
+    const unsubA = mux.subscribe("a@kline_1m", () => {});
+    mux.subscribe("b@kline_1m", () => {});
+    const oldSock = sockets[0]!;
+    oldSock.open();
+    await new Promise((r) => setTimeout(r, 20));
+    oldSock.ack(oldSock.sent[0]!.payload.id);
+
+    // Wait for rotation socket to open and send [a, b]
+    await new Promise((r) => setTimeout(r, 60));
+    expect(sockets).toHaveLength(2);
+    const rotSock = sockets[1]!;
+    rotSock.open();
+    expect(rotSock.sent[0]!.payload.params).toEqual(["a@kline_1m", "b@kline_1m"]);
+
+    // Unsubscribe A on old socket and ACK it while rotatingSocket still holds [a, b]
+    unsubA();
+    await new Promise((r) => setTimeout(r, 20));
+    const unsubFrame = oldSock.sent.find((m) => m.payload.method === "UNSUBSCRIBE")!;
+    oldSock.ack(unsubFrame.payload.id);
+
+    // Subscribing C MUST open a new shard so rotSock never sends a 3rd stream
+    mux.subscribe("c@kline_1m", () => {});
+    expect(sockets).toHaveLength(3);
+    const rotParams = rotSock.sent.flatMap((m) => m.payload.params);
+    expect(rotParams).not.toContain("c@kline_1m");
   });
 });

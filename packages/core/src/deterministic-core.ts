@@ -476,6 +476,10 @@ export class DeterministicCore implements DeterministicCorePort {
   private previousTickerBaseline = new Map<string, MarketTickerSnapshot>();
   private scannerTimer: ReturnType<typeof setInterval> | null = null;
   private readonly queuedTicks = new Set<{ readonly tsAvailable: number }>();
+  private readonly queuedTickTokens = new Map<
+    MarketTickEvent,
+    Array<{ readonly tsAvailable: number }>
+  >();
   private scannerTickerAbort: AbortController | null = null;
   private scannerTickerVenuesKey = "";
   private scannerFirstRefreshDone = false;
@@ -504,7 +508,8 @@ export class DeterministicCore implements DeterministicCorePort {
     this.latestCandidatePool = createEmptyDynamicCandidatePool(this.scannerConfig, this.now());
     this.watchlistAlertAggregator = new WatchlistAlertAggregator({
       now: this.now,
-      onFlushBatch: (batch) => this.handleWatchlistAlertBatchFlushed(batch),
+      onFlushBatch: (batch, remainingCarry) =>
+        this.handleWatchlistAlertBatchFlushed(batch, remainingCarry),
       hasPendingQueuedTickInWindow: (windowStartedTs, lastHitTs, batchWindowMs) => {
         for (const entry of this.queuedTicks) {
           const nextStart = Math.min(windowStartedTs, entry.tsAvailable);
@@ -749,6 +754,8 @@ export class DeterministicCore implements DeterministicCorePort {
     this.lazyWarmupInFlight.clear();
     this.activeWatchlistAlertsByStreamKey.clear();
     this.lastCloseTsByStream.clear();
+    this.queuedTickTokens.clear();
+    this.queuedTicks.clear();
     this.watchlistSyncVersion += 1;
     this.watchlistAlertAggregator.close();
     this.executionEngine?.close();
@@ -1454,14 +1461,21 @@ export class DeterministicCore implements DeterministicCorePort {
     return this.watchlistAlertAggregator.getSuppressedCount(watchlistAlertId);
   }
 
-  private handleWatchlistAlertBatchFlushed(batch: WatchlistAlertBatchEvent): void {
+  private handleWatchlistAlertBatchFlushed(
+    batch: WatchlistAlertBatchEvent,
+    remainingSuppressedCarry = 0,
+  ): void {
     if (this.isClosed) {
       return;
     }
-    const saved = this.store.recordWatchlistAlertBatch(batch);
+    const nowTs = this.now();
+    const saved = this.store.recordWatchlistAlertBatch(batch, {
+      remainingSuppressedCarry,
+      updatedTs: nowTs,
+    });
     this.eventStreamImpl.emit({
       type: "watchlist_alert.triggered",
-      tsUtc: this.now(),
+      tsUtc: nowTs,
       batch: saved,
     });
   }
@@ -2852,9 +2866,51 @@ export class DeterministicCore implements DeterministicCorePort {
     };
   }
 
+  private registerQueuedTick(tick: MarketTickEvent): { readonly tsAvailable: number } {
+    const token = { tsAvailable: tick.tsAvailable };
+    this.queuedTicks.add(token);
+    const list = this.queuedTickTokens.get(tick);
+    if (list) {
+      list.push(token);
+    } else {
+      this.queuedTickTokens.set(tick, [token]);
+    }
+    return token;
+  }
+
+  private takeOrCreateQueuedTickToken(tick: MarketTickEvent): { readonly tsAvailable: number } {
+    const list = this.queuedTickTokens.get(tick);
+    if (list && list.length > 0) {
+      const token = list.shift()!;
+      if (list.length === 0) {
+        this.queuedTickTokens.delete(tick);
+      }
+      return token;
+    }
+    const token = { tsAvailable: tick.tsAvailable };
+    this.queuedTicks.add(token);
+    return token;
+  }
+
+  private releaseQueuedTickToken(token: { readonly tsAvailable: number }): void {
+    this.queuedTicks.delete(token);
+    this.watchlistAlertAggregator.onQueuedTickSettled();
+  }
+
+  private releaseBufferedTick(tick: MarketTickEvent): void {
+    const list = this.queuedTickTokens.get(tick);
+    if (!list || list.length === 0) {
+      return;
+    }
+    const token = list.shift()!;
+    if (list.length === 0) {
+      this.queuedTickTokens.delete(tick);
+    }
+    this.releaseQueuedTickToken(token);
+  }
+
   async processMarketTick(tick: MarketTickEvent): Promise<readonly AlertTriggerEvent[]> {
-    const qEntry = { tsAvailable: tick.tsAvailable };
-    this.queuedTicks.add(qEntry);
+    const token = this.takeOrCreateQueuedTickToken(tick);
     return this.enqueue(async () => {
       try {
         const triggered: AlertTriggerEvent[] = [
@@ -2868,8 +2924,7 @@ export class DeterministicCore implements DeterministicCorePort {
         }
         return triggered;
       } finally {
-        this.queuedTicks.delete(qEntry);
-        this.watchlistAlertAggregator.onQueuedTickSettled();
+        this.releaseQueuedTickToken(token);
       }
     });
   }
@@ -3692,11 +3747,21 @@ export class DeterministicCore implements DeterministicCorePort {
           const iterable = this.dataFoundation.subscribeRealtime(instrumentId, timeframe, {
             ...options,
             signal: attemptAbort.signal,
+            onTickBuffered: (tick) => {
+              this.registerQueuedTick(tick);
+            },
+            onTickDiscarded: (tick) => {
+              this.releaseBufferedTick(tick);
+            },
           });
           iterator = iterable[Symbol.asyncIterator]();
           while (!aborted && !this.isClosed) {
             const step = await iterator.next();
-            if (aborted || this.isClosed || step.done) break;
+            if (step.done) break;
+            if (aborted || this.isClosed) {
+              this.releaseBufferedTick(step.value);
+              break;
+            }
             await this.processMarketTick(step.value);
             consecutiveAttempt = 0;
           }

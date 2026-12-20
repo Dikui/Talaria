@@ -12,7 +12,10 @@ import {
 
 export interface WatchlistAlertAggregatorOptions {
   readonly now: () => number;
-  readonly onFlushBatch: (batch: WatchlistAlertBatchEvent) => void;
+  readonly onFlushBatch: (
+    batch: WatchlistAlertBatchEvent,
+    remainingSuppressedCarry: number,
+  ) => void;
   readonly hasPendingQueuedTickInWindow?: (
     windowStartedTs: number,
     lastHitTs: number,
@@ -78,7 +81,10 @@ function buildSummaryMessage(
  */
 export class WatchlistAlertAggregator {
   private readonly now: () => number;
-  private readonly onFlushBatch: (batch: WatchlistAlertBatchEvent) => void;
+  private readonly onFlushBatch: (
+    batch: WatchlistAlertBatchEvent,
+    remainingSuppressedCarry: number,
+  ) => void;
   private readonly hasPendingQueuedTickInWindow?: (
     windowStartedTs: number,
     lastHitTs: number,
@@ -583,8 +589,8 @@ export class WatchlistAlertAggregator {
         pending.suppressedCount,
       ),
     });
-    this.onFlushBatch(batch);
-    this.notifyPersistedSuppressed(pending.watchlistAlertId);
+    const remainingCarry = this.computePersistedSuppressed(pending.watchlistAlertId);
+    this.onFlushBatch(batch, remainingCarry);
     return batch;
   }
 

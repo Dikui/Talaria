@@ -202,6 +202,9 @@ export class BinanceCombinedStreamMux {
           ...s.streams.keys(),
           ...s.pendingUnsub,
           ...s.inFlightUnsub,
+          ...s.rotatingPendingSub,
+          ...s.rotatingInFlightSub,
+          ...s.rotatingAckedSub,
         ]);
         return occupied.size < this.maxStreamsPerConnection;
       });

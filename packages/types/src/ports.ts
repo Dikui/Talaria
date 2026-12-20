@@ -94,6 +94,8 @@ export interface RealtimeSubscriptionOptions {
   readonly healPreSubscriptionGap?: boolean;
   readonly healDerivatives?: boolean;
   readonly signal?: AbortSignalLike;
+  readonly onTickBuffered?: (tick: MarketTickEvent) => void;
+  readonly onTickDiscarded?: (tick: MarketTickEvent) => void;
 }
 
 export interface DerivativeSubscriptionOptions {

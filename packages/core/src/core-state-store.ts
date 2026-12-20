@@ -2248,30 +2248,42 @@ export class CoreStateStore {
     });
   }
 
-  recordWatchlistAlertBatch(batch: WatchlistAlertBatchEvent): WatchlistAlertBatchEvent {
+  recordWatchlistAlertBatch(
+    batch: WatchlistAlertBatchEvent,
+    carryUpdate?: { readonly remainingSuppressedCarry: number; readonly updatedTs: number },
+  ): WatchlistAlertBatchEvent {
     const parsed = WatchlistAlertBatchEventSchema.parse(batch);
-    this.db
-      .prepare(
-        `INSERT INTO watchlist_alert_batches (
-           batch_id, watchlist_alert_id, watchlist_alert_name, target_json,
-           timeframe, source, window_started_ts, window_ended_ts,
-           hits_json, suppressed_count, summary_message
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        parsed.batchId,
-        parsed.watchlistAlertId,
-        parsed.watchlistAlertName,
-        JSON.stringify(parsed.target),
-        parsed.timeframe,
-        parsed.source,
-        parsed.windowStartedTs,
-        parsed.windowEndedTs,
-        JSON.stringify(parsed.hits),
-        parsed.suppressedCount,
-        parsed.summaryMessage,
-      );
-    return parsed;
+    return this.runInTransaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO watchlist_alert_batches (
+             batch_id, watchlist_alert_id, watchlist_alert_name, target_json,
+             timeframe, source, window_started_ts, window_ended_ts,
+             hits_json, suppressed_count, summary_message
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          parsed.batchId,
+          parsed.watchlistAlertId,
+          parsed.watchlistAlertName,
+          JSON.stringify(parsed.target),
+          parsed.timeframe,
+          parsed.source,
+          parsed.windowStartedTs,
+          parsed.windowEndedTs,
+          JSON.stringify(parsed.hits),
+          parsed.suppressedCount,
+          parsed.summaryMessage,
+        );
+      if (carryUpdate !== undefined) {
+        this.setWatchlistAlertSuppressedCarry(
+          parsed.watchlistAlertId,
+          carryUpdate.remainingSuppressedCarry,
+          carryUpdate.updatedTs,
+        );
+      }
+      return parsed;
+    });
   }
 
   listWatchlistAlertBatches(

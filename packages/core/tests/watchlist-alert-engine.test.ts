@@ -18,6 +18,7 @@ import {
   type WatchlistAlertRule,
 } from "@talaria/types";
 import {
+  CoreStateStore,
   CrossSourceMutationError,
   DeterministicCore,
   WatchlistAlertAggregator,
@@ -1095,6 +1096,45 @@ describe("WatchlistAlert engine", () => {
     );
     expect(c2Batches).toHaveLength(1);
     expect(c2Batches[0]!.suppressedCount).toBe(1);
+  });
+
+  it("commits watchlist alert batch and remaining suppressed carry atomically in one SQLite transaction", () => {
+    const dir = makeTempDir();
+    const store = new CoreStateStore({ dbPath: path.join(dir, "tx_carry.sqlite") });
+    cleanups.push(() => store.close());
+
+    store.setWatchlistAlertSuppressedCarry("wa-tx", 1, 100);
+    const batch: WatchlistAlertBatchEvent = {
+      batchId: "b-tx-1",
+      watchlistAlertId: "wa-tx",
+      watchlistAlertName: "TX Rule",
+      target: { kind: "dynamic_candidate_pool" },
+      timeframe: "1m",
+      source: "HUMAN",
+      windowStartedTs: 100,
+      windowEndedTs: 150,
+      hits: [
+        {
+          triggerId: "t-tx-1",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          snapshotId: "s-tx-1",
+          triggerPrice: assertDecimalStr("101"),
+          tsTriggered: 120,
+          message: "hit",
+        },
+      ],
+      suppressedCount: 1,
+      summaryMessage: "hit (1 suppressed)",
+    };
+    store.recordWatchlistAlertBatch(batch, { remainingSuppressedCarry: 0, updatedTs: 200 });
+    expect(store.getWatchlistAlertSuppressedCarry().size).toBe(0);
+
+    // Simulate interruption/rollback on duplicate batch_id -> carry MUST remain untouched at 2
+    store.setWatchlistAlertSuppressedCarry("wa-tx", 2, 250);
+    expect(() =>
+      store.recordWatchlistAlertBatch(batch, { remainingSuppressedCarry: 0, updatedTs: 300 }),
+    ).toThrow();
+    expect(store.getWatchlistAlertSuppressedCarry().get("wa-tx")).toBe(2);
   });
 
   it("keeps two hits 9990ms apart in a single batch when the second snapshot settles after the timer", async () => {

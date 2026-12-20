@@ -9,6 +9,8 @@ import {
 } from "@talaria/types";
 import {
   mergeWatchlistAlertsList,
+  pickLatestCandidatePool,
+  pickLatestScannerConfig,
   reconcileAuthoritativeWatchlistAlerts,
 } from "../src/renderer/App.js";
 import { WatchlistPanel } from "../src/renderer/components/WatchlistPanel.js";
@@ -609,5 +611,37 @@ describe("WatchlistPanel", () => {
     expect(reconciled).toHaveLength(1);
     expect(reconciled[0]!.watchlistAlertId).toBe("wa-1");
     expect(reconciled[0]!.status).toBe("paused");
+  });
+
+  it("rejects stale scannerConfig and candidatePool snapshots based on timestamps", () => {
+    const newerCfg = {
+      enabled: true,
+      venues: ["binance" as const, "okx" as const],
+      refreshIntervalMs: 60_000,
+      topVolumeCount: 20,
+      anomalyCount: 10,
+      maxPoolSize: 30,
+      minQuoteVolume24h: assertDecimalStr("5000000"),
+      minAbsPriceChangePct24h: assertDecimalStr("5"),
+      minAbsFundingRate: assertDecimalStr("0.0005"),
+      updatedTs: 5_000,
+    };
+    const staleCfg = { ...newerCfg, maxPoolSize: 99, updatedTs: 4_000 };
+    expect(pickLatestScannerConfig(newerCfg, staleCfg)?.maxPoolSize).toBe(30);
+    expect(pickLatestScannerConfig(staleCfg, newerCfg)?.maxPoolSize).toBe(30);
+
+    const newerPool = {
+      refreshedTs: 10_000,
+      nextRefreshTs: 70_000,
+      config: newerCfg,
+      entries: [],
+      addedInstrumentIds: [],
+      removedInstrumentIds: [],
+      totalUniverseCount: 1,
+    };
+    const stalePool = { ...newerPool, refreshedTs: 9_000, totalUniverseCount: 5 };
+    const tieStaleCfgPool = { ...newerPool, config: staleCfg, totalUniverseCount: 8 };
+    expect(pickLatestCandidatePool(newerPool, stalePool)?.totalUniverseCount).toBe(1);
+    expect(pickLatestCandidatePool(newerPool, tieStaleCfgPool)?.totalUniverseCount).toBe(1);
   });
 });
