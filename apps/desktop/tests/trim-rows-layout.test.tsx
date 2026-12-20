@@ -761,4 +761,64 @@ describe("trade-layout-v2 task 03 trim rows", () => {
     expect(screen.queryByTestId("vela-host-strip")).toBeNull();
     expect(typeof resolveBars === "undefined" || typeof resolveBars === "function").toBe(true);
   });
+
+  // [medium][spec] Source: .scratch/trade-layout-v2/issues/05-banners.md §2 & 验收
+  it("stacks locked stop above daemon stopped above gateway error in App and lets users dismiss only gateway error", async () => {
+    let daemonListener:
+      | ((s: { state: "running" | "recovering" | "stopped"; restartAttempts: number; error?: string }) => void)
+      | undefined;
+    (window as { talariaBridge?: TalariaBridge }).talariaBridge = {
+      getConnectionConfig: vi.fn(async () => ({
+        baseUrl: "http://127.0.0.1:47821",
+        wsUrl: "ws://127.0.0.1:47821/ws/events",
+        humanToken: "tok-h",
+        keepDaemonOnClose: true,
+      })),
+      setKeepDaemonOnClose: vi.fn(async () => {}),
+      setTheme: vi.fn(async () => {}),
+      setLocale: vi.fn(async () => {}),
+      getDaemonStatus: vi.fn(async () => ({ state: "running" as const, restartAttempts: 0 })),
+      onDaemonStatusChanged: vi.fn((cb) => {
+        daemonListener = cb;
+        return () => {};
+      }),
+      recoverDaemon: vi.fn(async () => ({
+        baseUrl: "http://127.0.0.1:47821",
+        wsUrl: "ws://127.0.0.1:47821/ws/events",
+        humanToken: "tok-h",
+        keepDaemonOnClose: true,
+      })),
+    };
+
+    const baseClient = makeMockGatewayClient();
+    const client: TalariaGatewayClient = {
+      ...baseClient,
+      getSystemState: vi.fn(async () => ({
+        mode: "LATCHED_STOP" as const,
+        tsUtc: 1_700_000_000_000,
+      })),
+      queryBars: vi.fn(async () => {
+        throw new Error("GET /v1/bars timeout 8000ms");
+      }),
+    };
+
+    render(<App gatewayClient={client} initialLocale="zh-CN" canMountWorkspace={() => false} />);
+
+    const lockedBanner = await screen.findByTestId("latching-stop-banner");
+    const errorBanner = await screen.findByTestId("gateway-error-banner");
+    act(() => {
+      daemonListener?.({ state: "stopped", restartAttempts: 1, error: "crash" });
+    });
+    const daemonBanner = await screen.findByTestId("daemon-status-banner");
+
+    const stack = screen.getByTestId("global-exception-stack");
+    expect(Array.from(stack.children)).toEqual([lockedBanner, daemonBanner, errorBanner]);
+    expect(within(lockedBanner).queryByRole("button", { name: /关闭|dismiss|close/i })).toBeNull();
+
+    fireEvent.click(within(errorBanner).getByTestId("gateway-error-dismiss-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("gateway-error-banner")).toBeNull();
+    });
+    expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+  });
 });

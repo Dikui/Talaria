@@ -2159,4 +2159,126 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     unmount();
     c1.cell.chart.destroy();
   });
+
+  // [medium][spec] Source: .scratch/trade-layout-v2/issues/05-banners.md §1 & 验收
+  it("shows snapshot replay above an existing active wakeup with overflow switcher while keeping wakeup disabled", async () => {
+    const sampleBars = makeSampleBars();
+    const ohlcv = sampleBars.map((b) => ({
+      time: b.tsEvent,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+      volume: Number(b.volume),
+    }));
+    const c1 = createHeadlessVelaCell("c1", "BINANCE:BTC-USDT-PERP", "60", ohlcv);
+    await c1.cell.chart.ready();
+    const wsHarness = createFullBridgeSpyWorkspace([c1]);
+
+    const snapshotPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-overlap-001",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: sampleBars[2]!.tsEvent,
+        reason: "ALERT_TRIGGER",
+        sha256: "b".repeat(64),
+        createdTs: sampleBars[2]!.tsEvent,
+        barCount: sampleBars.length,
+        derivativeCount: 0,
+        pluginContext: [],
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      pluginWarnings: ["Missing plugin context"],
+      bars: sampleBars,
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    };
+    const { client } = makeFakeGatewayClient();
+    (client as unknown as Record<string, unknown>).replaySnapshot = vi.fn(
+      async () => snapshotPayload,
+    );
+
+    const activeWakeup = {
+      wakeupId: "wk-overlap-1",
+      source: "HUMAN" as const,
+      status: "WAITING_AGENT" as const,
+      analysisMode: "LIVE" as const,
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h" as const,
+      cutoffTs: sampleBars[2]!.tsEvent,
+      snapshotId: "snap-wk-1",
+      anchor: {
+        kind: "single_bar" as const,
+        startTs: sampleBars[2]!.tsEvent,
+        endTs: sampleBars[2]!.tsEvent,
+        label: "Bar 3 focus",
+      },
+      note: "Check breakout",
+      createdTs: sampleBars[2]!.tsEvent,
+      updatedTs: sampleBars[2]!.tsEvent,
+    };
+
+    const ctxValue = makeWorkbenchContextForHost({
+      locale: "zh-CN",
+      messages: getWorkbenchMessages("zh-CN"),
+      wakeupFocus: { status: "WAITING_AGENT", activeWakeup, waitingCount: 1 },
+      recentWakeups: [activeWakeup],
+    });
+
+    const { rerender, unmount } = render(
+      <WorkbenchContext.Provider value={ctxValue}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          snapshotReplay={{ snapshotId: "snap-overlap-001" }}
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("vela-snapshot-replay-banner")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("wakeup-active-banner")).toBeNull();
+    expect(screen.getByTestId("task-banner-more-btn").textContent).toBe("另有 1 项");
+    expect((screen.getByTestId("wakeup-composer-trigger") as HTMLButtonElement).disabled).toBe(true);
+
+    // Switching to peek at the background wakeup banner must NOT re-enable wakeup trigger.
+    fireEvent.click(screen.getByTestId("task-banner-more-btn"));
+    fireEvent.click(screen.getByTestId("task-banner-switch-wakeup"));
+    expect(screen.getByTestId("wakeup-active-banner")).toBeTruthy();
+    expect((screen.getByTestId("wakeup-composer-trigger") as HTMLButtonElement).disabled).toBe(true);
+
+    // Exiting snapshot replay reveals wakeup banner alone and re-enables wakeup trigger.
+    rerender(
+      <WorkbenchContext.Provider value={ctxValue}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          snapshotReplay={null}
+          canMountWorkspace={() => true}
+          createWorkspace={wsHarness.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("wakeup-active-banner")).toBeTruthy();
+    });
+    expect(screen.queryByTestId("task-banner-more-btn")).toBeNull();
+    expect((screen.getByTestId("wakeup-composer-trigger") as HTMLButtonElement).disabled).toBe(false);
+
+    unmount();
+    c1.cell.chart.destroy();
+  });
 });

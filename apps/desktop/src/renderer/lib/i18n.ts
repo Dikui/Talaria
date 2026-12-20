@@ -345,6 +345,7 @@ export interface WorkbenchMessages {
   readonly gatewayModeApiUnavailable: string;
   modeSwitchMismatchError(expected: string, actual: string): string;
   readonly gatewayErrorPrefix: string;
+  readonly dismissErrorAria: string;
   readonly retry: string;
 
   readonly panelChart: string;
@@ -1459,6 +1460,12 @@ export interface WorkbenchMessages {
     readonly freezeSnapshotLabel: string;
     readonly freezeSnapshotDisabledTooltip: string;
   };
+  readonly taskBanners: {
+    readonly moreCount: (count: number) => string;
+    readonly switcherAria: string;
+    readonly viewingLabel: string;
+    readonly returnToTop: (badge: string) => string;
+  };
   readonly trajectoryUi: {
     readonly splitLabel: string;
     readonly masterToggleOnTitle: string;
@@ -2113,6 +2120,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
   modeSwitchMismatchError: (expected, actual) =>
     `请求切换为「${expected}」，但网关返回「${actual}」。`,
   gatewayErrorPrefix: "网关错误：",
+  dismissErrorAria: "关闭网关错误提示",
   retry: "重试",
 
   panelChart: "K 线看盘",
@@ -3634,6 +3642,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     freezeSnapshotLabel: "冻结证据快照",
     freezeSnapshotDisabledTooltip: "快照回放只读模式下不可冻结新快照",
   },
+  taskBanners: {
+    moreCount: (count) => `另有 ${count} 项`,
+    switcherAria: "切换当前显示的任务横幅",
+    viewingLabel: "查看中",
+    returnToTop: (badge) => `切回最高优先级（${badge}）`,
+  },
   trajectoryUi: {
     splitLabel: "AI 轨迹",
     masterToggleOnTitle: "隐藏全部 AI 轨迹图层（不影响画线来源筛选与后台智能体）",
@@ -4326,6 +4340,7 @@ const EN_MESSAGES: WorkbenchMessages = {
   modeSwitchMismatchError: (expected, actual) =>
     `Requested ${expected}, but gateway returned ${actual}.`,
   gatewayErrorPrefix: "Gateway error: ",
+  dismissErrorAria: "Dismiss gateway error",
   retry: "Retry",
 
   panelChart: "Chart Pane",
@@ -5857,6 +5872,12 @@ const EN_MESSAGES: WorkbenchMessages = {
     manageAiCloseAria: "Close Manage AI Outputs dialog",
     freezeSnapshotLabel: "Freeze Evidence Snapshot",
     freezeSnapshotDisabledTooltip: "Cannot freeze snapshot during read-only snapshot replay",
+  },
+  taskBanners: {
+    moreCount: (count) => `+${count} more`,
+    switcherAria: "Switch displayed task banner",
+    viewingLabel: "Viewing",
+    returnToTop: (badge) => `Back to highest (${badge})`,
   },
   trajectoryUi: {
     splitLabel: "AI Trajectory",

@@ -96,6 +96,7 @@ import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { LedgerJournalWorkspace } from "./components/LedgerJournalWorkspace.js";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal.js";
 import { ExternalAiConnectModal } from "./components/ExternalAiConnectModal.js";
+import { GlobalExceptionBannerStack } from "./components/GlobalExceptionBannerStack.js";
 import { StrategyLabWorkspace } from "./components/StrategyLabWorkspace.js";
 import {
   SystemHealthPanel,
@@ -4757,60 +4758,19 @@ export function App({
           </div>
         </header>
 
-        {daemonStatus.state !== "running" && (
-          <div
-            className={`daemon-status-banner is-${daemonStatus.state}`}
-            role="alert"
-            data-testid="daemon-status-banner"
-            data-daemon-state={daemonStatus.state}
-          >
-            <div className="daemon-status-banner-copy">
-              <strong>{messages.daemonStateLabels[daemonStatus.state]}</strong>
-              <span>{messages.daemonStatusBannerHint(daemonStatus.state)}</span>
-            </div>
-            {daemonStatus.state === "stopped" &&
-              typeof window !== "undefined" &&
-              window.talariaBridge?.recoverDaemon && (
-                <button
-                  type="button"
-                  className="btn-primary btn-xs"
-                  data-testid="daemon-banner-recover-btn"
-                  onClick={() => void recoverDaemon()}
-                >
-                  {messages.recoverDaemonBtn}
-                </button>
-              )}
-          </div>
-        )}
-
-        {systemMode === "LATCHED_STOP" && (
-          <div className="latching-stop-banner" role="alert" data-testid="latching-stop-banner">
-            <div className="latching-stop-copy">
-              <strong>{messages.latchedStopTitle}</strong>
-              {messages.latchedStopBody}
-            </div>
-            <button
-              type="button"
-              className="btn-unlock-stop"
-              data-testid="unlock-stop-btn"
-              onClick={requestUnlockConfirm}
-            >
-              {messages.unlockSystem}
-            </button>
-          </div>
-        )}
-
-        {errorBanner && (
-          <div className="error-banner" role="status">
-            <span>
-              {messages.gatewayErrorPrefix}
-              {errorBanner}
-            </span>
-            <button type="button" className="btn-secondary btn-xs" onClick={() => void refreshAll()}>
-              {messages.retry}
-            </button>
-          </div>
-        )}
+        <GlobalExceptionBannerStack
+          locale={locale}
+          systemMode={systemMode}
+          daemonStatus={daemonStatus}
+          errorBanner={errorBanner}
+          canRecoverDaemon={Boolean(
+            typeof window !== "undefined" && window.talariaBridge?.recoverDaemon,
+          )}
+          onUnlockRequest={requestUnlockConfirm}
+          onRecoverDaemon={recoverDaemon}
+          onRetryError={refreshAll}
+          onDismissError={() => setErrorBanner(null)}
+        />
 
         {drawingNotice && (
           <div className="drawing-notice-toast" role="alert" data-testid="drawing-notice-toast">
