@@ -19,6 +19,11 @@ import {
   formatReadableDecimal,
   formatSignedReadableDecimal,
 } from "../lib/format.js";
+import {
+  localizeLedgerAccountCode,
+  localizeLedgerPurpose,
+  type WorkbenchMessages,
+} from "../lib/i18n.js";
 
 type AuditSubTab = "journal" | "ledger" | "security" | "conclusions";
 type JournalComplianceFilter = "all" | "violation" | "compliant";
@@ -32,6 +37,7 @@ type ConclusionModeFilter = "ALL" | AnalysisMode;
 function formatConclusionsFallbackExport(
   items: readonly AnalysisConclusion[],
   format: AnalysisConclusionExportFormat,
+  t: WorkbenchMessages,
 ): { readonly filename: string; readonly mimeType: string; readonly content: string } {
   const dateSlug = new Date().toISOString().slice(0, 10);
   if (format === "json") {
@@ -41,16 +47,21 @@ function formatConclusionsFallbackExport(
       content: JSON.stringify({ count: items.length, items }, null, 2),
     };
   }
-  const lines: string[] = [`# Talaria Analysis Conclusions (${dateSlug})`, ""];
+  const au = t.benchmarkUi.audit;
+  const lines: string[] = [au.exportMdTitle(dateSlug), ""];
   for (const item of items) {
     lines.push(`## ${item.title}`);
-    lines.push(`- ID: \`${item.conclusionId}\` | ${item.source} | ${item.scopeKind} | ${item.verdict}`);
-    lines.push(`- Markets: ${item.instrumentIds.join(", ") || "Market-wide / Account"}`);
+    lines.push(
+      `- ${au.exportMdIdLabel}: \`${item.conclusionId}\` | ${t.outputSources[item.source]} | ${au.conclusionScopeKinds[item.scopeKind]} | ${au.conclusionVerdicts[item.verdict]} | ${au.analysisModes[item.analysisMode]}`,
+    );
+    lines.push(
+      `- ${au.exportMdMarketsLabel}: ${item.instrumentIds.join(", ") || au.marketWideAccount}`,
+    );
     lines.push("");
     lines.push(item.summary);
     if (item.rationale) {
       lines.push("");
-      lines.push(`Rationale: ${item.rationale}`);
+      lines.push(`${t.briefingRationaleLabel}: ${item.rationale}`);
     }
     lines.push("");
   }
@@ -117,6 +128,7 @@ export function LedgerJournalWorkspace() {
 
   const ep = t.executionPanel;
   const bu = t.benchmarkUi;
+  const au = bu.audit;
 
   const [activeTab, setActiveTab] = useState<AuditSubTab>("journal");
   const [journalFilter, setJournalFilter] = useState<JournalComplianceFilter>("all");
@@ -255,7 +267,7 @@ export function LedgerJournalWorkspace() {
         return;
       }
     }
-    const fallback = formatConclusionsFallbackExport(filteredConclusions, format);
+    const fallback = formatConclusionsFallbackExport(filteredConclusions, format, t);
     triggerBrowserDownload(fallback.filename, fallback.content, fallback.mimeType);
   };
 
@@ -279,10 +291,7 @@ export function LedgerJournalWorkspace() {
             data-testid="audit-zerosum-status"
           >
             <ShieldCheck size={13} aria-hidden="true" />{" "}
-            {conservationSummary.unbalancedCount === 0
-              ? "0 unbalanced"
-              : `${conservationSummary.unbalancedCount} unbalanced`}{" "}
-            ({conservationSummary.total} txns)
+            {au.zeroSumSummary(conservationSummary.unbalancedCount, conservationSummary.total)}
           </strong>
         </div>
 
@@ -314,7 +323,9 @@ export function LedgerJournalWorkspace() {
           <div className="audit-kpi-action-row">
             <strong className={`mono-small ${deniedAudits.length > 0 ? "is-down" : ""}`}>
               {deniedAudits.length} / {audits.length}
-              {latestReconcile ? ` · ${latestReconcile.status}` : ""}
+              {latestReconcile
+                ? ` · ${au.reconcileStatuses[latestReconcile.status] ?? latestReconcile.status}`
+                : ""}
             </strong>
             {reconcileExecutionVenue && (
               <button
@@ -371,7 +382,7 @@ export function LedgerJournalWorkspace() {
         >
           <span>{bu.audit.securityTab}</span>
           <span className={`audit-tab-badge ${deniedAudits.length > 0 ? "is-down" : ""}`}>
-            DENY {deniedAudits.length}
+            {au.denyTabBadge(deniedAudits.length)}
           </span>
         </button>
 
@@ -437,30 +448,30 @@ export function LedgerJournalWorkspace() {
               <table className="terminal-table mono-small" data-testid="audit-journal-table">
                 <thead>
                   <tr>
-                    <th>Instrument / Side</th>
-                    <th>Source</th>
-                    <th>Compliance</th>
-                    <th>Planned R</th>
-                    <th>Actual R</th>
-                    <th>R Leakage</th>
-                    <th>Realized Net</th>
-                    <th>Interventions</th>
+                    <th>{au.journalCols.instrumentSide}</th>
+                    <th>{au.journalCols.source}</th>
+                    <th>{au.journalCols.compliance}</th>
+                    <th>{au.journalCols.plannedR}</th>
+                    <th>{au.journalCols.actualR}</th>
+                    <th>{au.journalCols.rLeakage}</th>
+                    <th>{au.journalCols.realizedNet}</th>
+                    <th>{au.journalCols.interventions}</th>
                   </tr>
                 </thead>
                 <tbody>
                   {filteredJournal.map((entry) => (
                     <tr key={entry.journalId} data-testid={`audit-journal-row-${entry.journalId}`}>
                       <td>
-                        <strong>{entry.instrumentId}</strong> ({entry.direction.toUpperCase()})
+                        <strong>{entry.instrumentId}</strong> ({au.directions[entry.direction]})
                       </td>
                       <td>
-                        <span className="kind-badge">{entry.source}</span>
+                        <span className="kind-badge">{t.outputSources[entry.source]}</span>
                       </td>
                       <td>
                         <span
                           className={`kind-badge ${entry.complianceStatus === "COMPLIANT" ? "is-up" : "is-down"}`}
                         >
-                          {entry.complianceStatus}
+                          {au.complianceStatuses[entry.complianceStatus]}
                         </span>
                       </td>
                       <td>{formatReadableDecimal(entry.plannedR, 2)}R</td>
@@ -497,7 +508,7 @@ export function LedgerJournalWorkspace() {
                     }
                     onClick={() => setLedgerStatusFilter(statusKey)}
                   >
-                    {statusKey === "ALL" ? bu.audit.filterAll : statusKey.toUpperCase()}
+                    {statusKey === "ALL" ? bu.audit.filterAll : au.ledgerStatuses[statusKey]}
                   </button>
                 ))}
               </div>
@@ -511,13 +522,13 @@ export function LedgerJournalWorkspace() {
               <table className="terminal-table mono-small" data-testid="audit-ledger-table">
                 <thead>
                   <tr>
-                    <th>Seq</th>
-                    <th>Purpose</th>
-                    <th>Status</th>
-                    <th>Amount</th>
-                    <th>Double-Entry Account Postings (Sum = 0)</th>
-                    <th>Check</th>
-                    <th>Timestamp</th>
+                    <th>{au.ledgerCols.seq}</th>
+                    <th>{au.ledgerCols.purpose}</th>
+                    <th>{au.ledgerCols.status}</th>
+                    <th>{au.ledgerCols.amount}</th>
+                    <th>{au.ledgerCols.postings}</th>
+                    <th>{au.ledgerCols.check}</th>
+                    <th>{au.ledgerCols.timestamp}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -527,10 +538,10 @@ export function LedgerJournalWorkspace() {
                       <tr key={tr.transferId} data-testid={`audit-ledger-row-${tr.transferId}`}>
                         <td>#{tr.seq}</td>
                         <td>
-                          <strong>{tr.purpose}</strong>
+                          <strong>{localizeLedgerPurpose(t, tr.purpose)}</strong>
                         </td>
                         <td>
-                          <span className="kind-badge is-up">{tr.status}</span>
+                          <span className="kind-badge is-up">{au.ledgerStatuses[tr.status]}</span>
                         </td>
                         <td title={`${tr.amount} ${tr.asset}`}>
                           {formatReadableDecimal(tr.amount, 2)} {tr.asset}
@@ -541,13 +552,13 @@ export function LedgerJournalWorkspace() {
                             : tr.entries
                                 .map(
                                   (e) =>
-                                    `${e.accountCode}: ${formatSignedReadableDecimal(e.amount, 2)}`,
+                                    `${localizeLedgerAccountCode(t, e.accountCode)}: ${formatSignedReadableDecimal(e.amount, 2)}`,
                                 )
                                 .join(" | ")}
                         </td>
                         <td>
                           <span className={`kind-badge ${balanced ? "is-up" : "is-down"}`}>
-                            {balanced ? "Σ=0 ✓" : "ERR"}
+                            {balanced ? "Σ=0 ✓" : au.unbalancedErrBadge}
                           </span>
                         </td>
                         <td>{formatLocalTimestamp(tr.createdTs)}</td>
@@ -600,10 +611,10 @@ export function LedgerJournalWorkspace() {
                   onChange={(e) => setPrincipalFilter(e.target.value as SecurityPrincipalFilter)}
                 >
                   <option value="ALL">{bu.audit.principalAll}</option>
-                  <option value="EXTERNAL_AGENT">EXTERNAL_AGENT</option>
-                  <option value="HUMAN">HUMAN</option>
-                  <option value="RESEARCH_SCRIPT">RESEARCH_SCRIPT</option>
-                  <option value="ANONYMOUS">ANONYMOUS</option>
+                  <option value="EXTERNAL_AGENT">{t.localizeAuditPrincipal("EXTERNAL_AGENT")}</option>
+                  <option value="HUMAN">{t.localizeAuditPrincipal("HUMAN")}</option>
+                  <option value="RESEARCH_SCRIPT">{t.localizeAuditPrincipal("RESEARCH_SCRIPT")}</option>
+                  <option value="ANONYMOUS">{t.localizeAuditPrincipal("ANONYMOUS")}</option>
                 </select>
               </div>
             </div>
@@ -631,25 +642,25 @@ export function LedgerJournalWorkspace() {
                 <table className="terminal-table mono-small" data-testid="audit-security-table">
                   <thead>
                     <tr>
-                      <th>Timestamp</th>
-                      <th>Principal</th>
-                      <th>Action</th>
-                      <th>Decision</th>
-                      <th>Reason</th>
+                      <th>{au.securityCols.timestamp}</th>
+                      <th>{au.securityCols.principal}</th>
+                      <th>{au.securityCols.action}</th>
+                      <th>{au.securityCols.decision}</th>
+                      <th>{au.securityCols.reason}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredAudits.map((a) => (
                       <tr key={a.requestId} data-testid={`audit-security-row-${a.requestId}`}>
                         <td>{formatLocalTimestamp(a.tsUtc)}</td>
-                        <td>{a.principal}</td>
+                        <td>{t.localizeAuditPrincipal(a.principal)}</td>
                         <td>{a.action}</td>
                         <td>
                           <span
                             className={`kind-badge ${a.decision === "ALLOW" ? "is-up" : "is-down"}`}
                           >
                             {a.decision === "DENY" && <ShieldAlert size={11} aria-hidden="true" />}{" "}
-                            {a.decision}
+                            {t.auditDecisions[a.decision]}
                           </span>
                         </td>
                         <td>{a.reason}</td>
@@ -673,12 +684,12 @@ export function LedgerJournalWorkspace() {
                 <table className="terminal-table mono-small" data-testid="audit-reconcile-reports">
                   <thead>
                     <tr>
-                      <th>Timestamp</th>
-                      <th>SubAccount</th>
-                      <th>Venue / Trigger</th>
-                      <th>Status</th>
-                      <th>Mode Rec</th>
-                      <th>Discrepancies</th>
+                      <th>{au.reconcileCols.timestamp}</th>
+                      <th>{au.reconcileCols.subAccount}</th>
+                      <th>{au.reconcileCols.venueTrigger}</th>
+                      <th>{au.reconcileCols.status}</th>
+                      <th>{au.reconcileCols.modeRec}</th>
+                      <th>{au.reconcileCols.discrepancies}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -687,21 +698,21 @@ export function LedgerJournalWorkspace() {
                         <td>{formatLocalTimestamp(rep.checkedTs)}</td>
                         <td>{rep.subAccountId}</td>
                         <td>
-                          {rep.venue} ({rep.trigger})
+                          {rep.venue} ({au.reconcileTriggers[rep.trigger]})
                         </td>
                         <td>
                           <span
                             className={`kind-badge ${rep.status === "MATCHED" || rep.status === "REPAIRED" ? "is-up" : "is-down"}`}
                           >
-                            {rep.status}
+                            {au.reconcileStatuses[rep.status]}
                           </span>
                         </td>
-                        <td>{rep.recommendedMode}</td>
+                        <td>{t.decisionTrace.systemModes[rep.recommendedMode]}</td>
                         <td>
                           {rep.discrepancies.length === 0
-                            ? "0 discrepancies"
+                            ? au.zeroDiscrepancies
                             : rep.discrepancies
-                                .map((d) => `[${d.kind}] ${d.message}`)
+                                .map((d) => `[${au.discrepancyKinds[d.kind]}] ${d.message}`)
                                 .join(" · ")}
                         </td>
                       </tr>
@@ -785,7 +796,7 @@ export function LedgerJournalWorkspace() {
               <option value="ALL">{bu.audit.conclusionsVerdictAll}</option>
               {ANALYSIS_CONCLUSION_VERDICTS.map((v) => (
                 <option key={v} value={v}>
-                  {v}
+                  {au.conclusionVerdicts[v]}
                 </option>
               ))}
             </select>
@@ -800,8 +811,8 @@ export function LedgerJournalWorkspace() {
               }
             >
               <option value="ALL">{bu.audit.conclusionsModeAll}</option>
-              <option value="LIVE">LIVE</option>
-              <option value="BACKTEST">BACKTEST</option>
+              <option value="LIVE">{au.analysisModes.LIVE}</option>
+              <option value="BACKTEST">{au.analysisModes.BACKTEST}</option>
             </select>
             <input
               type="search"
@@ -830,9 +841,9 @@ export function LedgerJournalWorkspace() {
                       <span className={`source-badge source-${item.source.toLowerCase()}`}>
                         {t.outputSources[item.source]}
                       </span>
-                      <span className="kind-badge">{item.scopeKind}</span>
-                      <span className="kind-badge">{item.verdict}</span>
-                      <span className="kind-badge">{item.analysisMode}</span>
+                      <span className="kind-badge">{au.conclusionScopeKinds[item.scopeKind]}</span>
+                      <span className="kind-badge">{au.conclusionVerdicts[item.verdict]}</span>
+                      <span className="kind-badge">{au.analysisModes[item.analysisMode]}</span>
                     </div>
                     <span className="mono-small">{formatLocalTimestamp(item.createdTs)}</span>
                   </div>
@@ -841,11 +852,11 @@ export function LedgerJournalWorkspace() {
                     <span>
                       {item.instrumentIds.length > 0
                         ? item.instrumentIds.join(", ")
-                        : "Market-wide / Account"}
+                        : au.marketWideAccount}
                       {item.timeframes.length > 0 ? ` (${item.timeframes.join(", ")})` : ""}
                     </span>
                     <span>
-                      {item.principal} · {item.actorId}
+                      {t.localizeAuditPrincipal(item.principal)} · {item.actorId}
                       {item.reportedActor ? ` (${item.reportedActor})` : ""}
                       {item.model ? ` · ${item.model}` : ""}
                       {item.mcpSessionId ? ` · mcp:${item.mcpSessionId.slice(0, 8)}` : ""}
@@ -887,19 +898,34 @@ export function LedgerJournalWorkspace() {
                       </button>
                     ))}
                     {item.wakeupId && (
-                      <span className="kind-badge mono-small">wakeup:{item.wakeupId}</span>
+                      <span className="kind-badge mono-small">
+                        {au.linkPrefixWakeup}
+                        {item.wakeupId}
+                      </span>
                     )}
                     {item.briefingId && (
-                      <span className="kind-badge mono-small">briefing:{item.briefingId}</span>
+                      <span className="kind-badge mono-small">
+                        {au.linkPrefixBriefing}
+                        {item.briefingId}
+                      </span>
                     )}
                     {item.draftId && (
-                      <span className="kind-badge mono-small">draft:{item.draftId}</span>
+                      <span className="kind-badge mono-small">
+                        {au.linkPrefixDraft}
+                        {item.draftId}
+                      </span>
                     )}
                     {item.roundId && (
-                      <span className="kind-badge mono-small">round:{item.roundId}</span>
+                      <span className="kind-badge mono-small">
+                        {au.linkPrefixRound}
+                        {item.roundId}
+                      </span>
                     )}
                     {item.replaySessionId && (
-                      <span className="kind-badge mono-small">replay:{item.replaySessionId}</span>
+                      <span className="kind-badge mono-small">
+                        {au.linkPrefixReplay}
+                        {item.replaySessionId}
+                      </span>
                     )}
                   </div>
                 </article>

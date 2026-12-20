@@ -536,4 +536,856 @@ describe("Analysis Conclusions UI & Non-Swallow Wakeup Controls", () => {
     fireEvent.click(screen.getByTestId("agent-export-traces-json"));
     expect(listAgentReplaySessions).toHaveBeenCalledWith(50);
   });
+
+  it("localizes all four LedgerJournalWorkspace sub-tabs and fallback Markdown export with zero English header or raw enum leaks under zh-CN", async () => {
+    const capturedBlobs: string[] = [];
+    const OriginalBlob = globalThis.Blob;
+    class CapturingBlob extends OriginalBlob {
+      constructor(parts: BlobPart[] = [], options?: BlobPropertyBag) {
+        super(parts, options);
+        if (options?.type?.includes("text/markdown")) {
+          capturedBlobs.push(parts.map((p) => String(p)).join(""));
+        }
+      }
+    }
+    vi.stubGlobal("Blob", CapturingBlob);
+    if (typeof URL.createObjectURL !== "function") {
+      Object.defineProperty(URL, "createObjectURL", { value: vi.fn(() => "blob:mock"), configurable: true });
+    } else {
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+    }
+    if (typeof URL.revokeObjectURL !== "function") {
+      Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true });
+    } else {
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    }
+
+    const conclusions: AnalysisConclusion[] = [
+      {
+        conclusionId: "c-1",
+        seq: 6,
+        analysisId: "a-1",
+        source: "AI",
+        principal: "EXTERNAL_AGENT",
+        actorId: "bot-1",
+        scopeKind: "single_instrument",
+        verdict: "bullish",
+        analysisMode: "LIVE",
+        instrumentIds: ["BINANCE:BTC-USDT-PERP"],
+        timeframes: ["4h"],
+        title: "突破回踩看多",
+        summary: "站稳关键支撑位。",
+        keyFindings: ["放量突破"],
+        rationale: "结构完整",
+        evidenceRefs: [],
+        snapshotIds: [],
+        wakeupId: "wk-1",
+        briefingId: "br-1",
+        draftId: "dr-1",
+        roundId: "rd-1",
+        replaySessionId: "rp-1",
+        createdTs: 1_700_000_000_000,
+      },
+      {
+        conclusionId: "c-2",
+        seq: 5,
+        analysisId: "a-2",
+        source: "HUMAN",
+        principal: "HUMAN",
+        actorId: "trader-1",
+        scopeKind: "multi_instrument",
+        verdict: "bearish",
+        analysisMode: "BACKTEST",
+        instrumentIds: ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"],
+        timeframes: ["1h"],
+        title: "联动走弱",
+        summary: "主流同步破位。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: 1_700_000_001_000,
+      },
+      {
+        conclusionId: "c-3",
+        seq: 4,
+        analysisId: "a-3",
+        source: "SCRIPT",
+        principal: "RESEARCH_SCRIPT",
+        actorId: "scanner-1",
+        scopeKind: "market_wide",
+        verdict: "stand_aside",
+        analysisMode: "LIVE",
+        instrumentIds: [],
+        timeframes: ["1d"],
+        title: "全市场震荡观望",
+        summary: "等待趋势明朗。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: 1_700_000_002_000,
+      },
+      {
+        conclusionId: "c-4",
+        seq: 3,
+        analysisId: "a-4",
+        source: "AI",
+        principal: "EXTERNAL_AGENT",
+        actorId: "bot-1",
+        scopeKind: "account",
+        verdict: "action_proposed",
+        analysisMode: "LIVE",
+        instrumentIds: [],
+        timeframes: [],
+        title: "提议减仓",
+        summary: "风险敞口接近上限。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: 1_700_000_003_000,
+      },
+      {
+        conclusionId: "c-5",
+        seq: 2,
+        analysisId: "a-5",
+        source: "AI",
+        principal: "EXTERNAL_AGENT",
+        actorId: "bot-1",
+        scopeKind: "research",
+        verdict: "action_executed",
+        analysisMode: "BACKTEST",
+        instrumentIds: [],
+        timeframes: [],
+        title: "已执行止盈",
+        summary: "达到目标位。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: 1_700_000_004_000,
+      },
+      {
+        conclusionId: "c-6",
+        seq: 1,
+        analysisId: "a-6",
+        source: "SCRIPT",
+        principal: "RESEARCH_SCRIPT",
+        actorId: "guard-1",
+        scopeKind: "replay",
+        verdict: "risk_alert",
+        analysisMode: "LIVE",
+        instrumentIds: [],
+        timeframes: [],
+        title: "回放风控告警",
+        summary: "检测到回撤逼近阈值。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: 1_700_000_005_000,
+      },
+      {
+        conclusionId: "c-7",
+        seq: 7,
+        analysisId: "a-7",
+        source: "HUMAN",
+        principal: "HUMAN",
+        actorId: "trader-1",
+        scopeKind: "account",
+        verdict: "review",
+        analysisMode: "LIVE",
+        instrumentIds: [],
+        timeframes: [],
+        title: "周度复盘",
+        summary: "整体守规。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: 1_700_000_006_000,
+      },
+      {
+        conclusionId: "c-8",
+        seq: 8,
+        analysisId: "a-8",
+        source: "AI",
+        principal: "EXTERNAL_AGENT",
+        actorId: "bot-1",
+        scopeKind: "single_instrument",
+        verdict: "neutral",
+        analysisMode: "LIVE",
+        instrumentIds: ["BINANCE:SOL-USDT-PERP"],
+        timeframes: ["15m"],
+        title: "中性整理",
+        summary: "区间内运行。",
+        keyFindings: [],
+        evidenceRefs: [],
+        snapshotIds: [],
+        createdTs: 1_700_000_007_000,
+      },
+    ];
+
+    try {
+      render(
+        <WorkbenchContext.Provider
+          value={makeBaseContext({
+            locale: "zh-CN",
+            messages: getWorkbenchMessages("zh-CN"),
+            tradeJournalEntries: [
+              {
+                journalId: "j-1",
+                subAccountId: "paper-default",
+                roundId: "r-1",
+                instrumentId: "BINANCE:BTC-USDT-PERP",
+                direction: "long",
+                source: "AI",
+                plannedR: assertDecimalStr("2"),
+                actualR: assertDecimalStr("1.5"),
+                realizedNetPnl: assertDecimalStr("150"),
+                complianceStatus: "VIOLATION_WIDENED_STOP",
+                complianceLeakageR: assertDecimalStr("-0.5"),
+                interventionCount: 1,
+                interventionsSummary: "人工放宽止损",
+                openedTs: 1_699_996_400_000,
+                closedTs: 1_700_000_000_000,
+              },
+            ],
+            ledgerTransfers: [
+              {
+                transferId: "t-1",
+                seq: 1,
+                subAccountId: "paper-default",
+                venue: "binance",
+                asset: "USDT",
+                amount: assertDecimalStr("10000"),
+                status: "posted",
+                purpose: "INITIAL_DEPOSIT",
+                entries: [
+                  {
+                    entryId: "e-1",
+                    transferId: "t-1",
+                    subAccountId: "paper-default",
+                    venue: "binance",
+                    asset: "USDT",
+                    accountCode: "ASSET_AVAILABLE",
+                    amount: assertDecimalStr("10000"),
+                    tsUtc: 1_700_000_000_000,
+                  },
+                  {
+                    entryId: "e-2",
+                    transferId: "t-1",
+                    subAccountId: "paper-default",
+                    venue: "binance",
+                    asset: "USDT",
+                    accountCode: "EQUITY_CAPITAL",
+                    amount: assertDecimalStr("-10000"),
+                    tsUtc: 1_700_000_000_000,
+                  },
+                ],
+                createdTs: 1_700_000_000_000,
+              },
+            ],
+            audits: [
+              {
+                requestId: "req-1",
+                tsUtc: 1_700_000_000_000,
+                principal: "EXTERNAL_AGENT",
+                actorId: "bot-1",
+                action: "execution.order",
+                resource: "paper-default",
+                snapshotId: null,
+                decision: "DENY",
+                reason: "越权拒绝",
+              },
+            ],
+            reconciliationReports: [
+              {
+                reportId: "rec-1",
+                subAccountId: "paper-default",
+                venue: "binance",
+                trigger: "manual",
+                status: "DISCREPANCY_LATCHED",
+                checkedTs: 1_700_000_000_000,
+                venuePositionCount: 1,
+                venueOpenOrderCount: 0,
+                venueAlgoOrderCount: 0,
+                voidedPendingOrders: 0,
+                resolvedUnknownOutbox: 0,
+                discrepancies: [
+                  {
+                    kind: "MISSING_PROTECTIVE_STOP",
+                    severity: "critical",
+                    message: "缺少硬止损",
+                    actionTaken: "已锁停",
+                  },
+                ],
+                recommendedMode: "LATCHED_STOP",
+              },
+            ],
+            conclusions,
+          })}
+        >
+          <LedgerJournalWorkspace />
+        </WorkbenchContext.Provider>,
+      );
+
+      // Summary strip + Journal sub-tab
+      const workspace = screen.getByTestId("workspace-ledger-audit");
+      expect(workspace.textContent).toContain("0 笔失衡（共 1 笔）");
+      expect(workspace.textContent).not.toContain("unbalanced");
+      const journalText = screen.getByTestId("audit-journal-table").textContent ?? "";
+      for (const banned of [
+        "Instrument / Side",
+        "Compliance",
+        "Planned R",
+        "Actual R",
+        "R Leakage",
+        "Realized Net",
+        "Interventions",
+        "VIOLATION_WIDENED_STOP",
+      ]) {
+        expect(journalText).not.toContain(banned);
+      }
+      expect(journalText).toContain("标的 / 方向");
+      expect(journalText).toContain("违规放宽止损");
+      expect(journalText).toContain("做多");
+
+      // Ledger sub-tab
+      fireEvent.click(screen.getByTestId("audit-subtab-ledger"));
+      const ledgerSectionText = screen.getByTestId("audit-ledger-section").textContent ?? "";
+      for (const banned of [
+        "Double-Entry Account Postings",
+        "Timestamp",
+        "INITIAL_DEPOSIT",
+        "ASSET_AVAILABLE",
+        "EQUITY_CAPITAL",
+        "PENDING",
+        "POSTED",
+      ]) {
+        expect(ledgerSectionText).not.toContain(banned);
+      }
+      expect(ledgerSectionText).toContain("初始入金");
+      expect(ledgerSectionText).toContain("可用余额");
+      expect(ledgerSectionText).toContain("权益资本");
+      expect(ledgerSectionText).toContain("已过账");
+
+      // Security & Reconcile sub-tab
+      fireEvent.click(screen.getByTestId("audit-subtab-security"));
+      const secText = screen.getByTestId("audit-security-stack").textContent ?? "";
+      for (const banned of [
+        "Timestamp",
+        "Principal",
+        "Decision",
+        "SubAccount",
+        "Venue / Trigger",
+        "Mode Rec",
+        "Discrepancies",
+        "EXTERNAL_AGENT",
+        "DISCREPANCY_LATCHED",
+        "MISSING_PROTECTIVE_STOP",
+        "LATCHED_STOP",
+        "DENY",
+      ]) {
+        expect(secText).not.toContain(banned);
+      }
+      expect(secText).toContain("外部智能体");
+      expect(secText).toContain("差异已锁停");
+      expect(secText).toContain("缺失保护止损");
+      expect(secText).toContain("单向停止已锁死");
+      expect(secText).toContain("拒绝");
+
+      // Conclusions sub-tab
+      fireEvent.click(screen.getByTestId("audit-subtab-conclusions"));
+      const concText = screen.getByTestId("audit-conclusions-section").textContent ?? "";
+      for (const banned of [
+        "single_instrument",
+        "multi_instrument",
+        "market_wide",
+        "stand_aside",
+        "action_proposed",
+        "action_executed",
+        "risk_alert",
+        "Market-wide / Account",
+        "EXTERNAL_AGENT",
+        "RESEARCH_SCRIPT",
+        "LIVE",
+        "BACKTEST",
+        "bullish",
+        "bearish",
+        "neutral",
+        "review",
+        "wakeup:",
+        "briefing:",
+        "draft:",
+        "round:",
+        "replay:",
+      ]) {
+        expect(concText).not.toContain(banned);
+      }
+      for (const expected of [
+        "单标的",
+        "跨标的",
+        "全市场",
+        "账户级",
+        "研究扫描",
+        "历史回放",
+        "看多",
+        "看空",
+        "中性",
+        "观望停手",
+        "已提议动作",
+        "已执行动作",
+        "风控告警",
+        "复盘结论",
+        "实盘",
+        "回测",
+        "全市场 / 账户",
+        "唤醒:wk-1",
+      ]) {
+        expect(concText).toContain(expected);
+      }
+
+      // Fallback Markdown export respects zh-CN locale
+      fireEvent.click(screen.getByTestId("conclusions-export-md"));
+      expect(capturedBlobs).toHaveLength(1);
+      const md = capturedBlobs[0]!;
+      expect(md).toContain("# Talaria 分析结论档案");
+      expect(md).toContain("全市场 / 账户");
+      expect(md).toContain("单标的");
+      expect(md).toContain("观望停手");
+      expect(md).not.toContain("Market-wide / Account");
+      expect(md).not.toContain("single_instrument");
+      expect(md).not.toContain("stand_aside");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("localizes AgentReplayLabView tables, outcome badges, wakeup console, and trace export under zh-CN and seeds decisionTrace keys in both locales", async () => {
+    const capturedBlobs: string[] = [];
+    const OriginalBlob = globalThis.Blob;
+    class CapturingBlob extends OriginalBlob {
+      constructor(parts: BlobPart[] = [], options?: BlobPropertyBag) {
+        super(parts, options);
+        if (options?.type?.includes("text/markdown")) {
+          capturedBlobs.push(parts.map((p) => String(p)).join(""));
+        }
+      }
+    }
+    vi.stubGlobal("Blob", CapturingBlob);
+    if (typeof URL.createObjectURL !== "function") {
+      Object.defineProperty(URL, "createObjectURL", { value: vi.fn(() => "blob:mock"), configurable: true });
+    } else {
+      vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock");
+    }
+    if (typeof URL.revokeObjectURL !== "function") {
+      Object.defineProperty(URL, "revokeObjectURL", { value: vi.fn(), configurable: true });
+    } else {
+      vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    }
+
+    const baseMetrics = {
+      netPnl: assertDecimalStr("100"),
+      netReturnPct: assertDecimalStr("1"),
+      cagrPct: assertDecimalStr("12"),
+      maxDrawdown: assertDecimalStr("20"),
+      maxDrawdownPct: assertDecimalStr("0.2"),
+      maxUnderwaterMs: 60_000,
+      calmarRatio: assertDecimalStr("2"),
+      sharpeRatio: assertDecimalStr("1.5"),
+      sortinoRatio: assertDecimalStr("2"),
+      profitFactor: assertDecimalStr("2"),
+      totalRounds: 1,
+      wins: 1,
+      losses: 0,
+      even: 0,
+      winRatePct: assertDecimalStr("100"),
+      payoffRatio: assertDecimalStr("2"),
+      meanR: assertDecimalStr("1"),
+      medianR: assertDecimalStr("1"),
+      maxConsecutiveLosses: 0,
+      meanMfePct: assertDecimalStr("2"),
+      meanMaePct: assertDecimalStr("0.5"),
+      meanHoldingMs: 60_000,
+      costToGrossRatio: assertDecimalStr("0.1"),
+      turnoverNotional: assertDecimalStr("1000"),
+      buyHoldReturnPct: assertDecimalStr("0.5"),
+      buyHoldPnl: assertDecimalStr("50"),
+      outperformancePct: assertDecimalStr("0.5"),
+    };
+
+    const report = {
+      runId: "rep-zh-1",
+      deterministicDigest: "dig-zh-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h" as const,
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_003_600_000,
+      initialCapital: assertDecimalStr("10000"),
+      finalEquity: assertDecimalStr("10100"),
+      waterfall: {
+        grossTheoreticalPnl: assertDecimalStr("110"),
+        latencyDriftCost: assertDecimalStr("2"),
+        slippageCost: assertDecimalStr("3"),
+        tradingFees: assertDecimalStr("5"),
+        netFunding: assertDecimalStr("0"),
+        liquidationPenalty: assertDecimalStr("0"),
+        netPnl: assertDecimalStr("100"),
+        identityResidual: assertDecimalStr("0"),
+      },
+      metrics: baseMetrics,
+      trades: [
+        {
+          roundId: "r-1",
+          side: "long" as const,
+          entryTs: 1_700_000_000_000,
+          exitTs: 1_700_003_600_000,
+          entryPrice: assertDecimalStr("50000"),
+          exitPrice: assertDecimalStr("51000"),
+          qty: assertDecimalStr("0.1"),
+          stopLossPrice: assertDecimalStr("49000"),
+          status: "CLOSED" as const,
+          grossPnl: assertDecimalStr("110"),
+          netPnl: assertDecimalStr("100"),
+          fees: assertDecimalStr("5"),
+          slippageCost: assertDecimalStr("3"),
+          latencyDriftCost: assertDecimalStr("2"),
+          netFunding: assertDecimalStr("0"),
+          liquidationPenalty: assertDecimalStr("0"),
+          rMultiple: assertDecimalStr("1"),
+          mfePct: assertDecimalStr("2"),
+          maePct: assertDecimalStr("0.5"),
+          holdingMs: 3_600_000,
+          exitReason: "TAKE_PROFIT",
+        },
+        {
+          roundId: "r-2",
+          side: "short" as const,
+          entryTs: 1_700_003_600_000,
+          exitTs: 1_700_007_200_000,
+          entryPrice: assertDecimalStr("51000"),
+          exitPrice: assertDecimalStr("51200"),
+          qty: assertDecimalStr("0.1"),
+          stopLossPrice: assertDecimalStr("52000"),
+          status: "CLOSED" as const,
+          grossPnl: assertDecimalStr("-20"),
+          netPnl: assertDecimalStr("-25"),
+          fees: assertDecimalStr("5"),
+          slippageCost: assertDecimalStr("0"),
+          latencyDriftCost: assertDecimalStr("0"),
+          netFunding: assertDecimalStr("0"),
+          liquidationPenalty: assertDecimalStr("0"),
+          rMultiple: assertDecimalStr("-0.25"),
+          mfePct: assertDecimalStr("0.5"),
+          maePct: assertDecimalStr("0.4"),
+          holdingMs: 3_600_000,
+          exitReason: "END_OF_BACKTEST",
+        },
+      ],
+      equityCurve: [],
+      warnings: [],
+    };
+
+    const session: AgentReplaySessionRecord = {
+      sessionId: "ar-zh-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_007_200_000,
+      driverMode: "built_in_stochastic",
+      status: "completed",
+      progress: {
+        currentRunIndex: 0,
+        totalRuns: 1,
+        wakeupsProcessed: 4,
+        barsProcessed: 5,
+        totalBars: 5,
+        percent: 100,
+      },
+      createdTs: 1_700_000_000_000,
+      anonymized: false,
+      plannedRuns: 1,
+      completedRuns: 1,
+      pendingWakeup: null,
+      request: {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        startTs: 1_700_000_000_000,
+        endTs: 1_700_007_200_000,
+        warmupBars: 5,
+        driverMode: "built_in_stochastic",
+        triggerMode: "hybrid",
+        decisionStrideBars: 4,
+        runs: 1,
+        compareWithDeterministicBaseline: true,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      },
+      monteCarlo: {
+        plannedRuns: 1,
+        completedRuns: 1,
+        meanReturnPct: assertDecimalStr("1"),
+        medianReturnPct: assertDecimalStr("1"),
+        p10ReturnPct: assertDecimalStr("1"),
+        p90ReturnPct: assertDecimalStr("1"),
+        worstReturnPct: assertDecimalStr("1"),
+        bestReturnPct: assertDecimalStr("1"),
+        medianMaxDrawdownPct: assertDecimalStr("0.2"),
+        worstMaxDrawdownPct: assertDecimalStr("0.2"),
+        medianSharpe: assertDecimalStr("1.5"),
+        meanTradesPerRun: assertDecimalStr("2"),
+        decisionAgreementRatePct: assertDecimalStr("100"),
+        baselineComparison: {
+          baselineReport: report,
+          medianAlphaReturnPct: assertDecimalStr("0"),
+          medianAlphaNetPnl: assertDecimalStr("0"),
+          winVsBaselineCount: 0,
+          latencyCostDelta: assertDecimalStr("0"),
+        },
+      },
+      activeRunTraces: [],
+      runs: [
+        {
+          runIndex: 0,
+          seed: 7,
+          wakeupCount: 4,
+          actionCounts: { OPEN_PLAN: 4 },
+          meanThinkingLatencyMs: 300,
+          report,
+          traces: [
+            {
+              traceId: "tr-a",
+              runIndex: 0,
+              wakeupIndex: 1,
+              tsEvent: 1_700_000_000_000,
+              displayTs: 1_700_000_000_000,
+              triggerReason: "BAR_CLOSE (stride=4)",
+              anonymized: false,
+              marketPrice: assertDecimalStr("50000"),
+              effectiveLatencyMs: 300,
+              decision: { action: "OPEN_PLAN", direction: "long", rationale: "趋势突破确认" },
+              executionOutcome: "APPLIED",
+              outcomeDetail: "已成交",
+              equityAtDecision: assertDecimalStr("10000"),
+            },
+            {
+              traceId: "tr-b",
+              runIndex: 0,
+              wakeupIndex: 2,
+              tsEvent: 1_700_000_060_000,
+              displayTs: 1_700_000_060_000,
+              triggerReason: "SIGNAL:LONG (ema-cross)",
+              anonymized: false,
+              marketPrice: assertDecimalStr("50100"),
+              effectiveLatencyMs: 300,
+              decision: { action: "OPEN_PLAN", direction: "long", rationale: "风险超限" },
+              executionOutcome: "RISK_DENIED",
+              outcomeDetail: "拒绝",
+              equityAtDecision: assertDecimalStr("10000"),
+            },
+            {
+              traceId: "tr-c",
+              runIndex: 0,
+              wakeupIndex: 3,
+              tsEvent: 1_700_000_120_000,
+              displayTs: 1_700_000_120_000,
+              triggerReason: "POSITION_CHECKPOINT (stride=4)",
+              anonymized: false,
+              marketPrice: assertDecimalStr("50200"),
+              effectiveLatencyMs: 300,
+              decision: { action: "TIGHTEN_STOP", rationale: "止损方向非法" },
+              executionOutcome: "INVALID_STOP",
+              outcomeDetail: "止损无效",
+              equityAtDecision: assertDecimalStr("10000"),
+            },
+            {
+              traceId: "tr-d",
+              runIndex: 0,
+              wakeupIndex: 4,
+              tsEvent: 1_700_000_180_000,
+              displayTs: 1_700_000_180_000,
+              triggerReason: "bar_close",
+              anonymized: false,
+              marketPrice: assertDecimalStr("50300"),
+              effectiveLatencyMs: 300,
+              decision: { action: "OPEN_PLAN", direction: "short", rationale: "缩仓开空" },
+              executionOutcome: "RESIZED",
+              outcomeDetail: "已缩仓",
+              equityAtDecision: assertDecimalStr("10000"),
+            },
+          ],
+        },
+      ],
+    };
+
+    try {
+      render(
+        <WorkbenchContext.Provider
+          value={makeBaseContext({
+            locale: "zh-CN",
+            messages: getWorkbenchMessages("zh-CN"),
+            listAgentReplaySessions: vi.fn(async () => [
+              {
+                sessionId: session.sessionId,
+                instrumentId: session.instrumentId,
+                timeframe: session.timeframe,
+                startTs: session.startTs,
+                endTs: session.endTs,
+                driverMode: session.driverMode,
+                status: session.status,
+                progress: session.progress,
+                createdTs: session.createdTs,
+                anonymized: session.anonymized,
+                plannedRuns: session.plannedRuns,
+                completedRuns: session.completedRuns,
+              },
+            ]),
+            getAgentReplaySession: vi.fn(async () => session),
+          })}
+        >
+          <AgentReplayLabView />
+        </WorkbenchContext.Provider>,
+      );
+
+      await screen.findByTestId("agent-ab-table");
+      const bannerText = screen.getByTestId("agent-lab-banner").textContent ?? "";
+      expect(bannerText).not.toContain("built_in_stochastic");
+      expect(bannerText).not.toContain("completed");
+      expect(bannerText).toContain("内置随机");
+      expect(bannerText).toContain("已完成");
+
+      const abText = screen.getByTestId("agent-ab-table").textContent ?? "";
+      for (const banned of [
+        "Cohort",
+        "Net Return %",
+        "MaxDD %",
+        "Latency Cost",
+        "Deterministic Baseline",
+      ]) {
+        expect(abText).not.toContain(banned);
+      }
+      expect(abText).toContain("对照分组");
+      expect(abText).toContain("确定性基线");
+
+      // Distribution tab
+      fireEvent.click(screen.getByTestId("agent-tab-distribution"));
+      const runsText = screen.getByTestId("agent-runs-table").textContent ?? "";
+      for (const banned of ["Wakeups", "Mean Latency", "Residual", "Return %"]) {
+        expect(runsText).not.toContain(banned);
+      }
+      expect(runsText).toContain("唤醒次数");
+
+      // Traces tab
+      fireEvent.click(screen.getByTestId("agent-tab-traces"));
+      const tracesText = screen.getByTestId("agent-traces-table").textContent ?? "";
+      for (const banned of [
+        "Trigger",
+        "Outcome",
+        "Rationale",
+        "RISK_DENIED",
+        "INVALID_STOP",
+        "APPLIED",
+        "RESIZED",
+        "OPEN_PLAN",
+        "TIGHTEN_STOP",
+        "BAR_CLOSE",
+        "POSITION_CHECKPOINT",
+        "SIGNAL:LONG",
+      ]) {
+        expect(tracesText).not.toContain(banned);
+      }
+      for (const expected of [
+        "触发原因",
+        "执行结果",
+        "已执行",
+        "风控拒绝",
+        "无效止损",
+        "已缩仓执行",
+        "开仓计划",
+        "收紧止损",
+        "K线收盘（步长=4）",
+        "持仓检查点（步长=4）",
+        "信号：做多 (ema-cross)",
+      ]) {
+        expect(tracesText).toContain(expected);
+      }
+
+      // Trace Markdown export respects zh-CN locale
+      fireEvent.click(screen.getByTestId("agent-export-traces-md"));
+      expect(capturedBlobs).toHaveLength(1);
+      expect(capturedBlobs[0]).toContain("# Agent 回放决策轨迹：ar-zh-1");
+      expect(capturedBlobs[0]).toContain("风控拒绝");
+      expect(capturedBlobs[0]).not.toContain("RISK_DENIED");
+      expect(capturedBlobs[0]).not.toContain("built_in_stochastic");
+
+      // Trades tab
+      fireEvent.click(screen.getByTestId("agent-tab-trades"));
+      const tradesText = screen.getByTestId("agent-trades-table").textContent ?? "";
+      for (const banned of [
+        "Round",
+        "Side",
+        "Entry → Exit",
+        "Reason",
+        "Fees / Slip / Lat",
+        "TAKE_PROFIT",
+        "END_OF_BACKTEST",
+        "LONG",
+        "SHORT",
+      ]) {
+        expect(tradesText).not.toContain(banned);
+      }
+      expect(tradesText).toContain("离场原因");
+      expect(tradesText).toContain("止盈");
+      expect(tradesText).toContain("回测结束平仓");
+      expect(tradesText).toContain("做多");
+      expect(tradesText).toContain("做空");
+
+      // Verify pre-seeded decisionTrace dictionaries for Tickets 04 & 05
+      const zhDt = getWorkbenchMessages("zh-CN").decisionTrace;
+      const enDt = getWorkbenchMessages("en").decisionTrace;
+      const gateStages = ["TRIGGER", "SYSTEM_HEALTH", "REGIME", "STRUCTURE", "SIZING", "OUTPUT"] as const;
+      const gateStatuses = ["PASS", "WARN", "BLOCK", "SKIP"] as const;
+      const actionTags = [
+        "HOLD",
+        "ENTER_LONG",
+        "ENTER_SHORT",
+        "REDUCE",
+        "TIGHTEN_STOP",
+        "MOVE_TO_BREAKEVEN",
+        "CLOSE_ALL",
+        "ONBOARDED",
+        "SKIPPED",
+        "ERROR",
+      ] as const;
+      const markGroups = ["agent_trajectory", "trade", "gate", "setup", "noise"] as const;
+      const systemModes = ["ACTIVE", "ANALYSIS_ONLY", "REDUCING", "LATCHED_STOP"] as const;
+
+      for (const k of gateStages) {
+        expect(zhDt.gateStages[k]).toBeTruthy();
+        expect(zhDt.gateStages[k]).not.toContain("_");
+        expect(enDt.gateStages[k]).toBeTruthy();
+      }
+      for (const k of gateStatuses) {
+        expect(zhDt.gateStatuses[k]).toBeTruthy();
+        expect(enDt.gateStatuses[k]).toBeTruthy();
+      }
+      for (const k of actionTags) {
+        expect(zhDt.actionTags[k]).toBeTruthy();
+        expect(zhDt.actionTags[k]).not.toContain("_");
+        expect(enDt.actionTags[k]).toBeTruthy();
+      }
+      for (const k of markGroups) {
+        expect(zhDt.markGroups[k]).toBeTruthy();
+        expect(zhDt.markGroups[k]).not.toContain("_");
+        expect(enDt.markGroups[k]).toBeTruthy();
+      }
+      for (const k of systemModes) {
+        expect(zhDt.systemModes[k]).toBeTruthy();
+        expect(zhDt.systemModes[k]).not.toContain("_");
+        expect(enDt.systemModes[k]).toBeTruthy();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
