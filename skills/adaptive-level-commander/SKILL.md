@@ -55,8 +55,8 @@ description: >-
 
 | 输出字段 | 物理含义 | 实战读法与门槛 |
 | :--- | :--- | :--- |
-| **`regimeCode`** | 经 3 根迟滞确认的盘面状态编码（`+2` 到 `-2`） | **`+2` 强趋势扩张** / **`+1` 温和趋势** / **`0` 宽幅箱体** / **`-1` 波动压缩** / **`-2` 铁丝网无序拉锯** |
-| **`bftr`** | 近期已确认摆动突破在 8 根内是否真延续（`0..1`） | **`bftr < 0.38`**：突破普遍是假突破，追突破胜率骤降；**`bftr >= 0.45`**：突破大概率能走出延续波 |
+| **`regimeCode`** | 经 3 根迟滞确认的**无方向**盘面状态编码（`+2` 到 `-2`，多空涨跌趋势均取正值） | **`+2` 强趋势扩张** / **`+1` 温和趋势** / **`0` 宽幅箱体** / **`-1` 波动压缩** / **`-2` 铁丝网无序拉锯**；**交易方向由结构突破与已闭合 `4H` K 线收于有利端三分之一决定** |
+| **`bftr`** | 近期已确认摆动突破在 8 根内是否真延续（`0..1`） | **`bftr < 0.38`**：突破普遍是假突破，追突破胜率骤降；**`bftr >= 0.45`**：突破大概率能走出延续波。**周期层级红线：`bftr >= 0.45` 延续门槛仅适用于 `4H` 与 `1D`，严禁用 `1H bftr`（如 `0.10–0.20`）否决 `1D + 4H` 已共振的趋势机会** |
 | **`cleanScore`** | 盘面流畅度综合分（`0..1`） | 结合重叠度、`CHOP`、效率比与 `BFTR`，用于平滑缩放攻击仓位，避免在临界线上下跳变 |
 | **`volRatio`** | 短/长波动率比（`ATR14 / ATR60`） | **`< 0.72`** 代表波幅压缩至极窄水平，提示大行情正在蓄力但尚未选出方向 |
 
@@ -83,6 +83,13 @@ description: >-
 4. **`15m`（工具传参 `"15m"`）严格禁止独立开单**：
    - 仅用于短周期路径验真、对比 `Last`/`Mark`/`Index` 与 `indicator.perp-derivatives` 的插针偏离及进场精细化核验（按 ADR-0013 已退场单所盘口深度/实时强平流，禁止要求查看盘口深度或从 OHLCV 归因真实爆仓/盘口薄厚），绝不拿 `15m` 信号逆势对抗 `4H / 1D` 位置。
 
+### `LIVE` 标准多周期插件配置（`pluginInstances`）
+
+仅在 **`LIVE` 普通分析与自治运行**中（含 `get_aggregated_context` 与新冻结 `freeze_or_get_snapshot`），共用以下标准 `pluginInstances` 预设（**严格 `BACKTEST` / `SNAPSHOT_REPLAY` 首次复现必须按第 0.1 节省略 `pluginIds` 与 `pluginInstances`**）：
+- **`"4h"` 主战场（`limitBars: 60`）**：`[{"pluginId":"indicator.market-regime"},{"pluginId":"structure.swing-key-level"},{"pluginId":"structure.trading-range","params":{"tolerancePct":"1.2"}},{"pluginId":"structure.bos-choch","params":{"confirmBars":5}},{"pluginId":"structure.nison-zones"},{"pluginId":"signal.liquidity-sweep","params":{"requireChochOnly":true}},{"pluginId":"indicator.three-line-break"},{"pluginId":"indicator.perp-derivatives"},{"pluginId":"classic.disparity-index"}]`
+- **`"1d"` 宏观背景（`limitBars: 5`，`includeOverlaysAndAlerts: false, includeDerivatives: false`）**：`[{"pluginId":"indicator.market-regime"},{"pluginId":"structure.swing-key-level"},{"pluginId":"structure.trading-range","params":{"tolerancePct":"1.2"}},{"pluginId":"structure.bos-choch","params":{"confirmBars":3}},{"pluginId":"indicator.kagi-state","params":{"reversalMode":"percent","reversalPct":"3"}}]`
+- **`"1h"` 执行滤噪（`limitBars: 10`，`includeOverlaysAndAlerts: false, includeDerivatives: false`）**：`[{"pluginId":"indicator.market-regime"},{"pluginId":"indicator.renko-state","params":{"brickMode":"atr","atrLength":14,"atrMult":"2.0"}}]`
+
 ---
 
 ## 3. 第三步：按气候与关键位反应动态配权（核心自适应引擎）
@@ -102,6 +109,29 @@ description: >-
 2. **四步量化 K 线结构达标**：收盘落在有利端三分之一，且下级周期（`4×1H` / `6×4H`）内部轨迹非“反弹钝化横磨”；
 3. **盈亏比底线**：到下一级强阻挡位置的净空间足够容纳初始止损并具备正期待空间（反转型至少留足 `>= 2R` 预期空间）。
 
+### 双分支入场决策表与仓位定档（Branch A / B1 / B2）
+
+> **作用域红线**：下列自动执行与 `LIMIT` 挂单动作**仅适用于 `LIVE` 且 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"`** 的隔离模拟子账户；新开仓须同时满足 `SystemTradingMode === "ACTIVE"`、`exposureMode === "WATCHED"`、非 `DRY_RUN`、系统/标的健康且数据完整。`DRAFT_ONLY` 或 `live` 仅输出计划草稿与建议；`BACKTEST` 与匿名 `AgentReplay` 沙箱严禁套用实时执行分支。
+
+1. **Branch A — 区间 / 扫流动性反转（`2B` / 反向边界）**：
+   - 要求到对侧箱体边界或 `1D` 宏观强结构墙的净盈亏比 **`LWP / Net R:R >= 2.0`**；
+   - 初始硬止损设在扫流动性极值外侧再加结构缓冲。
+2. **Branch B — 趋势动量突破与破位回踩（拆两档定仓，避免 3 日 `1D` 迟滞误杀箱体/压缩起爆点）**：
+   - 记住 `indicator.market-regime` 的 `regimeCode` **无方向语义**（多空趋势均取 `+2 / +1`），方向只认结构破位与已闭合 `4H` K 线收于有利端三分之一；
+   - **Branch B1 — 全额趋势延续（`rUnitPct: "0.5"`）**：`1D regimeCode >= +1`、`4H regimeCode >= 0`、`4H bftr >= 0.45`（多空趋势适用同一门槛），且已闭合 `4H` K 线强势收于有利端三分之一；
+   - **Branch B2 — 铁律 B 箱体/压缩起爆半仓试探（`rUnitPct: "0.5"` + `probeRatio: "0.5"` → 有效风险 `0.25%`）**：`1D regimeCode` 为 `0`（`WIDE_RANGE`）或 `-1`（`COMPRESSION`）（**绝不可为 `-2` `WHIPSAW_CHOP`**）且 `4H` 确认干净的结构边界突破（`4H regimeCode >= +1` 且 `4H bftr >= 0.50`，或 `structure.trading-range` / `structure.nison-zones` 实体突破并强势收于有利端三分之一）。按 Branch B 规则出场（可选 `50%` `TP1_1D_WALL` + 动态 `3×ATR` `trailingStop`），**不要**退回 Branch A 的 `>= 2.0R` 反转门槛；
+   - **参数对齐（`preview_position_sizing` vs 执行/草稿）**：`Branch B2` 必须两侧同步传 `"0.5"` —— `preview_position_sizing` 传**顶层** `probeRatio: "0.5"`（及可选单价 `takeProfitPrice`）；`submit_trade_plan_draft` / `execute_paper_trade_plan` 传 **`payload.probeRatio: "0.5"`**（及可选 `payload.takeProfitTargets` 数组）。`preview_position_sizing` 返回 `qty`、`riskAmount`、`estimatedLeverage`、`appliedLeverage` 等定仓字段，**没有 `approved` 字段**；若被风控拦截会直接返回拒因/错误。
+3. **防瘫痪与 `TP1_1D_WALL` + `3×ATR` 移动止盈**：
+   - **严禁**因为距离 `< 1.5 × 4H ATR` 的近处小周期 `4H` 摆动高低点拉低静态 R:R 就否决已确认的 `4H` 突破或破位回踩；改核到下一个**未测试 `1D` 宏观强结构墙**的空间是否 `>= 1.5 × 4H ATR`（或处于价格发现真空区）；
+   - `trailingStop.callbackPct` 按 `round((3 * ATR14 / entryPrice) * 100, 2)` 折算并钳制在 **`"2.5"`..`"8.0"`**（十进制字符串），`activationR` 取 **`"1.0"`–`"1.5"`**（十进制字符串）；
+   - 如挂部分止盈，可传 `{ price, ratioPct: "50", label: "TP1_1D_WALL" }` 锚定未测试 `1D` 宏观强墙（`TP1_1D_WALL` 仅作语义标签，各目标 `ratioPct` 总和须严格落在 `0`–`100` 之间，且启用 `trailingStop.enabled: true` 时每个部分止盈目标的全成本净 R:R 必须为正），其余 `50%` 交由 `trailingStop` 与 `indicator.three-line-break` 的 `tlbReversalLevel` 指标输出参考跟随。
+4. **破位回踩限价单（`LIMIT`）与防漂移红线**：
+   - 仅在 `LIVE` + `ACTIVE` + `WATCHED` + 健康完整 + 非 `DRY_RUN` + 无冲突活跃回合/挂单时，当已闭合 `4H` K 线确认结构突破且现价偏离突破回踩位 **`> 0.5 × 4H ATR`**（不适于市价追高/追空）时，可先按回踩价调用 `preview_position_sizing`；
+   - 若拟挂回踩单，使用 `payload.entryType: "LIMIT"`、`payload.entryPrice: "<retestPrice>"`，并传正整数 `payload.validUntilTs: <cutoffTs + 8 * 3600 * 1000>`（所有交易计划均必填正整数 `validUntilTs`；`LIMIT` 模式下约 2 根 `4H` K 线过期）；
+   - **防漂移红线（禁止自动放宽）**：网关会强制校验 `maxPriceDriftBps`（默认 `50 bps`）。若回踩价偏离现价超过默认阈值而被 `DRAFT_STALE` 拒绝（例如回踩价 `100`、现价 `101` 偏离 `100 bps`），延长 `validUntilTs` 也无法消除偏离——**严禁自动调大 `maxPriceDriftBps` 或放宽防漂移校验**，须如实记录拒因、挂设结构回踩预警并观望（`HOLD`）。
+5. **强制 `preview_position_sizing` 审计留痕**：
+   - 凡 `LIVE` + `SystemTradingMode === "ACTIVE"` + `exposureMode === "WATCHED"` + 核心 K 线健康完整，且方向性论点或前次声明的确认条件已在闭合 `4H` K 线满足时，决定 `ENTER_LONG` / `ENTER_SHORT` 或 `HOLD` 前**必须**先调用 `preview_position_sizing`，并在 `publish_briefing` 的 `keyFindings` 中引用返回的定仓/风险数值或精确拒因；严禁不调用 `preview_position_sizing` 就自行抬高入场门槛拒单。
+
 ---
 
 ## 4. 第四步：初始硬止损（`1R`）+ Phase 2 参数映射与分步出场
@@ -110,13 +140,14 @@ description: >-
    - 止损摆在关键结构外缘再加适当 `ATR` 缓冲（约 `1.2×–1.8×ATR`，加密永续高波动环境严禁设置极窄 `0.3%` 止损，避免被插针洗出后错失整段主升/主跌）；提交 `trade_plan` 草稿时硬止损统一作为市价条件保护底线。
 2. **趋势突破单的 `minNetRR` 与 `trailingStop` 校准规则**：
    - **防 `minNetRR` 误杀突破单**：对顺势动量突破（如 `4H bos-choch(5)` / `Disparity` 突破 / `Nison Zone` 实体破位），**严禁把近处小周期摆动高/低点当成 `takeProfitTargets`**，否则易被七步风控的静态净盈亏比门槛误拦；若需配置部分止盈 `T1`（`ratioPct: "50"`），应锚定在 **`1D` 宏观强结构墙**，其余交由移动保护线跑完趋势。
-   - **将 `3×ATR` 移动防线映射为 `trailingStop.callbackPct`**：当使用核心内置移动跟踪兜底时，按 `callbackPct ≈ (3 × ATR14 / entryPrice) × 100` 折算回撤百分比（并在草稿备注说明对应 `3×ATR` 与 `tlbReversalLevel` 参考价），每根 `4H` 收盘后结合结构变化再向 `HUMAN` 建议是否手动收紧。
-3. **结合下一关键位反馈与 `BFTR` 的分步出场与人工干预指引**：
+   - **将 `3×ATR` 移动防线映射为 `trailingStop.callbackPct`**：当使用核心内置移动跟踪兜底时，按 `callbackPct = round((3 * ATR14 / entryPrice) * 100, 2)` 折算并钳制在 `"2.5"`..`"8.0"`（十进制字符串），`activationR` 取 `"1.0"`–`"1.5"`（十进制字符串），并在草稿备注说明对应 `3×ATR` 与 `tlbReversalLevel` 参考价；每根 `4H` 收盘后结合结构变化再向 `HUMAN` 建议是否手动收紧。
+3. **结合下一关键位反馈与 `BFTR` 的分步出场、`+0.9R` 保护与人工干预指引**：
    - 样本内与全盲样本外实证均证实：**“物理气候动态加权 + 经典宽移动跟踪防线（`3×ATR` / `tlbReversalLevel`）”长期复合表现与回撤比最稳健**；
+   - **`+0.9R` 持仓保护纪律（`BAR_4H_CLOSE`）**：持仓期间若浮盈已达 **`>= +0.9R`** 且动能转弱（`4H bftr < 0.38`、`4H regimeCode <= -1`、出现反向拒绝信号或 `tlbReversalLevel` 失守威胁），须主动保护避免 `+0.95R` 盈利单完整回吐成 `-1.0R` 止损：`PAPER_AUTONOMOUS` 模拟子账户调用 `intervene_paper_position`（`REDUCE_RATIO` `"50"`、`TIGHTEN_STOP`，或在**满足子账户 `minProfitRForBreakeven` 门槛**时执行 `MOVE_TO_BREAKEVEN`）；`DRAFT_ONLY` / `live` 则在简报中向 `HUMAN` 明确建议对应保护操作；
    - 当持仓推进抵达**下一级 `1D` 强结构墙**、**未破坏的活跃箱体边界**，或同步监测到 **`bftr < 0.38`** 或 **`4H regimeCode` 跌回 `-2`** 时：
      - 若 K 线在该阻挡位置出现**放量滞涨、长影拒绝 K（上影 ≥2 倍实体且收于下三分之一）或 `disparity` 顶/底背离**：
        - 若目标子账户处于 `DRAFT_ONLY` 或 `live` 模式：在简报中明确建议 `HUMAN` 于工作台「持仓与风控干预」面板点击 **减仓 `40%–50%`（`REDUCE_RATIO`）**，并建议余下半仓执行 **推至保本（`MOVE_TO_BREAKEVEN`）+ 收紧止损（`TIGHTEN_STOP`）至 `2×ATR` 或最新 `tlbReversalLevel` / `4H` 结构拐点**；
-       - 若目标子账户处于 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"`：直接调用 `intervene_paper_position` 执行 `REDUCE_RATIO`（`reduceRatioPct: "50"`），并在满足 `minProfitRForBreakeven` 或结构确认后按需调用 `MOVE_TO_BREAKEVEN` / `TIGHTEN_STOP`（**绝不放宽止损**），同步通过 `publish_briefing` 留痕；若后续强势放量实体突破该 `1D` 墙且 `bftr` 回升至 `>= 0.45`，则留余仓顺势扩大战果并在回踩站稳时评估 `isAddOn: true` 金字塔补仓。
+       - 若目标子账户处于 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"`：直接调用 `intervene_paper_position` 执行 `REDUCE_RATIO`（`reduceRatioPct: "50"`），并在**满足子账户 `minProfitRForBreakeven` 门槛**时调用 `MOVE_TO_BREAKEVEN`，或在结构确认后按需调用 `TIGHTEN_STOP`（**绝不放宽止损**），同步通过 `publish_briefing` 留痕；若后续强势放量实体突破该 `1D` 墙且 `bftr` 回升至 `>= 0.45`，则留余仓顺势扩大战果并在回踩站稳时评估 `isAddOn: true` 金字塔补仓。
 
 ---
 
@@ -125,19 +156,22 @@ description: >-
 每次分析结束后，AI 必须向主图、草稿收件箱与告警系统交付完整闭环（统一 `source: "AI"`）：
 
 1. **图上关键位置与气候标绘（`upsert_chart_overlay`）**：
-   - 普通 `get_aggregated_context` 不自动冻结快照；落图或发简报前若无可用快照，须先调用 `freeze_or_get_snapshot({ instrumentId, timeframe, cutoffTs })` 获取 `snapshotId`（无快照场景改为 `record_analysis_conclusion`）；
+   - **快照复用与新冻结规则**：若 `WakeupEvent` 已携带以 `"snap-"` 开头的 `snapshotId`，**直接复用该 `snapshotId`**，不要重复调用 `freeze_or_get_snapshot`；仅当无 `"snap-"` 快照时，落图、发简报或执行前先调用 `freeze_or_get_snapshot({ instrumentId, timeframe, cutoffTs, includeDerivatives: true, reason: "AGENT_PROPOSAL" })`（严禁传 `{}`，也严禁仅为读插件而冻结快照；无快照场景改用 `record_analysis_conclusion`）；
+   - **图元卫生**：单标的活跃 `AI` 图元保持精简（**`<= 6` 个**），及时调用 `deactivate_chart_overlay` 清理过时（偏离现价 `> 5%` 或已失效）及重复图元；**严禁**将既有 `overlayId` 覆写到不同价位或翻转支撑/阻力角色；
    - 关键进场/防守观察区（`kind: "zone"`）与结构破位证伪红线（`kind: "key_level"`，`SL` 收盘作废价）；
    - 下一级关键位反馈目标线 `T1` / `T2`（`kind: "key_level"`，标注到达后分步减仓规则）。
 2. **健康门禁预检 → 风控预演与交易计划提交（`get_system_health` → `preview_position_sizing` → `submit_trade_plan_draft` 或 `execute_paper_trade_plan`）**：
    - 提交前先确认 `get_system_health({ status: "active", instrumentId })` 返回全局与目标标的均处于 `healthy`、无 `dataHealthNotice` 且关键周期无未补齐缺口；若处于 `degraded` / `unhealthy` 或存在未补齐缺口，立即中止拟单并改为观望、`enqueue_download_job` 补数或只减风险干预；
-   - 若健康与覆盖度均合格且未触及杠杆/连亏/小时与日内开仓次数红线，先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、综合杠杆贡献（`estimatedLeverage`）、自动推出的下单杠杆（`appliedLeverage`）与强平安全距离；
+   - 若健康与覆盖度均合格且未触及杠杆/连亏/小时与日内开仓次数红线，若已有 `"snap-"` 唤醒快照则直接复用，否则先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、综合杠杆贡献（`estimatedLeverage`）、自动推出的下单杠杆（`appliedLeverage`）与强平安全距离；
    - 当目标子账户为 `DRAFT_ONLY` 或 `live` 时，调用 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱；当目标子账户显式启用 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"` 时，直接调用 `execute_paper_trade_plan` 经七步风控自动执行模拟入场。两者共用以下**顶层必填参数**与 `payload`：
      - 顶层必填：`{ instrumentId, snapshotId, title, rationale, evidenceRefs（非空数组，至少包含焦点闭合 K 线与 indicator.market-regime / 关键位证据索引）, payload }`（可选 `actorId`）
      - `payload`: `{ subAccountId?, instrumentId, snapshotId?, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop?: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct? ("0.4"~"0.5"), leverage?（默认省略走自动下单杠杆；仅长持或事件窗口时显式压低）, marginMode?: "isolated", validUntilTs, maxPriceDriftBps?, source?: "AI" }`
 3. **“位置 + 状态”双重预警闭环（`upsert_alert`）**：
+   - **空仓与持仓预警分化**：空仓（无活跃回合与挂单）时，结构位置预警默认使用闭合 K 线触发的 `indicator_condition`（`evaluationMode: "on_bar_close"`）；盘中触价预警（`price_cross_above` / `price_cross_below`）原则上仅留给活跃持仓或挂单保护；单标的活跃 `AI` 预警保持 `<= 8` 条，及时停用失效、已突破或冗余规则，且**绝不**修改/停用 `HUMAN` 或 `SCRIPT` 预警；
    - **位置触达预警**（`overlay_touch` 或 `price_cross_above` / `price_cross_below`）：价格抵达 `1D/4H` 关键位立即唤醒 AI 检查下级周期 K 线反应；
-   - **气候变化唤醒预警**（`kind: "plugin_signal"`）：每条规则只接受 `{ kind: "plugin_signal", pluginId: "indicator.market-regime", signalName }` 单一信号名（按需为 `regime_trend_expansion`、`regime_trend_moderate`、`regime_wide_range`、`regime_whipsaw_chop`、`regime_compression`、`regime_bftr_low`、`regime_bftr_healthy` 分别建立规则），**不附 `evaluationMode`**（`evaluationMode: "on_bar_close"` 仅属于 `kind: "indicator_condition"`）；当外部定时调度器已按每根 `4H` 收盘（`BAR_4H_CLOSE`）评估时，**不要**用 `4H` `indicator.market-regime` 的 `plugin_signal` 规则占用单标的 `<= 8` 条 `AI` 预警配额（`plugin_signal` 气候预警仅保留给非定时盯盘监控或必要的 `1D` 宏观气候切换）。未配置定时调度时，即使尚未到达边界价位，一旦盘面从铁丝网转晴或突破延续率跌破 `0.38`，仍立即唤醒 AI 调整全盘权重与止盈松紧。
-4. **`publish_briefing` 五段式实时决策简报模板**：
+   - **气候变化唤醒预警**（`kind: "plugin_signal"`）：每条规则只接受 `{ kind: "plugin_signal", pluginId: "indicator.market-regime", signalName }` 单一信号名（按需为 `regime_trend_expansion`、`regime_trend_moderate`、`regime_wide_range`、`regime_whipsaw_chop`、`regime_compression`、`regime_bftr_low`、`regime_bftr_healthy` 分别建立规则），**不附 `evaluationMode`**（`evaluationMode: "on_bar_close"` 仅属于 `kind: "indicator_condition"`）；当外部定时调度器已按每根 `4H` 收盘（`BAR_4H_CLOSE`）评估时，**不要**新增 `4H` `indicator.market-regime` 的 `plugin_signal` 规则，并可调用 `control_alert` 停用既有 **`4H`** `market-regime` `plugin_signal` 规则以释放单标的 `<= 8` 条 `AI` 预警配额（**勿误删 `1D` 宏观气候预警**）。未配置定时调度时，即使尚未到达边界价位，一旦盘面从铁丝网转晴或突破延续率跌破 `0.38`，仍立即唤醒 AI 调整全盘权重与止盈松紧。
+4. **`publish_briefing` 五段式实时决策简报模板与卫生规范**：
+   - 单标的最多保留 `1` 份活跃 `AI` 简报：若宿主提供了既有 `briefingId`，原地传入更新（网关仍会追加不可变 `analysis_conclusions` 留痕）；如发现多余旧活跃 `AI` 简报，调用 `deactivate_briefing` 停用；显式传入 `verdict`（有方向等待取 `"bullish"` / `"bearish"`，已执行取 `"action_executed"`，中性观望取 `"stand_aside"`，健康/门禁阻断取 `"risk_alert"`，其余按需取 `"neutral"` / `"review"`）；若 `coverage` 或 `list_local_datasets` 存在阻塞入场的未修复缺口，调用 `enqueue_download_job`（默认 `rangePreset: "7d"`）补数。
    - **① 三周期气候雷达（`indicator.market-regime`）**：`1D / 4H / 1H` 的 `regimeCode`、`bftr`、`cleanScore`、`volRatio` 及当前主战气候定性；
    - **② 关键位置图谱（`1D` 墙壁 + `4H` 战场 + `1H` 拆路径）**：各关键价位坐标与所处箱体位置；
    - **③ 动态激活策略、账本核查与 K 线反应结论**：当前启用/降权战术、账户杠杆/持仓现状、已闭合焦点 K 线量化表现；

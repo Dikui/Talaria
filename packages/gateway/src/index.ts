@@ -41,6 +41,27 @@ export {
   type CreateMcpServerOptions,
 } from "./mcp-server.js";
 export {
+  McpDetailModeSchema,
+  compactAggregatedContextResult,
+  compactAnalysisConclusionsResult,
+  compactBriefingsResult,
+  compactQueryMarketDataResult,
+  compactSnapshotResult,
+  compactSystemHealthResult,
+  type CompactActivePluginItem,
+  type CompactActivePluginsSummary,
+  type CompactAggregatedContextOptions,
+  type CompactAggregatedContextPlugins,
+  type CompactAggregatedContextResult,
+  type CompactAnalysisConclusion,
+  type CompactAnalysisConclusionPage,
+  type CompactMarketBriefing,
+  type CompactQueryMarketDataResult,
+  type CompactSnapshotResult,
+  type CompactSystemHealthResult,
+  type McpDetailMode,
+} from "./mcp-compact.js";
+export {
   GatewayError,
   PermissionGateway,
   type AggregatedContextResult,

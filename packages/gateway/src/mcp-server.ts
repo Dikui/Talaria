@@ -52,6 +52,15 @@ import {
   type AgentReplaySessionRecord,
 } from "@talaria/types";
 import { ScreenerDerivativeFilterSchema } from "./agent-context-service.js";
+import {
+  McpDetailModeSchema,
+  compactAggregatedContextResult,
+  compactAnalysisConclusionsResult,
+  compactBriefingsResult,
+  compactQueryMarketDataResult,
+  compactSnapshotResult,
+  compactSystemHealthResult,
+} from "./mcp-compact.js";
 import { registerMcpResourcesAndPrompts } from "./mcp-resources-prompts.js";
 import {
   GatewayError,
@@ -390,6 +399,7 @@ export function createMcpServer(
         instrumentId: z.string().min(1).optional(),
         code: z.string().min(1).optional(),
         limit: z.number().int().positive().max(500).optional(),
+        detail: McpDetailModeSchema.optional(),
       },
     },
     async (args) =>
@@ -411,12 +421,13 @@ export function createMcpServer(
         const instrumentHealth = args.instrumentId
           ? gateway.getInstrumentHealthSnapshot(args.instrumentId)
           : undefined;
-        return {
+        const result = {
           tradingMode: gateway.getTradingModeSnapshot(),
           summary,
           anomalies,
           ...(instrumentHealth !== undefined ? { instrumentHealth } : {}),
         };
+        return args.detail === "compact" ? compactSystemHealthResult(result) : result;
       }),
   );
 
@@ -494,6 +505,7 @@ export function createMcpServer(
         pluginContext: z.array(SnapshotPluginContextEntrySchema).optional(),
         pluginInstances: z.array(PluginInstanceDescriptorSchema).optional(),
         instanceParams: InstanceParamsMapSchema.optional(),
+        detail: McpDetailModeSchema.optional(),
       },
     },
     async (args) =>
@@ -508,7 +520,7 @@ export function createMcpServer(
               `EvidenceSnapshot not found: ${args.snapshotId}`,
             );
           }
-          return snapshot;
+          return args.detail === "compact" ? compactSnapshotResult(snapshot, "read") : snapshot;
         }
         if (!args.instrumentId || !args.timeframe || args.cutoffTs === undefined) {
           throw new GatewayError(
@@ -521,7 +533,7 @@ export function createMcpServer(
           args.pluginContext !== undefined ||
           args.pluginInstances !== undefined ||
           args.instanceParams !== undefined;
-        return gateway.freezeSnapshot(
+        const snapshot = await gateway.freezeSnapshot(
           ctx,
           {
             instrumentId: args.instrumentId,
@@ -543,6 +555,7 @@ export function createMcpServer(
               }
             : undefined,
         );
+        return args.detail === "compact" ? compactSnapshotResult(snapshot, "freeze") : snapshot;
       }),
   );
 
@@ -778,20 +791,24 @@ export function createMcpServer(
         outputSources: z.array(OutputSourceSchema).optional(),
         includeInactive: z.boolean().optional(),
         limit: z.number().int().positive().max(200).optional(),
+        detail: McpDetailModeSchema.optional(),
       },
     },
     async (args) =>
-      runTool(() =>
-        gateway.listBriefings(ctxFor(), {
+      runTool(async () => {
+        const effectiveLimit =
+          args.detail === "compact" ? Math.min(args.limit ?? 10, 20) : args.limit;
+        const briefings = await gateway.listBriefings(ctxFor(), {
           ...(args.instrumentId !== undefined ? { instrumentId: args.instrumentId } : {}),
           ...(args.timeframe !== undefined ? { timeframe: args.timeframe } : {}),
           ...(args.outputSources !== undefined ? { outputSources: args.outputSources } : {}),
           ...(args.includeInactive !== undefined
             ? { includeInactive: args.includeInactive }
             : {}),
-          ...(args.limit !== undefined ? { limit: args.limit } : {}),
-        }),
-      ),
+          ...(effectiveLimit !== undefined ? { limit: effectiveLimit } : {}),
+        });
+        return args.detail === "compact" ? compactBriefingsResult(briefings) : briefings;
+      }),
   );
 
   server.registerTool(
@@ -880,11 +897,14 @@ export function createMcpServer(
         search: z.string().min(1).optional(),
         beforeSeq: z.number().int().positive().optional(),
         limit: z.number().int().positive().max(200).optional(),
+        detail: McpDetailModeSchema.optional(),
       },
     },
     async (args) =>
-      runTool(() =>
-        gateway.listAnalysisConclusions(ctxFor(), {
+      runTool(async () => {
+        const effectiveLimit =
+          args.detail === "compact" ? Math.min(args.limit ?? 10, 20) : args.limit;
+        const page = await gateway.listAnalysisConclusions(ctxFor(), {
           ...(args.instrumentId !== undefined ? { instrumentId: args.instrumentId } : {}),
           ...(args.source !== undefined ? { source: args.source } : {}),
           ...(args.principal !== undefined ? { principal: args.principal } : {}),
@@ -903,9 +923,12 @@ export function createMcpServer(
           ...(args.maxCutoffTs !== undefined ? { maxCutoffTs: args.maxCutoffTs } : {}),
           ...(args.search !== undefined ? { search: args.search } : {}),
           ...(args.beforeSeq !== undefined ? { beforeSeq: args.beforeSeq } : {}),
-          ...(args.limit !== undefined ? { limit: args.limit } : {}),
-        }),
-      ),
+          ...(effectiveLimit !== undefined ? { limit: effectiveLimit } : {}),
+        });
+        return args.detail === "compact"
+          ? compactAnalysisConclusionsResult(page, args.limit)
+          : page;
+      }),
   );
 
   server.registerTool(
@@ -1196,9 +1219,27 @@ export function createMcpServer(
         beforeTs: z.number().int().nonnegative().optional(),
         limitBars: z.number().int().positive().max(2_000).optional(),
         includeDerivatives: z.boolean().optional(),
+        detail: McpDetailModeSchema.optional(),
       },
     },
-    async (args) => runTool(() => gateway.queryMarketData(ctxFor(), args)),
+    async (args) =>
+      runTool(async () => {
+        const { detail, ...queryArgs } = args;
+        if (detail === "compact") {
+          const hasExplicitRange = queryArgs.startTs !== undefined || queryArgs.endTs !== undefined;
+          const compactQueryArgs = {
+            ...queryArgs,
+            ...(queryArgs.limitBars !== undefined
+              ? { limitBars: Math.min(queryArgs.limitBars, 200) }
+              : !hasExplicitRange
+                ? { limitBars: 200 }
+                : {}),
+          };
+          const result = await gateway.queryMarketData(ctxFor(), compactQueryArgs);
+          return compactQueryMarketDataResult(result);
+        }
+        return gateway.queryMarketData(ctxFor(), queryArgs);
+      }),
   );
 
   server.registerTool(
@@ -1222,9 +1263,15 @@ export function createMcpServer(
         pluginInstances: z.array(PluginInstanceDescriptorSchema).optional(),
         includeDerivatives: z.boolean().optional(),
         includeOverlaysAndAlerts: z.boolean().optional(),
+        detail: McpDetailModeSchema.optional(),
       },
     },
-    async (args) => runTool(() => gateway.getAggregatedContext(ctxFor(), args)),
+    async (args) =>
+      runTool(async () => {
+        const { detail, ...ctxArgs } = args;
+        const result = await gateway.getAggregatedContext(ctxFor(), ctxArgs);
+        return detail === "compact" ? compactAggregatedContextResult(result) : result;
+      }),
   );
 
   server.registerTool(
