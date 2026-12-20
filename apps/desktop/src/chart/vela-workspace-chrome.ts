@@ -28,7 +28,6 @@ import type {
 import {
   isClassicPluginDescriptor,
   isPluginDescriptorEnabled,
-  type ExternalAgentActivitySummary,
   type PluginDescriptor,
   type PluginParamField,
 } from "../renderer/lib/gateway-client.js";
@@ -67,7 +66,6 @@ export const TALARIA_ACTION_IDS = {
   indicators: "indicators",
   toggleWatch: "talaria.toggle-watch",
   downloads: "talaria.downloads",
-  externalAiConnect: "talaria.external-ai-connect",
   freezeSnapshot: "talaria.freeze-snapshot",
   contextPriceAlertBody: "talaria.context.price-alert-body",
   contextPriceAlertAxis: "talaria.context.price-alert-axis",
@@ -120,7 +118,6 @@ export interface TalariaChromeSnapshot {
   readonly activeRoundCount?: number;
   readonly watchedInstrumentIds?: readonly string[];
   readonly isCurrentInstrumentWatched?: boolean;
-  readonly externalAgentActivity?: ExternalAgentActivitySummary | null;
 }
 
 export interface TalariaQuickPriceAlertInput {
@@ -217,7 +214,6 @@ export const TALARIA_METHOD_BUNDLES: readonly TalariaMethodBundle[] = [
 
 export interface TalariaChromeCallbacks {
   readonly onOpenDownloads?: () => void;
-  readonly onOpenExternalAiConnect?: () => void;
   readonly onToggleWatchCurrent?: () => Promise<void> | void;
   readonly onFreezeSnapshot?: () => Promise<unknown>;
   readonly onTogglePlugin?: (
@@ -330,7 +326,6 @@ const MSG_PANEL_EXECUTION = msg("talaria.panel.execution", "Execution & Account"
 const MSG_ACTION_INDICATORS = msg("talaria.action.indicators", "Indicators & Plugins");
 const MSG_ACTION_TOGGLE_WATCH = msg("talaria.action.toggleWatch", "Watch");
 const MSG_ACTION_DOWNLOADS = msg("talaria.action.downloads", "Data Downloads");
-const MSG_ACTION_EXTERNAL_AI_CONNECT = msg("talaria.action.externalAiConnect", "External AI");
 const MSG_ACTION_FREEZE_SNAPSHOT = msg("talaria.action.freezeSnapshot", "Freeze Evidence Snapshot");
 const MSG_ACTION_PRICE_ALERT = msg(
   "talaria.action.createPriceAlert",
@@ -399,7 +394,6 @@ const TALARIA_LOCALE_EN: LocalePack = {
     "talaria.action.indicators": "Indicators & Plugins",
     "talaria.action.toggleWatch": "Watch",
     "talaria.action.downloads": "Data Downloads",
-    "talaria.action.externalAiConnect": "External AI",
     "talaria.action.freezeSnapshot": "Freeze Evidence Snapshot",
     "talaria.action.createPriceAlert": "Create Price Alert",
     "talaria.action.wakeAiBar": "Wake AI from Here",
@@ -420,7 +414,6 @@ const TALARIA_LOCALE_ZH_HANS: LocalePack = {
     "talaria.action.indicators": "指标与插件",
     "talaria.action.toggleWatch": "关注",
     "talaria.action.downloads": "历史数据下载",
-    "talaria.action.externalAiConnect": "外部 AI",
     "talaria.action.freezeSnapshot": "冻结证据快照",
     "talaria.action.createPriceAlert": "快捷创建价格预警",
     "talaria.action.wakeAiBar": "从这里唤醒 AI",
@@ -884,35 +877,6 @@ function syncWatchButton(state: ChromeHostState): void {
     : isZh
       ? `将 ${instrumentId} 加入人工观察清单并同步常驻采集`
       : `Add ${instrumentId} to Human Watchlist (and auto-pin perpetual collector)`;
-}
-
-function syncExternalAiConnectButton(state: ChromeHostState): void {
-  const btn = state.host.querySelector<HTMLButtonElement>(
-    `[data-action-id="${TALARIA_ACTION_IDS.externalAiConnect}"]`,
-  );
-  if (!btn) return;
-  const isZh = state.snapshot.locale === "zh-CN";
-  const activity = state.snapshot.externalAgentActivity;
-  const activeCount = activity?.activeClientCount ?? 0;
-  const online = activity?.status === "online" && activeCount > 0;
-  const status = online ? "online" : "idle";
-  btn.dataset.agentStatus = status;
-  btn.classList.toggle("is-external-ai-online", online);
-  const label = online
-    ? isZh
-      ? `外部 AI · ${activeCount}`
-      : `External AI · ${activeCount}`
-    : isZh
-      ? "外部 AI"
-      : "External AI";
-  setTopbarActionLabel(btn, label);
-  btn.title = online
-    ? isZh
-      ? `外部 AI 接入（在线 ${activeCount} 个客户端）`
-      : `External AI Connect (${activeCount} active clients)`
-    : isZh
-      ? "外部 AI 接入（空闲，点击查看配置与轮换凭据）"
-      : "External AI Connect (idle, click for MCP config & credential rotation)";
 }
 
 function syncDockStripUI(state: ChromeHostState): void {
@@ -2551,20 +2515,6 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
   });
 
   registerWidgetAction({
-    id: TALARIA_ACTION_IDS.externalAiConnect,
-    target: "topbar",
-    label: MSG_ACTION_EXTERNAL_AI_CONNECT,
-    icon: "talaria-connect",
-    iconOnly: false,
-    align: "right",
-    order: 15,
-    run: (ctx) => {
-      const state = getOrCreateHostState(ctx.host);
-      state.callbacks.onOpenExternalAiConnect?.();
-    },
-  });
-
-  registerWidgetAction({
     id: TALARIA_ACTION_IDS.freezeSnapshot,
     target: "topbar",
     label: MSG_ACTION_FREEZE_SNAPSHOT,
@@ -2658,7 +2608,6 @@ export function ensureTalariaWorkspaceChromeRegistered(): void {
       state.portals = { ...state.portals, alertsDockBody: dockStrip.bodyEl };
       syncDockStripUI(state);
       syncWatchButton(state);
-      syncExternalAiConnectButton(state);
       emitPortals(state);
       emitAlertsDockState(state);
 
@@ -2772,7 +2721,6 @@ export function bindTalariaWorkspaceChrome(
   syncSidebarBadge(state);
   syncDockStripUI(state);
   syncWatchButton(state);
-  syncExternalAiConnectButton(state);
   syncBottombarRangeTooltips(state);
   emitPortals(state);
   emitAlertsDockState(state);
@@ -2797,7 +2745,6 @@ export function updateTalariaWorkspaceChrome(
   syncSidebarBadge(state);
   syncDockStripUI(state);
   syncWatchButton(state);
-  syncExternalAiConnectButton(state);
   syncBottombarRangeTooltips(state);
   state.indicatorsDialog?.refresh();
 }

@@ -965,7 +965,8 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
         expect(screen.getByTestId("vela-workbench-host")).toBeTruthy();
         expect(screen.getByTestId("wakeup-composer-trigger")).toBeTruthy();
         expect(screen.queryByTestId("wakeup-collab-bar")).toBeNull();
-        expect(screen.getByTestId("external-ai-connect-trigger")).toBeTruthy();
+        expect(screen.getByTestId("header-external-ai-btn")).toBeTruthy();
+        expect(screen.queryByTestId("external-ai-connect-trigger")).toBeNull();
       },
       { timeout: 10_000 },
     );
@@ -1007,7 +1008,7 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     );
 
     // Open External AI Connect modal in UI -> verify Antigravity snippet & rotate credential
-    fireEvent.click(screen.getByTestId("external-ai-connect-trigger"));
+    fireEvent.click(screen.getByTestId("header-external-ai-btn"));
     const connectDialog = await screen.findByTestId("external-ai-connect-dialog");
     await waitFor(() => {
       expect(within(connectDialog).getByTestId("external-ai-mcp-url").textContent).toBe(

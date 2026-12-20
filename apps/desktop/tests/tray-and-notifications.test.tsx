@@ -6,7 +6,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { inflateSync } from "node:zlib";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { widgetAttachments, sidePanels, type WidgetContext } from "@talaria/vela/plugin";
 import type { VelaWorkspaceOptions } from "@talaria/vela/workspace";
@@ -911,9 +911,8 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
       />,
     );
 
-    const indicator = await screen.findByTestId("background-mode-indicator");
-    expect(indicator.getAttribute("data-background-mode")).toBe("on");
-    expect(indicator.textContent).toContain("Background On");
+    await screen.findByTestId("header-settings-btn");
+    expect(screen.queryByTestId("background-mode-indicator")).toBeNull();
     expect(setLocale).toHaveBeenCalledWith("en");
 
     // Toggle settings popover & disable keepDaemonOnClose
@@ -928,24 +927,21 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
     await waitFor(() => {
       expect(setKeepDaemonOnClose).toHaveBeenCalledWith(false);
     });
-    expect(indicator.getAttribute("data-background-mode")).toBe("off");
-    expect(indicator.textContent).toContain("Quit on Close");
+    expect(checkbox.checked).toBe(false);
 
     // Tray toggles it back ON -> syncs into renderer
     act(() => {
       keepDaemonOnCloseListener?.(true);
     });
-    expect(indicator.getAttribute("data-background-mode")).toBe("on");
     expect(checkbox.checked).toBe(true);
 
-    // Switch locale to zh-CN & check light theme + 390px viewport
+    // Switch locale to zh-CN & check light theme + 390px viewport inside settings popover
     Object.defineProperty(window, "innerWidth", { writable: true, configurable: true, value: 390 });
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    fireEvent.click(within(popover).getByTestId("settings-theme-btn"));
+    fireEvent.click(within(popover).getByTestId("settings-locale-btn"));
     await waitFor(() => {
       expect(setLocale).toHaveBeenCalledWith("zh-CN");
     });
-    expect(indicator.textContent).toContain("后台常驻");
     expect(popover.textContent).toContain("守护进程：运行中");
     expect(popover.textContent).toContain("关窗保留后台运行");
 
@@ -953,19 +949,20 @@ describe("Ticket 07 — TrayController, Background Mode, Native Notifications, &
     act(() => {
       daemonStatusListener?.({ state: "recovering", restartAttempts: 1 });
     });
-    expect(indicator.getAttribute("data-daemon-state")).toBe("recovering");
-    expect(indicator.textContent).toContain("守护进程：恢复中");
+    const recoveringBanner = screen.getByTestId("daemon-status-banner");
+    expect(recoveringBanner.getAttribute("data-daemon-state")).toBe("recovering");
+    expect(recoveringBanner.textContent).toContain("守护进程：恢复中");
 
     act(() => {
       daemonStatusListener?.({ state: "stopped", restartAttempts: 1, error: "exited" });
     });
-    expect(indicator.getAttribute("data-daemon-state")).toBe("stopped");
+    expect(screen.getByTestId("daemon-status-banner").getAttribute("data-daemon-state")).toBe("stopped");
     const restartBtn = screen.getByTestId("recover-daemon-btn");
     fireEvent.click(restartBtn);
     await waitFor(() => {
       expect(recoverDaemon).toHaveBeenCalledTimes(1);
     });
-    expect(indicator.getAttribute("data-daemon-state")).toBe("running");
+    expect(screen.queryByTestId("daemon-status-banner")).toBeNull();
 
     // Notification click navigation: alert_triggered -> switches instrument, opens triggers dock, clears unread
     await act(async () => {

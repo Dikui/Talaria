@@ -1106,6 +1106,9 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     );
 
     const dock = within(container).getByTestId("execution-terminal-dock");
+    expect(dock.getAttribute("data-collapsed")).toBe("true");
+    fireEvent.click(within(dock).getByTestId("dock-tab-positions"));
+    expect(dock.getAttribute("data-collapsed")).toBe("false");
     expect(within(dock).getByTestId("dock-positions-table").textContent).toContain("49000");
     fireEvent.click(within(dock).getByTestId("dock-be-all-btn"));
     await waitFor(() => expect(interveneMock).toHaveBeenCalledTimes(1));

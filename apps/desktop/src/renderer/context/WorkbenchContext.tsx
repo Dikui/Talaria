@@ -78,6 +78,7 @@ import type {
   DesktopNotificationTarget,
 } from "../../shared/bridge.js";
 import type {
+  ExternalAgentActivitySummary,
   HumanOverlayEditInput,
   PatchWatchlistPayload,
   PluginDescriptor,
@@ -205,6 +206,8 @@ export interface WorkbenchContextValue {
   readonly systemAnomalies?: readonly SystemAnomalyRecord[];
   readonly systemHealthPanelOpen?: boolean;
   readonly notificationSettingsOpen?: boolean;
+  readonly externalAgentActivity?: ExternalAgentActivitySummary | null;
+  readonly externalAiConnectOpen?: boolean;
   readonly aiUnreadCount?: number;
   readonly keepDaemonOnClose: boolean;
   readonly daemonStatus?: DesktopDaemonStatus;
@@ -378,6 +381,7 @@ export interface WorkbenchContextValue {
   toggleSystemHealthPanel?(): void;
   setNotificationSettingsOpen?(open: boolean): void;
   toggleNotificationSettings?(): void;
+  openExternalAiConnect?(): void;
   refreshSystemHealth?(): Promise<boolean | void>;
   clearAiUnreadCount?(): void;
   refreshExecutionState?(): Promise<void>;

@@ -79,7 +79,13 @@ import {
   type TalariaIntradayRangePreset,
 } from "../../chart/vela-workspace-chrome.js";
 import { WorkbenchContext } from "../context/WorkbenchContext.js";
-import { formatLocalTimestamp, formatSignedReadableDecimal, timeframeToMs } from "../lib/format.js";
+import {
+  formatFundingPct,
+  formatLocalMinuteLabel,
+  formatLocalTimestamp,
+  formatSignedReadableDecimal,
+  timeframeToMs,
+} from "../lib/format.js";
 import {
   isPluginDescriptorEnabled,
   type ExternalAgentActivitySummary,
@@ -421,9 +427,18 @@ export function VelaWorkbenchHost({
 
   const [mountError, setMountError] = useState<string | null>(null);
   const [mountedMode, setMountedMode] = useState<"vela" | "fallback">("vela");
-  const [externalAiConnectOpen, setExternalAiConnectOpen] = useState<boolean>(false);
-  const [externalAgentActivity, setExternalAgentActivity] =
+  const [localExternalAiConnectOpen, setLocalExternalAiConnectOpen] = useState<boolean>(false);
+  const [localExternalAgentActivity, setLocalExternalAgentActivity] =
     useState<ExternalAgentActivitySummary | null>(null);
+  const [fundingOverlayOffset, setFundingOverlayOffset] = useState<{
+    readonly left: number;
+    readonly top: number;
+  }>({ left: 52, top: 100 });
+  const hasHostExternalAiModal = workbenchCtx?.openExternalAiConnect !== undefined;
+  const externalAgentActivity =
+    workbenchCtx?.externalAgentActivity !== undefined
+      ? workbenchCtx.externalAgentActivity
+      : localExternalAgentActivity;
   const [wakeupSelection, setWakeupSelection] = useState<ChartWakeupSelection | null>(null);
   const [wakeupPickMode, setWakeupPickMode] = useState<WakeupPickMode>("off");
   const [wakeupComposerOpen, setWakeupComposerOpen] = useState<boolean>(false);
@@ -482,12 +497,10 @@ export function VelaWorkbenchHost({
   });
 
   const isZh = locale === "zh-CN";
-  const connectT = useMemo(() => getWorkbenchMessages(locale).externalAiConnect, [locale]);
-  const wakeupT = useMemo(() => getWorkbenchMessages(locale).wakeup, [locale]);
+  const hostMessages = useMemo(() => getWorkbenchMessages(locale), [locale]);
+  const wakeupT = hostMessages.wakeup;
   const copy = useMemo(
     () => ({
-      badge: isZh ? "Vela 工作台" : "Vela Workspace",
-      gatewayOnly: isZh ? "经由权限网关" : "Via Permission Gateway",
       loading: isZh ? "正在加载历史 K 线…" : "Loading historical bars…",
       emptyInstrumentsTitle: isZh ? "暂无可用交易标的" : "No active instruments available",
       emptyInstrumentsBody: isZh
@@ -529,7 +542,6 @@ export function VelaWorkbenchHost({
       fallbackTitle: isZh
         ? "当前运行环境不支持画布渲染（无头模式），已保留权限网关数据源与工作台配置"
         : "Canvas rendering is unavailable in this environment; Permission Gateway providers remain wired",
-      attributionPrefix: isZh ? "图表引擎：" : "Charts powered by",
     }),
     [isZh],
   );
@@ -624,14 +636,12 @@ export function VelaWorkbenchHost({
       isCurrentInstrumentWatched:
         currentInstrumentId.length > 0 &&
         watchedHumanInstrumentIds.includes(currentInstrumentId),
-      externalAgentActivity,
     };
   }, [
     activeMarketSubpanes,
     effectiveDrafts,
     effectivePlugins,
     effectiveSnapshotId,
-    externalAgentActivity,
     initialSymbol,
     locale,
     snapshotReplayState.active,
@@ -658,9 +668,6 @@ export function VelaWorkbenchHost({
       }
       const ctx = workbenchCtxRef.current;
       ctx?.openDownloadsModal(ctx.activeInstrument ?? undefined);
-    },
-    onOpenExternalAiConnect: () => {
-      setExternalAiConnectOpen(true);
     },
     onToggleWatchCurrent: async () => {
       const targetId =
@@ -802,6 +809,7 @@ export function VelaWorkbenchHost({
   };
 
   useEffect(() => {
+    if (workbenchCtx?.externalAgentActivity !== undefined) return;
     if (!gatewayClient.getExternalAgentActivity) return;
     let active = true;
     const poll = () => {
@@ -809,7 +817,7 @@ export function VelaWorkbenchHost({
         .getExternalAgentActivity!()
         .then((summary) => {
           if (active) {
-            setExternalAgentActivity(summary);
+            setLocalExternalAgentActivity(summary);
           }
         })
         .catch(() => {});
@@ -820,7 +828,7 @@ export function VelaWorkbenchHost({
       active = false;
       clearInterval(timer);
     };
-  }, [gatewayClient]);
+  }, [gatewayClient, workbenchCtx?.externalAgentActivity]);
 
   const notifyActiveBarsFromProvider = useCallback(
     (venueName: string, instrumentId: string, timeframe: Timeframe) => {
@@ -1232,7 +1240,6 @@ export function VelaWorkbenchHost({
 
     const stableChromeCallbacks: TalariaChromeCallbacks = {
       onOpenDownloads: () => chromeCallbacksRef.current.onOpenDownloads?.(),
-      onOpenExternalAiConnect: () => chromeCallbacksRef.current.onOpenExternalAiConnect?.(),
       onToggleWatchCurrent: () =>
         chromeCallbacksRef.current.onToggleWatchCurrent?.() ?? Promise.resolve(),
       onFreezeSnapshot: () =>
@@ -2257,6 +2264,47 @@ export function VelaWorkbenchHost({
   const mutedColor = isDark ? "#94a3b8" : "#475569";
   const surfaceBg = isDark ? "#0b1120" : "#ffffff";
 
+  const latestFundingRecord = workbenchCtx?.latestDerivatives?.funding_rate;
+  const openConnectModal = useCallback(() => {
+    if (workbenchCtxRef.current?.openExternalAiConnect) {
+      workbenchCtxRef.current.openExternalAiConnect();
+      return;
+    }
+    setLocalExternalAiConnectOpen(true);
+  }, []);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || mountedMode !== "vela") return;
+    const measure = () => {
+      const hostRect = container.getBoundingClientRect();
+      const legendEl = container.querySelector<HTMLElement>(".vela-legend, [data-vela-legend]");
+      if (!legendEl || hostRect.width <= 0) {
+        setFundingOverlayOffset((prev) =>
+          prev.left === 52 && prev.top === 100 ? prev : { left: 52, top: 100 },
+        );
+        return;
+      }
+      const legendRect = legendEl.getBoundingClientRect();
+      if (legendRect.height <= 0) {
+        setFundingOverlayOffset((prev) =>
+          prev.left === 52 && prev.top === 100 ? prev : { left: 52, top: 100 },
+        );
+        return;
+      }
+      const nextLeft = Math.max(48, Math.round(legendRect.left - hostRect.left));
+      const nextTop = Math.max(36, Math.round(legendRect.bottom - hostRect.top + 4));
+      setFundingOverlayOffset((prev) =>
+        prev.left === nextLeft && prev.top === nextTop ? prev : { left: nextLeft, top: nextTop },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [mountedMode, latestFundingRecord?.value, locale]);
+
   return (
     <section
       className={`vela-workbench-host theme-${theme}`}
@@ -2293,25 +2341,6 @@ export function VelaWorkbenchHost({
           flexShrink: 0,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <span
-            style={{
-              fontWeight: 600,
-              padding: "2px 6px",
-              borderRadius: 4,
-              border: `1px solid ${borderColor}`,
-            }}
-          >
-            {copy.badge}
-          </span>
-          <span style={{ color: mutedColor }}>{copy.gatewayOnly}</span>
-          {loadingCount > 0 && (
-            <span data-testid="vela-loading-state" style={{ color: "#38bdf8" }}>
-              {copy.loading}
-            </span>
-          )}
-        </div>
-
         {workbenchCtx && (
           <div className="vela-source-filter-bar" data-testid="vela-source-filter-bar">
             {ALL_OUTPUT_SOURCES.map((source: OutputSource) => {
@@ -2441,34 +2470,11 @@ export function VelaWorkbenchHost({
               onClearFocus={handleClearWakeupFocus}
               onUpdateWakeupStatus={workbenchCtx?.updateWakeupStatus}
               onSetWebhookConfig={workbenchCtx?.setWebhookConfig}
-              onOpenConnectModal={() => setExternalAiConnectOpen(true)}
+              onOpenConnectModal={openConnectModal}
               onInspectSnapshot={workbenchCtx?.inspectSnapshot}
               plugins={effectivePlugins}
             />
           </div>
-          <button
-            type="button"
-            className={`btn-secondary btn-xs external-ai-trigger-btn ${
-              externalAgentActivity?.status === "online" ? "is-online" : "is-idle"
-            }`}
-            data-testid="external-ai-connect-trigger"
-            data-agent-status={
-              workbenchCtx?.wsStatus === "disconnected"
-                ? "disconnected"
-                : externalAgentActivity?.status === "online"
-                  ? "online"
-                  : "idle"
-            }
-            onClick={() => setExternalAiConnectOpen(true)}
-          >
-            <span className="external-ai-trigger-dot" aria-hidden="true" />
-            <span>{connectT.triggerLabel}</span>
-            {externalAgentActivity && externalAgentActivity.activeClientCount > 0 && (
-              <span className="external-ai-trigger-count">
-                {externalAgentActivity.activeClientCount}
-              </span>
-            )}
-          </button>
           <button
             type="button"
             className="btn-secondary btn-xs"
@@ -2775,6 +2781,44 @@ export function VelaWorkbenchHost({
           style={{ width: "100%", height: "100%", minWidth: 0, minHeight: 0 }}
         />
 
+        {latestFundingRecord?.value && (
+          <div
+            className="chart-funding-overlay mono-small"
+            data-testid="chart-funding-overlay"
+            aria-label={hostMessages.fundingOverlayAria}
+            title={`${hostMessages.derivFunding}${
+              latestFundingRecord.fundingIntervalHours
+                ? hostMessages.fundingIntervalLabel(latestFundingRecord.fundingIntervalHours)
+                : ""
+            }`}
+            style={{
+              left: fundingOverlayOffset.left,
+              top: fundingOverlayOffset.top,
+            }}
+          >
+            <span>
+              {hostMessages.fundingRateShortLabel} {formatFundingPct(latestFundingRecord.value)}
+            </span>
+            {latestFundingRecord.nextFundingTs !== undefined && (
+              <span className="chart-funding-settle">
+                · {hostMessages.nextFundingShortLabel}{" "}
+                {formatLocalMinuteLabel(latestFundingRecord.nextFundingTs)}
+              </span>
+            )}
+          </div>
+        )}
+
+        {loadingCount > 0 && (
+          <div
+            className="vela-loading-pill"
+            data-testid="vela-loading-state"
+            role="status"
+            aria-live="polite"
+          >
+            {copy.loading}
+          </div>
+        )}
+
         {mountedMode === "vela" &&
           bridgeRef.current &&
           workspaceRef.current?.cells().map((cell) => (
@@ -2855,40 +2899,6 @@ export function VelaWorkbenchHost({
 
       {workbenchCtx && <ExecutionTerminalDock />}
 
-      <footer
-        data-testid="vela-attribution"
-        style={{
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          padding: "3px 10px",
-          borderTop: `1px solid ${borderColor}`,
-          background: barBg,
-          color: mutedColor,
-          fontSize: 11,
-          flexShrink: 0,
-        }}
-      >
-        <span>
-          {copy.attributionPrefix}{" "}
-          <a
-            href="https://velacharts.dev"
-            target="_blank"
-            rel="noreferrer"
-            style={{ color: textColor, textDecoration: "underline" }}
-          >
-            Vela
-          </a>{" "}
-          (Apache-2.0)
-        </span>
-        <span>
-          {registeredVenueList.map((v) => v.toUpperCase()).join(" · ") ||
-            (isZh ? "权限网关" : "Gateway")}
-        </span>
-      </footer>
-
       {workbenchCtx &&
         portals.watchlist &&
         createPortal(
@@ -2910,16 +2920,18 @@ export function VelaWorkbenchHost({
       {workbenchCtx &&
         portals.alertsDockBody &&
         createPortal(<AlertsAuditPanel section={alertsDockState.section} />, portals.alertsDockBody)}
-      <ExternalAiConnectModal
-        open={externalAiConnectOpen}
-        onClose={() => setExternalAiConnectOpen(false)}
-        locale={locale}
-        theme={theme}
-        gatewayClient={gatewayClient}
-        wsStatus={workbenchCtx?.wsStatus}
-        activity={externalAgentActivity}
-        onActivityUpdated={setExternalAgentActivity}
-      />
+      {!hasHostExternalAiModal && (
+        <ExternalAiConnectModal
+          open={localExternalAiConnectOpen}
+          onClose={() => setLocalExternalAiConnectOpen(false)}
+          locale={locale}
+          theme={theme}
+          gatewayClient={gatewayClient}
+          wsStatus={workbenchCtx?.wsStatus}
+          activity={externalAgentActivity}
+          onActivityUpdated={setLocalExternalAgentActivity}
+        />
+      )}
     </section>
   );
 }

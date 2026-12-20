@@ -666,8 +666,9 @@ describe("Ticket 06 — SystemHealthPanel UI, filters, wrapping, locales, themes
     // Quick action: Focus Instrument
     fireEvent.click(screen.getByTestId("anomaly-focus-anom-active-1"));
     await waitFor(() => {
-      const rightMeta = document.querySelector(".statusbar-right")?.textContent ?? "";
-      expect(rightMeta).toContain("BINANCE:ETH-USDT-PERP");
+      expect(
+        vi.mocked(client.queryBars).mock.calls.some((call) => call[0] === "BINANCE:ETH-USDT-PERP"),
+      ).toBe(true);
     });
 
     // Quick action: Open Data Downloads
@@ -690,9 +691,10 @@ describe("Ticket 06 — SystemHealthPanel UI, filters, wrapping, locales, themes
     expect(resolvedItem.textContent).toContain("stable_window_30s");
     expect(resolvedItem.textContent).toContain("Resolved:");
 
-    // Switch locale to zh-CN and theme to light
-    fireEvent.click(screen.getByTestId("locale-toggle"));
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
+    // Switch locale to zh-CN and theme to light via settings popover
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
     await waitFor(() => {
       const shell = document.querySelector(".workbench-shell");
       expect(shell?.getAttribute("data-workbench-locale")).toBe("zh-CN");
@@ -992,9 +994,9 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
 
     await waitFor(() => {
       expect(screen.getByTestId("system-health-panel")).toBeTruthy();
-      expect(document.querySelector(".statusbar-right")?.textContent).toContain(
-        "BINANCE:ETH-USDT-PERP",
-      );
+      expect(
+        vi.mocked(client.queryBars).mock.calls.some((call) => call[0] === "BINANCE:ETH-USDT-PERP"),
+      ).toBe(true);
     });
   });
 
@@ -1225,9 +1227,9 @@ describe("Ticket 06 — DesktopRuntimeMonitor 5-minute cooldown, severity gating
       />,
     );
 
-    // Click consolidated upstream pill -> opens SystemHealthPanel
-    const upstreamPill = await screen.findByTestId("statusbar-upstream-feed");
-    fireEvent.click(upstreamPill);
+    // Click merged health/upstream pill -> opens SystemHealthPanel
+    const healthPill = await screen.findByTestId("statusbar-health-trigger");
+    fireEvent.click(healthPill);
     expect(await screen.findByTestId("system-health-panel")).toBeTruthy();
     fireEvent.click(screen.getByTestId("system-health-close"));
 

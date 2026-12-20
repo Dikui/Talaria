@@ -1404,23 +1404,8 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
 
     const ctx = spy.getContext();
     const topbarList = widgetActions("topbar", ctx);
-    const connectAct = topbarList.find((a) => a.id === TALARIA_ACTION_IDS.externalAiConnect);
-    expect(connectAct).toBeDefined();
-
-    const trigger = screen.getByTestId("external-ai-connect-trigger");
-    await waitFor(() => {
-      expect(trigger.getAttribute("data-agent-status")).toBe("online");
-    });
-
-    await act(async () => {
-      connectAct!.run(ctx);
-    });
-    await waitFor(() => {
-      expect(screen.getByTestId("external-ai-connect-dialog")).toBeTruthy();
-      expect(screen.getByTestId("external-ai-mcp-url").textContent).toBe(
-        "http://127.0.0.1:47821/mcp",
-      );
-    });
+    expect(topbarList.find((a) => a.id === "talaria.external-ai-connect")).toBeUndefined();
+    expect(screen.queryByTestId("external-ai-connect-trigger")).toBeNull();
   });
 
   it("preserves dialog DOM nodes across live tick updates and disables a plugin on single click with pending feedback", async () => {

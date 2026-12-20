@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
+import { Bell, Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
   MAX_PINNED_COLLECTORS,
@@ -95,6 +95,7 @@ import {
 import { DataDownloadsModal } from "./components/DataDownloadsModal.js";
 import { LedgerJournalWorkspace } from "./components/LedgerJournalWorkspace.js";
 import { NotificationSettingsModal } from "./components/NotificationSettingsModal.js";
+import { ExternalAiConnectModal } from "./components/ExternalAiConnectModal.js";
 import { StrategyLabWorkspace } from "./components/StrategyLabWorkspace.js";
 import {
   SystemHealthPanel,
@@ -128,14 +129,12 @@ import {
   upsertLiveDerivativeRecord,
 } from "./lib/chart-telemetry.js";
 import {
-  formatDisplayPrice,
-  formatFundingPct,
   formatLocalMinuteLabel,
   formatReadableDecimal,
 } from "./lib/format.js";
 import {
   GatewayHttpError,
-  isPluginDescriptorEnabled,
+  type ExternalAgentActivitySummary,
   type HumanOverlayEditInput,
   type PatchWatchlistPayload,
   type PluginDescriptor,
@@ -144,9 +143,11 @@ import {
   type WsConnectionStatus,
 } from "./lib/gateway-client.js";
 import {
+  formatSubAccountModeLabel,
   formatSubAccountOptionLabel,
   getWorkbenchMessages,
   localizeHealthAnomalyMessage,
+  localizeSubAccountDisplayName,
   persistLocalePreference,
   resolveInitialLocale,
   syncDocumentLocale,
@@ -496,6 +497,12 @@ export function App({
   const [systemAnomalies, setSystemAnomalies] = useState<readonly SystemAnomalyRecord[]>([]);
   const [systemHealthPanelOpen, setSystemHealthPanelOpen] = useState<boolean>(false);
   const [notificationSettingsOpen, setNotificationSettingsOpen] = useState<boolean>(false);
+  const [externalAiConnectOpen, setExternalAiConnectOpen] = useState<boolean>(false);
+  const [externalAgentActivity, setExternalAgentActivity] =
+    useState<ExternalAgentActivitySummary | null>(null);
+  const openExternalAiConnect = useCallback(() => {
+    setExternalAiConnectOpen(true);
+  }, []);
   const [keepDaemonOnClose, setKeepDaemonOnClose] = useState<boolean>(
     initialKeepDaemonOnClose,
   );
@@ -3932,6 +3939,27 @@ export function App({
     setNotificationSettingsOpen((open) => !open);
   }, []);
 
+  useEffect(() => {
+    if (!gatewayClient.getExternalAgentActivity) return;
+    let active = true;
+    const poll = () => {
+      void gatewayClient
+        .getExternalAgentActivity!()
+        .then((summary) => {
+          if (active) {
+            setExternalAgentActivity(summary);
+          }
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, 10_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [gatewayClient]);
+
   const refreshWakeupState = useCallback(async () => {
     const [focusRes, listRes, webhookRes] = await Promise.all([
       gatewayClient.getActiveWakeupFocus
@@ -4078,6 +4106,8 @@ export function App({
     systemAnomalies,
     systemHealthPanelOpen,
     notificationSettingsOpen,
+    externalAgentActivity,
+    externalAiConnectOpen,
     aiUnreadCount,
     keepDaemonOnClose,
     daemonStatus,
@@ -4190,6 +4220,7 @@ export function App({
     toggleSystemHealthPanel,
     setNotificationSettingsOpen,
     toggleNotificationSettings,
+    openExternalAiConnect,
     refreshSystemHealth,
     clearAiUnreadCount,
     subAccounts,
@@ -4241,7 +4272,6 @@ export function App({
     return () => clearInterval(timer);
   }, []);
 
-  const enabledPluginCount = plugins.filter(isPluginDescriptorEnabled).length;
   const upstreamHealth = useMemo(
     () =>
       summarizeUpstreamFeedHealth({
@@ -4264,6 +4294,7 @@ export function App({
     [systemHealth, systemAnomalies, feedStatuses, messages],
   );
   const shortLocale: "zh" | "en" = locale === "zh-CN" ? "zh" : "en";
+  const isDaemonAbnormal = daemonStatus.state !== "running";
   const effectiveStopState: "idle" | "pending" | "unconfirmed" | "locked" =
     systemMode === "LATCHED_STOP"
       ? "locked"
@@ -4279,7 +4310,9 @@ export function App({
         ? messages.stopModeUnconfirmed
         : effectiveStopState === "locked"
           ? messages.stopModeLocked
-          : messages.systemMode[systemMode];
+          : isDaemonAbnormal
+            ? messages.daemonStateLabels[daemonStatus.state]
+            : messages.systemMode[systemMode];
   const headerModeToneClass =
     effectiveStopState === "locked"
       ? "is-locked"
@@ -4287,11 +4320,15 @@ export function App({
         ? "is-pending"
         : effectiveStopState === "unconfirmed"
           ? "is-unconfirmed"
-          : systemMode === "ACTIVE"
-            ? "is-active"
-            : systemMode === "REDUCING"
-              ? "is-reducing"
-              : "is-analysis";
+          : daemonStatus.state === "stopped"
+            ? "is-locked"
+            : daemonStatus.state === "recovering"
+              ? "is-pending"
+              : systemMode === "ACTIVE"
+                ? "is-active"
+                : systemMode === "REDUCING"
+                  ? "is-reducing"
+                  : "is-analysis";
   const headerStopBtnLabel =
     effectiveStopState === "pending"
       ? messages.emergencyStopPendingBtn
@@ -4425,11 +4462,39 @@ export function App({
       r.status !== "LIQUIDATED",
   ).length;
   const pendingDraftBadgeCount = drafts.filter((d) => d.status === "PENDING_REVIEW").length;
-  const latestTickerClose =
-    focusedEffectiveBars.length > 0
-      ? focusedEffectiveBars[focusedEffectiveBars.length - 1]!.close
-      : undefined;
-  const latestFundingValue = focusedEffectiveLatestDerivatives.funding_rate?.value;
+  const activeSubAccount =
+    subAccounts.find((sa) => sa.subAccountId === activeSubAccountId) ?? subAccounts[0] ?? null;
+  const activeAccountEquity =
+    accountSummary && accountSummary.config.subAccountId === activeSubAccountId
+      ? accountSummary
+      : null;
+  const externalAiStatus: "online" | "idle" | "disconnected" =
+    wsStatus === "disconnected"
+      ? "disconnected"
+      : externalAgentActivity?.status === "online"
+        ? "online"
+        : "idle";
+  const externalAiClientCount = externalAgentActivity?.activeClientCount ?? 0;
+  const registeredVenueList = useMemo(() => {
+    const activeVenues = venues.filter((v) => v.status === "ACTIVE").map((v) => v.venue.toUpperCase());
+    if (activeVenues.length > 0) return Array.from(new Set(activeVenues));
+    return Array.from(new Set(venues.map((v) => v.venue.toUpperCase())));
+  }, [venues]);
+  const isUpstreamRealAlert = upstreamHealth.isAlert && wsStatus !== "disconnected";
+  const isHealthQuiet =
+    statusbarHealth.state === "healthy" &&
+    !isUpstreamRealAlert &&
+    statusbarHealth.activeAnomalyCount === 0;
+  const mergedHealthState: "healthy" | "degraded" | "unhealthy" = statusbarHealth.state;
+  const mergedHealthPrimaryLabel =
+    mergedHealthState === "healthy"
+      ? messages.statusbarHealthHealthyLabel
+      : mergedHealthState === "degraded"
+        ? messages.statusbarHealthDegradedLabel
+        : messages.statusbarHealthUnhealthyLabel;
+  const mergedHealthTooltip = [statusbarHealth.tooltip, messages.upstreamTooltip(upstreamHealth)]
+    .filter(Boolean)
+    .join("\n");
 
   return (
     <WorkbenchContext.Provider value={contextValue}>
@@ -4488,42 +4553,49 @@ export function App({
             </nav>
           </div>
 
-          <div className="header-market-ticker mono-small" data-testid="header-market-ticker">
-            <strong>{focusedEffectiveInstrumentId}</strong>
-            {latestTickerClose && (
-              <span className="ticker-price">
-                {formatDisplayPrice(latestTickerClose, activeInstrument?.priceScale)}
-              </span>
-            )}
-            {latestFundingValue && (
-              <span className="ticker-meta" title={messages.derivFunding}>
-                {messages.fundingRateShortLabel} {formatFundingPct(latestFundingValue)}
-              </span>
-            )}
-            {accountSummary && accountSummary.config.subAccountId === activeSubAccountId && (
-              <span className="ticker-meta" title={accountSummary.equity}>
-                {messages.executionPanel.equityLabel}{" "}
-                <strong>{formatReadableDecimal(accountSummary.equity, 2)}</strong>{" "}
-                {accountSummary.config.quoteAsset}
-              </span>
-            )}
-          </div>
-
           <div className="header-status">
-            {subAccounts.length > 0 && (
-              <select
-                className="compact-input header-subaccount-select"
-                data-testid="header-subaccount-select"
-                aria-label={messages.executionPanel.subAccountLabel}
-                value={activeSubAccountId}
-                onChange={(e) => selectSubAccount(e.target.value)}
+            {activeSubAccount && (
+              <div
+                className="header-account-chip"
+                data-testid="header-account-chip"
+                title={localizeSubAccountDisplayName(activeSubAccount.displayName, locale)}
               >
-                {subAccounts.map((sa) => (
-                  <option key={sa.subAccountId} value={sa.subAccountId}>
-                    {formatSubAccountOptionLabel(sa, locale)}
-                  </option>
-                ))}
-              </select>
+                <span
+                  className={`header-account-type-badge is-${activeSubAccount.mode.toLowerCase()}`}
+                  data-testid="header-account-type-badge"
+                >
+                  {formatSubAccountModeLabel(activeSubAccount.mode, locale)}
+                </span>
+                <span className="header-account-name" data-testid="header-account-name">
+                  {localizeSubAccountDisplayName(activeSubAccount.displayName, locale)}
+                </span>
+                {activeAccountEquity && (
+                  <span
+                    className="header-account-equity mono-small"
+                    data-testid="header-account-equity"
+                    title={activeAccountEquity.equity}
+                  >
+                    {formatReadableDecimal(activeAccountEquity.equity, 2)}{" "}
+                    {activeAccountEquity.config.quoteAsset}
+                  </span>
+                )}
+                <span className="header-account-caret" aria-hidden="true">
+                  ▾
+                </span>
+                <select
+                  className="header-subaccount-select-overlay"
+                  data-testid="header-subaccount-select"
+                  aria-label={messages.executionPanel.subAccountLabel}
+                  value={activeSubAccountId}
+                  onChange={(e) => selectSubAccount(e.target.value)}
+                >
+                  {subAccounts.map((sa) => (
+                    <option key={sa.subAccountId} value={sa.subAccountId}>
+                      {formatSubAccountOptionLabel(sa, locale)}
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
 
             <div className="header-stop-group">
@@ -4561,55 +4633,22 @@ export function App({
                 {headerStopBtnLabel}
               </button>
             </div>
-            <button
-              type="button"
-              className={`background-mode-indicator ${
-                daemonStatus.state === "recovering"
-                  ? "is-recovering"
-                  : daemonStatus.state === "stopped"
-                    ? "is-stopped"
-                    : keepDaemonOnClose
-                      ? "is-on"
-                      : "is-off"
-              }`}
-              data-testid="background-mode-indicator"
-              data-background-mode={keepDaemonOnClose ? "on" : "off"}
-              data-daemon-state={daemonStatus.state}
-              aria-label={
-                daemonStatus.state !== "running"
-                  ? messages.daemonStateLabels[daemonStatus.state]
-                  : keepDaemonOnClose
-                    ? messages.backgroundModeOnBadge
-                    : messages.backgroundModeOffBadge
-              }
-              data-tooltip={messages.backgroundModeHint}
-              data-tooltip-placement="bottom"
-              onClick={() => setSettingsMenuOpen((v) => !v)}
-            >
-              <span className="background-mode-dot" aria-hidden="true" />
-              <span>
-                {daemonStatus.state !== "running"
-                  ? messages.daemonStateLabels[daemonStatus.state]
-                  : keepDaemonOnClose
-                    ? messages.backgroundModeOnBadge
-                    : messages.backgroundModeOffBadge}
-              </span>
-            </button>
 
             <button
               type="button"
-              className="btn-icon header-theme-btn"
-              data-testid="header-theme-btn"
-              aria-label={theme === "dark" ? messages.lightMode : messages.darkMode}
-              data-tooltip={theme === "dark" ? messages.lightMode : messages.darkMode}
+              className={`btn-secondary btn-xs external-ai-trigger-btn header-external-ai-btn is-${externalAiStatus}`}
+              data-testid="header-external-ai-btn"
+              data-agent-status={externalAiStatus}
+              aria-label={messages.externalAiBtnAria(externalAiStatus, externalAiClientCount)}
+              data-tooltip={messages.externalAiBtnAria(externalAiStatus, externalAiClientCount)}
               data-tooltip-placement="bottom"
-              onClick={toggleTheme}
+              onClick={openExternalAiConnect}
             >
-              {theme === "dark" ? (
-                <Sun size={14} aria-hidden="true" />
-              ) : (
-                <Moon size={14} aria-hidden="true" />
-              )}
+              <span className="external-ai-trigger-dot" aria-hidden="true" />
+              <span className="header-external-ai-label">
+                {messages.externalAiConnect.triggerLabel}
+              </span>
+              <span className="external-ai-trigger-count mono-small">{externalAiClientCount}</span>
             </button>
 
             <div className="header-settings-wrap" ref={settingsRef}>
@@ -4659,24 +4698,90 @@ export function App({
                     <span>{messages.keepDaemon}</span>
                   </label>
                   <p className="settings-background-hint">{messages.backgroundModeHint}</p>
+                  <div className="settings-menu-divider" />
+                  <button
+                    type="button"
+                    className="settings-menu-action"
+                    data-testid="settings-theme-btn"
+                    onClick={toggleTheme}
+                  >
+                    <span className="settings-menu-action-label">
+                      {theme === "dark" ? (
+                        <Sun size={13} aria-hidden="true" />
+                      ) : (
+                        <Moon size={13} aria-hidden="true" />
+                      )}
+                      <span>{messages.settingsThemeLabel}</span>
+                    </span>
+                    <span className="settings-menu-action-value">
+                      {theme === "dark" ? messages.lightMode : messages.darkMode}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-menu-action"
+                    data-testid="settings-locale-btn"
+                    onClick={toggleLocale}
+                  >
+                    <span className="settings-menu-action-label">
+                      <Languages size={13} aria-hidden="true" />
+                      <span>{messages.settingsLocaleLabel}</span>
+                    </span>
+                    <span className="settings-menu-action-value">{messages.localeButtonText}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="settings-menu-action"
+                    data-testid="settings-notifications-btn"
+                    onClick={() => {
+                      setSettingsMenuOpen(false);
+                      setNotificationSettingsOpen(true);
+                    }}
+                  >
+                    <span className="settings-menu-action-label">
+                      <Bell size={13} aria-hidden="true" />
+                      <span>{messages.settingsNotificationsLabel}</span>
+                    </span>
+                  </button>
+                  <div className="settings-menu-divider" />
+                  <div className="settings-about-row">
+                    {messages.chartEngineAttributionPrefix}{" "}
+                    <a href="https://velacharts.dev" target="_blank" rel="noreferrer">
+                      Vela
+                    </a>{" "}
+                    (Apache-2.0)
+                  </div>
                 </div>
               )}
             </div>
-
-            <button
-              type="button"
-              className="btn-secondary btn-xs header-locale-btn"
-              data-testid="locale-toggle"
-              aria-label={messages.localeButtonAria}
-              data-tooltip={messages.localeButtonAria}
-              data-tooltip-placement="bottom"
-              onClick={toggleLocale}
-            >
-              <Languages size={12} aria-hidden="true" />
-              <span>{messages.localeButtonText}</span>
-            </button>
           </div>
         </header>
+
+        {daemonStatus.state !== "running" && (
+          <div
+            className={`daemon-status-banner is-${daemonStatus.state}`}
+            role="alert"
+            data-testid="daemon-status-banner"
+            data-daemon-state={daemonStatus.state}
+          >
+            <div className="daemon-status-banner-copy">
+              <strong>{messages.daemonStateLabels[daemonStatus.state]}</strong>
+              <span>{messages.daemonStatusBannerHint(daemonStatus.state)}</span>
+            </div>
+            {daemonStatus.state === "stopped" &&
+              typeof window !== "undefined" &&
+              window.talariaBridge?.recoverDaemon && (
+                <button
+                  type="button"
+                  className="btn-primary btn-xs"
+                  data-testid="daemon-banner-recover-btn"
+                  onClick={() => void recoverDaemon()}
+                >
+                  {messages.recoverDaemonBtn}
+                </button>
+              )}
+          </div>
+        )}
 
         {systemMode === "LATCHED_STOP" && (
           <div className="latching-stop-banner" role="alert" data-testid="latching-stop-banner">
@@ -4817,66 +4922,47 @@ export function App({
                   ? messages.localConnConnecting
                   : messages.localConnOffline}
             </span>
-            <div className="statusbar-health-cluster" data-testid="statusbar-health-cluster">
-              <button
-                type="button"
-                className={`health-trigger-pill is-${statusbarHealth.state}${
-                  systemHealthPanelOpen ? " is-open" : ""
-                }`}
-                data-testid="statusbar-health-trigger"
-                data-health-state={statusbarHealth.state}
-                data-active-anomalies={statusbarHealth.activeAnomalyCount}
-                aria-expanded={systemHealthPanelOpen}
-                aria-label={messages.systemHealthUi.pillAria(
-                  statusbarHealth.state,
-                  statusbarHealth.activeAnomalyCount,
-                )}
-                data-tooltip={statusbarHealth.tooltip}
-                data-tooltip-placement="top"
-                onClick={toggleSystemHealthPanel}
-              >
-                <span className="health-trigger-dot" aria-hidden="true" />
-                <span className="health-trigger-label">
-                  {messages.systemHealthUi.pillLabels[statusbarHealth.state]}
-                </span>
-                {statusbarHealth.activeAnomalyCount > 0 && (
-                  <span
-                    className="health-trigger-badge mono-small"
-                    data-testid="statusbar-health-badge"
-                  >
-                    {statusbarHealth.activeAnomalyCount}
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                className={`upstream-pill upstream-${upstreamHealth.state.toLowerCase()}${upstreamHealth.isAlert ? " is-alert" : ""}`}
-                data-testid="statusbar-upstream-feed"
-                data-upstream-state={upstreamHealth.state}
-                data-tooltip={messages.upstreamTooltip(upstreamHealth)}
-                data-tooltip-placement="top"
-                onClick={toggleSystemHealthPanel}
-              >
-                {upstreamHealth.isAlert ? "⚠ " : ""}
+            <button
+              type="button"
+              className={`health-trigger-pill is-${mergedHealthState}${
+                isHealthQuiet ? " is-quiet" : ""
+              }${isUpstreamRealAlert ? " is-alert" : ""}${
+                systemHealthPanelOpen ? " is-open" : ""
+              }`}
+              data-testid="statusbar-health-trigger"
+              data-health-state={mergedHealthState}
+              data-active-anomalies={statusbarHealth.activeAnomalyCount}
+              data-upstream-state={upstreamHealth.state}
+              aria-expanded={systemHealthPanelOpen}
+              aria-label={messages.systemHealthUi.pillAria(
+                mergedHealthState,
+                statusbarHealth.activeAnomalyCount,
+              )}
+              data-tooltip={mergedHealthTooltip}
+              data-tooltip-placement="top"
+              onClick={toggleSystemHealthPanel}
+            >
+              <span className="health-trigger-dot" aria-hidden="true" />
+              <span className="health-trigger-label">
+                {isUpstreamRealAlert ? "⚠ " : ""}
+                {mergedHealthPrimaryLabel}
+                {" · "}
                 {messages.upstreamLabels[upstreamHealth.state]}
                 {upstreamHealth.maxReconnectAttempt > 0
                   ? ` (${upstreamHealth.maxReconnectAttempt})`
                   : ""}
-                {upstreamHealth.isAlert && upstreamHealth.reason
+                {isUpstreamRealAlert && upstreamHealth.reason
                   ? ` · ${localizeHealthAnomalyMessage("", upstreamHealth.reason, locale)}`
                   : ""}
-              </button>
-            </div>
-            <button
-              type="button"
-              className={`statusbar-notifications-trigger${notificationSettingsOpen ? " is-open" : ""}`}
-              data-testid="statusbar-notifications-trigger"
-              aria-expanded={notificationSettingsOpen}
-              data-tooltip={messages.notificationsUi.triggerTooltip}
-              data-tooltip-placement="top"
-              onClick={toggleNotificationSettings}
-            >
-              <span>{messages.notificationsUi.triggerLabel}</span>
+              </span>
+              {statusbarHealth.activeAnomalyCount > 0 && (
+                <span
+                  className="health-trigger-badge mono-small"
+                  data-testid="statusbar-health-badge"
+                >
+                  {statusbarHealth.activeAnomalyCount}
+                </span>
+              )}
             </button>
             {focusedBarGaps.length > 0 && (
               <span
@@ -4929,15 +5015,15 @@ export function App({
             )}
           </div>
           <div className="statusbar-right">
-            <span className="statusbar-meta mono-small">{focusedEffectiveInstrumentId}</span>
-            {activeInstrument && (
-              <span className="statusbar-meta mono-small">
-                {messages.priceTickLabel} {activeInstrument.priceTick}
-              </span>
-            )}
-            <span className="statusbar-meta">
-              {enabledPluginCount}/{plugins.length} {messages.railPlugins} ·{" "}
-              {focusedEffectiveFilteredOverlays.length} {messages.railOverlays}
+            <span className="statusbar-meta mono-small" data-testid="statusbar-venues">
+              {registeredVenueList.join(" · ") || messages.gatewayFallbackVenue}
+            </span>
+            <span className="statusbar-meta statusbar-attribution" data-testid="statusbar-attribution">
+              {messages.chartEngineAttributionPrefix}{" "}
+              <a href="https://velacharts.dev" target="_blank" rel="noreferrer">
+                Vela
+              </a>{" "}
+              (Apache-2.0)
             </span>
           </div>
         </footer>
@@ -4949,6 +5035,16 @@ export function App({
           gatewayClient={gatewayClient}
           locale={locale}
           theme={theme}
+        />
+        <ExternalAiConnectModal
+          open={externalAiConnectOpen}
+          onClose={() => setExternalAiConnectOpen(false)}
+          locale={locale}
+          theme={theme}
+          gatewayClient={gatewayClient}
+          wsStatus={wsStatus}
+          activity={externalAgentActivity}
+          onActivityUpdated={setExternalAgentActivity}
         />
         <DataDownloadsModal
           open={downloadsOpen}

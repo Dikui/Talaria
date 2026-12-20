@@ -479,10 +479,8 @@ describe("VelaWorkbenchHost", () => {
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("light");
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("zh-Hans");
 
-    // Visible Apache-2.0 Vela attribution
-    const attribution = screen.getByTestId("vela-attribution");
-    expect(attribution.textContent).toContain("Vela");
-    expect(attribution.textContent).toContain("Apache-2.0");
+    // Vela attribution moved to App statusbar right (no standalone footer row inside VelaWorkbenchHost)
+    expect(screen.queryByTestId("vela-attribution")).toBeNull();
     expect(spy.registerProvider).not.toHaveBeenCalled();
   });
 
@@ -604,7 +602,7 @@ describe("VelaWorkbenchHost", () => {
     expect(screen.getByTestId("vela-empty-instruments")).toBeTruthy();
     expect(screen.getByTestId("vela-workspace-fallback")).toBeTruthy();
     expect(screen.getByTestId("vela-fallback-providers").textContent).toContain("数据源：binance、okx");
-    expect(screen.getByTestId("vela-attribution").textContent).toContain("Apache-2.0");
+    expect(screen.queryByTestId("vela-attribution")).toBeNull();
 
     fireEvent.click(screen.getByText("历史数据下载"));
     expect(onOpenDownloads).toHaveBeenCalledTimes(1);
@@ -628,14 +626,16 @@ describe("VelaWorkbenchHost", () => {
     });
     expect(screen.queryByTestId("vela-workspace-toggle")).toBeNull();
     expect(screen.queryByTestId("instrument-picker-trigger")).toBeNull();
-    expect(screen.getByTestId("vela-attribution")).toBeTruthy();
+    expect(screen.queryByTestId("vela-attribution")).toBeNull();
+    expect(screen.getByTestId("statusbar-attribution").textContent).toContain("Apache-2.0");
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("en");
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("dark");
 
-    // Locale and theme toggles sync live into VelaWorkbenchHost
-    fireEvent.click(screen.getByTestId("locale-toggle"));
+    // Locale and theme toggles inside settings popover sync live into VelaWorkbenchHost
+    fireEvent.click(screen.getByTestId("header-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-locale-btn"));
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-locale")).toBe("zh-Hans");
-    fireEvent.click(screen.getByTestId("header-theme-btn"));
+    fireEvent.click(screen.getByTestId("settings-theme-btn"));
     expect(screen.getByTestId("vela-workbench-host").getAttribute("data-theme")).toBe("light");
   });
 
