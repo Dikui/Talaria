@@ -569,6 +569,25 @@ function resolveTargetHostAndPort(options: https.RequestOptions): {
   return { targetHost, targetPort };
 }
 
+export interface ProxyTunnelAgentOptions {
+  readonly noProxy?: string;
+  readonly keepAlive?: boolean;
+  readonly keepAliveMsecs?: number;
+  readonly maxSockets?: number;
+  readonly maxFreeSockets?: number;
+  readonly timeout?: number;
+}
+
+function buildAgentSocketOptions(options: ProxyTunnelAgentOptions): https.AgentOptions {
+  return {
+    keepAlive: options.keepAlive ?? false,
+    ...(options.keepAliveMsecs !== undefined ? { keepAliveMsecs: options.keepAliveMsecs } : {}),
+    ...(options.maxSockets !== undefined ? { maxSockets: options.maxSockets } : {}),
+    ...(options.maxFreeSockets !== undefined ? { maxFreeSockets: options.maxFreeSockets } : {}),
+    ...(options.timeout !== undefined ? { timeout: options.timeout } : {}),
+  };
+}
+
 /**
  * Zero-dependency HTTPS tunnel agent using HTTP CONNECT for `ws` / `ccxt.pro` / `https` requests.
  * Honors `NO_PROXY` and always bypasses loopback targets.
@@ -577,8 +596,8 @@ export class ConnectProxyAgent extends https.Agent {
   readonly proxy: URL;
   readonly noProxy?: string;
 
-  constructor(proxyUrl: string, options: { readonly noProxy?: string } = {}) {
-    super({ keepAlive: false });
+  constructor(proxyUrl: string, options: ProxyTunnelAgentOptions = {}) {
+    super(buildAgentSocketOptions(options));
     const normalized = normalizeHttpProxyUrl(proxyUrl);
     if (!normalized) {
       throw new Error(`Invalid HTTP/HTTPS proxy URL: ${proxyUrl}`);
@@ -768,8 +787,8 @@ export class ConnectSocks5ProxyAgent extends https.Agent {
   readonly proxy: URL;
   readonly noProxy?: string;
 
-  constructor(proxyUrl: string, options: { readonly noProxy?: string } = {}) {
-    super({ keepAlive: false });
+  constructor(proxyUrl: string, options: ProxyTunnelAgentOptions = {}) {
+    super(buildAgentSocketOptions(options));
     const normalized = normalizeProxyUrl(proxyUrl);
     if (!normalized || !isSocksProxyUrl(normalized)) {
       throw new Error(`Invalid SOCKS5 proxy URL: ${proxyUrl}`);
@@ -880,6 +899,7 @@ export class ConnectSocks5ProxyAgent extends https.Agent {
 export type ProxyTunnelAgent = ConnectProxyAgent | ConnectSocks5ProxyAgent;
 
 const proxyAgentCache = new Map<string, ProxyTunnelAgent>();
+const fetchProxyAgentCache = new Map<string, ProxyTunnelAgent>();
 
 function getCachedProxyTunnelAgent(proxyUrl: string): ProxyTunnelAgent {
   const existing = proxyAgentCache.get(proxyUrl);
@@ -891,6 +911,37 @@ function getCachedProxyTunnelAgent(proxyUrl: string): ProxyTunnelAgent {
     : new ConnectProxyAgent(proxyUrl);
   proxyAgentCache.set(proxyUrl, created);
   return created;
+}
+
+function getCachedFetchProxyAgent(proxyUrl: string): ProxyTunnelAgent {
+  const existing = fetchProxyAgentCache.get(proxyUrl);
+  if (existing) {
+    return existing;
+  }
+  const agentOpts: ProxyTunnelAgentOptions = {
+    keepAlive: true,
+    keepAliveMsecs: 10_000,
+    maxSockets: 16,
+    maxFreeSockets: 8,
+    timeout: 30_000,
+  };
+  const created = isSocksProxyUrl(proxyUrl)
+    ? new ConnectSocks5ProxyAgent(proxyUrl, agentOpts)
+    : new ConnectProxyAgent(proxyUrl, agentOpts);
+  fetchProxyAgentCache.set(proxyUrl, created);
+  return created;
+}
+
+/** Destroys pooled proxy agents and clears caches (intended for tests). */
+export function destroyCachedProxyAgentsForTests(): void {
+  for (const agent of proxyAgentCache.values()) {
+    agent.destroy();
+  }
+  proxyAgentCache.clear();
+  for (const agent of fetchProxyAgentCache.values()) {
+    agent.destroy();
+  }
+  fetchProxyAgentCache.clear();
 }
 
 export interface BuildCcxtProxyOptionsConfig {
@@ -1017,6 +1068,7 @@ async function performNodeProxiedRequest(
   proxyUrl: string,
   init?: ProxiedFetchInit,
   hopsRemaining = MAX_REDIRECT_HOPS,
+  reusedSocketRetryAllowed = true,
 ): Promise<Response> {
   if (init?.signal?.aborted) {
     throw init.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
@@ -1041,7 +1093,7 @@ async function performNodeProxiedRequest(
       path: `${targetUrl.pathname}${targetUrl.search}`,
       method,
       headers,
-      agent: getCachedProxyTunnelAgent(proxyUrl),
+      agent: getCachedFetchProxyAgent(proxyUrl),
     };
   } else if (isSocksProxyUrl(proxyUrl)) {
     const tunnelAgent = getCachedProxyTunnelAgent(proxyUrl);
@@ -1087,89 +1139,118 @@ async function performNodeProxiedRequest(
     };
   }
 
-  const rawResponse = await new Promise<{
+  let rawResponse: {
     readonly status: number;
     readonly statusText: string;
     readonly headers: Headers;
     readonly body: Buffer;
-  }>((resolve, reject) => {
-    let settled = false;
-    const req = requestFn(requestOptions, (res) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (chunk: Buffer | string) => {
-        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  };
+  try {
+    rawResponse = await new Promise<{
+      readonly status: number;
+      readonly statusText: string;
+      readonly headers: Headers;
+      readonly body: Buffer;
+    }>((resolve, reject) => {
+      let settled = false;
+      const req = requestFn(requestOptions, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+        });
+        res.once("error", (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        });
+        res.once("end", () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          const responseHeaders = new Headers();
+          for (const [key, value] of Object.entries(res.headers)) {
+            if (value === undefined) continue;
+            if (Array.isArray(value)) {
+              for (const item of value) {
+                responseHeaders.append(key, item);
+              }
+            } else {
+              responseHeaders.set(key, value);
+            }
+          }
+          try {
+            const decoded = decodeResponseBody(
+              Buffer.concat(chunks),
+              responseHeaders.get("content-encoding") ?? undefined,
+            );
+            if (responseHeaders.has("content-encoding")) {
+              responseHeaders.delete("content-encoding");
+              responseHeaders.delete("content-length");
+            }
+            resolve({
+              status: res.statusCode ?? 200,
+              statusText: res.statusMessage ?? "",
+              headers: responseHeaders,
+              body: decoded,
+            });
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
       });
-      res.once("error", (err) => {
+
+      const onAbort = (): void => {
+        const reason =
+          init?.signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+        req.destroy(reason instanceof Error ? reason : new Error(String(reason)));
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(reason);
+        }
+      };
+
+      const cleanup = (): void => {
+        init?.signal?.removeEventListener("abort", onAbort);
+      };
+
+      init?.signal?.addEventListener("abort", onAbort, { once: true });
+
+      req.once("error", (err) => {
         if (settled) return;
         settled = true;
         cleanup();
+        if (
+          reusedSocketRetryAllowed &&
+          (method === "GET" || method === "HEAD") &&
+          req.reusedSocket &&
+          !init?.signal?.aborted
+        ) {
+          const retryErr = new Error("__TALARIA_RETRY_REUSED_SOCKET__");
+          (retryErr as { cause?: unknown }).cause = err;
+          reject(retryErr);
+          return;
+        }
         reject(err);
       });
-      res.once("end", () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        const responseHeaders = new Headers();
-        for (const [key, value] of Object.entries(res.headers)) {
-          if (value === undefined) continue;
-          if (Array.isArray(value)) {
-            for (const item of value) {
-              responseHeaders.append(key, item);
-            }
-          } else {
-            responseHeaders.set(key, value);
-          }
-        }
-        try {
-          const decoded = decodeResponseBody(
-            Buffer.concat(chunks),
-            responseHeaders.get("content-encoding") ?? undefined,
-          );
-          if (responseHeaders.has("content-encoding")) {
-            responseHeaders.delete("content-encoding");
-            responseHeaders.delete("content-length");
-          }
-          resolve({
-            status: res.statusCode ?? 200,
-            statusText: res.statusMessage ?? "",
-            headers: responseHeaders,
-            body: decoded,
-          });
-        } catch (err) {
-          reject(err instanceof Error ? err : new Error(String(err)));
-        }
-      });
-    });
 
-    const onAbort = (): void => {
-      const reason =
-        init?.signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
-      req.destroy(reason instanceof Error ? reason : new Error(String(reason)));
-      if (!settled) {
-        settled = true;
-        cleanup();
-        reject(reason);
+      if (init?.body !== undefined) {
+        req.write(init.body);
       }
-    };
-
-    const cleanup = (): void => {
-      init?.signal?.removeEventListener("abort", onAbort);
-    };
-
-    init?.signal?.addEventListener("abort", onAbort, { once: true });
-
-    req.once("error", (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
+      req.end();
     });
-
-    if (init?.body !== undefined) {
-      req.write(init.body);
+  } catch (err) {
+    if (
+      reusedSocketRetryAllowed &&
+      err instanceof Error &&
+      err.message === "__TALARIA_RETRY_REUSED_SOCKET__" &&
+      !init?.signal?.aborted
+    ) {
+      return performNodeProxiedRequest(targetUrl, proxyUrl, init, hopsRemaining, false);
     }
-    req.end();
-  });
+    throw err;
+  }
 
   if (
     rawResponse.status >= 300 &&
@@ -1280,6 +1361,7 @@ export function createProxiedWebSocket(
 }
 
 export const DEFAULT_UPSTREAM_REST_TIMEOUT_MS = 5_000;
+export const DEFAULT_BATCH_REST_TIMEOUT_MS = 15_000;
 
 /**
  * Runs an async request callback with an explicit timeout combined with an optional caller AbortSignal.

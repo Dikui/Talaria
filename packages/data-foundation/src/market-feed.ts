@@ -18,6 +18,7 @@ import {
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
 import {
+  DEFAULT_BATCH_REST_TIMEOUT_MS,
   DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
   createProxiedFetch,
   createProxiedWebSocket,
@@ -194,6 +195,7 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly fundingSettlementDelayMs?: number;
   readonly proxyUrl?: string | null;
   readonly restTimeoutMs?: number;
+  readonly batchRestTimeoutMs?: number;
   readonly visionTimeoutMs?: number;
   readonly health?: HealthReporter;
   readonly fapiWeightLimit1m?: number;
@@ -222,8 +224,8 @@ const BINANCE_1W_EPOCH_OFFSET_MS = 345_600_000;
 const MIN_VISION_METRICS_TS = Date.UTC(2020, 8, 1); // 2020-09-01T00:00:00Z
 const MICROSECOND_TS_THRESHOLD = 100_000_000_000_000;
 const BINANCE_ZIP_CACHE_LIMIT = 24;
-const VISION_ZIP_CONCURRENCY = 4;
-const VISION_METRICS_CONCURRENCY = 8;
+const VISION_ZIP_CONCURRENCY = 6;
+const VISION_METRICS_CONCURRENCY = 12;
 const DEFAULT_POLL_MS = 60_000;
 const DEFAULT_FUNDING_SETTLEMENT_POLL_INTERVAL_MS = 30 * 60_000;
 const DEFAULT_FUNDING_SETTLEMENT_DELAY_MS = 15_000;
@@ -521,6 +523,31 @@ interface ScopeWeightSnapshot {
   readonly minuteBucket: number;
 }
 
+function isTransientBatchError(err: unknown): boolean {
+  if (err instanceof ExchangeAccessBlockedError || err instanceof RateLimitCooldownError) {
+    return false;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (/Binance HTTP 4\d\d|OKX HTTP 4\d\d/i.test(message)) {
+    return false;
+  }
+  if (err instanceof Error && err.name === "TimeoutError") {
+    return true;
+  }
+  if (/Binance HTTP 5\d\d|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|timed out/i.test(message)) {
+    return true;
+  }
+  if (err instanceof Error && err.cause && typeof err.cause === "object") {
+    const code = (err.cause as { code?: unknown }).code;
+    if (code === "ECONNRESET" || code === "ETIMEDOUT" || code === "EPIPE") {
+      return true;
+    }
+  }
+  return false;
+}
+
+const BATCH_TRANSIENT_RETRY_DELAY_MS = 200;
+
 interface ScopeAccessBlockState {
   readonly status: 451 | 403;
   readonly code: ExchangeAccessErrorCode;
@@ -595,6 +622,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly derivPollWarnedInstruments = new Set<string>();
   private readonly explicitProxyUrl: string | null | undefined;
   private readonly restTimeoutMs: number;
+  private readonly batchRestTimeoutMs: number;
   private readonly visionTimeoutMs: number;
   private readonly health: HealthReporter;
   private readonly fapiWeightLimit1m: number;
@@ -607,6 +635,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
     this.explicitProxyUrl = options.proxyUrl;
     this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
+    this.batchRestTimeoutMs =
+      options.batchRestTimeoutMs ?? options.restTimeoutMs ?? DEFAULT_BATCH_REST_TIMEOUT_MS;
     this.visionTimeoutMs = options.visionTimeoutMs ?? DEFAULT_VISION_ARCHIVE_TIMEOUT_MS;
     this.health = options.health ?? NOOP_HEALTH_REPORTER;
     this.fapiWeightLimit1m = Math.max(
@@ -1147,81 +1177,103 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   ): Promise<unknown> {
     const scope = this.resolveBinanceScope(url);
     const isBatch = options?.isBatch ?? true;
-    if (scope !== null) {
-      this.throwIfScopeAccessBlocked(scope, url);
-      this.throwIfScopeRateLimited(scope, url);
-    }
-    if (isBatch && (scope === "fapi" || scope === "spot")) {
-      await this.waitForBatchWeightBudget(scope, signal);
-    }
-    if (scope !== null) {
-      this.throwIfScopeAccessBlocked(scope, url);
-      this.throwIfScopeRateLimited(scope, url);
-    }
-    if (scope === "fapi" || scope === "spot") {
-      this.recordOwnRequest(scope, this.now());
-    }
-    return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
-      const res = await this.fetchFn(url, { signal: effectiveSignal });
-      if ((scope === "fapi" || scope === "spot") && res.headers) {
-        this.evaluateWeightHeaders(scope, res.headers);
+    const effectiveTimeoutMs = isBatch ? this.batchRestTimeoutMs : this.restTimeoutMs;
+    const maxAttempts = isBatch && effectiveTimeoutMs >= 1_000 ? 2 : 1;
+    const effectiveAbortSignal = signal
+      ? AbortSignal.any([signal, this.closeController.signal])
+      : this.closeController.signal;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (scope !== null) {
+        this.throwIfScopeAccessBlocked(scope, url);
+        this.throwIfScopeRateLimited(scope, url);
       }
-      if (!res.ok) {
-        let bodyText = "";
-        if (
-          scope !== null &&
-          (res.status === 418 || res.status === 429 || res.status === 451 || res.status === 403)
-        ) {
-          if (typeof res.text === "function") {
-            bodyText = await res.text().catch(() => "");
-          }
-          if (!bodyText) {
-            const parsedBody = await res.json().catch(() => null);
-            if (parsedBody && typeof parsedBody === "object") {
-              const msgVal = (parsedBody as { msg?: unknown }).msg;
-              if (typeof msgVal === "string") {
-                bodyText = msgVal;
-              }
-            }
-          }
-        }
-        const snippet = bodyText.trim().slice(0, 200);
-        if (scope !== null && (res.status === 451 || res.status === 403)) {
-          throw this.recordScopeAccessBlocked({
-            scope,
-            status: res.status,
-            detail: snippet,
-            nowTs: this.now(),
-          });
-        }
-        if (scope !== null && (res.status === 418 || res.status === 429)) {
-          const nowTs = this.now();
-          let untilTs = 0;
-          const banMatch = /banned until (\d+)/.exec(bodyText);
-          const parsedBanTs = banMatch ? parseSafeInt(banMatch[1]) : null;
-          if (parsedBanTs !== null && parsedBanTs > nowTs) {
-            untilTs = parsedBanTs;
-          } else {
-            untilTs = parseRetryAfterUntilTs(res.headers, nowTs, 60_000);
-          }
-          this.recordScopeRateLimit({
-            scope,
-            status: res.status,
-            retryUntilTs: untilTs,
-            nowTs,
-          });
-        }
-        throw new Error(
-          snippet
-            ? `Binance HTTP ${res.status} for ${url}: ${snippet}`
-            : `Binance HTTP ${res.status} for ${url}`,
-        );
+      if (isBatch && (scope === "fapi" || scope === "spot")) {
+        await this.waitForBatchWeightBudget(scope, signal);
       }
       if (scope !== null) {
-        this.resolveScopeRateLimitIfClear(scope);
+        this.throwIfScopeAccessBlocked(scope, url);
+        this.throwIfScopeRateLimited(scope, url);
       }
-      return res.json();
-    });
+      if (scope === "fapi" || scope === "spot") {
+        this.recordOwnRequest(scope, this.now());
+      }
+      try {
+        return await runWithRequestTimeout(effectiveTimeoutMs, signal, async (effectiveSignal) => {
+          const res = await this.fetchFn(url, { signal: effectiveSignal });
+          if ((scope === "fapi" || scope === "spot") && res.headers) {
+            this.evaluateWeightHeaders(scope, res.headers);
+          }
+          if (!res.ok) {
+            let bodyText = "";
+            if (
+              scope !== null &&
+              (res.status === 418 || res.status === 429 || res.status === 451 || res.status === 403)
+            ) {
+              if (typeof res.text === "function") {
+                bodyText = await res.text().catch(() => "");
+              }
+              if (!bodyText) {
+                const parsedBody = await res.json().catch(() => null);
+                if (parsedBody && typeof parsedBody === "object") {
+                  const msgVal = (parsedBody as { msg?: unknown }).msg;
+                  if (typeof msgVal === "string") {
+                    bodyText = msgVal;
+                  }
+                }
+              }
+            }
+            const snippet = bodyText.trim().slice(0, 200);
+            if (scope !== null && (res.status === 451 || res.status === 403)) {
+              throw this.recordScopeAccessBlocked({
+                scope,
+                status: res.status,
+                detail: snippet,
+                nowTs: this.now(),
+              });
+            }
+            if (scope !== null && (res.status === 418 || res.status === 429)) {
+              const nowTs = this.now();
+              let untilTs = 0;
+              const banMatch = /banned until (\d+)/.exec(bodyText);
+              const parsedBanTs = banMatch ? parseSafeInt(banMatch[1]) : null;
+              if (parsedBanTs !== null && parsedBanTs > nowTs) {
+                untilTs = parsedBanTs;
+              } else {
+                untilTs = parseRetryAfterUntilTs(res.headers, nowTs, 60_000);
+              }
+              this.recordScopeRateLimit({
+                scope,
+                status: res.status,
+                retryUntilTs: untilTs,
+                nowTs,
+              });
+            }
+            throw new Error(
+              snippet
+                ? `Binance HTTP ${res.status} for ${url}: ${snippet}`
+                : `Binance HTTP ${res.status} for ${url}`,
+            );
+          }
+          if (scope !== null) {
+            this.resolveScopeRateLimitIfClear(scope);
+          }
+          return res.json();
+        });
+      } catch (err) {
+        if (
+          attempt + 1 < maxAttempts &&
+          !signal?.aborted &&
+          !this.closed &&
+          isTransientBatchError(err)
+        ) {
+          await this.sleepFn(BATCH_TRANSIENT_RETRY_DELAY_MS, effectiveAbortSignal);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`Binance request failed for ${url}`);
   }
 
   private async fetchBinanceVisionZipRowsWithStatus(
@@ -1463,7 +1515,17 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             endTime: String(endCursor),
           });
         } else {
-          pageLimit = 1000;
+          if (
+            timeframe !== "1M" &&
+            startCursor !== undefined &&
+            (options.untilTs !== undefined || archiveCoversStart) &&
+            initialUntilTs >= startCursor
+          ) {
+            const neededBars = Math.floor((initialUntilTs - startCursor) / tfMs) + 2;
+            pageLimit = neededBars <= 99 ? 99 : neededBars <= 499 ? 499 : 1000;
+          } else {
+            pageLimit = 1000;
+          }
           qs = new URLSearchParams({
             symbol: rawSymbol,
             interval: timeframe,
@@ -1902,109 +1964,130 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       ? explicitGran
       : undefined;
 
-    if (want.has("funding_rate")) {
-      const rawSymbol = toBinanceRawSymbol(instrument);
-      let latestNextFundingTs: number | undefined;
-      try {
-        const prem = await this.fetchBinanceJson(
-          `${BINANCE_FAPI_BASE}/fapi/v1/premiumIndex?symbol=${encodeURIComponent(rawSymbol)}`,
-        );
-        if (prem && typeof prem === "object") {
-          const parsedNext = parseSafeInt((prem as { nextFundingTime?: unknown }).nextFundingTime);
-          if (parsedNext !== null) {
-            latestNextFundingTs = parsedNext;
-          }
-        }
-      } catch {
-        // Non-fatal
-      }
+    const rawHttpDerivTasks: Promise<void>[] = [];
 
-      if (options.sinceTs !== undefined) {
-        const untilTs = options.untilTs ?? queryNowTs;
-        let cursor = options.sinceTs;
-        for (let page = 0; page < 100; page += 1) {
-          const qs = new URLSearchParams({
-            symbol: rawSymbol,
-            startTime: String(cursor),
-            endTime: String(untilTs),
-            limit: "1000",
-          });
-          let rows: unknown;
-          try {
-            rows = await this.fetchBinanceJson(
-              `${BINANCE_FAPI_BASE}/fapi/v1/fundingRate?${qs.toString()}`,
-            );
-          } catch {
-            break;
+    if (want.has("funding_rate")) {
+      rawHttpDerivTasks.push(
+        (async () => {
+          const rawSymbol = toBinanceRawSymbol(instrument);
+          const fetchPremiumIndex = async (): Promise<number | undefined> => {
+            try {
+              const prem = await this.fetchBinanceJson(
+                `${BINANCE_FAPI_BASE}/fapi/v1/premiumIndex?symbol=${encodeURIComponent(rawSymbol)}`,
+              );
+              if (prem && typeof prem === "object") {
+                const parsedNext = parseSafeInt(
+                  (prem as { nextFundingTime?: unknown }).nextFundingTime,
+                );
+                if (parsedNext !== null) {
+                  return parsedNext;
+                }
+              }
+            } catch {
+              // Non-fatal
+            }
+            return undefined;
+          };
+
+          interface RawFundingItem {
+            readonly tsEvent: number;
+            readonly value: DecimalStr;
+            readonly receiptTs: number;
           }
-          const receiptTs = this.now();
-          if (!Array.isArray(rows) || rows.length === 0) break;
-          let maxTs = -1;
-          for (const rawEntry of rows) {
-            if (!rawEntry || typeof rawEntry !== "object") continue;
-            const entry = rawEntry as { fundingTime?: unknown; fundingRate?: unknown };
-            const tsEvent = parseSafeInt(entry.fundingTime);
-            if (tsEvent === null || entry.fundingRate === undefined) continue;
-            if (tsEvent > maxTs) maxTs = tsEvent;
+          const fetchFundingHistoryRows = async (): Promise<readonly RawFundingItem[]> => {
+            const items: RawFundingItem[] = [];
+            if (options.sinceTs !== undefined) {
+              const untilTs = options.untilTs ?? queryNowTs;
+              let cursor = options.sinceTs;
+              for (let page = 0; page < 100; page += 1) {
+                const qs = new URLSearchParams({
+                  symbol: rawSymbol,
+                  startTime: String(cursor),
+                  endTime: String(untilTs),
+                  limit: "1000",
+                });
+                let rows: unknown;
+                try {
+                  rows = await this.fetchBinanceJson(
+                    `${BINANCE_FAPI_BASE}/fapi/v1/fundingRate?${qs.toString()}`,
+                  );
+                } catch {
+                  break;
+                }
+                const receiptTs = this.now();
+                if (!Array.isArray(rows) || rows.length === 0) break;
+                let maxTs = -1;
+                for (const rawEntry of rows) {
+                  if (!rawEntry || typeof rawEntry !== "object") continue;
+                  const entry = rawEntry as { fundingTime?: unknown; fundingRate?: unknown };
+                  const tsEvent = parseSafeInt(entry.fundingTime);
+                  if (tsEvent === null || entry.fundingRate === undefined) continue;
+                  if (tsEvent > maxTs) maxTs = tsEvent;
+                  items.push({
+                    tsEvent,
+                    value: normalizeExchangeDecimal(entry.fundingRate),
+                    receiptTs,
+                  });
+                }
+                if (rows.length < 1000 || maxTs < 0 || maxTs >= untilTs) break;
+                cursor = maxTs + 1;
+              }
+            } else {
+              const limitVal = Math.min(options.limit ?? 1000, 1000);
+              const qs = new URLSearchParams({
+                symbol: rawSymbol,
+                limit: String(limitVal),
+              });
+              if (options.untilTs !== undefined) {
+                qs.set("endTime", String(options.untilTs));
+              }
+              try {
+                const rows = await this.fetchBinanceJson(
+                  `${BINANCE_FAPI_BASE}/fapi/v1/fundingRate?${qs.toString()}`,
+                );
+                const receiptTs = this.now();
+                if (Array.isArray(rows)) {
+                  for (const rawEntry of rows) {
+                    if (!rawEntry || typeof rawEntry !== "object") continue;
+                    const entry = rawEntry as { fundingTime?: unknown; fundingRate?: unknown };
+                    const tsEvent = parseSafeInt(entry.fundingTime);
+                    if (tsEvent === null || entry.fundingRate === undefined) continue;
+                    items.push({
+                      tsEvent,
+                      value: normalizeExchangeDecimal(entry.fundingRate),
+                      receiptTs,
+                    });
+                  }
+                }
+              } catch {
+                // Non-fatal
+              }
+            }
+            return items;
+          };
+
+          const [latestNextFundingTs, fundingItems] = await Promise.all([
+            fetchPremiumIndex(),
+            fetchFundingHistoryRows(),
+          ]);
+          for (const item of fundingItems) {
             putRecord(
               DerivativeRecordSchema.parse({
                 instrumentId: instrument.instrumentId,
                 kind: "funding_rate",
                 granularity: "settlement",
-                tsEvent,
-                tsAvailable: receiptTs,
-                value: normalizeExchangeDecimal(entry.fundingRate),
+                tsEvent: item.tsEvent,
+                tsAvailable: item.receiptTs,
+                value: item.value,
                 ...(latestNextFundingTs !== undefined
                   ? { nextFundingTs: latestNextFundingTs }
                   : {}),
               }),
             );
           }
-          if (rows.length < 1000 || maxTs < 0 || maxTs >= untilTs) break;
-          cursor = maxTs + 1;
-        }
-      } else {
-        const limitVal = Math.min(options.limit ?? 1000, 1000);
-        const qs = new URLSearchParams({
-          symbol: rawSymbol,
-          limit: String(limitVal),
-        });
-        if (options.untilTs !== undefined) {
-          qs.set("endTime", String(options.untilTs));
-        }
-        try {
-          const rows = await this.fetchBinanceJson(
-            `${BINANCE_FAPI_BASE}/fapi/v1/fundingRate?${qs.toString()}`,
-          );
-          const receiptTs = this.now();
-          if (Array.isArray(rows)) {
-            for (const rawEntry of rows) {
-              if (!rawEntry || typeof rawEntry !== "object") continue;
-              const entry = rawEntry as { fundingTime?: unknown; fundingRate?: unknown };
-              const tsEvent = parseSafeInt(entry.fundingTime);
-              if (tsEvent === null || entry.fundingRate === undefined) continue;
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "funding_rate",
-                  granularity: "settlement",
-                  tsEvent,
-                  tsAvailable: receiptTs,
-                  value: normalizeExchangeDecimal(entry.fundingRate),
-                  ...(latestNextFundingTs !== undefined
-                    ? { nextFundingTs: latestNextFundingTs }
-                    : {}),
-                }),
-              );
-            }
-          }
-        } catch {
-          // Non-fatal
-        }
-      }
+        })(),
+      );
     }
-
-    const rawHttpDerivTasks: Promise<void>[] = [];
 
     if (
       (want.has("mark_price") || want.has("index_price") || want.has("premium_index")) &&
@@ -2203,49 +2286,38 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           const batch = dayUrls.slice(i, i + VISION_METRICS_CONCURRENCY);
           const batchPayloads = await Promise.all(
             batch.map(async (zipUrl) => {
-              try {
-                return await runWithRequestTimeout(this.visionTimeoutMs, undefined, async (effectiveSignal) => {
-                  const zipRes = await this.fetchFn(zipUrl, { signal: effectiveSignal });
-                  if (!zipRes.ok) return null;
-                  const buf = Buffer.from(await zipRes.arrayBuffer());
-                  const receiptTs = this.now();
-                  return { buf, receiptTs };
-                });
-              } catch {
-                return null;
-              }
+              const res = await this.fetchBinanceVisionZipRowsWithStatus(zipUrl);
+              if (res.failed || res.rows.length === 0) return null;
+              return { csvRows: res.rows, receiptTs: this.now() };
             }),
           );
           for (const payload of batchPayloads) {
             if (!payload) continue;
-            for (const entry of extractZipTextEntries(payload.buf)) {
-              const csvRows = parseCsvRows(entry.text);
-              for (const cols of csvRows) {
-                if (cols[0] === "create_time" || cols.length < 8) continue;
-                const parsedMs = Date.parse(
-                  cols[0]!.includes("T") ? cols[0]! : `${cols[0]!.replace(" ", "T")}Z`,
+            for (const cols of payload.csvRows) {
+              if (cols[0] === "create_time" || cols.length < 8) continue;
+              const parsedMs = Date.parse(
+                cols[0]!.includes("T") ? cols[0]! : `${cols[0]!.replace(" ", "T")}Z`,
+              );
+              if (!Number.isFinite(parsedMs) || parsedMs < sinceTs || parsedMs > untilTs) continue;
+              // [create_time, symbol, sum_open_interest, sum_open_interest_value, count_toptrader_long_short_ratio, sum_toptrader_long_short_ratio, count_long_short_ratio, sum_taker_long_short_vol_ratio]
+              const pushMetric = (kind: DerivativeKind, rawVal: string | undefined): void => {
+                if (!want.has(kind) || !rawVal || !/^-?\d/.test(rawVal)) return;
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind,
+                    granularity: "5m",
+                    tsEvent: parsedMs,
+                    tsAvailable: payload.receiptTs,
+                    value: normalizeExchangeDecimal(rawVal),
+                  }),
                 );
-                if (!Number.isFinite(parsedMs) || parsedMs < sinceTs || parsedMs > untilTs) continue;
-                // [create_time, symbol, sum_open_interest, sum_open_interest_value, count_toptrader_long_short_ratio, sum_toptrader_long_short_ratio, count_long_short_ratio, sum_taker_long_short_vol_ratio]
-                const pushMetric = (kind: DerivativeKind, rawVal: string | undefined): void => {
-                  if (!want.has(kind) || !rawVal || !/^-?\d/.test(rawVal)) return;
-                  putRecord(
-                    DerivativeRecordSchema.parse({
-                      instrumentId: instrument.instrumentId,
-                      kind,
-                      granularity: "5m",
-                      tsEvent: parsedMs,
-                      tsAvailable: payload.receiptTs,
-                      value: normalizeExchangeDecimal(rawVal),
-                    }),
-                  );
-                };
-                pushMetric("open_interest", cols[2]);
-                pushMetric("open_interest_value", cols[3]);
-                pushMetric("top_long_short_account_ratio", cols[4]);
-                pushMetric("top_long_short_position_ratio", cols[5]);
-                pushMetric("global_long_short_ratio", cols[6]);
-              }
+              };
+              pushMetric("open_interest", cols[2]);
+              pushMetric("open_interest_value", cols[3]);
+              pushMetric("top_long_short_account_ratio", cols[4]);
+              pushMetric("top_long_short_position_ratio", cols[5]);
+              pushMetric("global_long_short_ratio", cols[6]);
             }
           }
         }

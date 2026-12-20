@@ -2946,37 +2946,98 @@ export class TalariaDataFoundation implements DataFoundation {
 
     const existingByTs = new Map<number, BarRecord>();
     if (this.isArchivedInstrument(instrument.instrumentId)) {
-      const spanBars =
-        timeframe === "1M"
-          ? closedBars.length + 16
-          : Math.min(
-              100_000,
-              Math.max(
-                closedBars.length + 16,
-                Math.ceil((maxTs - minTs) / timeframeToMs(timeframe)) + 16,
-              ),
-            );
-      const existingView = await this.readPitView(
-        {
+      const overlappingCold = this.manifestStore
+        .listActivePartitions({
+          dataKind: "bars",
           instrumentId: instrument.instrumentId,
+          subKey: timeframe,
+          maxMinTsAvailable: maxAvail,
+        })
+        .some((p) => p.minTsEvent <= maxTs && p.maxTsEvent >= minTs);
+
+      if (overlappingCold) {
+        const spanBars =
+          timeframe === "1M"
+            ? closedBars.length + 16
+            : Math.min(
+                100_000,
+                Math.max(
+                  closedBars.length + 16,
+                  Math.ceil((maxTs - minTs) / timeframeToMs(timeframe)) + 16,
+                ),
+              );
+        const existingView = await this.readPitView(
+          {
+            instrumentId: instrument.instrumentId,
+            timeframe,
+            cutoffTs: maxAvail,
+            limitBars: spanBars,
+            beforeTs: maxTs + 1,
+            includeDerivatives: false,
+            strictCutoff: true,
+          },
+          instrument,
+        );
+        for (const bar of existingView.bars) {
+          if (bar.tsEvent >= minTs && bar.tsEvent <= maxTs) {
+            existingByTs.set(bar.tsEvent, bar);
+          }
+        }
+      } else {
+        const hotRows = this.hotStore.readBarsInEventRange(
+          instrument.instrumentId,
           timeframe,
-          cutoffTs: maxAvail,
-          limitBars: spanBars,
-          beforeTs: maxTs + 1,
-          includeDerivatives: false,
-          strictCutoff: true,
-        },
-        instrument,
-      );
-      for (const bar of existingView.bars) {
-        if (bar.tsEvent >= minTs && bar.tsEvent <= maxTs) {
-          existingByTs.set(bar.tsEvent, bar);
+          minTs,
+          maxTs,
+          maxAvail,
+        );
+        const sessionRows = this.getSessionHistoryHotRows(
+          instrument.instrumentId,
+          timeframe,
+          maxAvail,
+          maxTs + 1,
+          maxTs,
+        );
+        const bestMetaByTs = new Map<
+          number,
+          { readonly tsAvailable: number; readonly revision: number; readonly sourceRank: number }
+        >();
+        const considerRow = (row: HotBarRow): void => {
+          const tsEvent = row.bar.tsEvent;
+          if (tsEvent < minTs || tsEvent > maxTs) {
+            return;
+          }
+          const sourceRank = row.rowId >= 0 ? row.rowId + 1 : 1;
+          const prev = bestMetaByTs.get(tsEvent);
+          if (
+            !prev ||
+            row.bar.tsAvailable > prev.tsAvailable ||
+            (row.bar.tsAvailable === prev.tsAvailable && row.revision > prev.revision) ||
+            (row.bar.tsAvailable === prev.tsAvailable &&
+              row.revision === prev.revision &&
+              sourceRank >= prev.sourceRank)
+          ) {
+            bestMetaByTs.set(tsEvent, {
+              tsAvailable: row.bar.tsAvailable,
+              revision: row.revision,
+              sourceRank,
+            });
+            existingByTs.set(tsEvent, row.bar);
+          }
+        };
+        for (const row of hotRows) {
+          considerRow(row);
+        }
+        for (const row of sessionRows) {
+          considerRow(row);
         }
       }
     } else {
-      const hotRows = this.hotStore.readBarsForQuery(
+      const hotRows = this.hotStore.readBarsInEventRange(
         instrument.instrumentId,
         timeframe,
+        minTs,
+        maxTs,
         maxAvail,
       );
       for (const row of hotRows) {

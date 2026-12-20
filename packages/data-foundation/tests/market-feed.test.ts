@@ -1257,4 +1257,139 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     expect(isFundingSettlementRecord(histDerivs[0]!)).toBe(true);
     await httpFeed.close();
   });
+
+  it("uses adaptive Binance kline limits, retries one transient batch timeout, never retries 418/429, and runs funding_rate concurrently", async () => {
+    const dataDir = makeTempDataDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const btc = catalog.get("BINANCE:BTC-USDT-PERP")!;
+    const m5Ms = timeframeToMs("5m");
+    const t0 = Date.UTC(2026, 11, 18, 0, 0, 0);
+    const nowTs = t0 + 600 * m5Ms;
+
+    // 1) Adaptive limit: <=99 -> 99, <=499 -> 499, >499 -> 1000
+    const seenLimits: string[] = [];
+    const limitFeed = new CcxtBinanceUsdmFeed({
+      now: () => nowTs,
+      fetchFn: async (url) => {
+        const u = new URL(url);
+        seenLimits.push(u.searchParams.get("limit") ?? "");
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+    await limitFeed.fetchHistoricalBars(btc, "5m", { sinceTs: t0, untilTs: t0 + 50 * m5Ms });
+    await limitFeed.fetchHistoricalBars(btc, "5m", { sinceTs: t0, untilTs: t0 + 250 * m5Ms });
+    await limitFeed.fetchHistoricalBars(btc, "5m", { sinceTs: t0, untilTs: t0 + 550 * m5Ms });
+    expect(seenLimits).toEqual(["99", "499", "1000"]);
+    await limitFeed.close();
+
+    // 2) Single transient timeout retry on batch REST succeeds without failing
+    let timeoutAttempts = 0;
+    const retryFeed = new CcxtBinanceUsdmFeed({
+      now: () => nowTs,
+      batchRestTimeoutMs: 1_500,
+      sleepFn: async () => {},
+      fetchFn: async () => {
+        timeoutAttempts += 1;
+        if (timeoutAttempts === 1) {
+          throw new DOMException("Upstream request timed out after 1500ms", "TimeoutError");
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return [[t0, "90000", "90100", "89900", "90050", "10", t0 + m5Ms - 1, "900000", 10, "5", "450000", "0"]];
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+    const retried = await retryFeed.fetchHistoricalBars(btc, "5m", {
+      sinceTs: t0,
+      untilTs: t0 + 10 * m5Ms,
+    });
+    expect(timeoutAttempts).toBe(2);
+    expect(retried).toHaveLength(1);
+    await retryFeed.close();
+
+    // 3) Never retries HTTP 418 or HTTP 429 on FAPI
+    let rateLimitCalls = 0;
+    const noRetryFeed = new CcxtBinanceUsdmFeed({
+      now: () => nowTs,
+      batchRestTimeoutMs: 1_500,
+      sleepFn: async () => {},
+      fetchFn: async (url) => {
+        if (url.startsWith("https://fapi.binance.com")) {
+          rateLimitCalls += 1;
+        }
+        return {
+          ok: false,
+          status: 429,
+          headers: { get: () => "60" },
+          async json() {
+            return { msg: "Too many requests" };
+          },
+          async text() {
+            return "Too many requests";
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+    await expect(
+      noRetryFeed.fetchHistoricalBars(btc, "5m", { sinceTs: t0, untilTs: t0 + 10 * m5Ms }),
+    ).rejects.toThrow(/429/);
+    expect(rateLimitCalls).toBe(1);
+    await noRetryFeed.close();
+
+    // 4) funding_rate runs concurrently with mark_price and still attaches nextFundingTs
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const concFeed = new CcxtBinanceUsdmFeed({
+      now: () => nowTs,
+      fetchFn: async (url) => {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+        const payload = url.includes("/fapi/v1/premiumIndex")
+          ? { nextFundingTime: t0 + 28_800_000 }
+          : url.includes("/fapi/v1/fundingRate")
+            ? [{ fundingTime: t0, fundingRate: "0.0001" }]
+            : url.includes("/fapi/v1/markPriceKlines")
+              ? [[t0, "90000", "90100", "89900", "90050"]]
+              : [];
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return payload;
+          },
+          async arrayBuffer() {
+            return new ArrayBuffer(0);
+          },
+        };
+      },
+    });
+    const derivs = await concFeed.fetchHistoricalDerivatives(btc, ["funding_rate", "mark_price"], {
+      sinceTs: t0,
+      untilTs: t0 + m5Ms,
+      granularity: "5m",
+    });
+    expect(maxInFlight).toBeGreaterThanOrEqual(2);
+    expect(derivs.find((d) => d.kind === "funding_rate")?.nextFundingTs).toBe(t0 + 28_800_000);
+    await concFeed.close();
+  });
 });

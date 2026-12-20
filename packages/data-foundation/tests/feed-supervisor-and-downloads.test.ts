@@ -1475,4 +1475,198 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
 
     await foundation.close();
   });
+
+  it("runs disjoint DownloadManager jobs concurrently, respects per-venue caps, serializes overlapping bar scopes, and chunks completed Binance months", async () => {
+    const dataDir = makeTempDir();
+    const nowTs = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const hotStore = new HotStore(dataDir);
+    const manifestStore = new ManifestStore(dataDir);
+
+    let maxConcurrentVenue = 0;
+    let currentVenueActive = 0;
+    const chunkCalls: Array<{ instrumentId: string; timeframe: string; sinceTs: number; untilTs: number }> = [];
+
+    const dm = new DownloadManager({
+      dataDir,
+      hotStore,
+      manifestStore,
+      now: () => nowTs,
+      maxConcurrentJobs: 4,
+      maxConcurrentChunksPerVenue: { binance: 3, okx: 2 },
+      runner: {
+        resolveInstrument(instrumentId) {
+          const venue = instrumentId.startsWith("OKX:") ? "okx" : "binance";
+          return {
+            instrumentId,
+            venue,
+            symbol: "BTC/USDT:USDT",
+            baseAsset: "BTC",
+            quoteAsset: "USDT",
+            contractType: "perpetual",
+            priceTick: assertDecimalStr("0.1"),
+            qtyStep: assertDecimalStr("0.001"),
+            priceScale: 1,
+            qtyScale: 3,
+            active: true,
+          };
+        },
+        async backfillChunk({ instrument, timeframe, sinceTs, untilTs }) {
+          chunkCalls.push({ instrumentId: instrument.instrumentId, timeframe, sinceTs, untilTs });
+          if (instrument.venue === "binance") {
+            currentVenueActive += 1;
+            if (currentVenueActive > maxConcurrentVenue) maxConcurrentVenue = currentVenueActive;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+          if (instrument.venue === "binance") {
+            currentVenueActive -= 1;
+          }
+          return 1;
+        },
+        async backfillDerivativesChunk() {
+          return 0;
+        },
+        async flushColdStore() {},
+      },
+    });
+
+    // 1) Disjoint Binance jobs execute concurrently up to venue cap (3)
+    const startMs = Date.now();
+    const j1 = await dm.enqueue({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["1h"],
+      rangePreset: "incremental",
+      startTs: nowTs - 3_600_000,
+      endTs: nowTs,
+      includeDerivatives: false,
+    });
+    const j2 = await dm.enqueue({
+      instrumentId: "BINANCE:ETH-USDT-PERP",
+      timeframes: ["1h"],
+      rangePreset: "incremental",
+      startTs: nowTs - 3_600_000,
+      endTs: nowTs,
+      includeDerivatives: false,
+    });
+    const j3 = await dm.enqueue({
+      instrumentId: "BINANCE:SOL-USDT-PERP",
+      timeframes: ["1h"],
+      rangePreset: "incremental",
+      startTs: nowTs - 3_600_000,
+      endTs: nowTs,
+      includeDerivatives: false,
+    });
+    const j4 = await dm.enqueue({
+      instrumentId: "BINANCE:XRP-USDT-PERP",
+      timeframes: ["1h"],
+      rangePreset: "incremental",
+      startTs: nowTs - 3_600_000,
+      endTs: nowTs,
+      includeDerivatives: false,
+    });
+    await dm.waitForIdle();
+    const elapsed = Date.now() - startMs;
+    expect([j1, j2, j3, j4].map((j) => dm.getJob(j.jobId)?.state)).toEqual([
+      "COMPLETED",
+      "COMPLETED",
+      "COMPLETED",
+      "COMPLETED",
+    ]);
+    expect(maxConcurrentVenue).toBe(3);
+    expect(elapsed).toBeLessThan(150);
+
+    // 2) Calendar-month chunking for completed Binance 1m months (Sep, Oct, Nov 2026 = 3 chunks)
+    chunkCalls.length = 0;
+    const sepStart = Date.UTC(2026, 8, 1, 0, 0, 0);
+    const novEnd = Date.UTC(2026, 10, 30, 23, 59, 0);
+    const monthJob = await dm.enqueue({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["1m"],
+      rangePreset: "90d",
+      startTs: sepStart,
+      endTs: novEnd,
+      includeDerivatives: false,
+    });
+    await dm.waitForIdle();
+    expect(dm.getJob(monthJob.jobId)?.state).toBe("COMPLETED");
+    expect(chunkCalls).toHaveLength(3);
+    expect(chunkCalls.map((c) => c.sinceTs).sort((a, b) => a - b)).toEqual([
+      Date.UTC(2026, 8, 1, 0, 0, 0),
+      Date.UTC(2026, 9, 1, 0, 0, 0),
+      Date.UTC(2026, 10, 1, 0, 0, 0),
+    ]);
+
+    dm.close();
+    manifestStore.close();
+    hotStore.close();
+
+    // 3) Overlapping (instrumentId, timeframe) jobs do NOT run concurrently
+    const overlapDir = makeTempDir();
+    const overlapHot = new HotStore(overlapDir);
+    const overlapManifest = new ManifestStore(overlapDir);
+    const runningByJob = new Set<string>();
+    let sameScopeOverlap = false;
+    const overlapDm = new DownloadManager({
+      dataDir: overlapDir,
+      hotStore: overlapHot,
+      manifestStore: overlapManifest,
+      now: () => nowTs,
+      maxConcurrentJobs: 4,
+      maxConcurrentChunksPerVenue: { binance: 4 },
+      runner: {
+        resolveInstrument(instrumentId) {
+          return {
+            instrumentId,
+            venue: "binance",
+            symbol: "BTC/USDT:USDT",
+            baseAsset: "BTC",
+            quoteAsset: "USDT",
+            contractType: "perpetual",
+            priceTick: assertDecimalStr("0.1"),
+            qtyStep: assertDecimalStr("0.001"),
+            priceScale: 1,
+            qtyScale: 3,
+            active: true,
+          };
+        },
+        async backfillChunk({ sinceTs }) {
+          const bucket = String(sinceTs);
+          if (runningByJob.size > 0) {
+            sameScopeOverlap = true;
+          }
+          runningByJob.add(bucket);
+          await new Promise((r) => setTimeout(r, 25));
+          runningByJob.delete(bucket);
+          return 1;
+        },
+        async backfillDerivativesChunk() {
+          return 0;
+        },
+        async flushColdStore() {},
+      },
+    });
+    const oa = await overlapDm.enqueue({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["15m"],
+      rangePreset: "incremental",
+      startTs: nowTs - 15 * 60_000,
+      endTs: nowTs,
+      includeDerivatives: false,
+    });
+    const ob = await overlapDm.enqueue({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframes: ["15m"],
+      rangePreset: "incremental",
+      startTs: nowTs - 2 * 86_400_000,
+      endTs: nowTs - 86_400_000,
+      includeDerivatives: false,
+    });
+    await overlapDm.waitForIdle();
+    expect(overlapDm.getJob(oa.jobId)?.state).toBe("COMPLETED");
+    expect(overlapDm.getJob(ob.jobId)?.state).toBe("COMPLETED");
+    expect(sameScopeOverlap).toBe(false);
+
+    overlapDm.close();
+    overlapManifest.close();
+    overlapHot.close();
+  });
 });

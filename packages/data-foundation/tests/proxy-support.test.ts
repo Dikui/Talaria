@@ -1,8 +1,10 @@
 import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
 import http from "node:http";
+import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ConnectProxyAgent,
   ConnectSocks5ProxyAgent,
@@ -10,6 +12,7 @@ import {
   buildDaemonProxyEnv,
   createProxiedFetch,
   createProxiedWebSocket,
+  destroyCachedProxyAgentsForTests,
   detectSystemHttpProxy,
   mergeNoProxyList,
   normalizeHttpProxyUrl,
@@ -617,6 +620,74 @@ describe("proxy-support", () => {
         new Promise<void>((resolve) => proxyServer.close(() => resolve())),
         new Promise<void>((resolve) => wsTargetServer.close(() => resolve())),
       ]);
+    }
+  });
+
+  it("supports keepAlive pooling on proxy tunnel agents (default false) and retries GET once on stale reusedSocket error", async () => {
+    const defaultHttpAgent = new ConnectProxyAgent("http://127.0.0.1:7897");
+    const defaultSocksAgent = new ConnectSocks5ProxyAgent("socks5://127.0.0.1:7897");
+    const pooledHttpAgent = new ConnectProxyAgent("http://127.0.0.1:7897", {
+      keepAlive: true,
+      maxSockets: 16,
+      maxFreeSockets: 8,
+    });
+    const pooledSocksAgent = new ConnectSocks5ProxyAgent("socks5://127.0.0.1:7897", {
+      keepAlive: true,
+      maxSockets: 16,
+      maxFreeSockets: 8,
+    });
+    try {
+      expect((defaultHttpAgent as unknown as { keepAlive: boolean }).keepAlive).toBe(false);
+      expect((defaultSocksAgent as unknown as { keepAlive: boolean }).keepAlive).toBe(false);
+      expect((pooledHttpAgent as unknown as { keepAlive: boolean }).keepAlive).toBe(true);
+      expect((pooledSocksAgent as unknown as { keepAlive: boolean }).keepAlive).toBe(true);
+
+      const usedAgents: unknown[] = [];
+      let callCount = 0;
+      const spy = vi.spyOn(https, "request").mockImplementation((options, callback) => {
+        callCount += 1;
+        usedAgents.push((options as https.RequestOptions).agent);
+        const req = Object.assign(new EventEmitter(), {
+          reusedSocket: callCount === 1,
+          write: () => true,
+          destroy: () => req,
+          end: () => {
+            if (callCount === 1) {
+              queueMicrotask(() => req.emit("error", Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })));
+              return req;
+            }
+            const res = new EventEmitter() as unknown as http.IncomingMessage;
+            res.statusCode = 200;
+            res.statusMessage = "OK";
+            res.headers = { "content-type": "application/json" };
+            queueMicrotask(() => {
+              (callback as (r: http.IncomingMessage) => void)(res);
+              res.emit("data", Buffer.from(JSON.stringify({ ok: true, attempt: callCount })));
+              res.emit("end");
+            });
+            return req;
+          },
+        });
+        return req as unknown as http.ClientRequest;
+      });
+
+      try {
+        const proxiedFetch = createProxiedFetch({ explicitProxy: "http://127.0.0.1:7897" });
+        const res = await proxiedFetch("https://fapi.binance.com/fapi/v1/ping");
+        expect(res.ok).toBe(true);
+        expect(await res.json()).toEqual({ ok: true, attempt: 2 });
+        expect(callCount).toBe(2);
+        expect(usedAgents[0]).toBe(usedAgents[1]);
+        expect((usedAgents[0] as unknown as { keepAlive: boolean }).keepAlive).toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      defaultHttpAgent.destroy();
+      defaultSocksAgent.destroy();
+      pooledHttpAgent.destroy();
+      pooledSocksAgent.destroy();
+      destroyCachedProxyAgentsForTests();
     }
   });
 });

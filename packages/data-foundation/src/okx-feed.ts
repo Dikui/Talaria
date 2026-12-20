@@ -17,6 +17,7 @@ import {
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
 import {
+  DEFAULT_BATCH_REST_TIMEOUT_MS,
   DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
   buildCcxtProxyOptions,
   createProxiedFetch,
@@ -72,6 +73,59 @@ const FIVE_DAYS_MS = 5 * 86_400_000;
 const SIXTY_DAYS_MS = 60 * 86_400_000;
 const EIGHTY_FIVE_DAYS_MS = 85 * 86_400_000;
 const THIRTY_DAYS_MS = 30 * 86_400_000;
+export const DEFAULT_OKX_ARCHIVE_TIMEOUT_MS = 30_000;
+const OKX_ARCHIVE_ZIP_CONCURRENCY = 4;
+const OKX_ZIP_CACHE_LIMIT = 12;
+const OKX_RUBIK_CONCURRENCY = 2;
+const OKX_BATCH_TRANSIENT_RETRY_DELAY_MS = 200;
+
+function isTransientOkxBatchError(err: unknown): boolean {
+  if (err instanceof RateLimitCooldownError) {
+    return false;
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  if (/OKX HTTP 4\d\d|OKX API error/i.test(message)) {
+    return false;
+  }
+  if (err instanceof Error && err.name === "TimeoutError") {
+    return true;
+  }
+  if (/OKX HTTP 5\d\d|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|timed out/i.test(message)) {
+    return true;
+  }
+  if (err instanceof Error && err.cause && typeof err.cause === "object") {
+    const code = (err.cause as { code?: unknown }).code;
+    if (code === "ECONNRESET" || code === "ETIMEDOUT" || code === "EPIPE") {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) {
+    return [];
+  }
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const runners = Array.from({ length: limit }, async () => {
+    while (true) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      if (idx >= items.length) {
+        return;
+      }
+      results[idx] = await worker(items[idx]!, idx);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
 
 export type OkxFetchLike = (
   input: string,
@@ -95,6 +149,8 @@ export interface CcxtOkxFeedOptions {
   readonly periodicDerivSettleDelayMs?: number;
   readonly proxyUrl?: string | null;
   readonly restTimeoutMs?: number;
+  readonly batchRestTimeoutMs?: number;
+  readonly archiveTimeoutMs?: number;
   readonly health?: HealthReporter;
   readonly okxOverloadThreshold?: number;
   readonly okxRateLimitBackoffMs?: number;
@@ -303,8 +359,15 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly periodicDerivBucketMs: number;
   private readonly periodicDerivSettleDelayMs: number;
   private readonly zipRowCache = new Map<string, readonly (readonly string[])[]>();
+  private readonly inFlightZipFetches = new Map<
+    string,
+    Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }>
+  >();
   private readonly explicitProxyUrl: string | null | undefined;
   private readonly restTimeoutMs: number;
+  private readonly batchRestTimeoutMs: number;
+  private readonly archiveTimeoutMs: number;
+  private readonly closeController = new AbortController();
   private readonly health: HealthReporter;
   private readonly okxOverloadThreshold: number;
   private readonly okxRateLimitBackoffMs: number;
@@ -323,6 +386,9 @@ export class CcxtOkxFeed implements MarketFeed {
     this.hasCustomFetchFn = Boolean(options.fetchFn);
     this.explicitProxyUrl = options.proxyUrl;
     this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
+    this.batchRestTimeoutMs =
+      options.batchRestTimeoutMs ?? options.restTimeoutMs ?? DEFAULT_BATCH_REST_TIMEOUT_MS;
+    this.archiveTimeoutMs = options.archiveTimeoutMs ?? DEFAULT_OKX_ARCHIVE_TIMEOUT_MS;
     this.health = options.health ?? NOOP_HEALTH_REPORTER;
     this.okxOverloadThreshold = Math.max(1, options.okxOverloadThreshold ?? 2);
     this.okxRateLimitBackoffMs = Math.max(
@@ -474,125 +540,208 @@ export class CcxtOkxFeed implements MarketFeed {
     throw err;
   }
 
-  private async fetchOkxJson(pathWithQuery: string, signal?: AbortSignal): Promise<unknown> {
-    this.throwIfOkxRateLimited(pathWithQuery);
-    return runWithRequestTimeout(this.restTimeoutMs, signal, async (effectiveSignal) => {
-      const res = await this.fetchFn(`${OKX_API_BASE}${pathWithQuery}`, {
-        signal: effectiveSignal,
-      });
-      if (!res.ok) {
-        if (res.status === 429) {
-          const nowTs = this.now();
-          const untilTs = parseRetryAfterUntilTs(res.headers, nowTs, this.okxRateLimitBackoffMs);
-          this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
-          this.okxRateLimitAnomalyActive = true;
-          this.okxRestWarnOrFail = true;
-          this.health.reportAnomaly({
-            code: "RATE_LIMIT_EXCEEDED",
-            category: "rate_limit",
-            severity: "error",
-            sourceLayer: "data-foundation",
-            venue: OKX_VENUE,
-            streamKey: "okx:rest",
-            ts: nowTs,
-            message: `OKX HTTP 429 rate limit exceeded for ${pathWithQuery}`,
-            metadata: {
-              componentId: "feed:okx:rest",
-              status: 429,
-              path: pathWithQuery,
-              retryUntilTs: this.okxRateLimitedUntilTs,
-            },
-          });
-          this.health.recordComponentCheck({
-            componentId: "feed:okx:rest",
-            sourceLayer: "data-foundation",
-            status: "warn",
-            venue: OKX_VENUE,
-            streamKey: "okx:rest",
-            checkedTs: nowTs,
-            message: `OKX HTTP 429 rate limit`,
-            details: { status: 429, retryUntilTs: this.okxRateLimitedUntilTs },
-          });
-        }
-        throw new Error(`OKX HTTP ${res.status} for ${pathWithQuery}`);
-      }
-      const body = (await res.json()) as { code?: string; msg?: string; data?: unknown };
-      if (body && typeof body === "object" && body.code !== undefined && body.code !== "0") {
-        if (body.code === "50011") {
-          const nowTs = this.now();
-          const untilTs = parseRetryAfterUntilTs(res.headers, nowTs, this.okxRateLimitBackoffMs);
-          this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
-          this.okxRateLimitAnomalyActive = true;
-          this.okxRestWarnOrFail = true;
-          this.health.reportAnomaly({
-            code: "RATE_LIMIT_EXCEEDED",
-            category: "rate_limit",
-            severity: "error",
-            sourceLayer: "data-foundation",
-            venue: OKX_VENUE,
-            streamKey: "okx:rest",
-            ts: nowTs,
-            message: `OKX rate limit (50011): ${body.msg ?? "Too many requests"} (${pathWithQuery})`,
-            metadata: {
-              componentId: "feed:okx:rest",
-              okxCode: "50011",
-              path: pathWithQuery,
-              retryUntilTs: this.okxRateLimitedUntilTs,
-            },
-          });
-          this.health.recordComponentCheck({
-            componentId: "feed:okx:rest",
-            sourceLayer: "data-foundation",
-            status: "warn",
-            venue: OKX_VENUE,
-            streamKey: "okx:rest",
-            checkedTs: nowTs,
-            message: `OKX rate limit 50011`,
-            details: { okxCode: "50011", retryUntilTs: this.okxRateLimitedUntilTs },
-          });
-        } else if (body.code === "50001") {
-          const nowTs = this.now();
-          this.consecutive50001Count += 1;
-          this.okxRestWarnOrFail = true;
-          if (this.consecutive50001Count >= this.okxOverloadThreshold) {
-            const untilTs = nowTs + this.okxRateLimitBackoffMs;
-            this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
-            this.okxRateLimitAnomalyActive = true;
-            this.health.reportAnomaly({
-              code: "RATE_LIMIT_EXCEEDED",
-              category: "rate_limit",
-              severity: "error",
-              sourceLayer: "data-foundation",
-              venue: OKX_VENUE,
-              streamKey: "okx:rest",
-              ts: nowTs,
-              message: `OKX repeated service overload (50001 x${this.consecutive50001Count}): ${body.msg ?? "Service temporarily unavailable"}`,
-              metadata: {
-                componentId: "feed:okx:rest",
-                okxCode: "50001",
-                consecutiveFailures: this.consecutive50001Count,
-                path: pathWithQuery,
-                retryUntilTs: this.okxRateLimitedUntilTs,
-              },
-            });
-          }
-          this.health.recordComponentCheck({
-            componentId: "feed:okx:rest",
-            sourceLayer: "data-foundation",
-            status: "warn",
-            venue: OKX_VENUE,
-            streamKey: "okx:rest",
-            checkedTs: nowTs,
-            message: `OKX service overload 50001 (${this.consecutive50001Count}/${this.okxOverloadThreshold})`,
-            details: { okxCode: "50001", consecutiveFailures: this.consecutive50001Count },
-          });
-        }
-        throw new Error(`OKX API error ${body.code}: ${body.msg ?? "unknown"} (${pathWithQuery})`);
-      }
+  private async fetchOkxJson(
+    pathWithQuery: string,
+    signal?: AbortSignal,
+    options?: { readonly isBatch?: boolean },
+  ): Promise<unknown> {
+    const isBatch = options?.isBatch ?? true;
+    const effectiveTimeoutMs = isBatch ? this.batchRestTimeoutMs : this.restTimeoutMs;
+    const maxAttempts = isBatch && effectiveTimeoutMs >= 1_000 ? 2 : 1;
+    const effectiveAbortSignal = signal
+      ? AbortSignal.any([signal, this.closeController.signal])
+      : this.closeController.signal;
 
-      this.resolveOkxRateLimitIfClear();
-      return body?.data ?? body;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      this.throwIfOkxRateLimited(pathWithQuery);
+      try {
+        return await runWithRequestTimeout(effectiveTimeoutMs, signal, async (effectiveSignal) => {
+          const res = await this.fetchFn(`${OKX_API_BASE}${pathWithQuery}`, {
+            signal: effectiveSignal,
+          });
+          if (!res.ok) {
+            if (res.status === 429) {
+              const nowTs = this.now();
+              const untilTs = parseRetryAfterUntilTs(res.headers, nowTs, this.okxRateLimitBackoffMs);
+              this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
+              this.okxRateLimitAnomalyActive = true;
+              this.okxRestWarnOrFail = true;
+              this.health.reportAnomaly({
+                code: "RATE_LIMIT_EXCEEDED",
+                category: "rate_limit",
+                severity: "error",
+                sourceLayer: "data-foundation",
+                venue: OKX_VENUE,
+                streamKey: "okx:rest",
+                ts: nowTs,
+                message: `OKX HTTP 429 rate limit exceeded for ${pathWithQuery}`,
+                metadata: {
+                  componentId: "feed:okx:rest",
+                  status: 429,
+                  path: pathWithQuery,
+                  retryUntilTs: this.okxRateLimitedUntilTs,
+                },
+              });
+              this.health.recordComponentCheck({
+                componentId: "feed:okx:rest",
+                sourceLayer: "data-foundation",
+                status: "warn",
+                venue: OKX_VENUE,
+                streamKey: "okx:rest",
+                checkedTs: nowTs,
+                message: `OKX HTTP 429 rate limit`,
+                details: { status: 429, retryUntilTs: this.okxRateLimitedUntilTs },
+              });
+            }
+            throw new Error(`OKX HTTP ${res.status} for ${pathWithQuery}`);
+          }
+          const body = (await res.json()) as { code?: string; msg?: string; data?: unknown };
+          if (body && typeof body === "object" && body.code !== undefined && body.code !== "0") {
+            if (body.code === "50011") {
+              const nowTs = this.now();
+              const untilTs = parseRetryAfterUntilTs(res.headers, nowTs, this.okxRateLimitBackoffMs);
+              this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
+              this.okxRateLimitAnomalyActive = true;
+              this.okxRestWarnOrFail = true;
+              this.health.reportAnomaly({
+                code: "RATE_LIMIT_EXCEEDED",
+                category: "rate_limit",
+                severity: "error",
+                sourceLayer: "data-foundation",
+                venue: OKX_VENUE,
+                streamKey: "okx:rest",
+                ts: nowTs,
+                message: `OKX rate limit (50011): ${body.msg ?? "Too many requests"} (${pathWithQuery})`,
+                metadata: {
+                  componentId: "feed:okx:rest",
+                  okxCode: "50011",
+                  path: pathWithQuery,
+                  retryUntilTs: this.okxRateLimitedUntilTs,
+                },
+              });
+              this.health.recordComponentCheck({
+                componentId: "feed:okx:rest",
+                sourceLayer: "data-foundation",
+                status: "warn",
+                venue: OKX_VENUE,
+                streamKey: "okx:rest",
+                checkedTs: nowTs,
+                message: `OKX rate limit 50011`,
+                details: { okxCode: "50011", retryUntilTs: this.okxRateLimitedUntilTs },
+              });
+            } else if (body.code === "50001") {
+              const nowTs = this.now();
+              this.consecutive50001Count += 1;
+              this.okxRestWarnOrFail = true;
+              if (this.consecutive50001Count >= this.okxOverloadThreshold) {
+                const untilTs = nowTs + this.okxRateLimitBackoffMs;
+                this.okxRateLimitedUntilTs = Math.max(this.okxRateLimitedUntilTs, untilTs);
+                this.okxRateLimitAnomalyActive = true;
+                this.health.reportAnomaly({
+                  code: "RATE_LIMIT_EXCEEDED",
+                  category: "rate_limit",
+                  severity: "error",
+                  sourceLayer: "data-foundation",
+                  venue: OKX_VENUE,
+                  streamKey: "okx:rest",
+                  ts: nowTs,
+                  message: `OKX repeated service overload (50001 x${this.consecutive50001Count}): ${body.msg ?? "Service temporarily unavailable"}`,
+                  metadata: {
+                    componentId: "feed:okx:rest",
+                    okxCode: "50001",
+                    consecutiveFailures: this.consecutive50001Count,
+                    path: pathWithQuery,
+                    retryUntilTs: this.okxRateLimitedUntilTs,
+                  },
+                });
+              }
+              this.health.recordComponentCheck({
+                componentId: "feed:okx:rest",
+                sourceLayer: "data-foundation",
+                status: "warn",
+                venue: OKX_VENUE,
+                streamKey: "okx:rest",
+                checkedTs: nowTs,
+                message: `OKX service overload 50001 (${this.consecutive50001Count}/${this.okxOverloadThreshold})`,
+                details: { okxCode: "50001", consecutiveFailures: this.consecutive50001Count },
+              });
+            }
+            throw new Error(`OKX API error ${body.code}: ${body.msg ?? "unknown"} (${pathWithQuery})`);
+          }
+
+          this.resolveOkxRateLimitIfClear();
+          return body?.data ?? body;
+        });
+      } catch (err) {
+        if (
+          attempt + 1 < maxAttempts &&
+          !signal?.aborted &&
+          !this.closed &&
+          isTransientOkxBatchError(err)
+        ) {
+          await sleepWithAbort(OKX_BATCH_TRANSIENT_RETRY_DELAY_MS, effectiveAbortSignal);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error(`OKX request failed for ${pathWithQuery}`);
+  }
+
+  private async fetchOkxArchiveZipRows(
+    url: string,
+  ): Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }> {
+    const cached = this.zipRowCache.get(url);
+    if (cached !== undefined) {
+      this.zipRowCache.delete(url);
+      this.zipRowCache.set(url, cached);
+      return { rows: cached, failed: false };
+    }
+    const existing = this.inFlightZipFetches.get(url);
+    if (existing) {
+      return existing;
+    }
+    const task = (async (): Promise<{
+      readonly rows: readonly (readonly string[])[];
+      readonly failed: boolean;
+    }> => {
+      try {
+        const zipFetch = await runWithRequestTimeout(
+          this.archiveTimeoutMs,
+          this.closeController.signal,
+          async (effectiveSignal) => {
+            const zipRes = await this.fetchFn(url, { signal: effectiveSignal });
+            if (!zipRes.ok) {
+              return { buf: null as Buffer | null, status: zipRes.status };
+            }
+            return { buf: Buffer.from(await zipRes.arrayBuffer()), status: zipRes.status };
+          },
+        );
+        if (!zipFetch.buf) {
+          return { rows: [], failed: true };
+        }
+        const parsedRows: (readonly string[])[] = [];
+        for (const entry of extractZipTextEntries(zipFetch.buf)) {
+          parsedRows.push(...parseCsvRows(entry.text));
+        }
+        if (this.zipRowCache.size >= OKX_ZIP_CACHE_LIMIT) {
+          const oldestKey = this.zipRowCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.zipRowCache.delete(oldestKey);
+          }
+        }
+        this.zipRowCache.set(url, parsedRows);
+        return { rows: parsedRows, failed: false };
+      } catch {
+        return { rows: [], failed: true };
+      }
+    })().finally(() => {
+      if (this.inFlightZipFetches.get(url) === task) {
+        this.inFlightZipFetches.delete(url);
+      }
     });
+    this.inFlightZipFetches.set(url, task);
+    return task;
   }
 
   private async fetchArchiveRows(
@@ -616,8 +765,7 @@ export class CcxtOkxFeed implements MarketFeed {
       if (!Array.isArray(data)) {
         return { rows: [], failed: false };
       }
-      const rows: (readonly string[])[] = [];
-      let anyZipFailed = false;
+      const urls: string[] = [];
       for (const item of data) {
         if (!item || typeof item !== "object") continue;
         const details = (item as { details?: unknown }).details;
@@ -628,40 +776,23 @@ export class CcxtOkxFeed implements MarketFeed {
           for (const g of groupDetails) {
             const url = (g as { url?: unknown })?.url;
             if (typeof url !== "string" || !url.startsWith("http")) continue;
-            const cached = this.zipRowCache.get(url);
-            if (cached) {
-              rows.push(...cached);
-              continue;
-            }
-            const zipFetch = await runWithRequestTimeout(
-              this.restTimeoutMs,
-              undefined,
-              async (effectiveSignal) => {
-                const zipRes = await this.fetchFn(url, { signal: effectiveSignal });
-                if (!zipRes.ok) {
-                  return { buf: null as Buffer | null, status: zipRes.status };
-                }
-                return { buf: Buffer.from(await zipRes.arrayBuffer()), status: zipRes.status };
-              },
-            );
-            if (!zipFetch.buf) {
-              anyZipFailed = true;
-              continue;
-            }
-            const parsedRows: (readonly string[])[] = [];
-            for (const entry of extractZipTextEntries(zipFetch.buf)) {
-              parsedRows.push(...parseCsvRows(entry.text));
-            }
-            if (this.zipRowCache.size >= 4) {
-              const oldestKey = this.zipRowCache.keys().next().value;
-              if (oldestKey !== undefined) {
-                this.zipRowCache.delete(oldestKey);
-              }
-            }
-            this.zipRowCache.set(url, parsedRows);
-            rows.push(...parsedRows);
+            urls.push(url);
           }
         }
+      }
+      const results = await runWithConcurrency(
+        urls,
+        OKX_ARCHIVE_ZIP_CONCURRENCY,
+        (url) => this.fetchOkxArchiveZipRows(url),
+      );
+      const rows: (readonly string[])[] = [];
+      let anyZipFailed = false;
+      for (const res of results) {
+        if (res.failed) {
+          anyZipFailed = true;
+          continue;
+        }
+        rows.push(...res.rows);
       }
       return { rows, failed: anyZipFailed };
     } catch {
@@ -1138,117 +1269,131 @@ export class CcxtOkxFeed implements MarketFeed {
       dedup.set(`${rec.kind}|${rec.granularity ?? ""}|${rec.tsEvent}`, rec);
     };
 
+    const derivGroupTasks: Array<() => Promise<void>> = [];
+
     // #1 Funding rate (REST history up to 90d + module=3 bulk ZIP beyond 85d + current funding interval)
     if (want.has("funding_rate")) {
-      let fundingIntervalHours = instrument.fundingIntervalHours ?? 8;
-      let latestNextFundingTs: number | undefined;
-      try {
-        const curData = await this.fetchOkxJson(`/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`);
-        if (Array.isArray(curData) && curData[0] && typeof curData[0] === "object") {
-          const item = curData[0] as {
-            fundingRate?: string;
-            fundingTime?: string;
-            nextFundingTime?: string;
-          };
-          const ft = parseSafeInt(item.fundingTime);
-          const nft = parseSafeInt(item.nextFundingTime);
-          if (ft !== null && nft !== null && nft > ft) {
-            const diffHours = Math.round((nft - ft) / 3_600_000);
-            if (diffHours > 0) fundingIntervalHours = diffHours;
+      derivGroupTasks.push(async () => {
+        let fundingIntervalHours = instrument.fundingIntervalHours ?? 8;
+        let latestNextFundingTs: number | undefined;
+        try {
+          const curData = await this.fetchOkxJson(`/api/v5/public/funding-rate?instId=${encodeURIComponent(instId)}`);
+          if (Array.isArray(curData) && curData[0] && typeof curData[0] === "object") {
+            const item = curData[0] as {
+              fundingRate?: string;
+              fundingTime?: string;
+              nextFundingTime?: string;
+            };
+            const ft = parseSafeInt(item.fundingTime);
+            const nft = parseSafeInt(item.nextFundingTime);
+            if (ft !== null && nft !== null && nft > ft) {
+              const diffHours = Math.round((nft - ft) / 3_600_000);
+              if (diffHours > 0) fundingIntervalHours = diffHours;
+            }
+            latestNextFundingTs = nft ?? ft ?? undefined;
+            if (item.fundingRate !== undefined && ft !== null) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "funding_rate",
+                  granularity: "settlement",
+                  tsEvent: ft,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(item.fundingRate),
+                  ...(latestNextFundingTs !== undefined ? { nextFundingTs: latestNextFundingTs } : {}),
+                  fundingIntervalHours,
+                }),
+              );
+            }
           }
-          latestNextFundingTs = nft ?? ft ?? undefined;
-          if (item.fundingRate !== undefined && ft !== null) {
-            putRecord(
-              DerivativeRecordSchema.parse({
-                instrumentId: instrument.instrumentId,
-                kind: "funding_rate",
-                granularity: "settlement",
-                tsEvent: ft,
-                tsAvailable: fetchTs,
-                value: normalizeExchangeDecimal(item.fundingRate),
-                ...(latestNextFundingTs !== undefined ? { nextFundingTs: latestNextFundingTs } : {}),
-                fundingIntervalHours,
-              }),
-            );
-          }
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          this.health.recordComponentCheck({
+            componentId: `feed:okx:funding_rate:${instId}`,
+            sourceLayer: "data-foundation",
+            status: "warn",
+            venue: OKX_VENUE,
+            instrumentId: instrument.instrumentId,
+            checkedTs: this.now(),
+            message: `OKX current funding-rate fetch failed for ${instId}: ${detail}`,
+          });
         }
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        this.health.recordComponentCheck({
-          componentId: `feed:okx:funding_rate:${instId}`,
-          sourceLayer: "data-foundation",
-          status: "warn",
-          venue: OKX_VENUE,
-          instrumentId: instrument.instrumentId,
-          checkedTs: this.now(),
-          message: `OKX current funding-rate fetch failed for ${instId}: ${detail}`,
-        });
-      }
 
-      if (fetchTs - sinceTs > EIGHTY_FIVE_DAYS_MS) {
-        const zipRes = await this.fetchArchiveRows(
-          "3",
-          "SWAP",
-          instId,
-          sinceTs,
-          untilTs,
-          "monthly",
-        );
-        for (const cols of zipRes.rows) {
-          // CSV header or data: instrument_name, funding_rate, realized_rate, funding_time
-          const tsEvent = parseSafeInt(cols[cols.length - 1]);
-          const rateRaw = cols[1];
-          if (tsEvent === null || !rateRaw || !/^-?\d/.test(rateRaw)) continue;
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "funding_rate",
-              granularity: "settlement",
-              tsEvent,
-              tsAvailable: fetchTs,
-              value: normalizeExchangeDecimal(rateRaw),
-              fundingIntervalHours,
-            }),
+        const fundingSubTasks: Promise<void>[] = [];
+        if (fetchTs - sinceTs > EIGHTY_FIVE_DAYS_MS) {
+          fundingSubTasks.push(
+            (async () => {
+              const zipRes = await this.fetchArchiveRows(
+                "3",
+                "SWAP",
+                instId,
+                sinceTs,
+                untilTs,
+                "monthly",
+              );
+              for (const cols of zipRes.rows) {
+                // CSV header or data: instrument_name, funding_rate, realized_rate, funding_time
+                const tsEvent = parseSafeInt(cols[cols.length - 1]);
+                const rateRaw = cols[1];
+                if (tsEvent === null || !rateRaw || !/^-?\d/.test(rateRaw)) continue;
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "funding_rate",
+                    granularity: "settlement",
+                    tsEvent,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(rateRaw),
+                    fundingIntervalHours,
+                  }),
+                );
+              }
+            })(),
           );
         }
-      }
 
-      if (untilTs >= fetchTs - 90 * 86_400_000) {
-        let afterTs: number | undefined = untilTs + 1;
-        for (let page = 0; page < 30; page += 1) {
-          const qs = new URLSearchParams({ instId, limit: "100" });
-          if (afterTs !== undefined) qs.set("after", String(afterTs));
-          let rows: unknown;
-          try {
-            rows = await this.fetchOkxJson(`/api/v5/public/funding-rate-history?${qs.toString()}`);
-          } catch {
-            break;
-          }
-          if (!Array.isArray(rows) || rows.length === 0) break;
-          let oldest = Number.MAX_SAFE_INTEGER;
-          for (const raw of rows) {
-            if (!raw || typeof raw !== "object") continue;
-            const entry = raw as { fundingRate?: string; fundingTime?: string };
-            const tsEvent = parseSafeInt(entry.fundingTime);
-            if (tsEvent === null || entry.fundingRate === undefined) continue;
-            if (tsEvent < oldest) oldest = tsEvent;
-            putRecord(
-              DerivativeRecordSchema.parse({
-                instrumentId: instrument.instrumentId,
-                kind: "funding_rate",
-                granularity: "settlement",
-                tsEvent,
-                tsAvailable: fetchTs,
-                value: normalizeExchangeDecimal(entry.fundingRate),
-                fundingIntervalHours,
-              }),
-            );
-          }
-          if (oldest === Number.MAX_SAFE_INTEGER || oldest <= sinceTs) break;
-          if (afterTs !== undefined && oldest >= afterTs) break;
-          afterTs = oldest;
+        if (untilTs >= fetchTs - 90 * 86_400_000) {
+          fundingSubTasks.push(
+            (async () => {
+              let afterTs: number | undefined = untilTs + 1;
+              for (let page = 0; page < 30; page += 1) {
+                const qs = new URLSearchParams({ instId, limit: "100" });
+                if (afterTs !== undefined) qs.set("after", String(afterTs));
+                let rows: unknown;
+                try {
+                  rows = await this.fetchOkxJson(`/api/v5/public/funding-rate-history?${qs.toString()}`);
+                } catch {
+                  break;
+                }
+                if (!Array.isArray(rows) || rows.length === 0) break;
+                let oldest = Number.MAX_SAFE_INTEGER;
+                for (const raw of rows) {
+                  if (!raw || typeof raw !== "object") continue;
+                  const entry = raw as { fundingRate?: string; fundingTime?: string };
+                  const tsEvent = parseSafeInt(entry.fundingTime);
+                  if (tsEvent === null || entry.fundingRate === undefined) continue;
+                  if (tsEvent < oldest) oldest = tsEvent;
+                  putRecord(
+                    DerivativeRecordSchema.parse({
+                      instrumentId: instrument.instrumentId,
+                      kind: "funding_rate",
+                      granularity: "settlement",
+                      tsEvent,
+                      tsAvailable: fetchTs,
+                      value: normalizeExchangeDecimal(entry.fundingRate),
+                      fundingIntervalHours,
+                    }),
+                  );
+                }
+                if (oldest === Number.MAX_SAFE_INTEGER || oldest <= sinceTs) break;
+                if (afterTs !== undefined && oldest >= afterTs) break;
+                afterTs = oldest;
+              }
+            })(),
+          );
         }
-      }
+        await Promise.all(fundingSubTasks);
+      });
     }
 
     // #2 Mark Price, #3 Index Price, #4 Premium Index (Basis)
@@ -1266,73 +1411,75 @@ export class CcxtOkxFeed implements MarketFeed {
     const candleBar = candleTf !== null ? OKX_BAR_PARAM_MAP[candleTf] : null;
 
     if ((needMark || needIndex) && candleTf !== null && candleBar !== null) {
-      const [markMap, indexMap] = await Promise.all([
-        needMark
-          ? this.fetchPaginatedCandlesForSeries(
-              "/api/v5/market/history-mark-price-candles",
-              instId,
-              candleBar,
-              sinceTs,
-              untilTs,
-            )
-          : Promise.resolve(new Map<number, DecimalStr>()),
-        needIndex
-          ? this.fetchPaginatedCandlesForSeries(
-              "/api/v5/market/history-index-candles",
-              uly,
-              candleBar,
-              sinceTs,
-              untilTs,
-            )
-          : Promise.resolve(new Map<number, DecimalStr>()),
-      ]);
+      derivGroupTasks.push(async () => {
+        const [markMap, indexMap] = await Promise.all([
+          needMark
+            ? this.fetchPaginatedCandlesForSeries(
+                "/api/v5/market/history-mark-price-candles",
+                instId,
+                candleBar,
+                sinceTs,
+                untilTs,
+              )
+            : Promise.resolve(new Map<number, DecimalStr>()),
+          needIndex
+            ? this.fetchPaginatedCandlesForSeries(
+                "/api/v5/market/history-index-candles",
+                uly,
+                candleBar,
+                sinceTs,
+                untilTs,
+              )
+            : Promise.resolve(new Map<number, DecimalStr>()),
+        ]);
 
-      if (want.has("mark_price")) {
-        for (const [tsEvent, val] of markMap) {
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "mark_price",
-              granularity: candleTf,
-              tsEvent,
-              tsAvailable: fetchTs,
-              value: alignPriceToTick(val, instrument.priceTick),
-            }),
-          );
+        if (want.has("mark_price")) {
+          for (const [tsEvent, val] of markMap) {
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "mark_price",
+                granularity: candleTf,
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: alignPriceToTick(val, instrument.priceTick),
+              }),
+            );
+          }
         }
-      }
-      if (want.has("index_price")) {
-        for (const [tsEvent, val] of indexMap) {
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "index_price",
-              granularity: candleTf,
-              tsEvent,
-              tsAvailable: fetchTs,
-              value: alignPriceToTick(val, instrument.priceTick),
-            }),
-          );
+        if (want.has("index_price")) {
+          for (const [tsEvent, val] of indexMap) {
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "index_price",
+                granularity: candleTf,
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: alignPriceToTick(val, instrument.priceTick),
+              }),
+            );
+          }
         }
-      }
-      if (want.has("premium_index")) {
-        for (const [tsEvent, markVal] of markMap) {
-          const indexVal = indexMap.get(tsEvent);
-          if (!indexVal || cmpDec(indexVal, assertDecimalStr("0")) <= 0) continue;
-          const diff = subtractExchangeDecimal(markVal, indexVal);
-          const premium = divideExchangeDecimal(diff, indexVal);
-          putRecord(
-            DerivativeRecordSchema.parse({
-              instrumentId: instrument.instrumentId,
-              kind: "premium_index",
-              granularity: candleTf,
-              tsEvent,
-              tsAvailable: fetchTs,
-              value: premium,
-            }),
-          );
+        if (want.has("premium_index")) {
+          for (const [tsEvent, markVal] of markMap) {
+            const indexVal = indexMap.get(tsEvent);
+            if (!indexVal || cmpDec(indexVal, assertDecimalStr("0")) <= 0) continue;
+            const diff = subtractExchangeDecimal(markVal, indexVal);
+            const premium = divideExchangeDecimal(diff, indexVal);
+            putRecord(
+              DerivativeRecordSchema.parse({
+                instrumentId: instrument.instrumentId,
+                kind: "premium_index",
+                granularity: candleTf,
+                tsEvent,
+                tsAvailable: fetchTs,
+                value: premium,
+              }),
+            );
+          }
         }
-      }
+      });
     }
 
     // #5 Taker buy/sell, #6 Open Interest (coin + USD), #7 Long/Short ratios
@@ -1356,44 +1503,47 @@ export class CcxtOkxFeed implements MarketFeed {
       },
     ];
 
+    const rubikTasks: Array<() => Promise<void>> = [];
     if (explicitGran !== undefined) {
       const contractRule = OKX_RUBIK_CONTRACT_PERIODS[explicitGran];
       if (contractRule && untilTs >= fetchTs - contractRule.lookbackDays * 86_400_000) {
         if (needOi) {
-          const oiRows = await this.fetchPaginatedRubikRows(
-            `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}`,
-            contractRule.apiPeriod,
-            sinceTs,
-            untilTs,
-          );
-          for (const row of oiRows) {
-            const tsEvent = parseSafeInt(row[0]);
-            if (tsEvent === null) continue;
-            if (want.has("open_interest") && row[2] !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "open_interest",
-                  granularity: explicitGran,
-                  tsEvent,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(row[2]),
-                }),
-              );
+          rubikTasks.push(async () => {
+            const oiRows = await this.fetchPaginatedRubikRows(
+              `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}`,
+              contractRule.apiPeriod,
+              sinceTs,
+              untilTs,
+            );
+            for (const row of oiRows) {
+              const tsEvent = parseSafeInt(row[0]);
+              if (tsEvent === null) continue;
+              if (want.has("open_interest") && row[2] !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "open_interest",
+                    granularity: explicitGran,
+                    tsEvent,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(row[2]),
+                  }),
+                );
+              }
+              if (want.has("open_interest_value") && row[3] !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "open_interest_value",
+                    granularity: explicitGran,
+                    tsEvent,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(row[3]),
+                  }),
+                );
+              }
             }
-            if (want.has("open_interest_value") && row[3] !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "open_interest_value",
-                  granularity: explicitGran,
-                  tsEvent,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(row[3]),
-                }),
-              );
-            }
-          }
+          });
         }
 
         for (const spec of ratioEndpoints) {
@@ -1408,43 +1558,20 @@ export class CcxtOkxFeed implements MarketFeed {
             spec.kind === "global_long_short_ratio"
               ? `ccy=${encodeURIComponent(instrument.baseAsset)}`
               : `instId=${encodeURIComponent(instId)}`;
-          const ratioRows = await this.fetchPaginatedRubikRows(
-            `${spec.path}?${paramKey}`,
-            contractRule.apiPeriod,
-            sinceTs,
-            untilTs,
-          );
-          for (const row of ratioRows) {
-            const tsEvent = parseSafeInt(row[0]);
-            if (tsEvent === null || row[1] === undefined) continue;
-            putRecord(
-              DerivativeRecordSchema.parse({
-                instrumentId: instrument.instrumentId,
-                kind: spec.kind,
-                granularity: explicitGran,
-                tsEvent,
-                tsAvailable: fetchTs,
-                value: normalizeExchangeDecimal(row[1]),
-              }),
+          rubikTasks.push(async () => {
+            const ratioRows = await this.fetchPaginatedRubikRows(
+              `${spec.path}?${paramKey}`,
+              contractRule.apiPeriod,
+              sinceTs,
+              untilTs,
             );
-          }
-        }
-
-        if (needTaker) {
-          const takerRows = await this.fetchPaginatedRubikRows(
-            `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
-            contractRule.apiPeriod,
-            sinceTs,
-            untilTs,
-          );
-          for (const row of takerRows) {
-            const tsEvent = parseSafeInt(row[0]);
-            if (tsEvent === null) continue;
-            if (want.has("taker_sell_volume") && row[1] !== undefined) {
+            for (const row of ratioRows) {
+              const tsEvent = parseSafeInt(row[0]);
+              if (tsEvent === null || row[1] === undefined) continue;
               putRecord(
                 DerivativeRecordSchema.parse({
                   instrumentId: instrument.instrumentId,
-                  kind: "taker_sell_volume",
+                  kind: spec.kind,
                   granularity: explicitGran,
                   tsEvent,
                   tsAvailable: fetchTs,
@@ -1452,19 +1579,46 @@ export class CcxtOkxFeed implements MarketFeed {
                 }),
               );
             }
-            if (want.has("taker_buy_volume") && row[2] !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "taker_buy_volume",
-                  granularity: explicitGran,
-                  tsEvent,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(row[2]),
-                }),
-              );
+          });
+        }
+
+        if (needTaker) {
+          rubikTasks.push(async () => {
+            const takerRows = await this.fetchPaginatedRubikRows(
+              `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
+              contractRule.apiPeriod,
+              sinceTs,
+              untilTs,
+            );
+            for (const row of takerRows) {
+              const tsEvent = parseSafeInt(row[0]);
+              if (tsEvent === null) continue;
+              if (want.has("taker_sell_volume") && row[1] !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "taker_sell_volume",
+                    granularity: explicitGran,
+                    tsEvent,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(row[1]),
+                  }),
+                );
+              }
+              if (want.has("taker_buy_volume") && row[2] !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "taker_buy_volume",
+                    granularity: explicitGran,
+                    tsEvent,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(row[2]),
+                  }),
+                );
+              }
             }
-          }
+          });
         }
       }
     } else {
@@ -1483,41 +1637,43 @@ export class CcxtOkxFeed implements MarketFeed {
       for (const period of statPeriods) {
         const canonicalGran = okxPeriodToCanonicalGranularity(period);
         if (needOi) {
-          const oiRows = await this.fetchPaginatedRubikRows(
-            `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}`,
-            period,
-            sinceTs,
-            untilTs,
-          );
-          for (const row of oiRows) {
-            const tsEvent = parseSafeInt(row[0]);
-            if (tsEvent === null) continue;
-            // [ts, oiContracts, oiCoin, oiUsd]
-            if (want.has("open_interest") && row[2] !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "open_interest",
-                  granularity: canonicalGran,
-                  tsEvent,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(row[2]),
-                }),
-              );
+          rubikTasks.push(async () => {
+            const oiRows = await this.fetchPaginatedRubikRows(
+              `/api/v5/rubik/stat/contracts/open-interest-history?instId=${encodeURIComponent(instId)}`,
+              period,
+              sinceTs,
+              untilTs,
+            );
+            for (const row of oiRows) {
+              const tsEvent = parseSafeInt(row[0]);
+              if (tsEvent === null) continue;
+              // [ts, oiContracts, oiCoin, oiUsd]
+              if (want.has("open_interest") && row[2] !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "open_interest",
+                    granularity: canonicalGran,
+                    tsEvent,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(row[2]),
+                  }),
+                );
+              }
+              if (want.has("open_interest_value") && row[3] !== undefined) {
+                putRecord(
+                  DerivativeRecordSchema.parse({
+                    instrumentId: instrument.instrumentId,
+                    kind: "open_interest_value",
+                    granularity: canonicalGran,
+                    tsEvent,
+                    tsAvailable: fetchTs,
+                    value: normalizeExchangeDecimal(row[3]),
+                  }),
+                );
+              }
             }
-            if (want.has("open_interest_value") && row[3] !== undefined) {
-              putRecord(
-                DerivativeRecordSchema.parse({
-                  instrumentId: instrument.instrumentId,
-                  kind: "open_interest_value",
-                  granularity: canonicalGran,
-                  tsEvent,
-                  tsAvailable: fetchTs,
-                  value: normalizeExchangeDecimal(row[3]),
-                }),
-              );
-            }
-          }
+          });
         }
 
         for (const spec of ratioEndpoints) {
@@ -1526,66 +1682,80 @@ export class CcxtOkxFeed implements MarketFeed {
             spec.kind === "global_long_short_ratio"
               ? `ccy=${encodeURIComponent(instrument.baseAsset)}`
               : `instId=${encodeURIComponent(instId)}`;
-          const ratioRows = await this.fetchPaginatedRubikRows(
-            `${spec.path}?${paramKey}`,
-            period,
-            sinceTs,
-            untilTs,
-          );
-          for (const row of ratioRows) {
-            const tsEvent = parseSafeInt(row[0]);
-            if (tsEvent === null || row[1] === undefined) continue;
-            putRecord(
-              DerivativeRecordSchema.parse({
-                instrumentId: instrument.instrumentId,
-                kind: spec.kind,
-                granularity: canonicalGran,
-                tsEvent,
-                tsAvailable: fetchTs,
-                value: normalizeExchangeDecimal(row[1]),
-              }),
+          rubikTasks.push(async () => {
+            const ratioRows = await this.fetchPaginatedRubikRows(
+              `${spec.path}?${paramKey}`,
+              period,
+              sinceTs,
+              untilTs,
             );
-          }
+            for (const row of ratioRows) {
+              const tsEvent = parseSafeInt(row[0]);
+              if (tsEvent === null || row[1] === undefined) continue;
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: spec.kind,
+                  granularity: canonicalGran,
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[1]),
+                }),
+              );
+            }
+          });
         }
       }
 
       if (needTaker && untilTs >= fetchTs - FIVE_DAYS_MS) {
-        const takerRows = await this.fetchPaginatedRubikRows(
-          `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
-          "5m",
-          sinceTs,
-          untilTs,
-        );
-        for (const row of takerRows) {
-          const tsEvent = parseSafeInt(row[0]);
-          if (tsEvent === null) continue;
-          // [ts, sellVol, buyVol]
-          if (want.has("taker_sell_volume") && row[1] !== undefined) {
-            putRecord(
-              DerivativeRecordSchema.parse({
-                instrumentId: instrument.instrumentId,
-                kind: "taker_sell_volume",
-                granularity: "5m",
-                tsEvent,
-                tsAvailable: fetchTs,
-                value: normalizeExchangeDecimal(row[1]),
-              }),
-            );
+        rubikTasks.push(async () => {
+          const takerRows = await this.fetchPaginatedRubikRows(
+            `/api/v5/rubik/stat/taker-volume-contract?instId=${encodeURIComponent(instId)}&unit=1`,
+            "5m",
+            sinceTs,
+            untilTs,
+          );
+          for (const row of takerRows) {
+            const tsEvent = parseSafeInt(row[0]);
+            if (tsEvent === null) continue;
+            // [ts, sellVol, buyVol]
+            if (want.has("taker_sell_volume") && row[1] !== undefined) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "taker_sell_volume",
+                  granularity: "5m",
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[1]),
+                }),
+              );
+            }
+            if (want.has("taker_buy_volume") && row[2] !== undefined) {
+              putRecord(
+                DerivativeRecordSchema.parse({
+                  instrumentId: instrument.instrumentId,
+                  kind: "taker_buy_volume",
+                  granularity: "5m",
+                  tsEvent,
+                  tsAvailable: fetchTs,
+                  value: normalizeExchangeDecimal(row[2]),
+                }),
+              );
+            }
           }
-          if (want.has("taker_buy_volume") && row[2] !== undefined) {
-            putRecord(
-              DerivativeRecordSchema.parse({
-                instrumentId: instrument.instrumentId,
-                kind: "taker_buy_volume",
-                granularity: "5m",
-                tsEvent,
-                tsAvailable: fetchTs,
-                value: normalizeExchangeDecimal(row[2]),
-              }),
-            );
-          }
-        }
+        });
       }
+    }
+
+    if (rubikTasks.length > 0) {
+      derivGroupTasks.push(async () => {
+        await runWithConcurrency(rubikTasks, OKX_RUBIK_CONCURRENCY, (fn) => fn());
+      });
+    }
+
+    if (derivGroupTasks.length > 0) {
+      await Promise.all(derivGroupTasks.map((fn) => fn()));
     }
 
     return Array.from(dedup.values()).sort(
@@ -2210,6 +2380,7 @@ export class CcxtOkxFeed implements MarketFeed {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.closeController.abort();
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
   }

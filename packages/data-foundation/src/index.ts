@@ -92,6 +92,7 @@ export {
 export { MultiVenueMarketFeed, type MultiVenueMarketFeedOptions } from "./multi-venue-feed.js";
 export {
   CcxtOkxFeed,
+  DEFAULT_OKX_ARCHIVE_TIMEOUT_MS,
   normalizeOkxBarForTest,
   toOkxInstId,
   toOkxRubikPeriod,
@@ -117,11 +118,13 @@ export { SnapshotStore } from "./snapshot-store.js";
 export {
   ConnectProxyAgent,
   ConnectSocks5ProxyAgent,
+  DEFAULT_BATCH_REST_TIMEOUT_MS,
   DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
   buildCcxtProxyOptions,
   buildDaemonProxyEnv,
   createProxiedFetch,
   createProxiedWebSocket,
+  destroyCachedProxyAgentsForTests,
   detectSystemHttpProxy,
   isSocksProxyUrl,
   mergeNoProxyList,
@@ -140,6 +143,7 @@ export {
   type ProxiedFetchOptions,
   type ProxiedWebSocketOptions,
   type ProxyTunnelAgent,
+  type ProxyTunnelAgentOptions,
   type ResolveUpstreamProxyUrlOptions,
 } from "./proxy-support.js";
 export {

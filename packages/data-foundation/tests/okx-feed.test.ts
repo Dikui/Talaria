@@ -1321,4 +1321,70 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     expect(isFundingSettlementRecord(hist[0]!)).toBe(true);
     await restFeed.close();
   });
+
+  it("uses archiveTimeoutMs (decoupled from restTimeoutMs) and fetches multiple OKX archive ZIPs concurrently", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const octStart = Date.UTC(2025, 9, 1, 0, 0, 0);
+    const novStart = Date.UTC(2025, 10, 1, 0, 0, 0);
+    const nowTs = Date.UTC(2025, 11, 2, 0, 0, 0);
+
+    const zip1 = buildTestZip(
+      "BTC-USDT-SWAP-candles-2025-10.csv",
+      `ts,o,h,l,c,vol,volCcy,volCcyQuote,confirm\n${octStart},90000,90100,89900,90050,1,1,90050,1\n`,
+    );
+    const zip2 = buildTestZip(
+      "BTC-USDT-SWAP-candles-2025-11.csv",
+      `ts,o,h,l,c,vol,volCcy,volCcyQuote,confirm\n${novStart},91000,91100,90900,91050,1,1,91050,1\n`,
+    );
+
+    let zipInFlight = 0;
+    let maxZipInFlight = 0;
+    const feed = new CcxtOkxFeed({
+      restTimeoutMs: 40,
+      batchRestTimeoutMs: 500,
+      archiveTimeoutMs: 500,
+      now: () => nowTs,
+      fetchFn: async (url) => {
+        if (url.includes("/api/v5/public/market-data-history")) {
+          return jsonResponse({
+            code: "0",
+            data: [
+              {
+                details: [
+                  {
+                    groupDetails: [
+                      { url: "https://static.okx.com/cdn/archive/oct.zip" },
+                      { url: "https://static.okx.com/cdn/archive/nov.zip" },
+                    ],
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        if (url.endsWith("oct.zip") || url.endsWith("nov.zip")) {
+          zipInFlight += 1;
+          if (zipInFlight > maxZipInFlight) maxZipInFlight = zipInFlight;
+          // Intentionally slower than restTimeoutMs (40ms) to prove archiveTimeoutMs is used
+          await new Promise((r) => setTimeout(r, 80));
+          zipInFlight -= 1;
+          return binaryResponse(url.endsWith("oct.zip") ? zip1 : zip2);
+        }
+        return jsonResponse({ code: "0", data: [] });
+      },
+    });
+
+    const bars = await feed.fetchHistoricalBars(okxBtc, "1m", {
+      sinceTs: octStart,
+      untilTs: novStart + 60_000,
+    });
+    expect(maxZipInFlight).toBe(2);
+    expect(bars.map((b) => [b.tsEvent, b.close])).toEqual([
+      [octStart, "90050"],
+      [novStart, "91050"],
+    ]);
+    await feed.close();
+  });
 });

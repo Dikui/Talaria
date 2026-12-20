@@ -35,6 +35,26 @@ const DERIVATIVE_CHUNK_MS = 15 * DAY_MS;
 const MAX_CHUNKS_PER_TIMEFRAME = 240;
 export const DOWNLOAD_FLUSH_ROW_THRESHOLD = 100_000;
 const FLUSH_CHUNK_THRESHOLD = 20;
+const DEFAULT_MAX_CONCURRENT_JOBS = 4;
+const DEFAULT_FALLBACK_VENUE_CONCURRENCY = 2;
+const DEFAULT_MAX_CONCURRENT_CHUNKS_PER_VENUE: Readonly<Record<string, number>> = {
+  [BINANCE_VENUE]: 4,
+  [OKX_VENUE]: 2,
+};
+const BINANCE_VISION_DIRECT_TIMEFRAMES = new Set<Timeframe>([
+  "1m",
+  "3m",
+  "5m",
+  "15m",
+  "30m",
+  "1h",
+  "2h",
+  "4h",
+  "6h",
+  "8h",
+  "12h",
+  "1d",
+]);
 
 function resolveDerivativeChunkSpanMs(granularity: string): number {
   switch (granularity) {
@@ -92,6 +112,8 @@ export interface DownloadManagerOptions {
   readonly readOnly?: boolean;
   readonly health?: HealthReporter;
   readonly onIdle?: () => void;
+  readonly maxConcurrentJobs?: number;
+  readonly maxConcurrentChunksPerVenue?: Partial<Record<string, number>>;
 }
 
 function resolveRangeBounds(
@@ -166,12 +188,22 @@ export class DownloadManager {
   private readonly runner: DownloadBackfillRunner;
   private readonly now: () => number;
   private readonly onIdle: (() => void) | undefined;
+  private readonly maxConcurrentJobs: number;
+  private readonly maxConcurrentChunksPerVenue: Readonly<Record<string, number>>;
   private readonly listeners = new Set<(job: DownloadJob) => void>();
 
   private activeWorker: Promise<void> | null = null;
   private closed = false;
   private completionSeq = 0;
   private readonly completedSeqByJobId = new Map<string, number>();
+  private readonly runningJobIds = new Set<string>();
+  private readonly activeBarScopes = new Set<string>();
+  private readonly activeDerivInstruments = new Set<string>();
+  private readonly wakeWaiters = new Set<() => void>();
+  private readonly venuePermitState = new Map<
+    string,
+    { used: number; waiters: Array<{ weight: number; resolve: () => void }> }
+  >();
 
   constructor(options: DownloadManagerOptions) {
     this.dataDir = options.dataDir;
@@ -181,6 +213,16 @@ export class DownloadManager {
     this.runner = options.runner;
     this.now = options.now ?? (() => Date.now());
     this.onIdle = options.onIdle;
+    this.maxConcurrentJobs = Math.max(1, Math.floor(options.maxConcurrentJobs ?? DEFAULT_MAX_CONCURRENT_JOBS));
+    const mergedVenueCaps: Record<string, number> = { ...DEFAULT_MAX_CONCURRENT_CHUNKS_PER_VENUE };
+    if (options.maxConcurrentChunksPerVenue) {
+      for (const [venue, cap] of Object.entries(options.maxConcurrentChunksPerVenue)) {
+        if (typeof cap === "number" && Number.isFinite(cap) && cap >= 1) {
+          mergedVenueCaps[venue] = Math.floor(cap);
+        }
+      }
+    }
+    this.maxConcurrentChunksPerVenue = mergedVenueCaps;
     if (!this.readOnly) {
       mkdirSync(this.dataDir, { recursive: true });
       this.db = new DatabaseSync(this.dbPath);
@@ -709,34 +751,173 @@ export class DownloadManager {
     return this.activeWorker !== null;
   }
 
+  private getVenueConcurrency(venue: string): number {
+    return Math.max(
+      1,
+      this.maxConcurrentChunksPerVenue[venue] ?? DEFAULT_FALLBACK_VENUE_CONCURRENCY,
+    );
+  }
+
+  private async acquireVenuePermit(venue: string, weight: number): Promise<() => void> {
+    const cap = this.getVenueConcurrency(venue);
+    const effectiveWeight = Math.min(cap, Math.max(1, weight));
+    let state = this.venuePermitState.get(venue);
+    if (!state) {
+      state = { used: 0, waiters: [] };
+      this.venuePermitState.set(venue, state);
+    }
+    if (state.waiters.length === 0 && state.used + effectiveWeight <= cap) {
+      state.used += effectiveWeight;
+    } else {
+      await new Promise<void>((resolve) => {
+        state!.waiters.push({ weight: effectiveWeight, resolve });
+      });
+    }
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      const cur = this.venuePermitState.get(venue);
+      if (!cur) {
+        return;
+      }
+      cur.used = Math.max(0, cur.used - effectiveWeight);
+      while (cur.waiters.length > 0 && cur.used + cur.waiters[0]!.weight <= cap) {
+        const next = cur.waiters.shift()!;
+        cur.used += next.weight;
+        next.resolve();
+      }
+    };
+  }
+
+  private notifyWorkers(): void {
+    if (this.wakeWaiters.size === 0) {
+      return;
+    }
+    const waiters = Array.from(this.wakeWaiters);
+    this.wakeWaiters.clear();
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  private hasQueuedJobs(): boolean {
+    if (this.readOnly || !this.db) {
+      return false;
+    }
+    const row = this.db
+      .prepare("SELECT 1 AS found FROM download_jobs WHERE state = 'QUEUED' LIMIT 1")
+      .get() as { found?: number } | undefined;
+    return row?.found === 1;
+  }
+
+  private claimNextEligibleJob(): {
+    readonly job: DownloadJob;
+    readonly barScopes: readonly string[];
+    readonly skipBars: boolean;
+  } | null {
+    const db = this.getDbForWrite();
+    const rows = db
+      .prepare("SELECT * FROM download_jobs WHERE state = 'QUEUED' ORDER BY created_ts ASC")
+      .all() as Record<string, unknown>[];
+    for (const row of rows) {
+      const job = this.rowToJob(row);
+      if (this.runningJobIds.has(job.jobId)) {
+        continue;
+      }
+      const skipBars = row.skip_bars === 1;
+      const barScopes = skipBars
+        ? []
+        : job.timeframes.map((tf) => `${job.instrumentId}|${tf}`);
+      if (barScopes.some((scope) => this.activeBarScopes.has(scope))) {
+        continue;
+      }
+      if (job.includeDerivatives && this.activeDerivInstruments.has(job.instrumentId)) {
+        continue;
+      }
+      const res = db
+        .prepare("UPDATE download_jobs SET state = 'RUNNING', updated_ts = ? WHERE job_id = ? AND state = 'QUEUED'")
+        .run(this.now(), job.jobId);
+      if (Number(res.changes) !== 1) {
+        continue;
+      }
+      this.runningJobIds.add(job.jobId);
+      for (const scope of barScopes) {
+        this.activeBarScopes.add(scope);
+      }
+      if (job.includeDerivatives) {
+        this.activeDerivInstruments.add(job.instrumentId);
+      }
+      return {
+        job: { ...job, state: "RUNNING" },
+        barScopes,
+        skipBars,
+      };
+    }
+    return null;
+  }
+
+  private releaseClaimedJob(claimed: {
+    readonly job: DownloadJob;
+    readonly barScopes: readonly string[];
+  }): void {
+    this.runningJobIds.delete(claimed.job.jobId);
+    for (const scope of claimed.barScopes) {
+      this.activeBarScopes.delete(scope);
+    }
+    if (claimed.job.includeDerivatives) {
+      this.activeDerivInstruments.delete(claimed.job.instrumentId);
+    }
+  }
+
   private ensureWorker(): void {
-    if (this.readOnly || this.activeWorker || this.closed) {
+    if (this.readOnly || this.closed) {
+      return;
+    }
+    if (this.activeWorker) {
+      this.notifyWorkers();
       return;
     }
     this.activeWorker = this.runQueueLoop().finally(() => {
       this.activeWorker = null;
-      if (!this.closed) {
+      if (!this.closed && this.hasQueuedJobs()) {
+        this.ensureWorker();
+      } else if (!this.closed) {
         this.onIdle?.();
       }
     });
   }
 
   private async runQueueLoop(): Promise<void> {
-    while (!this.closed) {
-      const row = this.getDbForWrite()
-        .prepare("SELECT * FROM download_jobs WHERE state = 'QUEUED' ORDER BY created_ts ASC LIMIT 1")
-        .get() as Record<string, unknown> | undefined;
-      if (!row) {
-        return;
+    const workerLoop = async (): Promise<void> => {
+      while (!this.closed) {
+        const claimed = this.claimNextEligibleJob();
+        if (claimed) {
+          try {
+            await this.executeJob(claimed.job, claimed.skipBars);
+          } finally {
+            this.releaseClaimedJob(claimed);
+            this.notifyWorkers();
+          }
+          continue;
+        }
+        if (this.runningJobIds.size === 0) {
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          this.wakeWaiters.add(resolve);
+        });
       }
-      const job = this.rowToJob(row);
-      await this.executeJob(job);
-    }
+    };
+
+    const workers = Array.from({ length: this.maxConcurrentJobs }, () => workerLoop());
+    await Promise.all(workers);
   }
 
-  private async executeJob(initialJob: DownloadJob): Promise<void> {
+  private async executeJob(initialJob: DownloadJob, claimedSkipBars?: boolean): Promise<void> {
     let job = initialJob;
-    const instrument = this.runner.resolveInstrument(job.instrumentId);
 
     const isHalted = (): boolean => {
       if (this.closed) return true;
@@ -745,6 +926,7 @@ export class DownloadManager {
     };
 
     try {
+      const instrument = this.runner.resolveInstrument(job.instrumentId);
       interface ChunkTask {
         readonly key: string;
         readonly kind: "bars" | "derivatives";
@@ -755,7 +937,12 @@ export class DownloadManager {
         readonly untilTs: number;
       }
 
-      const { completedKeys, skipBars } = this.getJobInternalMeta(job.jobId);
+      const meta = this.getJobInternalMeta(job.jobId);
+      const completedKeys = meta.completedKeys;
+      const skipBars = claimedSkipBars ?? meta.skipBars;
+      const refNowTs = this.now();
+      const nowDate = new Date(refNowTs);
+      const currentMonthStartTs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1);
       const tasks: ChunkTask[] = [];
       if (!skipBars) {
         for (const tf of job.timeframes) {
@@ -763,28 +950,76 @@ export class DownloadManager {
           const alignedStart = alignBarOpenFloor(job.startTs, tf);
           const exclusiveEnd = job.endTs + 1;
           const span = Math.max(tfMs, exclusiveEnd - alignedStart);
-          const rawChunk = tfMs * 500;
-          const minChunkForCap = Math.ceil(span / MAX_CHUNKS_PER_TIMEFRAME / tfMs) * tfMs;
-          const chunkSpan = Math.max(rawChunk, minChunkForCap);
-          for (
-            let chunkStart = alignedStart;
-            chunkStart < exclusiveEnd;
-            chunkStart += chunkSpan
-          ) {
-            const chunkEndExclusive = Math.min(exclusiveEnd, chunkStart + chunkSpan);
-            const untilTs = chunkEndExclusive - 1;
-            tasks.push({
-              key: `bars:${tf}:${chunkStart}:${untilTs}`,
-              kind: "bars",
-              timeframe: tf,
-              sinceTs: chunkStart,
-              untilTs,
-            });
+          const isBinanceVisionTf =
+            instrument.venue === BINANCE_VENUE && BINANCE_VISION_DIRECT_TIMEFRAMES.has(tf);
+          let restStart = alignedStart;
+
+          if (isBinanceVisionTf) {
+            const totalEstBars = Math.ceil(span / tfMs);
+            if (
+              alignedStart < currentMonthStartTs &&
+              (tf === "1m" ||
+                totalEstBars > 900 ||
+                refNowTs - alignedStart > 30 * DAY_MS ||
+                span > 30 * DAY_MS)
+            ) {
+              const startDate = new Date(alignedStart);
+              let year = startDate.getUTCFullYear();
+              let month = startDate.getUTCMonth();
+              let monthStart = Date.UTC(year, month, 1);
+              while (monthStart < currentMonthStartTs && monthStart < exclusiveEnd) {
+                const nextMonthStart = Date.UTC(
+                  month === 11 ? year + 1 : year,
+                  month === 11 ? 0 : month + 1,
+                  1,
+                );
+                const chunkStart = Math.max(alignedStart, monthStart);
+                const chunkEndExclusive = Math.min(exclusiveEnd, nextMonthStart, currentMonthStartTs);
+                if (chunkEndExclusive > chunkStart) {
+                  const untilTs = chunkEndExclusive - 1;
+                  tasks.push({
+                    key: `bars:${tf}:${chunkStart}:${untilTs}`,
+                    kind: "bars",
+                    timeframe: tf,
+                    sinceTs: chunkStart,
+                    untilTs,
+                  });
+                }
+                month += 1;
+                if (month === 12) {
+                  month = 0;
+                  year += 1;
+                }
+                monthStart = nextMonthStart;
+              }
+              restStart = Math.max(alignedStart, currentMonthStartTs);
+            }
+          }
+
+          if (restStart < exclusiveEnd) {
+            const restSpan = Math.max(tfMs, exclusiveEnd - restStart);
+            const rawChunk = isBinanceVisionTf ? tfMs * 1000 : tfMs * 500;
+            const minChunkForCap = Math.ceil(restSpan / MAX_CHUNKS_PER_TIMEFRAME / tfMs) * tfMs;
+            const chunkSpan = Math.max(rawChunk, minChunkForCap);
+            for (
+              let chunkStart = restStart;
+              chunkStart < exclusiveEnd;
+              chunkStart += chunkSpan
+            ) {
+              const chunkEndExclusive = Math.min(exclusiveEnd, chunkStart + chunkSpan);
+              const untilTs = chunkEndExclusive - 1;
+              tasks.push({
+                key: `bars:${tf}:${chunkStart}:${untilTs}`,
+                kind: "bars",
+                timeframe: tf,
+                sinceTs: chunkStart,
+                untilTs,
+              });
+            }
           }
         }
       }
       if (job.includeDerivatives && instrument.contractType === "perpetual") {
-        const refNowTs = this.now();
         const granPlans = resolveVenueDerivativeDownloadPlan(
           instrument.venue,
           job.startTs,
@@ -828,18 +1063,23 @@ export class DownloadManager {
         0,
       );
 
-      job = {
-        ...job,
-        state: "RUNNING",
-        currentStep: `Starting (${totalSteps} steps)`,
-        updatedTs: this.now(),
-      };
-      this.saveJob(job);
+      if (!isHalted()) {
+        job = {
+          ...job,
+          state: "RUNNING",
+          currentStep: `Starting (${totalSteps} steps)`,
+          updatedTs: this.now(),
+        };
+        this.saveJob(job);
+      } else {
+        return;
+      }
 
       let pendingFlushRows = 0;
       let pendingFlushChunks = 0;
       let inFlightFlush: Promise<void> | null = null;
       let latestCoverage = job.coverage;
+      let coverageRefreshCount = 0;
 
       const refreshCoverage = (): void => {
         latestCoverage = this.computeCoverage(
@@ -847,6 +1087,7 @@ export class DownloadManager {
           instrument.venue,
           job.includeDerivatives,
         );
+        coverageRefreshCount += 1;
       };
 
       const awaitInFlightFlush = async (): Promise<void> => {
@@ -861,6 +1102,9 @@ export class DownloadManager {
 
       const triggerFlush = async (blocking: boolean): Promise<void> => {
         await awaitInFlightFlush();
+        if (pendingFlushRows <= 0) {
+          return;
+        }
         pendingFlushRows = 0;
         pendingFlushChunks = 0;
         const flushPromise = this.runner.flushColdStore();
@@ -873,88 +1117,118 @@ export class DownloadManager {
         }
       };
 
+      const pendingTasks = tasks.filter((task) => !completedKeys.has(task.key));
+      let nextTaskIdx = 0;
+      let firstError: unknown = null;
+
       try {
-        for (let idx = 0; idx < tasks.length; idx += 1) {
-          const task = tasks[idx]!;
-          if (isHalted()) {
-            if (pendingFlushRows > 0) {
-              await triggerFlush(true);
-            } else {
-              await awaitInFlightFlush();
+        const chunkWorkerCount = Math.min(
+          this.getVenueConcurrency(instrument.venue),
+          pendingTasks.length,
+        );
+        const runChunkWorker = async (): Promise<void> => {
+          while (true) {
+            if (firstError !== null || isHalted()) {
+              return;
             }
-            return;
-          }
-          if (completedKeys.has(task.key)) {
-            continue;
-          }
-          let added = 0;
-          if (task.kind === "bars" && task.timeframe) {
-            added = await this.runner.backfillChunk({
-              instrument,
-              timeframe: task.timeframe,
-              sinceTs: task.sinceTs,
-              untilTs: task.untilTs,
-            });
-            job = {
-              ...job,
-              barsDownloaded: job.barsDownloaded + added,
-              currentStep: `Bars ${task.timeframe} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
-            };
-          } else {
-            added = await this.runner.backfillDerivativesChunk({
-              instrument,
-              sinceTs: task.sinceTs,
-              untilTs: task.untilTs,
-              ...(task.derivativeKinds ? { kinds: task.derivativeKinds } : {}),
-              ...(task.granularity ? { granularity: task.granularity } : {}),
-            });
-            job = {
-              ...job,
-              derivativesDownloaded: job.derivativesDownloaded + added,
-              currentStep: `Derivatives ${task.granularity ?? "default"} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
-            };
-          }
+            const idx = nextTaskIdx;
+            nextTaskIdx += 1;
+            if (idx >= pendingTasks.length) {
+              return;
+            }
+            const task = pendingTasks[idx]!;
+            const permitWeight = task.kind === "bars" ? 1 : 2;
+            const releasePermit = await this.acquireVenuePermit(instrument.venue, permitWeight);
+            let added = 0;
+            try {
+              if (firstError !== null || isHalted()) {
+                return;
+              }
+              if (task.kind === "bars" && task.timeframe) {
+                added = await this.runner.backfillChunk({
+                  instrument,
+                  timeframe: task.timeframe,
+                  sinceTs: task.sinceTs,
+                  untilTs: task.untilTs,
+                });
+                job = {
+                  ...job,
+                  barsDownloaded: job.barsDownloaded + added,
+                  currentStep: `Bars ${task.timeframe} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
+                };
+              } else {
+                added = await this.runner.backfillDerivativesChunk({
+                  instrument,
+                  sinceTs: task.sinceTs,
+                  untilTs: task.untilTs,
+                  ...(task.derivativeKinds ? { kinds: task.derivativeKinds } : {}),
+                  ...(task.granularity ? { granularity: task.granularity } : {}),
+                });
+                job = {
+                  ...job,
+                  derivativesDownloaded: job.derivativesDownloaded + added,
+                  currentStep: `Derivatives ${task.granularity ?? "default"} (${new Date(task.sinceTs).toISOString().slice(0, 10)})`,
+                };
+              }
+            } catch (err) {
+              if (firstError === null) {
+                firstError = err;
+              }
+              return;
+            } finally {
+              releasePermit();
+            }
 
-          completedSteps += 1;
-          completedKeys.add(task.key);
-          this.saveCompletedKeys(job.jobId, completedKeys);
-          pendingFlushRows += added;
-          pendingFlushChunks += 1;
+            completedSteps += 1;
+            completedKeys.add(task.key);
+            this.saveCompletedKeys(job.jobId, completedKeys);
+            pendingFlushRows += added;
+            pendingFlushChunks += 1;
 
-          const haltedNow = isHalted();
-          const nextTask = tasks[idx + 1];
-          const isLastTask = idx === tasks.length - 1;
-          const groupBoundary =
-            !nextTask ||
-            nextTask.kind !== task.kind ||
-            nextTask.timeframe !== task.timeframe ||
-            nextTask.granularity !== task.granularity;
+            if (isHalted()) {
+              return;
+            }
 
-          if (haltedNow) {
-            await triggerFlush(true);
-            return;
+            if (
+              pendingFlushRows > 0 &&
+              (pendingFlushRows >= DOWNLOAD_FLUSH_ROW_THRESHOLD ||
+                pendingFlushChunks >= FLUSH_CHUNK_THRESHOLD)
+            ) {
+              await triggerFlush(false);
+            }
+
+            if (!isHalted()) {
+              const pct = Math.min(99, Math.floor((completedSteps * 100) / totalSteps));
+              job = {
+                ...job,
+                state: "RUNNING",
+                progressPct: pct,
+                coverage: latestCoverage,
+                updatedTs: this.now(),
+              };
+              this.saveJob(job);
+            }
           }
-          if (isLastTask) {
-            await triggerFlush(true);
-          } else if (
-            pendingFlushRows >= DOWNLOAD_FLUSH_ROW_THRESHOLD ||
-            pendingFlushChunks >= FLUSH_CHUNK_THRESHOLD ||
-            groupBoundary
-          ) {
-            await triggerFlush(false);
-          }
+        };
 
-          const pct = Math.min(99, Math.floor((completedSteps * 100) / totalSteps));
-          job = {
-            ...job,
-            state: "RUNNING",
-            progressPct: pct,
-            coverage: latestCoverage,
-            updatedTs: this.now(),
-          };
-          this.saveJob(job);
+        if (chunkWorkerCount > 0) {
+          await Promise.all(Array.from({ length: chunkWorkerCount }, () => runChunkWorker()));
         }
 
+        if (firstError !== null) {
+          throw firstError;
+        }
+
+        if (isHalted()) {
+          if (pendingFlushRows > 0) {
+            await triggerFlush(true);
+          } else {
+            await awaitInFlightFlush();
+          }
+          return;
+        }
+
+        const prevCoverageRefreshCount = coverageRefreshCount;
         if (pendingFlushRows > 0) {
           await triggerFlush(true);
         } else {
@@ -968,16 +1242,20 @@ export class DownloadManager {
         this.completionSeq += 1;
         this.completedSeqByJobId.set(job.jobId, this.completionSeq);
         const completedTs = this.now();
+        const finalCoverage =
+          coverageRefreshCount > prevCoverageRefreshCount
+            ? latestCoverage
+            : this.computeCoverage(
+                instrument.instrumentId,
+                instrument.venue,
+                job.includeDerivatives,
+              );
         job = {
           ...job,
           state: "COMPLETED",
           progressPct: 100,
           currentStep: "Completed",
-          coverage: this.computeCoverage(
-            instrument.instrumentId,
-            instrument.venue,
-            job.includeDerivatives,
-          ),
+          coverage: finalCoverage,
           updatedTs: completedTs,
         };
         this.saveJob(job);
@@ -1032,6 +1310,7 @@ export class DownloadManager {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.notifyWorkers();
     await this.activeWorker?.catch(() => {});
     this.db?.close();
     this.db = null;
