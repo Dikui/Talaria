@@ -2271,4 +2271,149 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     });
     expect(togglePlugin).toHaveBeenCalledWith("structure.swing-key-level", true, {});
   });
+
+  // [medium][spec] Source: .scratch/trade-layout-v2/issues/06-bottom-dock.md §1, §2, §4
+  it("mounts Alerts & Audit toggle inside bottombar, hides closed strip, distinguishes Chart Events, and enforces mutual exclusion with terminal dock", () => {
+    const spy = createChromeIntegratedWorkspace();
+    const origCreate = spy.createWorkspace.getMockImplementation()!;
+    spy.createWorkspace.mockImplementation((container, options) => {
+      const ws = origCreate(container, options);
+      const topbar = document.createElement("div");
+      topbar.className = "vela-widget-topbar";
+      const chartAlertsBtn = document.createElement("button");
+      chartAlertsBtn.type = "button";
+      chartAlertsBtn.className = "vela-widget-tool vela-widget-alerts";
+      chartAlertsBtn.setAttribute("aria-label", "Alerts");
+      topbar.appendChild(chartAlertsBtn);
+      ws.root.prepend(topbar);
+
+      const bottombar = ws.root.querySelector<HTMLElement>(".vela-widget-bottombar")!;
+      const tzBtn = document.createElement("button");
+      tzBtn.type = "button";
+      tzBtn.className = "vela-bb-tz";
+      tzBtn.textContent = "UTC";
+      const settingsBtn = document.createElement("button");
+      settingsBtn.type = "button";
+      settingsBtn.className = "vela-bb-settings";
+      bottombar.append(tzBtn, settingsBtn);
+      return ws;
+    });
+
+    const client = makeFakeGatewayClient();
+    const initialCtx = makeWorkbenchContextValue({
+      locale: "zh-CN",
+      alerts: [
+        {
+          alertId: "a-1",
+          name: "Above 70k",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          condition: { kind: "price_cross_above", threshold: assertDecimalStr("70000") },
+          enabled: true,
+          cooldownMs: 60_000,
+          source: "HUMAN",
+          createdTs: 1_700_000_000_000,
+          updatedTs: 1_700_000_000_000,
+        },
+      ],
+      triggers: [],
+      snapshots: [],
+      audits: [],
+    });
+
+    const { rerender } = render(
+      <WorkbenchContext.Provider value={initialCtx}>
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+
+    const bottombar = document.querySelector<HTMLElement>(".vela-widget-bottombar")!;
+    const toggleBtn = screen.getByTestId("vela-alerts-dock-toggle");
+    expect(bottombar.contains(toggleBtn)).toBe(true);
+
+    // Closed dock strip must be completely hidden (0px height) when toggle lives in bottombar
+    const dockEl = screen.getByTestId("vela-alerts-dock");
+    expect(dockEl.hidden).toBe(true);
+    expect(dockEl.getAttribute("data-open")).toBe("false");
+
+    // Distinct radar icon (not bell) and distinct role/label from Vela topbar Chart Events bell
+    const chartEventsBtn = document.querySelector<HTMLButtonElement>(".vela-widget-alerts")!;
+    expect(chartEventsBtn.dataset.talariaRole).toBe("chart-events");
+    expect(chartEventsBtn.getAttribute("aria-label")).toContain("图内事件");
+    expect(toggleBtn.querySelector(".talaria-alerts-dock-icon svg")).not.toBeNull();
+    expect(toggleBtn.getAttribute("title")).toContain("预警与审计");
+    expect(toggleBtn.getAttribute("title")).toContain("图内事件");
+
+    // Cumulative count shown separately from new trigger badge
+    const countsEl = screen.getByTestId("vela-alerts-dock-counts");
+    expect(countsEl.hidden).toBe(false);
+    expect(countsEl.textContent).toContain("1");
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").hidden).toBe(true);
+
+    // Incoming trigger increments new-trigger badge separately without auto-expanding
+    const newTrigger: AlertTriggerEvent = {
+      triggerId: "trig-bb-1",
+      alertId: "a-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsTriggered: 1_700_003_600_000,
+      triggerPrice: assertDecimalStr("70100"),
+      message: "Crossed 70000",
+      snapshotId: "snap-bb-1",
+    };
+    rerender(
+      <WorkbenchContext.Provider
+        value={makeWorkbenchContextValue({
+          ...initialCtx,
+          triggers: [newTrigger],
+        })}
+      >
+        <VelaWorkbenchHost
+          gatewayClient={client}
+          venues={VENUES}
+          instruments={INSTRUMENTS}
+          theme="dark"
+          locale="zh-CN"
+          canMountWorkspace={() => true}
+          createWorkspace={spy.createWorkspace}
+        />
+      </WorkbenchContext.Provider>,
+    );
+    expect(dockEl.hidden).toBe(true);
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").hidden).toBe(false);
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").textContent).toContain("新 1");
+    expect(countsEl.textContent).toContain("累计 2");
+
+    // Mutual exclusion: expand terminal dock -> alerts stays closed
+    const terminalDock = screen.getByTestId("execution-terminal-dock");
+    fireEvent.click(screen.getByTestId("dock-tab-positions"));
+    expect(terminalDock.getAttribute("data-collapsed")).toBe("false");
+    expect(dockEl.getAttribute("data-open")).toBe("false");
+
+    // Open alerts -> clears unread count AND automatically collapses terminal dock
+    fireEvent.click(toggleBtn);
+    expect(dockEl.hidden).toBe(false);
+    expect(dockEl.getAttribute("data-open")).toBe("true");
+    expect(screen.getByTestId("vela-alerts-dock-highlight-badge").hidden).toBe(true);
+    expect(terminalDock.getAttribute("data-collapsed")).toBe("true");
+
+    // Clicking a terminal tab collapses alerts AND expands terminal dock
+    fireEvent.click(screen.getByTestId("dock-tab-drafts"));
+    expect(terminalDock.getAttribute("data-collapsed")).toBe("false");
+    expect(dockEl.hidden).toBe(true);
+    expect(dockEl.getAttribute("data-open")).toBe("false");
+
+    // Manual collapse keeps both closed
+    fireEvent.click(screen.getByTestId("dock-toggle-btn"));
+    expect(terminalDock.getAttribute("data-collapsed")).toBe("true");
+    expect(dockEl.hidden).toBe(true);
+  });
 });

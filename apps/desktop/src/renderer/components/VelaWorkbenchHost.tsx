@@ -449,6 +449,14 @@ export function VelaWorkbenchHost({
     unreadCount: 0,
     covered: false,
   });
+  const [terminalDockExpanded, setTerminalDockExpanded] = useState(false);
+  const prevAlertsDockOpenRef = useRef(false);
+  const handleTerminalDockExpandedChange = useCallback((nextExpanded: boolean) => {
+    setTerminalDockExpanded(nextExpanded);
+    if (nextExpanded && workspaceRef.current) {
+      setTalariaAlertsDockOpen(workspaceRef.current.root, false);
+    }
+  }, []);
 
   const [mountError, setMountError] = useState<string | null>(null);
   const [mountedMode, setMountedMode] = useState<"vela" | "fallback">("vela");
@@ -824,7 +832,12 @@ export function VelaWorkbenchHost({
       setPortals(nextPortals);
     },
     onAlertsDockStateChange: (nextDockState) => {
+      const wasOpen = prevAlertsDockOpenRef.current;
+      prevAlertsDockOpenRef.current = nextDockState.open;
       setAlertsDockState(nextDockState);
+      if (!wasOpen && nextDockState.open) {
+        setTerminalDockExpanded(false);
+      }
       onAlertsUnreadCountChangeRef.current?.(nextDockState.unreadCount);
     },
     onSelectWakeupBar: (ts: number) => {
@@ -2960,7 +2973,12 @@ export function VelaWorkbenchHost({
         )}
       </div>
 
-      {workbenchCtx && <ExecutionTerminalDock />}
+      {workbenchCtx && (
+        <ExecutionTerminalDock
+          expanded={terminalDockExpanded}
+          onExpandedChange={handleTerminalDockExpandedChange}
+        />
+      )}
 
       {workbenchCtx &&
         portals.watchlist &&

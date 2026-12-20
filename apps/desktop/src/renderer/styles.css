@@ -5234,6 +5234,11 @@ html[data-workbench-theme="light"] #root {
   box-shadow: inset 0 2px 0 rgba(245, 158, 11, 0.75);
 }
 
+.talaria-alerts-dock[hidden],
+.talaria-alerts-dock [hidden] {
+  display: none;
+}
+
 .talaria-alerts-dock-bar {
   display: flex;
   align-items: center;
@@ -5244,18 +5249,67 @@ html[data-workbench-theme="light"] #root {
   flex-wrap: wrap;
 }
 
+.talaria-alerts-dock.is-bottombar-mounted .talaria-alerts-dock-bar {
+  justify-content: flex-end;
+  padding: 3px 10px;
+  min-height: 28px;
+}
+
+.talaria-bb-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 6px;
+  background: var(--talaria-border);
+  flex: 0 0 auto;
+}
+
 .talaria-alerts-dock-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   background: transparent;
   border: none;
   color: inherit;
   cursor: pointer;
-  padding: 2px 4px;
+  padding: 2px 6px;
   border-radius: 4px;
   font-size: 12px;
   min-width: 0;
+  white-space: nowrap;
+}
+
+.talaria-alerts-dock-toggle.is-in-bottombar {
+  height: 24px;
+  flex: 0 0 auto;
+  color: var(--talaria-fg);
+  border: 1px solid transparent;
+}
+
+.talaria-alerts-dock-toggle.is-in-bottombar.is-open {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.4);
+  color: var(--talaria-fg);
+}
+
+.talaria-alerts-dock-toggle.is-in-bottombar.is-highlighted {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.talaria-alerts-dock-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--talaria-muted);
+  flex-shrink: 0;
+}
+
+.talaria-alerts-dock-toggle.is-open .talaria-alerts-dock-icon {
+  color: var(--talaria-accent);
+}
+
+.talaria-alerts-dock-toggle.is-highlighted .talaria-alerts-dock-icon {
+  color: #f59e0b;
 }
 
 .talaria-alerts-dock-toggle:hover {
@@ -5328,14 +5382,15 @@ html[data-workbench-theme="light"] #root {
 }
 
 .talaria-alerts-dock-body {
-  max-height: 240px;
+  max-height: min(220px, 32vh);
   overflow-y: auto;
   border-top: 1px solid var(--talaria-border);
   background: var(--talaria-surface);
   padding: 8px 10px;
 }
 
-.talaria-alerts-dock [hidden] {
+.talaria-alerts-dock-highlight-badge[hidden],
+.talaria-alerts-dock-counts[hidden] {
   display: none;
 }
 
@@ -8552,13 +8607,20 @@ html[data-workbench-theme="light"] #root {
 
 .terminal-dock-bar {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px 10px;
-  padding: 4px 10px;
+  min-height: 30px;
+  padding: 3px 10px;
   background: var(--talaria-rail);
   border-bottom: 1px solid var(--talaria-border);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.terminal-dock-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .terminal-dock.is-collapsed .terminal-dock-bar {
@@ -8568,9 +8630,63 @@ html[data-workbench-theme="light"] #root {
 .terminal-dock-tabs,
 .terminal-dock-meta {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+.dock-risk-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 4px;
+  margin-right: auto;
+  padding-left: 10px;
+  border-left: 1px solid var(--talaria-border);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.dock-upnl-label {
+  color: var(--talaria-muted);
+}
+
+.dock-compliance-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--talaria-muted);
+  border: 1px solid var(--talaria-border);
+  background: transparent;
+}
+
+.dock-compliance-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #10b981;
+  opacity: 0.8;
+}
+
+.dock-compliance-badge.is-alert {
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.65);
+  background: rgba(239, 68, 68, 0.16);
+  font-weight: 700;
+}
+
+.dock-compliance-badge.is-alert .dock-compliance-dot {
+  background: #ef4444;
+  opacity: 1;
+}
+
+.theme-light .dock-compliance-badge.is-alert {
+  color: #b91c1c;
 }
 
 .dock-account-pill {
@@ -8595,7 +8711,7 @@ html[data-workbench-theme="light"] #root {
 }
 
 .terminal-dock-body {
-  max-height: 184px;
+  max-height: min(220px, 32vh);
   overflow: auto;
   padding: 6px 10px;
 }
@@ -11303,6 +11419,35 @@ html[data-workbench-theme="light"] #root {
 @media (max-width: 1120px) {
   .header-account-name {
     max-width: 72px;
+  }
+}
+
+@media (max-width: 1023px) {
+  .vela-widget-bottombar {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .vela-widget-bottombar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .vela-widget-bottombar .vela-bb-range {
+    flex: 0 0 auto;
+    padding: 0 6px;
+  }
+
+  .talaria-alerts-dock-toggle.is-in-bottombar .talaria-alerts-dock-counts {
+    display: none;
+  }
+
+  .terminal-dock-meta .dock-account-pill,
+  .terminal-dock-meta .dock-zerosum-badge,
+  .terminal-dock-meta [data-testid="dock-open-audit-btn"],
+  .terminal-dock-meta [data-testid="dock-reconcile-btn"],
+  .terminal-dock-meta [data-testid="dock-be-all-btn"],
+  .dock-risk-summary {
+    display: none;
   }
 }
 
