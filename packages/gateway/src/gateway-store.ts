@@ -125,6 +125,7 @@ interface AnalysisConclusionRow {
   readonly round_id: string | null;
   readonly replay_session_id: string | null;
   readonly trigger_id: string | null;
+  readonly decision_trace_json?: string | null;
   readonly created_ts: number;
 }
 
@@ -162,6 +163,9 @@ function rowToAnalysisConclusion(row: AnalysisConclusionRow): AnalysisConclusion
     ...(row.round_id !== null ? { roundId: row.round_id } : {}),
     ...(row.replay_session_id !== null ? { replaySessionId: row.replay_session_id } : {}),
     ...(row.trigger_id !== null ? { triggerId: row.trigger_id } : {}),
+    ...(row.decision_trace_json !== null && row.decision_trace_json !== undefined
+      ? { decisionTrace: JSON.parse(row.decision_trace_json) }
+      : {}),
     createdTs: row.created_ts,
   });
 }
@@ -335,6 +339,7 @@ export class GatewayStore {
         round_id TEXT,
         replay_session_id TEXT,
         trigger_id TEXT,
+        decision_trace_json TEXT,
         created_ts INTEGER NOT NULL
       );
 
@@ -388,6 +393,14 @@ export class GatewayStore {
       UPDATE proposal_drafts SET source = 'SCRIPT' WHERE source = 'DETERMINISTIC';
       UPDATE proposal_drafts SET source = 'AI' WHERE source IN ('AGENT', 'CO_PILOT');
     `);
+
+    const conclusionCols = this.db
+      .prepare("PRAGMA table_info(analysis_conclusions)")
+      .all() as Array<{ readonly name: string }>;
+    const existingConclusionCols = new Set(conclusionCols.map((c) => c.name));
+    if (!existingConclusionCols.has("decision_trace_json")) {
+      this.db.exec("ALTER TABLE analysis_conclusions ADD COLUMN decision_trace_json TEXT;");
+    }
   }
 
   private seedIdentityPolicies(): void {
@@ -629,8 +642,9 @@ export class GatewayStore {
              reported_actor, mcp_session_id, model, scope_kind, verdict, analysis_mode,
              cutoff_ts, primary_instrument_id, instrument_ids_json, timeframes_json,
              title, summary, key_findings_json, rationale, evidence_refs_json, snapshot_ids_json,
-             wakeup_id, briefing_id, draft_id, round_id, replay_session_id, trigger_id, created_ts
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+             wakeup_id, briefing_id, draft_id, round_id, replay_session_id, trigger_id,
+             decision_trace_json, created_ts
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           parsed.conclusionId,
@@ -661,6 +675,7 @@ export class GatewayStore {
           parsed.roundId ?? null,
           parsed.replaySessionId ?? null,
           parsed.triggerId ?? null,
+          parsed.decisionTrace !== undefined ? JSON.stringify(parsed.decisionTrace) : null,
           parsed.createdTs,
         );
     } catch (error) {
