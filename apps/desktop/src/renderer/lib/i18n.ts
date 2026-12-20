@@ -1338,6 +1338,13 @@ export interface WorkbenchMessages {
     };
     readonly systemModes: Record<SystemTradingMode, string>;
   };
+  readonly annotationLabels: {
+    readonly clusterToggleTitle: (count: number) => string;
+    readonly clusterMenuTitle: (count: number) => string;
+    readonly closeLabel: string;
+    readonly clampedVolumeHint: string;
+    readonly sourceLabels: Readonly<Record<OutputSource, string>>;
+  };
   readonly trajectoryUi: {
     readonly splitLabel: string;
     readonly masterToggleOnTitle: string;
@@ -3366,6 +3373,17 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       ANALYSIS_ONLY: "仅分析模式",
       REDUCING: "只减仓模式",
       LATCHED_STOP: "单向停止已锁死",
+    },
+  },
+  annotationLabels: {
+    clusterToggleTitle: (count) => `展开该位置全部 ${count} 条标注`,
+    clusterMenuTitle: (count) => `此处共有 ${count} 条标注`,
+    closeLabel: "关闭标注列表",
+    clampedVolumeHint: "已上移避开成交量区",
+    sourceLabels: {
+      HUMAN: "人工",
+      SCRIPT: "脚本",
+      AI: "AI",
     },
   },
   trajectoryUi: {
@@ -5444,6 +5462,17 @@ const EN_MESSAGES: WorkbenchMessages = {
       ANALYSIS_ONLY: "Analysis Only",
       REDUCING: "Reducing Only",
       LATCHED_STOP: "Latched Stop",
+    },
+  },
+  annotationLabels: {
+    clusterToggleTitle: (count) => `Expand all ${count} annotations here`,
+    clusterMenuTitle: (count) => `${count} annotations in this cluster`,
+    closeLabel: "Close annotation list",
+    clampedVolumeHint: "Shifted above volume zone",
+    sourceLabels: {
+      HUMAN: "HUMAN",
+      SCRIPT: "SCRIPT",
+      AI: "AI",
     },
   },
   trajectoryUi: {

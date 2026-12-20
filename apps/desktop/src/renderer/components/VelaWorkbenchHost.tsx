@@ -94,6 +94,7 @@ import {
   AgentTrajectoryModeBandLabels,
   AgentTrajectoryOverlayBadges,
 } from "./AgentTrajectoryInspector.js";
+import { AnnotationLabelOverlay } from "./AnnotationLabelOverlay.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
 import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
 import { ExecutionTerminalDock } from "./ExecutionTerminalDock.js";
@@ -382,6 +383,7 @@ export function VelaWorkbenchHost({
   const activeBacktestReplay = workbenchCtx?.activeBacktestReplay ?? null;
 
   const [activeCellId, setActiveCellId] = useState<string>("c1");
+  const [, setCellTopologyVersion] = useState(0);
   const [enabledSubpanesByCell, setEnabledSubpanesByCell] = useState<
     Readonly<Record<string, readonly MarketDataSubpaneKey[]>>
   >({});
@@ -1242,6 +1244,7 @@ export function VelaWorkbenchHost({
       locale: boot.locale,
       enabledMarketSubpanes: boot.marketDataSubpanes,
       initialOverlayFilter: boot.overlayFilter,
+      suppressInlineKeyLevelLabels: true,
       onSnapshotReplayChange: (nextState) => {
         snapshotReplayStateRef.current = nextState;
         setSnapshotReplayState(nextState);
@@ -1373,11 +1376,13 @@ export function VelaWorkbenchHost({
       ...(chartReloaderCleanup ? [chartReloaderCleanup] : []),
       ws.on("cell:created", ({ id }) => {
         bindCellEvents(id);
+        setCellTopologyVersion((v) => v + 1);
         syncFocusedStreams();
       }),
       ws.on("cell:destroyed", ({ id }) => {
         cellMarketUnsubs.get(id)?.();
         cellMarketUnsubs.delete(id);
+        setCellTopologyVersion((v) => v + 1);
         syncFocusedStreams();
       }),
       ws.on("cell:active", () => {
@@ -2557,6 +2562,17 @@ export function VelaWorkbenchHost({
           data-testid="vela-workspace-container"
           style={{ width: "100%", height: "100%", minWidth: 0, minHeight: 0 }}
         />
+
+        {mountedMode === "vela" &&
+          bridgeRef.current &&
+          workspaceRef.current?.cells().map((cell) => (
+            <AnnotationLabelOverlay
+              key={cell.id}
+              bridge={bridgeRef.current}
+              cell={cell}
+              locale={locale}
+            />
+          ))}
 
         {trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.modeBands && (
           <AgentTrajectoryModeBandLabels bands={projectedModeBands} locale={locale} />

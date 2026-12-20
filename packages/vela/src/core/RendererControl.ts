@@ -1,4 +1,4 @@
-import type { AxisLongPressEvent, ClickEvent, CrosshairEvent, DataWindowReadout, IChartRenderer, DrawingActionView, LegendActionView, LegendCalloutView, RendererCapabilities } from './ports/IChartRenderer';
+import type { AxisLongPressEvent, ClickEvent, CrosshairEvent, DataWindowReadout, IChartRenderer, DrawingActionView, LegendActionView, LegendCalloutView, PricePaneViewportMetrics, RendererCapabilities } from './ports/IChartRenderer';
 import type { Unsubscribe } from './util/types';
 import type { WallClock } from './util/wall-clock';
 import type { SymbolPickerFn } from './model/inputs';
@@ -101,6 +101,11 @@ export class RendererControl {
     openIndicatorSettings(indicatorId: string): this {
         this.renderer.openIndicatorSettings?.(indicatorId);
         return this;
+    }
+
+    /** Read-only price-pane metrics snapshot in plot-local CSS pixels, or null if unsupported or empty. */
+    getPricePaneMetrics(): PricePaneViewportMetrics | null {
+        return this.renderer.getPricePaneMetrics?.() ?? null;
     }
 
     /**

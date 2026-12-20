@@ -11,7 +11,7 @@ import { columnIsUp } from '../backend/close-styles';
 // Re-exported so existing importers (crosshair) can keep sourcing it from here.
 export { percentScaleFor } from '../core/SceneGraph';
 import { DrawingSceneRenderer, modelDrawingSet, type DrawingSet } from '../../shared/DrawingSceneRenderer';
-import { renderTradeMarkers } from '../../shared/trade-markers';
+import { renderTradeMarkers, tradeMarkerTooltipAt, type TradeMarkerHitBox } from '../../shared/trade-markers';
 import type { TradeExecution } from '../../../core/model/trades';
 import { paneAxisTicks, formatAxisValue, timeTicks } from './ticks';
 import { PriceAxisTickSource } from './priceAxisTicks';
@@ -47,6 +47,8 @@ export class ChromeRenderer {
     private readonly drawScene = new DrawingSceneRenderer({ timeToLogical: () => 0, barAt: () => null, theme: {} as VelaTheme });
     /** The timeline-mark lane as laid out by the last frame — what hover/click hit-test against. */
     private markLayout: MarkLaneLayout = { glyphs: [], stacks: new Map() };
+    /** Trade-marker hit boxes captured during the last chrome frame for hover tooltips. */
+    private tradeHitBoxes: TradeMarkerHitBox[] = [];
     /** Registry icons rasterized for the lane; the owner is asked for a chrome repaint when one lands. */
     private readonly markIcons = new MarkIconRaster(() => this.onMarkIconReady?.());
     private onMarkIconReady: (() => void) | null = null;
@@ -86,6 +88,11 @@ export class ChromeRenderer {
     markTooltipAt(x: number, y: number, groups: ReadonlyArray<{ id: string; label: string }>, i18n?: Translator | null): string | null {
         const g = this.markGlyphAt(x, y);
         return g ? clusterTooltip(g.cluster, groups, i18n) : null;
+    }
+
+    /** Hover text of the trade marker under a plot point (last frame's render), or null. */
+    tradeTooltipAt(x: number, y: number): string | null {
+        return tradeMarkerTooltipAt(this.tradeHitBoxes, x, y);
     }
 
     /** Wire the drawing coordinate resolvers + theme (call once per frame before use). */
@@ -142,6 +149,7 @@ export class ChromeRenderer {
         ctx.font = `${scene.style.fontSize}px ${theme.fontFamily}`;
         ctx.textBaseline = 'middle';
 
+        this.tradeHitBoxes = [];
         const panes = scene.orderedPanes();
         if (coords.barCount === 0) {
             // A market switch (timeframe/symbol) clears the series while the new bars
@@ -173,15 +181,42 @@ export class ChromeRenderer {
         this.drawPaneSeparators(ctx, scene, theme, fullW, panes);
         this.drawPriceLineAndCountdown(ctx, scene, coords, theme, dataW, pricePane);
         this.drawTimeAxis(ctx, scene, coords, theme, dataW, dataH, fullH);
-        this.drawMarkLane(ctx, scene, coords, theme, dataW, dataH);
+        this.drawMarkLane(ctx, scene, coords, theme, dataW, dataH, panes, surface?.background ?? theme.background);
     }
 
     /** The timeline-mark lane — after the axis, so the tokens read over the plot's bottom edge,
-     *  but clipped to the data area so a glyph on the edge bar never paints over the price scale. */
-    private drawMarkLane(ctx: CanvasRenderingContext2D, scene: SceneGraph, coords: CoordinateSystem, theme: VelaTheme, dataW: number, dataH: number): void {
+     *  but clipped to the data area so a glyph on the edge bar never paints over the price scale.
+     *  When panes stop above `dataH`, paints a dedicated opaque strip with a hairline top divider
+     *  so event glyphs sit in their own channel clear of volume bars. */
+    private drawMarkLane(
+        ctx: CanvasRenderingContext2D,
+        scene: SceneGraph,
+        coords: CoordinateSystem,
+        theme: VelaTheme,
+        dataW: number,
+        dataH: number,
+        panes: readonly PaneNode[],
+        laneBackground: string,
+    ): void {
         if (!scene.marks.visible || scene.timelineMarks.length === 0) {
             this.markLayout = { glyphs: [], stacks: new Map() };
             return;
+        }
+        const paneBottom = panes.length
+            ? Math.max(...panes.map((p) => p.bounds.top + p.bounds.height))
+            : dataH;
+        if (paneBottom > 0 && paneBottom < dataH) {
+            ctx.save();
+            ctx.fillStyle = laneBackground;
+            ctx.fillRect(0, paneBottom, dataW, dataH - paneBottom);
+            ctx.strokeStyle = scene.style.borderColor ?? theme.borderColor;
+            ctx.lineWidth = 1;
+            ctx.setLineDash([]);
+            ctx.beginPath();
+            ctx.moveTo(0, Math.round(paneBottom) + 0.5);
+            ctx.lineTo(dataW, Math.round(paneBottom) + 0.5);
+            ctx.stroke();
+            ctx.restore();
         }
         this.markLayout = layoutMarkLane({
             marks: scene.timelineMarks,
@@ -201,7 +236,7 @@ export class ChromeRenderer {
         ctx.clip();
         paintMarkLane(ctx, this.markLayout, {
             axisY: dataH,
-            background: theme.background,
+            background: laneBackground,
             stemColor: scene.style.borderColor ?? theme.borderColor,
             fontFamily: theme.fontFamily,
             dpr: coords.dpr,
@@ -249,6 +284,7 @@ export class ChromeRenderer {
         ctx.beginPath();
         ctx.rect(0, 0, dataW, pane.bounds.height);
         ctx.clip();
+        const localHitBoxes: TradeMarkerHitBox[] = [];
         renderTradeMarkers(
             ctx,
             trades,
@@ -267,7 +303,17 @@ export class ChromeRenderer {
             // Half the candle BODY width (bodies take ~0.8 of the pitch), so the
             // fill-price ticks hug the bar's edges at every zoom.
             Math.max(1.5, coords.bodySpacing() * 0.4),
+            localHitBoxes,
         );
+        for (const box of localHitBoxes) {
+            this.tradeHitBoxes.push({
+                left: box.left,
+                top: box.top + pane.bounds.top,
+                right: box.right,
+                bottom: box.bottom + pane.bounds.top,
+                tooltip: box.tooltip,
+            });
+        }
         ctx.restore();
     }
 
