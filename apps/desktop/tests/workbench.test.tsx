@@ -1489,7 +1489,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /unlock system/i })).toBeTruthy();
+      expect(screen.getByRole("button", { name: /unlock to analysis only/i })).toBeTruthy();
     });
 
     const draftPanel = await screen.findByTestId("panel-draft-inbox");
@@ -1507,10 +1507,242 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       expect(within(screen.getByTestId("draft-snapshot-inspector")).getByText(/a{12}/i)).toBeTruthy();
     });
 
-    // Unlock System releases LATCHED_STOP
-    fireEvent.click(screen.getByRole("button", { name: /unlock system/i }));
+    // Unlock System opens confirmation dialog explaining Analysis Only won't auto-resume trading
+    fireEvent.click(screen.getByTestId("unlock-stop-btn"));
+    const dialog = await screen.findByTestId("unlock-stop-dialog");
+    expect(dialog.textContent).toMatch(/analysis only/i);
+    expect(dialog.textContent).toMatch(/will not automatically resume trading/i);
+    expect(calls.releaseLatchingStop).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("unlock-stop-confirm-btn"));
     await waitFor(() => {
       expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1
+  it("dispatches emergency stop in one click with pending lock, separates read-only mode label, and hides statusbar badge", async () => {
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "ACTIVE",
+      drafts: [],
+      alerts: [],
+    });
+    let resolveStop!: (value: { readonly mode: SystemTradingMode }) => void;
+    client.triggerLatchingStop = async (reason) => {
+      calls.triggerLatchingStop(reason);
+      return new Promise((resolve) => {
+        resolveStop = resolve;
+      });
+    };
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const modeLabel = await screen.findByTestId("header-system-mode-label");
+    const stopBtn = screen.getByTestId("header-stop-btn") as HTMLButtonElement;
+    expect(screen.queryByTestId("system-mode-badge")).toBeNull();
+    expect(modeLabel.textContent).toContain("运行中");
+    expect(stopBtn.textContent).toContain("紧急停机");
+    expect(stopBtn.disabled).toBe(false);
+
+    // One click fires immediately without confirmation dialog
+    fireEvent.click(stopBtn);
+    expect(screen.queryByTestId("unlock-stop-dialog")).toBeNull();
+    await waitFor(() => {
+      expect(calls.triggerLatchingStop).toHaveBeenCalledTimes(1);
+      expect(stopBtn.disabled).toBe(true);
+      expect(stopBtn.textContent).toContain("停机中");
+      expect(modeLabel.textContent).toContain("停机请求中");
+    });
+
+    // Duplicate click while pending must not send a second request
+    fireEvent.click(stopBtn);
+    expect(calls.triggerLatchingStop).toHaveBeenCalledTimes(1);
+
+    resolveStop({ mode: "LATCHED_STOP" });
+
+    await waitFor(() => {
+      expect(modeLabel.textContent).toContain("已锁定");
+      expect(stopBtn.textContent).toContain("已锁定");
+      expect(stopBtn.disabled).toBe(true);
+      expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+    });
+
+    // Locked topbar button cannot unlock in place
+    fireEvent.click(stopBtn);
+    expect(calls.releaseLatchingStop).not.toHaveBeenCalled();
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1-6 (regression)
+  it("shows unconfirmed state instead of locked when gateway rejects or returns non-latched mode", async () => {
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "ACTIVE",
+      drafts: [],
+      alerts: [],
+    });
+    let attempt = 0;
+    client.triggerLatchingStop = async (reason) => {
+      calls.triggerLatchingStop(reason);
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error("gateway offline");
+      }
+      return { mode: "ACTIVE" };
+    };
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const modeLabel = await screen.findByTestId("header-system-mode-label");
+    const stopBtn = screen.getByTestId("header-stop-btn") as HTMLButtonElement;
+    expect(modeLabel.textContent).toContain("运行中");
+
+    // Attempt 1: gateway rejection
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(modeLabel.textContent).toContain("停机未确认");
+      expect(stopBtn.textContent).toContain("停机未确认 · 重试");
+      expect(stopBtn.disabled).toBe(false);
+    });
+    expect(screen.queryByTestId("latching-stop-banner")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("gateway offline");
+
+    // Attempt 2: gateway returns non-LATCHED_STOP mode
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(calls.triggerLatchingStop).toHaveBeenCalledTimes(2);
+      expect(modeLabel.textContent).toContain("停机未确认");
+      expect(stopBtn.textContent).toContain("停机未确认 · 重试");
+    });
+    expect(screen.queryByTestId("latching-stop-banner")).toBeNull();
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1-6 (regression)
+  it("keeps locked state when triggerLatchingStop succeeds even if audit refresh fails", async () => {
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "ACTIVE",
+      drafts: [],
+      alerts: [],
+    });
+    let failAudits = false;
+    const origListAudits = client.listAuditRecords;
+    client.listAuditRecords = async (...args) => {
+      if (failAudits) throw new Error("audit query timeout");
+      return origListAudits(...args);
+    };
+    const origTrigger = client.triggerLatchingStop;
+    client.triggerLatchingStop = async (reason) => {
+      failAudits = true;
+      return origTrigger(reason);
+    };
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const modeLabel = await screen.findByTestId("header-system-mode-label");
+    const stopBtn = screen.getByTestId("header-stop-btn") as HTMLButtonElement;
+    expect(modeLabel.textContent).toContain("运行中");
+
+    fireEvent.click(stopBtn);
+    await waitFor(() => {
+      expect(calls.triggerLatchingStop).toHaveBeenCalledTimes(1);
+      expect(modeLabel.textContent).toContain("已锁定");
+      expect(stopBtn.textContent).toContain("已锁定");
+      expect(stopBtn.disabled).toBe(true);
+      expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+      expect(screen.getByRole("status").textContent).toContain("audit query timeout");
+    });
+  });
+
+  // Source: trade-layout-v2 issue 01 / spec §6.1-4 (regression)
+  it("requires confirmation to unlock from banner and stays locked if cancel or gateway release fails", async () => {
+    const { client, calls } = makeFakeGatewayClient({
+      mode: "LATCHED_STOP",
+      drafts: [],
+      alerts: [],
+    });
+    let releaseAttempt = 0;
+    client.releaseLatchingStop = async () => {
+      calls.releaseLatchingStop();
+      releaseAttempt += 1;
+      if (releaseAttempt === 1) {
+        throw new Error("release denied");
+      }
+      if (releaseAttempt === 2) {
+        return { mode: "LATCHED_STOP" };
+      }
+      return { mode: "ANALYSIS_ONLY" };
+    };
+    const ws = createWorkbenchTestWorkspace();
+
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="zh-CN"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    const unlockBtn = await screen.findByTestId("unlock-stop-btn");
+    fireEvent.click(unlockBtn);
+    const dialog = await screen.findByTestId("unlock-stop-dialog");
+    expect(dialog.textContent).toContain("仅分析");
+    expect(dialog.textContent).toContain("不会自动恢复交易");
+
+    // Cancel does not call release
+    fireEvent.click(screen.getByTestId("unlock-stop-cancel-btn"));
+    expect(screen.queryByTestId("unlock-stop-dialog")).toBeNull();
+    expect(calls.releaseLatchingStop).not.toHaveBeenCalled();
+
+    // Confirm failure keeps dialog open and locked
+    fireEvent.click(screen.getByTestId("unlock-stop-btn"));
+    fireEvent.click(await screen.findByTestId("unlock-stop-confirm-btn"));
+    await waitFor(() => {
+      expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("unlock-stop-dialog").textContent).toContain("release denied");
+      expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+    });
+
+    // Confirm returning LATCHED_STOP keeps locked
+    fireEvent.click(screen.getByTestId("unlock-stop-confirm-btn"));
+    await waitFor(() => {
+      expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("latching-stop-banner")).toBeTruthy();
+    });
+
+    // Confirm returning ANALYSIS_ONLY unlocks and closes dialog
+    fireEvent.click(screen.getByTestId("unlock-stop-confirm-btn"));
+    await waitFor(() => {
+      expect(calls.releaseLatchingStop).toHaveBeenCalledTimes(3);
+      expect(screen.queryByTestId("unlock-stop-dialog")).toBeNull();
+      expect(screen.queryByTestId("latching-stop-banner")).toBeNull();
+      expect(screen.getByTestId("header-system-mode-label").textContent).toContain("仅分析模式");
     });
   });
 
@@ -3057,8 +3289,8 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       disableAlertRule: async () => {},
       inspectSnapshot: async () => {},
       clearInspectedSnapshot: () => {},
-      triggerLatchingStop: async () => {},
-      releaseLatchingStop: async () => {},
+      triggerLatchingStop: async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }),
+      releaseLatchingStop: async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }),
       openDownloadsModal: () => {},
       enqueueDownloadJob: async () => {
         throw new Error("unused");

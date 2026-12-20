@@ -57,6 +57,7 @@ export function ExecutionAccountPanel({
     setTradingMode,
     upsertSubAccount,
     releaseLatchingStop,
+    requestUnlockConfirm,
     interveneExecution,
     reconcileExecutionVenue,
     previewPositionSizing,
@@ -74,6 +75,15 @@ export function ExecutionAccountPanel({
     readonly newStopLossPrice: string;
   } | null>(null);
   const [interventionError, setInterventionError] = useState<string | null>(null);
+  const [modeError, setModeError] = useState<string | null>(null);
+  const [confirmingUnlock, setConfirmingUnlock] = useState(false);
+  const [unlockBusy, setUnlockBusy] = useState(false);
+
+  useEffect(() => {
+    if (systemMode !== "LATCHED_STOP") {
+      setConfirmingUnlock(false);
+    }
+  }, [systemMode]);
 
   const defaultClose = bars.length > 0 ? bars[bars.length - 1]!.close : "50000";
   const [ticketDir, setTicketDir] = useState<TradeDirection>("long");
@@ -292,6 +302,31 @@ export function ExecutionAccountPanel({
     }
   };
 
+  const handleSelectMode = async (mode: SystemTradingMode) => {
+    if (!setTradingMode) return;
+    setModeError(null);
+    const res = await setTradingMode(mode, `Workbench mode -> ${mode}`);
+    if (res && !res.ok) {
+      setModeError(res.error);
+    }
+  };
+
+  const handleConfirmInlineUnlock = async () => {
+    if (unlockBusy) return;
+    setUnlockBusy(true);
+    setModeError(null);
+    try {
+      const res = await releaseLatchingStop();
+      if (res && !res.ok) {
+        setModeError(res.error);
+        return;
+      }
+      setConfirmingUnlock(false);
+    } finally {
+      setUnlockBusy(false);
+    }
+  };
+
   return (
     <div className="panel-body" data-testid="panel-execution">
       <section className="panel-section">
@@ -311,7 +346,7 @@ export function ExecutionAccountPanel({
               data-testid={`execution-mode-btn-${mode}`}
               className={systemMode === mode ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
               disabled={!setTradingMode || (systemMode === "LATCHED_STOP" && mode !== "LATCHED_STOP")}
-              onClick={() => void setTradingMode?.(mode, `Workbench mode -> ${mode}`)}
+              onClick={() => void handleSelectMode(mode)}
             >
               {t.systemMode[mode]}
             </button>
@@ -321,12 +356,56 @@ export function ExecutionAccountPanel({
               type="button"
               data-testid="execution-release-stop-btn"
               className="btn-danger-outline btn-xs"
-              onClick={() => void releaseLatchingStop()}
+              onClick={() => {
+                setModeError(null);
+                if (requestUnlockConfirm) {
+                  requestUnlockConfirm();
+                } else {
+                  setConfirmingUnlock(true);
+                }
+              }}
             >
               {ep.releaseStopBtn}
             </button>
           )}
         </div>
+
+        {confirmingUnlock && systemMode === "LATCHED_STOP" && (
+          <div
+            className="storage-confirm-bar"
+            role="alertdialog"
+            data-testid="execution-unlock-confirm"
+            style={{ marginTop: 8 }}
+          >
+            <span className="storage-confirm-text">{t.unlockConfirmBody}</span>
+            <div className="storage-confirm-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-xs"
+                data-testid="execution-unlock-cancel-btn"
+                disabled={unlockBusy}
+                onClick={() => setConfirmingUnlock(false)}
+              >
+                {t.cancelBtn}
+              </button>
+              <button
+                type="button"
+                className="btn-danger btn-xs"
+                data-testid="execution-unlock-confirm-btn"
+                disabled={unlockBusy}
+                onClick={() => void handleConfirmInlineUnlock()}
+              >
+                {unlockBusy ? t.unlockConfirmPendingBtn : t.unlockConfirmBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {modeError && (
+          <p className="mono-small is-down" role="alert" data-testid="execution-mode-error" style={{ marginTop: 6 }}>
+            {modeError}
+          </p>
+        )}
 
         <div className="item-row" style={{ marginTop: 8 }}>
           <label className="mono-small">

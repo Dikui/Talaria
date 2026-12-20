@@ -454,6 +454,7 @@ export function localizeAuditReason(reason: string, locale: DesktopLocale): stri
   if (locale !== "zh-CN") return reason;
   if (reason === "Human released latching stop") return "人工解除单向停机";
   if (reason === "Header manual latching stop") return "顶部栏人工触发单向停机";
+  if (reason === "Manual workbench stop") return "工作台人工触发单向停止";
   if (reason === "Missing or invalid bearer token") return "缺少或无效的访问令牌";
   if (reason === "Current system mode (no transition history)") {
     return "当前系统模式（无历史切换记录）";

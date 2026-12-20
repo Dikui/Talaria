@@ -481,8 +481,8 @@ function makeGatewayClientAndContext(options: {
     disableAlertRule: async () => {},
     inspectSnapshot: async () => {},
     clearInspectedSnapshot: vi.fn(),
-    triggerLatchingStop: async () => {},
-    releaseLatchingStop: async () => {},
+    triggerLatchingStop: async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }),
+    releaseLatchingStop: async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }),
     openDownloadsModal: vi.fn(),
     enqueueDownloadJob: async () => {
       throw new Error("unused");

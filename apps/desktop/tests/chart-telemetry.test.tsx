@@ -150,8 +150,8 @@ function makeMockContext(overrides: Partial<WorkbenchContextValue> = {}): Workbe
     disableAlertRule: async () => {},
     inspectSnapshot: async () => {},
     clearInspectedSnapshot: () => {},
-    triggerLatchingStop: async () => {},
-    releaseLatchingStop: async () => {},
+    triggerLatchingStop: async () => ({ ok: true as const, mode: "LATCHED_STOP" as const }),
+    releaseLatchingStop: async () => ({ ok: true as const, mode: "ANALYSIS_ONLY" as const }),
     openDownloadsModal: () => {},
     enqueueDownloadJob: async () => {
       throw new Error("not implemented");

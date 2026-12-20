@@ -175,6 +175,18 @@ export const OVERLAY_KIND_GROUP_MAP: Record<OverlayKindFilterGroup, readonly Cha
   DRAWING: ["drawing"],
 };
 
+export type SystemModeActionResult =
+  | {
+      readonly ok: true;
+      readonly mode: SystemTradingMode;
+      readonly auditError?: string;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly mode?: SystemTradingMode;
+    };
+
 export interface WorkbenchContextValue {
   readonly instrumentId: string;
   readonly activeInstrument: Instrument | null;
@@ -322,8 +334,9 @@ export interface WorkbenchContextValue {
   inspectSnapshot(snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta): Promise<void>;
   exitSnapshotReplay?(paneId?: string): void;
   clearInspectedSnapshot(): void;
-  triggerLatchingStop(reason: string): Promise<void>;
-  releaseLatchingStop(): Promise<void>;
+  triggerLatchingStop(reason: string): Promise<SystemModeActionResult>;
+  releaseLatchingStop(): Promise<SystemModeActionResult>;
+  requestUnlockConfirm?(): void;
   openDownloadsModal(preselectedInstrument?: Instrument): void;
   enqueueDownloadJob(input: CreateDownloadJobInput): Promise<DownloadJob>;
   controlDownloadJob(
@@ -368,7 +381,7 @@ export interface WorkbenchContextValue {
   refreshSystemHealth?(): Promise<boolean | void>;
   clearAiUnreadCount?(): void;
   refreshExecutionState?(): Promise<void>;
-  setTradingMode?(mode: SystemTradingMode, reason: string): Promise<void>;
+  setTradingMode?(mode: SystemTradingMode, reason: string): Promise<SystemModeActionResult>;
   upsertSubAccount?(config: SubAccountConfig): Promise<SubAccountConfig | null>;
   previewPositionSizing?(request: SizingPreviewRequest): Promise<SizingDecision | null>;
   submitTradePlanDraft?(input: {
