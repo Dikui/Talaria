@@ -25,7 +25,11 @@ import {
   formatSignedReadableDecimal,
   timeframeToMs,
 } from "../lib/format.js";
-import { localizePluginDisplayName } from "../lib/i18n.js";
+import {
+  localizePluginDisplayName,
+  localizeReplayExitReason,
+  localizeReplayTriggerReason,
+} from "../lib/i18n.js";
 import { triggerBrowserDownload } from "../lib/download.js";
 import { BacktestEquityCurveSvg, SixDimWaterfallSvg } from "./ResearchPanel.js";
 
@@ -53,8 +57,14 @@ function parseUtcDateEndTs(dateStr: string): number | null {
 function DistributionSpreadSvg(props: {
   readonly summary: AgentReplayMonteCarloSummary;
   readonly title: string;
+  readonly labels: {
+    readonly baseline: string;
+    readonly min: string;
+    readonly med: string;
+    readonly max: string;
+  };
 }) {
-  const { summary, title } = props;
+  const { summary, title, labels } = props;
   const vals = [
     Number(summary.worstReturnPct),
     Number(summary.p10ReturnPct),
@@ -117,18 +127,18 @@ function DistributionSpreadSvg(props: {
             <polygon points={`${baseX},16 ${baseX - 5},8 ${baseX + 5},8`} fill="#f59e0b" />
             <line x1={baseX} y1={16} x2={baseX} y2={66} stroke="#f59e0b" strokeDasharray="2 2" />
             <text x={baseX} y={78} textAnchor="middle" fill="#f59e0b" fontSize={10}>
-              Baseline {formatReadableDecimal(summary.baselineComparison!.baselineReport.metrics.netReturnPct, 2)}%
+              {labels.baseline} {formatReadableDecimal(summary.baselineComparison!.baselineReport.metrics.netReturnPct, 2)}%
             </text>
           </g>
         )}
         <text x={worstX} y={94} textAnchor="middle" fill="#94a3b8" fontSize={10}>
-          Min {formatReadableDecimal(summary.worstReturnPct, 2)}%
+          {labels.min} {formatReadableDecimal(summary.worstReturnPct, 2)}%
         </text>
         <text x={medX} y={94} textAnchor="middle" fill="#22c55e" fontSize={10}>
-          Med {formatReadableDecimal(summary.medianReturnPct, 2)}%
+          {labels.med} {formatReadableDecimal(summary.medianReturnPct, 2)}%
         </text>
         <text x={bestX} y={94} textAnchor="middle" fill="#94a3b8" fontSize={10}>
-          Max {formatReadableDecimal(summary.bestReturnPct, 2)}%
+          {labels.max} {formatReadableDecimal(summary.bestReturnPct, 2)}%
         </text>
       </svg>
     </div>
@@ -201,9 +211,7 @@ export function AgentReplayLabView() {
   const [stepStopPrice, setStepStopPrice] = useState<string>("");
   const [stepReduceRatio, setStepReduceRatio] = useState<string>("50");
   const [stepLatency, setStepLatency] = useState<string>("5000");
-  const [stepRationale, setStepRationale] = useState<string>(
-    "Manual checkpoint decision based on recent price structure",
-  );
+  const [stepRationale, setStepRationale] = useState<string>(ar.defaultStepRationale);
 
   const signalPlugins = useMemo(
     () => plugins.filter((p) => p.manifest.kind === "signal"),
@@ -304,18 +312,18 @@ export function AgentReplayLabView() {
     e.preventDefault();
     setErrorMsg(null);
     if (!createAgentReplaySession) {
-      setErrorMsg("Agent replay API unavailable");
+      setErrorMsg(ar.errApiUnavailable);
       return;
     }
     try {
       const parsedStart = parseUtcDateStartTs(startDate);
       const parsedEnd = parseUtcDateEndTs(endDate);
       if (parsedStart === null || parsedEnd === null) {
-        setErrorMsg("Invalid start/end date (expected YYYY-MM-DD)");
+        setErrorMsg(ar.errInvalidDate);
         return;
       }
       if (parsedEnd < parsedStart) {
-        setErrorMsg("endTs must be >= startTs");
+        setErrorMsg(ar.errDateOrder);
         return;
       }
       const startTs = parsedStart;
@@ -394,7 +402,7 @@ export function AgentReplayLabView() {
         ...(stepAction === "REDUCE_POSITION"
           ? { reduceRatioPct: assertDecimalStr(stepReduceRatio.trim() || "50") }
           : {}),
-        rationale: stepRationale.trim() || `Manual step (${stepAction})`,
+        rationale: stepRationale.trim() || ar.manualStepFallback(ar.actionTypes[stepAction]),
         thinkingLatencyMs: latMs,
       });
       setActiveSession(next);
@@ -433,8 +441,8 @@ export function AgentReplayLabView() {
           <span className="lab-kpi-label">{ar.driverKpiLabel}</span>
           <strong className="mono-small">
             {activeSession
-              ? `${activeSession.driverMode} · ${activeSession.status} (${activeSession.progress.percent}%)`
-              : driverMode}
+              ? `${ar.driverModeShort[activeSession.driverMode]} · ${ar.sessionStatuses[activeSession.status]} (${activeSession.progress.percent}%)`
+              : ar.driverModeShort[driverMode]}
           </strong>
         </div>
 
@@ -483,7 +491,7 @@ export function AgentReplayLabView() {
           <span className="lab-kpi-label">{ar.sandboxResidualLabel}</span>
           <strong className="mono-small is-up">
             {activeSession
-              ? `${activeSession.anonymized ? ar.sandboxOn : ar.sandboxOff} · Res=${selectedRun?.report.waterfall.identityResidual ?? "0"}`
+              ? `${activeSession.anonymized ? ar.sandboxOn : ar.sandboxOff} · ${ar.residualShort}${selectedRun?.report.waterfall.identityResidual ?? "0"}`
               : anonymize
                 ? ar.sandboxOn
                 : ar.sandboxOff}
@@ -512,7 +520,7 @@ export function AgentReplayLabView() {
                 >
                   {sessions.map((s) => (
                     <option key={s.sessionId} value={s.sessionId}>
-                      {s.sessionId} ({s.driverMode} · {s.status})
+                      {s.sessionId} ({ar.driverModeShort[s.driverMode]} · {ar.sessionStatuses[s.status]})
                     </option>
                   ))}
                 </select>
@@ -654,9 +662,9 @@ export function AgentReplayLabView() {
                 value={entryType}
                 onChange={(e) => setEntryType(e.target.value as EntryOrderType)}
               >
-                <option value="MARKET">MARKET</option>
-                <option value="LIMIT">LIMIT</option>
-                <option value="POST_ONLY">POST_ONLY</option>
+                <option value="MARKET">{ar.entryTypes.MARKET}</option>
+                <option value="LIMIT">{ar.entryTypes.LIMIT}</option>
+                <option value="POST_ONLY">{ar.entryTypes.POST_ONLY}</option>
               </select>
             </label>
 
@@ -668,7 +676,7 @@ export function AgentReplayLabView() {
                   value={pluginId}
                   onChange={(e) => setPluginId(e.target.value)}
                 >
-                  <option value="">Default / Bar Close</option>
+                  <option value="">{ar.defaultPluginOption}</option>
                   {signalPlugins.map((p) => (
                     <option key={p.manifest.id} value={p.manifest.id}>
                       {localizePluginDisplayName(locale, p.manifest.id, p.manifest.displayName)}
@@ -876,11 +884,21 @@ export function AgentReplayLabView() {
               </div>
 
               <div className="mono-small agent-wakeup-meta">
-                <span>Session: {activeSession.sessionId}</span>
-                <span>Cutoff: {formatLocalTimestamp(activeSession.pendingWakeup.displayCutoffTs)}</span>
-                <span>Price: {formatDisplayPrice(activeSession.pendingWakeup.currentPrice)}</span>
-                <span>ATR14: {formatReadableDecimal(activeSession.pendingWakeup.atr14, 4)}</span>
-                <span>Equity: {formatReadableDecimal(activeSession.pendingWakeup.equity, 2)}</span>
+                <span>
+                  {ar.wakeupMeta.session}: {activeSession.sessionId}
+                </span>
+                <span>
+                  {ar.wakeupMeta.cutoff}: {formatLocalTimestamp(activeSession.pendingWakeup.displayCutoffTs)}
+                </span>
+                <span>
+                  {ar.wakeupMeta.price}: {formatDisplayPrice(activeSession.pendingWakeup.currentPrice)}
+                </span>
+                <span>
+                  {ar.wakeupMeta.atr14}: {formatReadableDecimal(activeSession.pendingWakeup.atr14, 4)}
+                </span>
+                <span>
+                  {ar.wakeupMeta.equity}: {formatReadableDecimal(activeSession.pendingWakeup.equity, 2)}
+                </span>
               </div>
               {(activeSession.pendingWakeup.marketRegime ||
                 activeSession.pendingWakeup.higherTfRegime) && (
@@ -891,13 +909,13 @@ export function AgentReplayLabView() {
                 >
                   {activeSession.pendingWakeup.marketRegime && (
                     <span className="kind-badge">
-                      {activeSession.pendingWakeup.marketRegime.timeframe} Regime{" "}
+                      {activeSession.pendingWakeup.marketRegime.timeframe} {ar.wakeupMeta.regime}{" "}
                       {activeSession.pendingWakeup.marketRegime.regimeCode > 0
                         ? `+${activeSession.pendingWakeup.marketRegime.regimeCode}`
                         : activeSession.pendingWakeup.marketRegime.regimeCode}{" "}
-                      ({activeSession.pendingWakeup.marketRegime.regimeLabel}) · BFTR{" "}
-                      {formatReadableDecimal(activeSession.pendingWakeup.marketRegime.bftr, 2)} ·
-                      Clean{" "}
+                      ({ar.regimeLabels[activeSession.pendingWakeup.marketRegime.regimeLabel]}) · BFTR{" "}
+                      {formatReadableDecimal(activeSession.pendingWakeup.marketRegime.bftr, 2)} ·{" "}
+                      {ar.wakeupMeta.clean}{" "}
                       {formatReadableDecimal(
                         activeSession.pendingWakeup.marketRegime.cleanScore,
                         2,
@@ -906,11 +924,11 @@ export function AgentReplayLabView() {
                   )}
                   {activeSession.pendingWakeup.higherTfRegime && (
                     <span className="kind-badge">
-                      HTF {activeSession.pendingWakeup.higherTfRegime.timeframe}{" "}
+                      {ar.wakeupMeta.htf} {activeSession.pendingWakeup.higherTfRegime.timeframe}{" "}
                       {activeSession.pendingWakeup.higherTfRegime.regimeCode > 0
                         ? `+${activeSession.pendingWakeup.higherTfRegime.regimeCode}`
                         : activeSession.pendingWakeup.higherTfRegime.regimeCode}{" "}
-                      ({activeSession.pendingWakeup.higherTfRegime.regimeLabel}) · BFTR{" "}
+                      ({ar.regimeLabels[activeSession.pendingWakeup.higherTfRegime.regimeLabel]}) · BFTR{" "}
                       {formatReadableDecimal(activeSession.pendingWakeup.higherTfRegime.bftr, 2)}
                     </span>
                   )}
@@ -934,7 +952,7 @@ export function AgentReplayLabView() {
                               : ""
                         }`}
                       >
-                        {lv.timeframe} {lv.role} {formatDisplayPrice(lv.price)} (
+                        {lv.timeframe} {ar.keyLevelRoles[lv.role]} {formatDisplayPrice(lv.price)} (
                         {Number(lv.distancePct) >= 0 ? `+${lv.distancePct}` : lv.distancePct}%)
                       </span>
                     ))}
@@ -957,12 +975,12 @@ export function AgentReplayLabView() {
                   <table className="terminal-table mono-small">
                     <thead>
                       <tr>
-                        <th>Display Ts</th>
-                        <th>Open</th>
-                        <th>High</th>
-                        <th>Low</th>
-                        <th>Close</th>
-                        <th>Vol</th>
+                        <th>{ar.recentBarsCols.displayTs}</th>
+                        <th>{ar.recentBarsCols.open}</th>
+                        <th>{ar.recentBarsCols.high}</th>
+                        <th>{ar.recentBarsCols.low}</th>
+                        <th>{ar.recentBarsCols.close}</th>
+                        <th>{ar.recentBarsCols.vol}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -996,7 +1014,7 @@ export function AgentReplayLabView() {
                   >
                     {AGENT_REPLAY_ACTION_TYPES.map((act) => (
                       <option key={act} value={act}>
-                        {act}
+                        {ar.actionTypes[act]}
                       </option>
                     ))}
                   </select>
@@ -1011,8 +1029,8 @@ export function AgentReplayLabView() {
                       value={stepDirection}
                       onChange={(e) => setStepDirection(e.target.value as TradeDirection)}
                     >
-                      <option value="long">LONG</option>
-                      <option value="short">SHORT</option>
+                      <option value="long">{ar.directions.long}</option>
+                      <option value="short">{ar.directions.short}</option>
                     </select>
                   </label>
                 )}
@@ -1023,7 +1041,7 @@ export function AgentReplayLabView() {
                     <input
                       type="text"
                       className="compact-input"
-                      placeholder="auto"
+                      placeholder={ar.autoPlaceholder}
                       value={stepStopPrice}
                       onChange={(e) => setStepStopPrice(e.target.value)}
                     />
@@ -1032,7 +1050,7 @@ export function AgentReplayLabView() {
 
                 {stepAction === "REDUCE_POSITION" && (
                   <label className="research-field">
-                    <span className="research-field-label">Reduce %</span>
+                    <span className="research-field-label">{ar.reducePctLabel}</span>
                     <input
                       type="text"
                       className="compact-input"
@@ -1161,7 +1179,11 @@ export function AgentReplayLabView() {
                       >
                         {activeSession.runs.map((r) => (
                           <option key={r.runIndex} value={r.runIndex}>
-                            Run #{r.runIndex + 1} (seed={r.seed}, ret={formatReadableDecimal(r.report.metrics.netReturnPct, 2)}%)
+                            {ar.runOptionLabel(
+                              r.runIndex + 1,
+                              r.seed,
+                              formatReadableDecimal(r.report.metrics.netReturnPct, 2),
+                            )}
                           </option>
                         ))}
                       </select>
@@ -1189,8 +1211,8 @@ export function AgentReplayLabView() {
                   ) : (
                     <div className="empty-state mono-small">
                       {activeSession.status === "awaiting_decision"
-                        ? `${ar.wakeupConsoleTitle} — ${activeTraces.length} step(s) recorded`
-                        : `${activeSession.status} (${activeSession.progress.percent}%)`}
+                        ? `${ar.wakeupConsoleTitle} — ${ar.waitingStepsLabel(activeTraces.length)}`
+                        : `${ar.sessionStatuses[activeSession.status]} (${activeSession.progress.percent}%)`}
                     </div>
                   )}
 
@@ -1199,25 +1221,25 @@ export function AgentReplayLabView() {
                       <div className="section-header">
                         <h3>{ar.abComparisonTitle}</h3>
                         <span className="kind-badge">
-                          Win vs Baseline: {ab.winVsBaselineCount}/{mc.completedRuns}
+                          {ar.winVsBaselineBadge(ab.winVsBaselineCount, mc.completedRuns)}
                         </span>
                       </div>
                       <table className="terminal-table mono-small" data-testid="agent-ab-table">
                         <thead>
                           <tr>
-                            <th>Cohort</th>
-                            <th>Net Return %</th>
-                            <th>Net PnL</th>
-                            <th>MaxDD %</th>
-                            <th>Sharpe</th>
-                            <th>Trades</th>
-                            <th>Latency Cost</th>
+                            <th>{ar.abCols.cohort}</th>
+                            <th>{ar.abCols.netReturnPct}</th>
+                            <th>{ar.abCols.netPnl}</th>
+                            <th>{ar.abCols.maxDdPct}</th>
+                            <th>{ar.abCols.sharpe}</th>
+                            <th>{ar.abCols.trades}</th>
+                            <th>{ar.abCols.latencyCost}</th>
                           </tr>
                         </thead>
                         <tbody>
                           <tr>
                             <td>
-                              <strong>Agent Replay (Median)</strong>
+                              <strong>{ar.abRowAgent}</strong>
                             </td>
                             <td className={Number(mc.medianReturnPct) >= 0 ? "is-up" : "is-down"}>
                               {formatSignedReadableDecimal(mc.medianReturnPct, 2)}%
@@ -1236,7 +1258,7 @@ export function AgentReplayLabView() {
                           </tr>
                           <tr>
                             <td>
-                              <strong>Deterministic Baseline</strong>
+                              <strong>{ar.abRowBaseline}</strong>
                             </td>
                             <td
                               className={
@@ -1253,7 +1275,7 @@ export function AgentReplayLabView() {
                           </tr>
                           <tr>
                             <td>
-                              <strong>Alpha (Agent − Baseline)</strong>
+                              <strong>{ar.abRowAlpha}</strong>
                             </td>
                             <td className={Number(ab.medianAlphaReturnPct) >= 0 ? "is-up" : "is-down"}>
                               {formatSignedReadableDecimal(ab.medianAlphaReturnPct, 2)}%
@@ -1275,7 +1297,18 @@ export function AgentReplayLabView() {
 
               {analyticsTab === "distribution" && (
                 <div className="lab-validation-stack">
-                  {mc && <DistributionSpreadSvg summary={mc} title={ar.distributionTitle} />}
+                  {mc && (
+                    <DistributionSpreadSvg
+                      summary={mc}
+                      title={ar.distributionTitle}
+                      labels={{
+                        baseline: ar.distBaseline,
+                        min: ar.distMin,
+                        med: ar.distMed,
+                        max: ar.distMax,
+                      }}
+                    />
+                  )}
                   <div className="item-card" style={{ overflowX: "auto" }}>
                     <div className="section-header">
                       <h3>{ar.runsTableTitle}</h3>
@@ -1283,16 +1316,16 @@ export function AgentReplayLabView() {
                     <table className="terminal-table mono-small" data-testid="agent-runs-table">
                       <thead>
                         <tr>
-                          <th>Run</th>
-                          <th>Seed</th>
-                          <th>Return %</th>
-                          <th>Net PnL</th>
-                          <th>MaxDD %</th>
-                          <th>Sharpe</th>
-                          <th>Trades</th>
-                          <th>Wakeups</th>
-                          <th>Mean Latency</th>
-                          <th>Residual</th>
+                          <th>{ar.runsCols.run}</th>
+                          <th>{ar.runsCols.seed}</th>
+                          <th>{ar.runsCols.returnPct}</th>
+                          <th>{ar.runsCols.netPnl}</th>
+                          <th>{ar.runsCols.maxDdPct}</th>
+                          <th>{ar.runsCols.sharpe}</th>
+                          <th>{ar.runsCols.trades}</th>
+                          <th>{ar.runsCols.wakeups}</th>
+                          <th>{ar.runsCols.meanLatency}</th>
+                          <th>{ar.runsCols.residual}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1340,18 +1373,18 @@ export function AgentReplayLabView() {
                         data-testid="agent-export-traces-md"
                         onClick={() => {
                           const lines = [
-                            `# Agent Replay Traces: ${activeSession.sessionId}`,
-                            `- Instrument: ${activeSession.instrumentId} (${activeSession.timeframe})`,
-                            `- Driver: ${activeSession.driverMode} · Status: ${activeSession.status}`,
+                            ar.exportMdTitle(activeSession.sessionId),
+                            `- ${ar.exportMdInstrument}: ${activeSession.instrumentId} (${activeSession.timeframe})`,
+                            `- ${ar.exportMdDriver}: ${ar.driverModeShort[activeSession.driverMode]} · ${ar.exportMdStatus}: ${ar.sessionStatuses[activeSession.status]}`,
                             ...(activeSession.monteCarlo
                               ? [
-                                  `- Median Return: ${activeSession.monteCarlo.medianReturnPct}% · Median MaxDD: ${activeSession.monteCarlo.medianMaxDrawdownPct}%`,
+                                  `- ${ar.exportMdMedianReturn}: ${activeSession.monteCarlo.medianReturnPct}% · ${ar.exportMdMedianMaxDd}: ${activeSession.monteCarlo.medianMaxDrawdownPct}%`,
                                 ]
                               : []),
                             "",
                             ...activeTraces.map(
                               (tr) =>
-                                `### #${tr.wakeupIndex} ${tr.decision.action}${tr.decision.direction ? ` (${tr.decision.direction})` : ""}${tr.decision.isFallback ? " [FALLBACK]" : ""}\n- Trigger: ${tr.triggerReason}\n- Outcome: ${tr.executionOutcome}\n- Rationale: ${tr.decision.rationale}\n`,
+                                `### #${tr.wakeupIndex} ${ar.actionTypes[tr.decision.action]}${tr.decision.direction ? ` (${ar.directions[tr.decision.direction]})` : ""}${tr.decision.isFallback ? ` [${ar.fallbackBadge}]` : ""}\n- ${ar.exportMdTrigger}: ${localizeReplayTriggerReason(t, tr.triggerReason)}\n- ${ar.exportMdOutcome}: ${ar.outcomes[tr.executionOutcome]}\n- ${ar.exportMdRationale}: ${tr.decision.rationale}\n`,
                             ),
                           ];
                           triggerBrowserDownload(
@@ -1394,26 +1427,26 @@ export function AgentReplayLabView() {
                   <table className="terminal-table mono-small" data-testid="agent-traces-table">
                     <thead>
                       <tr>
-                        <th>#</th>
-                        <th>Trigger</th>
-                        <th>Price</th>
-                        <th>Action</th>
-                        <th>Conf</th>
-                        <th>Latency</th>
-                        <th>Outcome</th>
-                        <th>Rationale</th>
-                        <th>Chart</th>
+                        <th>{ar.tracesCols.index}</th>
+                        <th>{ar.tracesCols.trigger}</th>
+                        <th>{ar.tracesCols.price}</th>
+                        <th>{ar.tracesCols.action}</th>
+                        <th>{ar.tracesCols.conf}</th>
+                        <th>{ar.tracesCols.latency}</th>
+                        <th>{ar.tracesCols.outcome}</th>
+                        <th>{ar.tracesCols.rationale}</th>
+                        <th>{ar.tracesCols.chart}</th>
                       </tr>
                     </thead>
                     <tbody>
                       {activeTraces.map((tr, idx) => (
                         <tr key={tr.traceId} data-testid={`agent-trace-row-${idx}`}>
                           <td>#{tr.wakeupIndex}</td>
-                          <td>{tr.triggerReason}</td>
+                          <td>{localizeReplayTriggerReason(t, tr.triggerReason)}</td>
                           <td>{formatDisplayPrice(tr.marketPrice)}</td>
                           <td>
-                            <strong>{tr.decision.action}</strong>
-                            {tr.decision.direction ? ` (${tr.decision.direction.toUpperCase()})` : ""}
+                            <strong>{ar.actionTypes[tr.decision.action]}</strong>
+                            {tr.decision.direction ? ` (${ar.directions[tr.decision.direction]})` : ""}
                             {tr.decision.isFallback && (
                               <span
                                 className="kind-badge is-down"
@@ -1434,7 +1467,7 @@ export function AgentReplayLabView() {
                             <span
                               className={`kind-badge ${tr.executionOutcome === "RISK_DENIED" || tr.executionOutcome === "INVALID_STOP" ? "is-down" : tr.executionOutcome === "APPLIED" || tr.executionOutcome === "RESIZED" ? "is-up" : ""}`}
                             >
-                              {tr.executionOutcome}
+                              {ar.outcomes[tr.executionOutcome]}
                             </span>
                           </td>
                           <td title={tr.outcomeDetail}>{tr.decision.rationale}</td>
@@ -1467,14 +1500,14 @@ export function AgentReplayLabView() {
                   <table className="terminal-table mono-small" data-testid="agent-trades-table">
                     <thead>
                       <tr>
-                        <th>Round</th>
-                        <th>Side</th>
-                        <th>Qty</th>
-                        <th>Entry → Exit</th>
-                        <th>Reason</th>
-                        <th>Fees / Slip / Lat</th>
-                        <th>Net PnL (R)</th>
-                        <th>Chart</th>
+                        <th>{ar.tradesCols.round}</th>
+                        <th>{ar.tradesCols.side}</th>
+                        <th>{ar.tradesCols.qty}</th>
+                        <th>{ar.tradesCols.entryExit}</th>
+                        <th>{ar.tradesCols.reason}</th>
+                        <th>{ar.tradesCols.feesSlipLat}</th>
+                        <th>{ar.tradesCols.netPnlR}</th>
+                        <th>{ar.tradesCols.chart}</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1482,14 +1515,16 @@ export function AgentReplayLabView() {
                         <tr key={tr.roundId}>
                           <td>{tr.roundId}</td>
                           <td className={tr.side === "long" ? "is-up" : "is-down"}>
-                            {tr.side.toUpperCase()}
+                            {ar.directions[tr.side]}
                           </td>
                           <td>{formatReadableDecimal(tr.qty, 4)}</td>
                           <td>
                             {formatDisplayPrice(tr.entryPrice)} → {formatDisplayPrice(tr.exitPrice)}
                           </td>
                           <td>
-                            <span className="kind-badge">{tr.exitReason}</span>
+                            <span className="kind-badge">
+                              {localizeReplayExitReason(t, tr.exitReason)}
+                            </span>
                           </td>
                           <td>
                             {formatReadableDecimal(tr.fees, 2)} /{" "}
