@@ -51,6 +51,7 @@ import {
   widgetAttachments,
   type WidgetContext,
 } from "@talaria/vela/plugin";
+import { attachTopbarActionButtons } from "./helpers/fake-vela-topbar.js";
 import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import { buildDefaultDemoFixtures, startTalariaDaemon } from "@talaria/daemon";
 import {
@@ -574,7 +575,14 @@ function createPart4VelaHarness(initialBars: OHLCV[]) {
       builtInRange.className = "vela-bb-range";
       builtInRange.textContent = "1D";
       bottombar.appendChild(builtInRange);
-      root.append(panelsHost, stripsHost, bottombar);
+      const topbar = document.createElement("div");
+      topbar.className = "vela-widget-topbar";
+      const leftHost = document.createElement("span");
+      leftHost.className = "vela-widget-actions-left";
+      const rightHost = document.createElement("span");
+      rightHost.className = "vela-widget-actions";
+      topbar.append(leftHost, rightHost);
+      root.append(topbar, panelsHost, stripsHost, bottombar);
       container.appendChild(root);
 
       const ctx: WidgetContext = {
@@ -617,6 +625,7 @@ function createPart4VelaHarness(initialBars: OHLCV[]) {
       latestCtx = ctx;
 
       const disposers: Array<() => void> = [];
+      attachTopbarActionButtons(topbar, ctx);
       for (const panel of sidePanels()) {
         if (!panel.id.startsWith("talaria.")) continue;
         const body = document.createElement("div");
@@ -1477,15 +1486,17 @@ describe("Part 4 Talaria End-to-End Acceptance (Fixed Port, Wakeups, Screener, 3
     // Verify UI shows source filter toggles & AI alert/overlay
     await waitFor(
       () => {
-        expect(screen.getByTestId("source-toggle-HUMAN")).toBeTruthy();
-        expect(screen.getByTestId("source-toggle-SCRIPT")).toBeTruthy();
-        expect(screen.getByTestId("source-toggle-AI")).toBeTruthy();
+        expect(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.layers}`)).toBeTruthy();
         expect(
           harness.getSyncedDrawings().some((d) => d.anchors[0]?.price === 51400),
         ).toBe(true);
       },
       { timeout: 10_000 },
     );
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.layers}`));
+    expect(screen.getByTestId("source-toggle-HUMAN")).toBeTruthy();
+    expect(screen.getByTestId("source-toggle-SCRIPT")).toBeTruthy();
+    expect(screen.getByTestId("source-toggle-AI")).toBeTruthy();
 
     // Toggling AI source filter hides AI drawings while preserving HUMAN drawings
     fireEvent.click(screen.getByTestId("source-toggle-AI"));

@@ -9,6 +9,8 @@ import path from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { widgetActions } from "@talaria/vela/plugin";
+import { ensureTalariaWorkspaceChromeRegistered } from "../src/chart/vela-workspace-chrome.js";
+import { mountFakeVelaTopbar } from "./helpers/fake-vela-topbar.js";
 import type { VelaWorkspaceOptions } from "@talaria/vela/workspace";
 import {
   assertDecimalStr,
@@ -200,6 +202,8 @@ function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
         chart,
       };
       activeCellRef = cell;
+      ensureTalariaWorkspaceChromeRegistered();
+      const cleanupTopbar = mountFakeVelaTopbar(root, chart);
 
       return {
         root,
@@ -232,7 +236,9 @@ function makeChartInteractiveWorkspace(overlays: readonly ChartOverlay[]) {
         getState: vi.fn(() => ({ version: 1 as const, layout: "1", charts: [] })),
         applyState: vi.fn(),
         toast: vi.fn(),
-        destroy: vi.fn(),
+        destroy: vi.fn(() => {
+          cleanupTopbar();
+        }),
       };
     },
   );
@@ -875,6 +881,7 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
           : { status: "WAITING_AGENT", activeWakeup: sampleWakeup, waitingCount: 1 },
       });
 
+      const wsMock = makeChartInteractiveWorkspace([]);
       render(
         <WorkbenchContext.Provider value={ctx}>
           <VelaWorkbenchHost
@@ -883,7 +890,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
             instruments={INSTRUMENTS}
             theme={combo.theme}
             locale={combo.locale}
-            canMountWorkspace={() => false}
+            canMountWorkspace={() => true}
+            createWorkspace={wsMock.createWorkspace}
           />
         </WorkbenchContext.Provider>,
       );
@@ -1325,6 +1333,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
           cellHostEl.appendChild(legendEl);
           root.appendChild(cellHostEl);
           container.appendChild(root);
+          ensureTalariaWorkspaceChromeRegistered();
+          mountFakeVelaTopbar(root, {});
 
           const realBars = customBars.filter(
             (b) =>
@@ -1658,6 +1668,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
         cellHostEl.appendChild(canvasEl);
         root.appendChild(cellHostEl);
         container.appendChild(root);
+        ensureTalariaWorkspaceChromeRegistered();
+        mountFakeVelaTopbar(root, {});
 
         const chart = {
           on: vi.fn((event: string, cb: (payload?: unknown) => void) => {
@@ -1911,6 +1923,8 @@ describe("Ticket 04: Chart Selection Trigger, Wake AI, Offline Guidance, and Web
         cellHostEl.appendChild(canvasEl);
         root.appendChild(cellHostEl);
         container.appendChild(root);
+        ensureTalariaWorkspaceChromeRegistered();
+        mountFakeVelaTopbar(root, {});
 
         const chart = {
           on: vi.fn((event: string, cb: (payload?: unknown) => void) => {

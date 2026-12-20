@@ -49,6 +49,11 @@ import {
   SNAPSHOT_REPLAY_NATIVE_TYPE,
   unregisterTalariaNativeIndicators,
 } from "../src/chart/vela-core-projections.js";
+import {
+  TALARIA_ACTION_IDS,
+  ensureTalariaWorkspaceChromeRegistered,
+} from "../src/chart/vela-workspace-chrome.js";
+import { mountFakeVelaTopbar } from "./helpers/fake-vela-topbar.js";
 import { App } from "../src/renderer/App.js";
 import {
   VelaWorkbenchHost,
@@ -353,6 +358,8 @@ function createSpyWorkspace() {
           },
         },
       ];
+      ensureTalariaWorkspaceChromeRegistered();
+      const cleanupTopbar = mountFakeVelaTopbar(root, cells[0]!.chart);
 
       return {
         root,
@@ -369,7 +376,10 @@ function createSpyWorkspace() {
         getState,
         applyState,
         on: vi.fn(() => () => {}),
-        destroy,
+        destroy: vi.fn(() => {
+          cleanupTopbar();
+          destroy();
+        }),
       };
     },
   );
@@ -565,9 +575,13 @@ describe("VelaWorkbenchHost", () => {
     );
 
     await act(async () => {
+      fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
+    });
+    await act(async () => {
       fireEvent.click(screen.getByTestId("vela-replay-toggle"));
     });
     expect(spy.replay.start).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("vela-bar-replay-banner")).toBeTruthy();
     expect(screen.getByTestId("vela-replay-play")).toBeTruthy();
     expect(screen.getByTestId("vela-replay-step")).toBeTruthy();
 
@@ -578,7 +592,7 @@ describe("VelaWorkbenchHost", () => {
     expect(spy.replay.step).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId("vela-replay-toggle"));
+      fireEvent.click(screen.getByTestId("vela-bar-replay-exit"));
     });
     expect(spy.replay.stop).toHaveBeenCalledTimes(1);
   });
@@ -907,6 +921,8 @@ function createFullBridgeSpyWorkspace(initialCells: FullCellHarness[]) {
       const root = document.createElement("div");
       root.className = "vela-workspace";
       container.appendChild(root);
+      ensureTalariaWorkspaceChromeRegistered();
+      mountFakeVelaTopbar(root, Array.from(cells.values())[0]?.cell.chart);
 
       const wsProxy: VelaWorkspaceLike = {
         root,
@@ -1402,7 +1418,8 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
       />,
     );
 
-    // 1. Start Vela Bar Replay first
+    // 1. Start Vela Bar Replay first via Replay menu
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     await act(async () => {
       fireEvent.click(screen.getByTestId("vela-replay-toggle"));
     });
@@ -1435,9 +1452,11 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     });
 
     expect(wsHarness.replayStopSpy).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     expect(
       (screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled,
     ).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.getByTestId("vela-snapshot-replay-id").textContent).toBe("snap-replay-001");
     expect(screen.getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
       "Snapshot Plugin Context (1)",
@@ -1486,6 +1505,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     await waitFor(() => {
       expect(screen.queryByTestId("vela-snapshot-replay-banner")).toBeNull();
     });
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     expect(
       (screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled,
     ).toBe(false);
@@ -2088,9 +2108,11 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     expect(screen.getByTestId("vela-backtest-replay-open-lab-btn").textContent).toBe("返回回测报告");
     expect(screen.getByTestId("vela-backtest-replay-exit-btn").textContent).toBe("退出回测复盘");
 
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     const replayToggle = screen.getByTestId("vela-replay-toggle") as HTMLButtonElement;
     expect(replayToggle.disabled).toBe(true);
     expect(replayToggle.getAttribute("data-tooltip")).toContain("回测复盘");
+    fireEvent.keyDown(document, { key: "Escape" });
     expect(
       c1.cell.chart.indicators().some((h) => h.nativeType === BACKTEST_TRADES_NATIVE_TYPE),
     ).toBe(true);
@@ -2131,6 +2153,7 @@ describe("VelaWorkbenchHost Ticket 05 Core, DrawingBridge, and Snapshot Replay i
     await waitFor(() => {
       expect(screen.queryByTestId("vela-backtest-replay-banner")).toBeNull();
     });
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(false);
 
     unmount();

@@ -40,6 +40,7 @@ import {
   widgetAttachments,
   type WidgetContext,
 } from "@talaria/vela/plugin";
+import { attachTopbarActionButtons } from "./helpers/fake-vela-topbar.js";
 import type { VelaWorkspaceOptions, WorkspaceEventMap } from "@talaria/vela/workspace";
 import { buildDefaultDemoFixtures, startTalariaDaemon } from "@talaria/daemon";
 import {
@@ -489,9 +490,16 @@ function createUnifiedVelaHarness(initialBars: OHLCV[]) {
     (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
       const root = document.createElement("div");
       root.className = "vela-workspace";
+      const topbar = document.createElement("div");
+      topbar.className = "vela-widget-topbar";
+      const leftHost = document.createElement("span");
+      leftHost.className = "vela-widget-actions-left";
+      const rightHost = document.createElement("span");
+      rightHost.className = "vela-widget-actions";
+      topbar.append(leftHost, rightHost);
       const panelsHost = document.createElement("div");
       const stripsHost = document.createElement("div");
-      root.append(panelsHost, stripsHost);
+      root.append(topbar, panelsHost, stripsHost);
       container.appendChild(root);
 
       const ctx: WidgetContext = {
@@ -536,6 +544,7 @@ function createUnifiedVelaHarness(initialBars: OHLCV[]) {
       latestCtx = ctx;
 
       const disposers: Array<() => void> = [];
+      attachTopbarActionButtons(topbar, ctx);
       for (const panel of sidePanels()) {
         if (!panel.id.startsWith("talaria.")) continue;
         const body = document.createElement("div");
@@ -1165,7 +1174,9 @@ describe("Unified Classic Indicators, Tiered Precision & Generic Alert Engine Cl
     expect(within(replayBanner).getByTestId("vela-snapshot-replay-param-source").textContent).toContain(
       "Snapshot Plugin Context",
     );
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
     expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
 
     // Verify multi-instance classic EMA(20) & EMA(50) replay handles mounted cleanly onto Vela
     await waitFor(
@@ -1198,6 +1209,12 @@ describe("Unified Classic Indicators, Tiered Precision & Generic Alert Engine Cl
         expect(
           models.some((m) => m.native?.type?.startsWith(TALARIA_REPLAY_INSTANCE_PREFIX)),
         ).toBe(false);
+      },
+      { timeout: 10_000 },
+    );
+    fireEvent.click(screen.getByTestId(`vela-topbar-action-${TALARIA_ACTION_IDS.replay}`));
+    await waitFor(
+      () => {
         expect((screen.getByTestId("vela-replay-toggle") as HTMLButtonElement).disabled).toBe(false);
       },
       { timeout: 10_000 },

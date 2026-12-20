@@ -1,0 +1,748 @@
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  Camera,
+  Clock,
+  Download,
+  History,
+  Layers,
+  ListTree,
+  Play,
+  Settings,
+  Square,
+  Table2,
+  Trash2,
+  X,
+} from "lucide-react";
+import type {
+  ChartOverlay,
+  OutputSource,
+  WakeupEvent,
+  WebhookState,
+} from "@talaria/types";
+import type { PluginDescriptor, TalariaGatewayClient } from "../lib/gateway-client.js";
+import {
+  getWorkbenchMessages,
+  localizePluginDisplayName,
+  localizePluginSignalLabel,
+  localizeWakeupMessage,
+  type WorkbenchLocale,
+} from "../lib/i18n.js";
+
+const ALL_SOURCES: readonly OutputSource[] = ["HUMAN", "SCRIPT", "AI"];
+const BRIEFING_COUNT_QUERY_LIMIT = 1000;
+
+interface AnchoredPos {
+  readonly top: number;
+  readonly left?: number;
+  readonly right?: number;
+}
+
+function useAnchoredMenuPosition(
+  open: boolean,
+  anchorEl: HTMLElement | null,
+  hostEl: HTMLElement | null,
+  align: "start" | "end",
+  preferredWidth: number,
+): AnchoredPos {
+  const [pos, setPos] = useState<AnchoredPos>(() =>
+    align === "end" ? { top: 42, right: 8 } : { top: 42, left: 8 },
+  );
+
+  useLayoutEffect(() => {
+    if (!open || !anchorEl || !hostEl) return;
+    const compute = () => {
+      const anchorRect = anchorEl.getBoundingClientRect();
+      const hostRect = hostEl.getBoundingClientRect();
+      if (hostRect.width <= 0 && anchorRect.width <= 0) {
+        setPos(align === "end" ? { top: 42, right: 8 } : { top: 42, left: 8 });
+        return;
+      }
+      const top = Math.max(4, Math.round(anchorRect.bottom - hostRect.top + 4));
+      if (align === "end") {
+        const rawRight = Math.round(hostRect.right - anchorRect.right);
+        const maxRight = Math.max(8, Math.round(hostRect.width - preferredWidth - 8));
+        setPos({ top, right: Math.max(8, Math.min(rawRight, maxRight)) });
+      } else {
+        const rawLeft = Math.round(anchorRect.left - hostRect.left);
+        const maxLeft = Math.max(8, Math.round(hostRect.width - preferredWidth - 8));
+        setPos({ top, left: Math.max(8, Math.min(rawLeft, maxLeft)) });
+      }
+    };
+    compute();
+    const win = hostEl.ownerDocument.defaultView;
+    win?.addEventListener("resize", compute);
+    return () => win?.removeEventListener("resize", compute);
+  }, [open, anchorEl, hostEl, align, preferredWidth]);
+
+  return pos;
+}
+
+function useMenuDismiss(
+  open: boolean,
+  popoverRef: React.RefObject<HTMLDivElement | null>,
+  anchorEl: HTMLElement | null,
+  onClose: (restoreFocus: boolean) => void,
+): void {
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      const target = ev.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (anchorEl?.contains(target)) return;
+      onClose(false);
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      onClose(true);
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open, popoverRef, anchorEl, onClose]);
+}
+
+function toPosStyle(pos: AnchoredPos): CSSProperties {
+  return {
+    top: pos.top,
+    ...(pos.left !== undefined ? { left: pos.left } : {}),
+    ...(pos.right !== undefined ? { right: pos.right } : {}),
+  };
+}
+
+export interface LayersPopoverProps {
+  readonly open: boolean;
+  readonly locale: WorkbenchLocale;
+  readonly theme: "dark" | "light";
+  readonly anchorEl: HTMLElement | null;
+  readonly hostEl: HTMLElement | null;
+  readonly activeSources: readonly OutputSource[];
+  readonly overlays: readonly ChartOverlay[];
+  readonly onToggleSource: (source: OutputSource) => void;
+  readonly onClose: (restoreFocus: boolean) => void;
+}
+
+export function LayersPopover({
+  open,
+  locale,
+  theme,
+  anchorEl,
+  hostEl,
+  activeSources,
+  overlays,
+  onToggleSource,
+  onClose,
+}: LayersPopoverProps) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const t = getWorkbenchMessages(locale);
+  const mt = t.toolbarMenus;
+  const pos = useAnchoredMenuPosition(open, anchorEl, hostEl, "start", 252);
+  useMenuDismiss(open, ref, anchorEl, onClose);
+
+  if (!open) return null;
+
+  return (
+    <div
+      ref={ref}
+      className={`talaria-topbar-popover talaria-layers-popover theme-${theme}`}
+      data-testid="topbar-layers-popover"
+      role="menu"
+      aria-label={mt.layersTitle}
+      style={toPosStyle(pos)}
+    >
+      <div className="talaria-topbar-popover-header">
+        <Layers size={13} aria-hidden="true" />
+        <span>{mt.layersTitle}</span>
+      </div>
+      <div className="talaria-layers-list">
+        {ALL_SOURCES.map((source) => {
+          const active = activeSources.includes(source);
+          const count = overlays.filter((ov) => ov.active && ov.source === source).length;
+          return (
+            <button
+              key={source}
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={active}
+              aria-pressed={active}
+              aria-label={t.sourceToggleAria(t.outputSources[source], active)}
+              data-testid={`source-toggle-${source}`}
+              className={`talaria-layer-row source-chip-${source.toLowerCase()}${active ? " is-active" : ""}`}
+              onClick={() => onToggleSource(source)}
+            >
+              <span className={`source-dot source-dot-${source.toLowerCase()}`} aria-hidden="true" />
+              <span className="talaria-layer-name">{t.outputSources[source]}</span>
+              <span className="talaria-layer-count mono-small">{count}</span>
+              <span className={`talaria-layer-state${active ? " is-on" : ""}`}>
+                {active ? t.booleanLabels.yes : t.booleanLabels.no}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="talaria-topbar-popover-note">{mt.layersDisplayOnlyNote}</div>
+    </div>
+  );
+}
+
+export interface ReplayMenuPopoverProps {
+  readonly open: boolean;
+  readonly locale: WorkbenchLocale;
+  readonly theme: "dark" | "light";
+  readonly anchorEl: HTMLElement | null;
+  readonly hostEl: HTMLElement | null;
+  readonly inBarReplay: boolean;
+  readonly canStartReplay: boolean;
+  readonly replayBlockedTooltip?: string;
+  readonly snapshotCount: number;
+  readonly onToggleBarReplay: () => void;
+  readonly onOpenSnapshots: () => void;
+  readonly onClose: (restoreFocus: boolean) => void;
+}
+
+export function ReplayMenuPopover({
+  open,
+  locale,
+  theme,
+  anchorEl,
+  hostEl,
+  inBarReplay,
+  canStartReplay,
+  replayBlockedTooltip,
+  snapshotCount,
+  onToggleBarReplay,
+  onOpenSnapshots,
+  onClose,
+}: ReplayMenuPopoverProps) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const mt = getWorkbenchMessages(locale).toolbarMenus;
+  const pos = useAnchoredMenuPosition(open, anchorEl, hostEl, "start", 232);
+  useMenuDismiss(open, ref, anchorEl, onClose);
+
+  if (!open) return null;
+
+  const replayDisabled = !inBarReplay && !canStartReplay;
+
+  return (
+    <div
+      ref={ref}
+      className={`talaria-topbar-popover talaria-replay-popover theme-${theme}`}
+      data-testid="topbar-replay-popover"
+      role="menu"
+      aria-label={mt.replayMenuTitle}
+      style={toPosStyle(pos)}
+    >
+      <div className="talaria-topbar-popover-header">
+        <History size={13} aria-hidden="true" />
+        <span>{mt.replayMenuTitle}</span>
+      </div>
+      <div className="talaria-topbar-menu-list">
+        <button
+          type="button"
+          role="menuitem"
+          className="talaria-topbar-menu-item"
+          data-testid="vela-replay-toggle"
+          disabled={replayDisabled}
+          title={replayDisabled ? replayBlockedTooltip : undefined}
+          data-tooltip={replayDisabled ? replayBlockedTooltip : undefined}
+          onClick={() => {
+            onClose(false);
+            onToggleBarReplay();
+          }}
+        >
+          {inBarReplay ? (
+            <Square size={13} aria-hidden="true" />
+          ) : (
+            <Play size={13} aria-hidden="true" />
+          )}
+          <span className="talaria-topbar-menu-label">
+            {inBarReplay ? mt.replayStopLabel : mt.replayStartLabel}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="talaria-topbar-menu-item"
+          data-testid="vela-replay-open-snapshots"
+          onClick={() => {
+            onClose(false);
+            onOpenSnapshots();
+          }}
+        >
+          <Camera size={13} aria-hidden="true" />
+          <span className="talaria-topbar-menu-label">{mt.replaySnapshotsLabel}</span>
+          <span className="talaria-topbar-menu-meta mono-small">
+            {mt.replaySnapshotsHint(snapshotCount)}
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export interface WakeupSummaryPopoverProps {
+  readonly open: boolean;
+  readonly locale: WorkbenchLocale;
+  readonly theme: "dark" | "light";
+  readonly anchorEl: HTMLElement | null;
+  readonly hostEl: HTMLElement | null;
+  readonly recentWakeups: readonly WakeupEvent[];
+  readonly webhookState?: WebhookState | null;
+  readonly disabled?: boolean;
+  readonly plugins?: readonly PluginDescriptor[];
+  readonly onOpenComposer: () => void;
+  readonly onInspectSnapshot?: (snapshotId: string) => Promise<void> | void;
+  readonly onClose: (restoreFocus: boolean) => void;
+}
+
+export function WakeupSummaryPopover({
+  open,
+  locale,
+  theme,
+  anchorEl,
+  hostEl,
+  recentWakeups,
+  webhookState,
+  disabled = false,
+  plugins,
+  onOpenComposer,
+  onInspectSnapshot,
+  onClose,
+}: WakeupSummaryPopoverProps) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const t = getWorkbenchMessages(locale);
+  const mt = t.toolbarMenus;
+  const wt = t.wakeup;
+  const pos = useAnchoredMenuPosition(open, anchorEl, hostEl, "end", 308);
+  useMenuDismiss(open, ref, anchorEl, onClose);
+
+  if (!open) return null;
+
+  const webhookEnabled = Boolean(webhookState?.config.enabled);
+  const pluginHelpers = {
+    localizePluginName: (pluginId: string) => {
+      const matched = plugins?.find((p) => p.manifest.id === pluginId);
+      return localizePluginDisplayName(locale, pluginId, matched?.manifest.displayName ?? pluginId);
+    },
+    localizeSignalLabel: (signalName: string) => localizePluginSignalLabel(locale, signalName),
+  };
+
+  return (
+    <div
+      ref={ref}
+      className={`talaria-topbar-popover talaria-wakeup-summary-popover theme-${theme}`}
+      data-testid="wakeup-summary-popover"
+      role="menu"
+      aria-label={mt.wakeupSummaryTitle}
+      style={toPosStyle(pos)}
+    >
+      <div className="talaria-topbar-popover-header is-spaced">
+        <span>{mt.wakeupSummaryTitle}</span>
+        <span className="talaria-topbar-menu-meta mono-small">
+          {mt.wakeupSummaryCountHint(recentWakeups.length)}
+        </span>
+      </div>
+
+      <div
+        className={`talaria-webhook-summary-row${webhookEnabled ? " is-on" : ""}`}
+        data-testid="wakeup-summary-webhook-status"
+      >
+        <span>{mt.wakeupSummaryWebhookLabel}</span>
+        <strong>{webhookEnabled ? mt.wakeupSummaryWebhookOn : mt.wakeupSummaryWebhookOff}</strong>
+      </div>
+
+      {recentWakeups.length === 0 ? (
+        <div className="talaria-topbar-popover-empty">{mt.wakeupSummaryEmpty}</div>
+      ) : (
+        <div className="talaria-wakeup-summary-list">
+          {recentWakeups.slice(0, 5).map((item) => (
+            <div key={item.wakeupId} className="talaria-wakeup-summary-item">
+              <div className="talaria-wakeup-summary-meta">
+                <span className={`wakeup-source-tag is-${item.source.toLowerCase()}`}>
+                  {wt.sourceLabels[item.source]}
+                </span>
+                <span className="wakeup-lifecycle-tag">{wt.statusLabels[item.status]}</span>
+                <span className="mono-small">{item.timeframe}</span>
+              </div>
+              <div className="talaria-wakeup-summary-label">
+                {localizeWakeupMessage(item.anchor.label, locale, pluginHelpers)}
+              </div>
+              {onInspectSnapshot && (
+                <button
+                  type="button"
+                  className="btn-secondary btn-xs"
+                  onClick={() => {
+                    onClose(false);
+                    void onInspectSnapshot(item.snapshotId);
+                  }}
+                >
+                  {wt.inspectSnapshotBtn}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      <button
+        type="button"
+        className="btn-secondary btn-xs talaria-wakeup-summary-cta"
+        data-testid="wakeup-summary-open-composer"
+        disabled={disabled}
+        title={disabled ? wt.triggerDisabledTooltip : undefined}
+        onClick={() => {
+          onClose(false);
+          onOpenComposer();
+        }}
+      >
+        {mt.wakeupSummaryOpenComposer}
+      </button>
+    </div>
+  );
+}
+
+export interface MoreMenuPopoverProps {
+  readonly open: boolean;
+  readonly locale: WorkbenchLocale;
+  readonly theme: "dark" | "light";
+  readonly anchorEl: HTMLElement | null;
+  readonly hostEl: HTMLElement | null;
+  readonly inSnapshotReplay: boolean;
+  readonly hasTimezoneTrigger: boolean;
+  readonly canExportPng: boolean;
+  readonly canManageAi: boolean;
+  readonly onOpenObjectTree: () => void;
+  readonly onOpenDataWindow: () => void;
+  readonly onOpenChartSettings: () => void;
+  readonly onOpenTimezone: () => void;
+  readonly onExportPng: () => void;
+  readonly onOpenManageAi: () => void;
+  readonly onClose: (restoreFocus: boolean) => void;
+}
+
+export function MoreMenuPopover({
+  open,
+  locale,
+  theme,
+  anchorEl,
+  hostEl,
+  inSnapshotReplay,
+  hasTimezoneTrigger,
+  canExportPng,
+  canManageAi,
+  onOpenObjectTree,
+  onOpenDataWindow,
+  onOpenChartSettings,
+  onOpenTimezone,
+  onExportPng,
+  onOpenManageAi,
+  onClose,
+}: MoreMenuPopoverProps) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const mt = getWorkbenchMessages(locale).toolbarMenus;
+  const pos = useAnchoredMenuPosition(open, anchorEl, hostEl, "end", 240);
+  useMenuDismiss(open, ref, anchorEl, onClose);
+
+  if (!open) return null;
+
+  return (
+    <div
+      ref={ref}
+      className={`talaria-topbar-popover talaria-more-popover theme-${theme}`}
+      data-testid="topbar-more-popover"
+      role="menu"
+      aria-label={mt.moreMenuTitle}
+      style={toPosStyle(pos)}
+    >
+      <div className="talaria-topbar-menu-list">
+        <button
+          type="button"
+          role="menuitem"
+          className="talaria-topbar-menu-item"
+          data-testid="more-object-tree-btn"
+          onClick={() => {
+            onClose(false);
+            onOpenObjectTree();
+          }}
+        >
+          <ListTree size={13} aria-hidden="true" />
+          <span className="talaria-topbar-menu-label">{mt.moreObjectTree}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="talaria-topbar-menu-item"
+          data-testid="more-data-window-btn"
+          onClick={() => {
+            onClose(false);
+            onOpenDataWindow();
+          }}
+        >
+          <Table2 size={13} aria-hidden="true" />
+          <span className="talaria-topbar-menu-label">{mt.moreDataWindow}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="talaria-topbar-menu-item"
+          data-testid="more-chart-settings-btn"
+          onClick={() => {
+            onClose(false);
+            onOpenChartSettings();
+          }}
+        >
+          <Settings size={13} aria-hidden="true" />
+          <span className="talaria-topbar-menu-label">{mt.moreChartSettings}</span>
+        </button>
+        {hasTimezoneTrigger && (
+          <button
+            type="button"
+            role="menuitem"
+            className="talaria-topbar-menu-item"
+            data-testid="more-timezone-btn"
+            onClick={() => {
+              onClose(false);
+              onOpenTimezone();
+            }}
+          >
+            <Clock size={13} aria-hidden="true" />
+            <span className="talaria-topbar-menu-label">{mt.moreTimezone}</span>
+          </button>
+        )}
+        <button
+          type="button"
+          role="menuitem"
+          className="talaria-topbar-menu-item"
+          data-testid="more-export-png-btn"
+          disabled={!canExportPng}
+          onClick={() => {
+            onClose(false);
+            onExportPng();
+          }}
+        >
+          <Download size={13} aria-hidden="true" />
+          <span className="talaria-topbar-menu-label">{mt.moreExportPng}</span>
+          <span className="talaria-topbar-menu-meta mono-small">{mt.moreExportPngShortcut}</span>
+        </button>
+        {canManageAi && (
+          <>
+            <div className="talaria-topbar-menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              className="talaria-topbar-menu-item is-danger"
+              data-testid="more-manage-ai-outputs-btn"
+              disabled={inSnapshotReplay}
+              title={inSnapshotReplay ? mt.moreManageAiDisabledTooltip : undefined}
+              data-tooltip={inSnapshotReplay ? mt.moreManageAiDisabledTooltip : undefined}
+              onClick={() => {
+                onClose(false);
+                onOpenManageAi();
+              }}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+              <span className="talaria-topbar-menu-label">{mt.moreManageAiOutputs}</span>
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export interface ManageAiOutputsDialogProps {
+  readonly open: boolean;
+  readonly locale: WorkbenchLocale;
+  readonly theme: "dark" | "light";
+  readonly instrumentId: string;
+  readonly inSnapshotReplay: boolean;
+  readonly gatewayClient: TalariaGatewayClient;
+  readonly onConfirmClear: () => Promise<void>;
+  readonly onClose: (restoreFocus: boolean) => void;
+}
+
+interface AllTimeframeAiCounts {
+  readonly overlays: number;
+  readonly briefings: number;
+  readonly capped: boolean;
+}
+
+export function ManageAiOutputsDialog({
+  open,
+  locale,
+  theme,
+  instrumentId,
+  inSnapshotReplay,
+  gatewayClient,
+  onConfirmClear,
+  onClose,
+}: ManageAiOutputsDialogProps) {
+  const mt = getWorkbenchMessages(locale).toolbarMenus;
+  const [loading, setLoading] = useState(false);
+  const [counts, setCounts] = useState<AllTimeframeAiCounts | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    cancelBtnRef.current?.focus();
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!submitting) onClose(true);
+    };
+    document.addEventListener("keydown", handleKeyDown);
+    return () => document.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose, submitting]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (!instrumentId) {
+      setCounts(null);
+      setLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setCounts(null);
+
+    const fetchOverlays =
+      typeof gatewayClient.listOverlays === "function"
+        ? gatewayClient.listOverlays(instrumentId, undefined, { outputSources: ["AI"] })
+        : Promise.reject(new Error("listOverlays unavailable"));
+    const fetchBriefings =
+      typeof gatewayClient.listBriefings === "function"
+        ? gatewayClient.listBriefings({
+            instrumentId,
+            outputSources: ["AI"],
+            limit: BRIEFING_COUNT_QUERY_LIMIT,
+          })
+        : Promise.reject(new Error("listBriefings unavailable"));
+
+    void Promise.all([fetchOverlays, fetchBriefings])
+      .then(([overlayList, briefingList]) => {
+        if (cancelled) return;
+        const aiOverlayCount = overlayList.filter((o) => o.active && o.source === "AI").length;
+        const aiBriefingCount = briefingList.filter((b) => b.active && b.source === "AI").length;
+        setCounts({
+          overlays: aiOverlayCount,
+          briefings: aiBriefingCount,
+          capped: briefingList.length >= BRIEFING_COUNT_QUERY_LIMIT,
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCounts(null);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, instrumentId, gatewayClient]);
+
+  if (!open) return null;
+
+  const isKnownEmpty = counts !== null && counts.overlays === 0 && counts.briefings === 0;
+  const confirmDisabled = inSnapshotReplay || loading || submitting || isKnownEmpty;
+
+  const handleConfirm = async () => {
+    if (confirmDisabled) return;
+    setSubmitting(true);
+    try {
+      await onConfirmClear();
+      onClose(true);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className={`talaria-manage-ai-backdrop theme-${theme}`}
+      onMouseDown={(ev) => {
+        if (ev.target === ev.currentTarget && !submitting) {
+          onClose(true);
+        }
+      }}
+    >
+      <div
+        className={`talaria-manage-ai-dialog theme-${theme}`}
+        data-testid="manage-ai-outputs-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="manage-ai-dialog-title"
+      >
+        <div className="talaria-manage-ai-head">
+          <h3 id="manage-ai-dialog-title">{mt.manageAiDialogTitle}</h3>
+          <button
+            type="button"
+            className="talaria-manage-ai-close"
+            aria-label={mt.manageAiCloseAria}
+            disabled={submitting}
+            onClick={() => onClose(true)}
+          >
+            <X size={15} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="talaria-manage-ai-body">
+          <p className="talaria-manage-ai-scope">{mt.manageAiScopeText(instrumentId)}</p>
+          <p className="talaria-manage-ai-note">{mt.manageAiSoftDeactivateNote}</p>
+
+          {inSnapshotReplay && (
+            <div className="talaria-manage-ai-callout is-warn" role="alert">
+              {mt.manageAiReplayBlocked}
+            </div>
+          )}
+
+          <div
+            className="talaria-manage-ai-counts"
+            data-testid="manage-ai-counts"
+          >
+            {loading
+              ? mt.manageAiLoadingCounts
+              : counts === null
+                ? mt.manageAiCountsUnavailable
+                : isKnownEmpty
+                  ? mt.manageAiEmptyNote
+                  : mt.manageAiCountsLabel(counts.overlays, counts.briefings, counts.capped)}
+          </div>
+        </div>
+
+        <div className="talaria-manage-ai-actions">
+          <button
+            ref={cancelBtnRef}
+            type="button"
+            className="btn-secondary btn-xs"
+            data-testid="manage-ai-cancel-btn"
+            disabled={submitting}
+            onClick={() => onClose(true)}
+          >
+            {mt.manageAiCancelBtn}
+          </button>
+          <button
+            type="button"
+            className="btn-danger-outline btn-xs"
+            data-testid="manage-ai-confirm-btn"
+            disabled={confirmDisabled}
+            onClick={() => void handleConfirm()}
+          >
+            {submitting ? mt.manageAiConfirmingBtn : mt.manageAiConfirmBtn}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
