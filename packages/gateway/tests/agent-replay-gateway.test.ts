@@ -390,19 +390,30 @@ describe("Agent Replay Gateway HTTP & MCP Integration", () => {
       "SANDBOX_SCOPE_MISMATCH",
     );
 
-    // Decision submission on scoped session works cleanly
+    // Decision submission on scoped session works cleanly (including full schema parity fields)
     const stepRes = await client.callTool({
       name: "submit_agent_replay_decision",
       arguments: {
         sessionId: created.sessionId,
         action: "OPEN_PLAN",
         direction: "long",
-        rationale: "Sandboxed MCP entry",
+        takeProfitTargets: [
+          { price: "104", ratioPct: "100", label: "TP1_FIXED" },
+        ],
+        trailingStop: { enabled: false },
+        probeRatio: "0.5",
+        rationale: "Sandboxed MCP entry with parity fields",
       },
     });
     expect(stepRes.isError).toBeFalsy();
-    const steppedText = (stepRes as { content: Array<{ text: string }> }).content[0]!.text;
+    const steppedRecord = parseMcpText(stepRes as never) as AgentReplaySessionRecord;
+    const steppedText = JSON.stringify(steppedRecord);
     expect(steppedText).not.toContain("BTC");
+    expect(steppedRecord.activeRunTraces[0]?.decision.takeProfitTargets).toEqual([
+      { price: "104", ratioPct: "100", label: "TP1_FIXED" },
+    ]);
+    expect(steppedRecord.activeRunTraces[0]?.decision.trailingStop).toEqual({ enabled: false });
+    expect(steppedRecord.activeRunTraces[0]?.decision.probeRatio).toBe("0.5");
 
     // Header-based sandbox connection enforces identical isolation
     const headerTransport = new StreamableHTTPClientTransport(new URL(env.mcpUrl), {

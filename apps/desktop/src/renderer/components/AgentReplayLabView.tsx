@@ -657,6 +657,8 @@ export function AgentReplayLabView() {
                   onChange={(e) => setTriggerMode(e.target.value as AgentReplayTriggerMode)}
                 >
                   <option value="hybrid">{ar.triggerHybrid}</option>
+                  <option value="key_level_and_signal">{ar.triggerKeyLevelAndSignal}</option>
+                  <option value="signal_and_position">{ar.triggerSignalAndPosition}</option>
                   <option value="bar_close">{ar.triggerBarClose}</option>
                   <option value="signal_plugin">{ar.triggerSignalPlugin}</option>
                 </select>

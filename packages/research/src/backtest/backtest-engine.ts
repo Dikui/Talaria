@@ -11,6 +11,7 @@ import {
   type BacktestReport,
   type BacktestRequest,
   type BacktestStrategyConfig,
+  type BacktestTradeExitFill,
   type BacktestTradeRecord,
   type BacktestValidationSplitResult,
   type BacktestValidationSummary,
@@ -116,6 +117,7 @@ interface RoundAnalyticsState {
   entryPriceWeighted: ReturnType<typeof dec>;
   lastExitPrice: DecimalStr;
   exitReason: string;
+  readonly exitFills: BacktestTradeExitFill[];
 }
 
 export function computeAtrDecimal(bars: readonly BarRecord[], endIndex: number, period = 14): DecimalStr {
@@ -1046,6 +1048,12 @@ export class BacktestEngine {
               meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
               meta.lastExitPrice = liqPx;
               meta.exitReason = "LIQUIDATION";
+              meta.exitFills.push({
+                ts: execCloseTs,
+                price: liqPx,
+                qty: round.currentQty,
+                reason: "LIQUIDATION",
+              });
               totalGrossTheo = totalGrossTheo.plus(sliceGrossTheo);
               recordClosedRoundTrade(filled.round, meta, execCloseTs);
             }
@@ -1214,6 +1222,12 @@ export class BacktestEngine {
               meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
               meta.lastExitPrice = fill.fillPrice;
               meta.exitReason = fill.order.purpose;
+              meta.exitFills.push({
+                ts: fill.tsUtc,
+                price: fill.fillPrice,
+                qty: effectiveFillQty,
+                reason: fill.order.purpose,
+              });
               totalGrossTheo = totalGrossTheo.plus(sliceGrossTheo);
             }
             if (res.round.status === "CLOSED" || res.round.status === "LIQUIDATED") {
@@ -1358,6 +1372,7 @@ export class BacktestEngine {
           maePct: fmtDec(maePct.gt("0") ? maePct : dec("0")),
           holdingMs: Math.max(0, exitTs - (round.firstFillTs ?? round.openedTs)),
           exitReason: meta.exitReason,
+          ...(meta.exitFills.length > 0 ? { exitFills: [...meta.exitFills] } : {}),
         });
       };
 
@@ -1576,6 +1591,7 @@ export class BacktestEngine {
                 entryPriceWeighted: dec("0"),
                 lastExitPrice: entryPrice,
                 exitReason: "END_OF_BACKTEST",
+                exitFills: [],
               });
 
               // Dual Latency Wall: order cannot execute inside this bar, only at barEndTs + orderLatencyMs!
@@ -1666,6 +1682,12 @@ export class BacktestEngine {
           meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
           meta.lastExitPrice = fillPrice;
           meta.exitReason = "END_OF_BACKTEST";
+          meta.exitFills.push({
+            ts: finalEndTs,
+            price: fillPrice,
+            qty: round.currentQty,
+            reason: "END_OF_BACKTEST",
+          });
           totalGrossTheo = totalGrossTheo.plus(sliceGrossTheo);
           recordClosedRoundTrade(res.round, meta, finalEndTs);
         }

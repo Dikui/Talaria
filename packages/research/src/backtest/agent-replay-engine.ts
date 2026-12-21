@@ -13,6 +13,7 @@ import {
   type AgentReplayBaselineComparison,
   type AgentReplayDecisionInput,
   type AgentReplayExecutionOutcome,
+  type AgentReplayHigherTfStructure,
   type AgentReplayKeyLevel,
   type AgentReplayKeyLevelRole,
   type AgentReplayKeyLevelSource,
@@ -26,6 +27,7 @@ import {
   type AgentReplaySessionStatus,
   type AgentReplaySessionSummary,
   type AgentReplayTraceEntry,
+  type AgentReplayTrendBias,
   type AgentReplayTriggerMode,
   type AgentReplayWakeupBar,
   type AgentReplayWakeupPacket,
@@ -33,6 +35,7 @@ import {
   type BacktestEquityPoint,
   type BacktestReport,
   type BacktestRequest,
+  type BacktestTradeExitFill,
   type BacktestTradeRecord,
   type BarRecord,
   type DecimalStr,
@@ -62,7 +65,11 @@ import {
   shouldTriggerIsolatedLiquidation,
   ZERO_DEC,
 } from "@talaria/core";
-import { createPluginReadonlyContext, findConfirmedSwingPivots } from "@talaria/plugin-sdk";
+import {
+  createPluginReadonlyContext,
+  detectMarketStructureBreaks,
+  findConfirmedSwingPivots,
+} from "@talaria/plugin-sdk";
 import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
 import { resolveIndicatorConditionsPlan } from "../indicator-condition.js";
 import { createSeededPrng } from "../synthetic-noise.js";
@@ -141,6 +148,7 @@ interface RoundAnalyticsState {
   worstLow: ReturnType<typeof dec>;
   lastExitPrice: DecimalStr;
   exitReason: string;
+  readonly exitFills: BacktestTradeExitFill[];
 }
 
 interface PendingStopUpdate {
@@ -393,6 +401,8 @@ interface RawKeyLevelCandidate {
   readonly role: AgentReplayKeyLevelRole;
   readonly distPct: ReturnType<typeof dec>;
   readonly absDistPct: ReturnType<typeof dec>;
+  readonly touchCount?: number;
+  readonly barsAgo?: number;
 }
 
 const KEY_LEVEL_SOURCE_PRIORITY: Readonly<Record<AgentReplayKeyLevelSource, number>> = {
@@ -402,6 +412,21 @@ const KEY_LEVEL_SOURCE_PRIORITY: Readonly<Record<AgentReplayKeyLevelSource, numb
   range_low: 1,
   range_mid: 2,
 };
+
+function countCausalLevelTouches(
+  bars: readonly BarRecord[],
+  levelDec: ReturnType<typeof dec>,
+): number {
+  const upper = levelDec.times("1.0035");
+  const lower = levelDec.times("0.9965");
+  let touches = 0;
+  for (const b of bars) {
+    if (dec(b.low).lte(upper) && dec(b.high).gte(lower)) {
+      touches += 1;
+    }
+  }
+  return Math.max(1, touches);
+}
 
 function appendTimeframeLevelCandidates(params: {
   readonly bars: readonly BarRecord[];
@@ -414,7 +439,12 @@ function appendTimeframeLevelCandidates(params: {
   const closedBars = bars.filter((b) => b.isClosed).slice().sort((a, b) => a.tsEvent - b.tsEvent);
   if (closedBars.length === 0) return;
 
-  const pushCandidate = (source: AgentReplayKeyLevelSource, rawPrice: DecimalStr): void => {
+  const pushCandidate = (
+    source: AgentReplayKeyLevelSource,
+    rawPrice: DecimalStr,
+    touchCount?: number,
+    barsAgo?: number,
+  ): void => {
     const pDec = dec(rawPrice);
     if (!pDec.gt("0")) return;
     const distPct = pDec.minus(curPriceDec).dividedBy(curPriceDec).times(dec("100"));
@@ -431,6 +461,8 @@ function appendTimeframeLevelCandidates(params: {
       role,
       distPct,
       absDistPct,
+      ...(touchCount !== undefined ? { touchCount } : {}),
+      ...(barsAgo !== undefined ? { barsAgo } : {}),
     });
   };
 
@@ -438,6 +470,7 @@ function appendTimeframeLevelCandidates(params: {
     const pivots = findConfirmedSwingPivots(closedBars, 3);
     for (const p of pivots) {
       const pDec = dec(p.price);
+      const barsAgo = Math.max(0, closedBars.length - 1 - p.pivotIndex);
       if (p.kind === "high") {
         let firstBreakIdx = -1;
         for (let j = p.pivotIndex + 1; j < closedBars.length; j += 1) {
@@ -447,9 +480,11 @@ function appendTimeframeLevelCandidates(params: {
           }
         }
         if (firstBreakIdx === -1) {
-          pushCandidate("swing_high", p.price);
-        } else if (firstBreakIdx >= closedBars.length - 6 && pDec.lt(curPriceDec)) {
-          pushCandidate("swing_high", p.price);
+          const touches = countCausalLevelTouches(closedBars.slice(p.pivotIndex), pDec);
+          pushCandidate("swing_high", p.price, touches, barsAgo);
+        } else if (firstBreakIdx >= closedBars.length - 10 && pDec.lt(curPriceDec)) {
+          const touches = countCausalLevelTouches(closedBars.slice(p.pivotIndex), pDec);
+          pushCandidate("swing_high", p.price, touches, barsAgo);
         }
       } else {
         let firstBreakIdx = -1;
@@ -460,9 +495,11 @@ function appendTimeframeLevelCandidates(params: {
           }
         }
         if (firstBreakIdx === -1) {
-          pushCandidate("swing_low", p.price);
-        } else if (firstBreakIdx >= closedBars.length - 6 && pDec.gt(curPriceDec)) {
-          pushCandidate("swing_low", p.price);
+          const touches = countCausalLevelTouches(closedBars.slice(p.pivotIndex), pDec);
+          pushCandidate("swing_low", p.price, touches, barsAgo);
+        } else if (firstBreakIdx >= closedBars.length - 10 && pDec.gt(curPriceDec)) {
+          const touches = countCausalLevelTouches(closedBars.slice(p.pivotIndex), pDec);
+          pushCandidate("swing_low", p.price, touches, barsAgo);
         }
       }
     }
@@ -481,13 +518,13 @@ function appendTimeframeLevelCandidates(params: {
     }
     const rMid = rHigh.plus(rLow).dividedBy(dec("2"));
     if (rHigh.gt(curPriceDec)) {
-      pushCandidate("range_high", fmtDec(rHigh));
+      pushCandidate("range_high", fmtDec(rHigh), countCausalLevelTouches(recent, rHigh), 0);
     }
     if (rLow.lt(curPriceDec)) {
-      pushCandidate("range_low", fmtDec(rLow));
+      pushCandidate("range_low", fmtDec(rLow), countCausalLevelTouches(recent, rLow), 0);
     }
     if (curPriceDec.lt(rHigh) && curPriceDec.gt(rLow)) {
-      pushCandidate("range_mid", fmtDec(rMid));
+      pushCandidate("range_mid", fmtDec(rMid), countCausalLevelTouches(recent, rMid), 0);
     }
   }
 }
@@ -587,7 +624,167 @@ export function extractCausalKeyLevels(params: {
     role: c.role,
     price: transform.toDisplayPrice(c.rawPrice),
     distancePct: fmtDec(c.distPct.toDecimalPlaces(2)),
+    ...(c.touchCount !== undefined ? { touchCount: c.touchCount } : {}),
+    ...(c.barsAgo !== undefined ? { barsAgo: c.barsAgo } : {}),
   }));
+}
+
+/**
+ * Extracts strictly causal directional structure summary (BOS/CHoCH, swings, EMA20 slope, trendBias)
+ * from closed higher-timeframe bars and projects prices through `transform.toDisplayPrice`.
+ */
+export function computeCausalHigherTfStructure(params: {
+  readonly htfBars: readonly BarRecord[];
+  readonly htfTf: Timeframe;
+  readonly barEndTs: number;
+  readonly transform: PriceTimeTransform;
+}): AgentReplayHigherTfStructure | undefined {
+  const { htfBars, htfTf, barEndTs, transform } = params;
+  const visibleHtf = htfBars
+    .filter((b) => b.isClosed && barCloseTs(b.tsEvent, htfTf) <= barEndTs && b.tsAvailable <= barEndTs)
+    .slice()
+    .sort((a, b) => a.tsEvent - b.tsEvent);
+  if (visibleHtf.length === 0) {
+    return undefined;
+  }
+
+  const period = Math.min(20, visibleHtf.length);
+  const alpha = dec("2").dividedBy(dec(String(period + 1)));
+  const oneMinusAlpha = dec("1").minus(alpha);
+  const emaValues: Array<ReturnType<typeof dec>> = [];
+  for (let i = 0; i < visibleHtf.length; i += 1) {
+    const closeDec = dec(visibleHtf[i]!.close);
+    if (i === 0) {
+      emaValues.push(closeDec);
+    } else {
+      emaValues.push(closeDec.times(alpha).plus(emaValues[i - 1]!.times(oneMinusAlpha)));
+    }
+  }
+  const emaNow = emaValues[emaValues.length - 1]!;
+  let emaSlopeDec: ReturnType<typeof dec> | undefined;
+  if (emaValues.length >= 6) {
+    const ema5Ago = emaValues[emaValues.length - 6]!;
+    if (ema5Ago.gt("0")) {
+      emaSlopeDec = emaNow.minus(ema5Ago).dividedBy(ema5Ago).times(dec("100"));
+    }
+  }
+
+  let lastBreakKind: "bos" | "choch" | undefined;
+  let lastBreakDirection: "bullish" | "bearish" | undefined;
+  let lastBreakLevelRaw: DecimalStr | undefined;
+  let recentSwingHighRaw: DecimalStr | undefined;
+  let recentSwingLowRaw: DecimalStr | undefined;
+
+  if (visibleHtf.length >= 5) {
+    const confirmBars = visibleHtf.length >= 7 ? 3 : 2;
+    const pivots = findConfirmedSwingPivots(visibleHtf, confirmBars);
+    for (let i = pivots.length - 1; i >= 0; i -= 1) {
+      const p = pivots[i]!;
+      if (p.kind === "high" && recentSwingHighRaw === undefined) {
+        recentSwingHighRaw = p.price;
+      } else if (p.kind === "low" && recentSwingLowRaw === undefined) {
+        recentSwingLowRaw = p.price;
+      }
+      if (recentSwingHighRaw !== undefined && recentSwingLowRaw !== undefined) {
+        break;
+      }
+    }
+    const breaks = detectMarketStructureBreaks(visibleHtf, confirmBars);
+    const lastBreak = breaks[breaks.length - 1];
+    if (lastBreak) {
+      lastBreakKind = lastBreak.breakKind;
+      lastBreakDirection = lastBreak.direction;
+      lastBreakLevelRaw = lastBreak.levelPrice;
+    }
+  }
+
+  const lastClose = dec(visibleHtf[visibleHtf.length - 1]!.close);
+  let trendBias: AgentReplayTrendBias = "range";
+  if (lastBreakDirection) {
+    trendBias = lastBreakDirection;
+    if (lastBreakDirection === "bullish") {
+      if (recentSwingLowRaw !== undefined && lastClose.lt(dec(recentSwingLowRaw))) {
+        trendBias = "bearish";
+      } else if (lastClose.lt(emaNow) && emaSlopeDec !== undefined && emaSlopeDec.lt("-1.0")) {
+        trendBias = "range";
+      }
+    } else if (recentSwingHighRaw !== undefined && lastClose.gt(dec(recentSwingHighRaw))) {
+      trendBias = "bullish";
+    } else if (lastClose.gt(emaNow) && emaSlopeDec !== undefined && emaSlopeDec.gt("1.0")) {
+      trendBias = "range";
+    }
+  } else if (visibleHtf.length >= 6 && emaSlopeDec !== undefined) {
+    if (lastClose.gt(emaNow) && emaSlopeDec.gt("0.8")) {
+      trendBias = "bullish";
+    } else if (lastClose.lt(emaNow) && emaSlopeDec.lt("-0.8")) {
+      trendBias = "bearish";
+    }
+  }
+
+  if (visibleHtf.length >= 8 && (trendBias === "bearish" || trendBias === "bullish")) {
+    const tail6 = visibleHtf.slice(-6);
+    const prior = visibleHtf.slice(-Math.min(12, visibleHtf.length), -6);
+    if (prior.length > 0) {
+      let tail6High = dec(tail6[0]!.high);
+      let tail6Low = dec(tail6[0]!.low);
+      let tail6MinClose = dec(tail6[0]!.close);
+      let tail6MaxClose = dec(tail6[0]!.close);
+      for (const b of tail6) {
+        const h = dec(b.high);
+        const l = dec(b.low);
+        const c = dec(b.close);
+        if (h.gt(tail6High)) tail6High = h;
+        if (l.lt(tail6Low)) tail6Low = l;
+        if (c.lt(tail6MinClose)) tail6MinClose = c;
+        if (c.gt(tail6MaxClose)) tail6MaxClose = c;
+      }
+      const tail6Mid = tail6High.plus(tail6Low).dividedBy(dec("2"));
+      let priorMinLow = dec(prior[0]!.low);
+      let priorMaxHigh = dec(prior[0]!.high);
+      for (const b of prior) {
+        const h = dec(b.high);
+        const l = dec(b.low);
+        if (l.lt(priorMinLow)) priorMinLow = l;
+        if (h.gt(priorMaxHigh)) priorMaxHigh = h;
+      }
+      const tail6Open = dec(tail6[0]!.open);
+      const net6Pct = tail6Open.gt("0")
+        ? lastClose.minus(tail6Open).dividedBy(tail6Open).times(dec("100"))
+        : dec("0");
+      if (
+        trendBias === "bearish" &&
+        tail6MinClose.gte(priorMinLow) &&
+        (lastClose.gte(tail6Mid) || net6Pct.gte("-2"))
+      ) {
+        trendBias = "range";
+      } else if (
+        trendBias === "bullish" &&
+        tail6MaxClose.lte(priorMaxHigh) &&
+        (lastClose.lte(tail6Mid) || net6Pct.lte("2"))
+      ) {
+        trendBias = "range";
+      }
+    }
+  }
+
+  return {
+    timeframe: htfTf,
+    trendBias,
+    ...(lastBreakKind ? { lastBreakKind } : {}),
+    ...(lastBreakDirection ? { lastBreakDirection } : {}),
+    ...(lastBreakLevelRaw !== undefined
+      ? { lastBreakLevel: transform.toDisplayPrice(lastBreakLevelRaw) }
+      : {}),
+    ...(recentSwingHighRaw !== undefined
+      ? { recentSwingHigh: transform.toDisplayPrice(recentSwingHighRaw) }
+      : {}),
+    ...(recentSwingLowRaw !== undefined
+      ? { recentSwingLow: transform.toDisplayPrice(recentSwingLowRaw) }
+      : {}),
+    ...(emaSlopeDec !== undefined
+      ? { ema20SlopePct: fmtDec(emaSlopeDec.toDecimalPlaces(2)) }
+      : {}),
+  };
 }
 
 export type StepAdvanceOutcome =
@@ -638,6 +835,7 @@ export class AgentReplayRunStepper {
   private pendingVisibleBars: readonly BarRecord[] | null = null;
   private pendingWakeup: AgentReplayWakeupPacket | null = null;
   private pendingTriggerReason = "";
+  private lastKeyLevelWakeupBarIndex = -100;
   private finalizedResult: AgentReplayRunResult | null = null;
   private disposed = false;
 
@@ -855,16 +1053,22 @@ export class AgentReplayRunStepper {
     options?: { readonly stopOnly?: boolean },
   ): void {
     const stopOnly = options?.stopOnly === true;
+    const activeOrders = this.ledger.listOrders({
+      roundId: round.roundId,
+      activeOnly: true,
+    });
+    const prevStop = activeOrders.find(
+      (o) => o.purpose === "HARD_STOP" || o.purpose === "TRAILING_STOP",
+    );
+    const stopPurpose: ExecutionOrder["purpose"] =
+      stopOnly && prevStop?.purpose === "TRAILING_STOP" ? "TRAILING_STOP" : "HARD_STOP";
     this.matcher.cancelOrdersForRound(
       round.roundId,
       stopOnly
         ? ["HARD_STOP", "TRAILING_STOP"]
         : ["HARD_STOP", "TRAILING_STOP", "TAKE_PROFIT"],
     );
-    for (const existing of this.ledger.listOrders({
-      roundId: round.roundId,
-      activeOnly: true,
-    })) {
+    for (const existing of activeOrders) {
       if (
         existing.purpose === "HARD_STOP" ||
         existing.purpose === "TRAILING_STOP" ||
@@ -888,7 +1092,7 @@ export class AgentReplayRunStepper {
       instrumentId: this.dataset.instrument.instrumentId,
       side: exitSide,
       type: "STOP_MARKET",
-      purpose: "HARD_STOP",
+      purpose: stopPurpose,
       status: "OPEN",
       stopPrice: round.stopLossPrice,
       requestedQty: round.currentQty,
@@ -943,6 +1147,72 @@ export class AgentReplayRunStepper {
           signalRefPrice: tp.price,
         });
       }
+    }
+  }
+
+  private rescaleOpenTakeProfitOrders(
+    round: PositionRound,
+    preExitQty: ReturnType<typeof dec>,
+    eligibleTs: number,
+  ): void {
+    const activeTpOrders = this.ledger
+      .listOrders({ roundId: round.roundId, activeOnly: true })
+      .filter((o) => o.purpose === "TAKE_PROFIT");
+    if (activeTpOrders.length === 0) {
+      return;
+    }
+
+    this.matcher.cancelOrdersForRound(round.roundId, ["TAKE_PROFIT"]);
+    for (const old of activeTpOrders) {
+      this.ledger.saveOrder({
+        ...old,
+        status: "CANCELLED",
+        updatedTs: eligibleTs,
+      });
+    }
+
+    const scaleRatio = dec(round.currentQty).dividedBy(preExitQty);
+    let remainingBudget = dec(round.currentQty);
+    const exitSide = round.direction === "long" ? "SELL" : "BUY";
+
+    for (const old of activeTpOrders) {
+      if (remainingBudget.lte("0")) break;
+      const prevRem = dec(old.requestedQty).minus(dec(old.filledQty));
+      if (prevRem.lte("0") || !old.stopPrice) continue;
+      const stepped = dec(
+        roundDownToStep(prevRem.times(scaleRatio), this.dataset.instrument.qtyStep),
+      );
+      const scaledQty = stepped.gt(remainingBudget) ? remainingBudget : stepped;
+      if (scaledQty.lte("0")) continue;
+      remainingBudget = remainingBudget.minus(scaledQty);
+
+      const tpCid = this.nextCid("tp");
+      const tpOrder: ExecutionOrder = {
+        orderId: `ar-${this.runIndex}-${tpCid}`,
+        clientOrderId: tpCid,
+        subAccountId: this.subAccount.subAccountId,
+        roundId: round.roundId,
+        instrumentId: this.dataset.instrument.instrumentId,
+        side: exitSide,
+        type: "TAKE_PROFIT_MARKET",
+        purpose: "TAKE_PROFIT",
+        status: "OPEN",
+        stopPrice: old.stopPrice,
+        requestedQty: fmtDec(scaledQty),
+        filledQty: ZERO_DEC,
+        fee: ZERO_DEC,
+        feeAsset: this.subAccount.quoteAsset,
+        reduceOnly: true,
+        postOnly: false,
+        createdTs: eligibleTs,
+        updatedTs: eligibleTs,
+      };
+      this.ledger.saveOrder(tpOrder);
+      this.matcher.submitOrder({
+        order: tpOrder,
+        eligibleTs,
+        signalRefPrice: old.stopPrice,
+      });
     }
   }
 
@@ -1024,6 +1294,7 @@ export class AgentReplayRunStepper {
       maePct: fmtDec(maePct.gt("0") ? maePct : dec("0")),
       holdingMs: Math.max(0, exitTs - (round.firstFillTs ?? round.openedTs)),
       exitReason: meta.exitReason,
+      ...(meta.exitFills.length > 0 ? { exitFills: [...meta.exitFills] } : {}),
     });
   }
 
@@ -1136,6 +1407,12 @@ export class AgentReplayRunStepper {
           meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
           meta.lastExitPrice = liqPx;
           meta.exitReason = "LIQUIDATION";
+          meta.exitFills.push({
+            ts: execCloseTs,
+            price: liqPx,
+            qty: round.currentQty,
+            reason: "LIQUIDATION",
+          });
           this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
           this.recordClosedRoundTrade(filled.round, meta, execCloseTs);
         }
@@ -1166,6 +1443,7 @@ export class AgentReplayRunStepper {
       let effectiveFee = fill.fee;
       let effectiveSlippageCost = fill.slippageCost;
       let effectiveLatencyDriftCost = fill.latencyDriftCost;
+      let preExitQty: ReturnType<typeof dec> | undefined;
 
       if (!isEntry) {
         const preRound = this.ledger.getRound(fill.order.roundId);
@@ -1173,6 +1451,7 @@ export class AgentReplayRunStepper {
           continue;
         }
         const preQty = dec(preRound.currentQty);
+        preExitQty = preQty;
         const rawQty = dec(fill.fillQty);
         if (rawQty.gt("0") && preQty.lt(rawQty)) {
           effectiveFillQty = fmtDec(preQty);
@@ -1228,6 +1507,12 @@ export class AgentReplayRunStepper {
           meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
           meta.lastExitPrice = fill.fillPrice;
           meta.exitReason = fill.order.purpose;
+          meta.exitFills.push({
+            ts: fill.tsUtc,
+            price: fill.fillPrice,
+            qty: effectiveFillQty,
+            reason: fill.order.purpose,
+          });
           this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
         }
         if (res.round.status === "CLOSED" || res.round.status === "LIQUIDATED") {
@@ -1237,6 +1522,9 @@ export class AgentReplayRunStepper {
           }
         } else if (dec(res.round.currentQty).gt("0")) {
           this.submitProtectiveOrders(res.round, execCloseTs, { stopOnly: true });
+          if (fill.order.purpose === "INTERVENTION_REDUCE" && preExitQty && preExitQty.gt("0")) {
+            this.rescaleOpenTakeProfitOrders(res.round, preExitQty, execCloseTs);
+          }
         }
       }
     }
@@ -1365,6 +1653,88 @@ export class AgentReplayRunStepper {
     return active.find((r) => dec(r.currentQty).gt("0")) ?? null;
   }
 
+  private resolveVisibleHtfBars(
+    visibleBars: readonly BarRecord[],
+    barEndTs: number,
+  ): readonly BarRecord[] {
+    if (this.htfTf === null) return [];
+    const source = !this.hasDelayedBarRevisions
+      ? this.htfBars
+      : aggregateClosedHigherTfBars(visibleBars, this.request.timeframe, this.htfTf);
+    return source.filter(
+      (hb) =>
+        hb.isClosed &&
+        barCloseTs(hb.tsEvent, this.htfTf!) <= barEndTs &&
+        hb.tsAvailable <= barEndTs,
+    );
+  }
+
+  private collectAuxiliaryContext(
+    visibleBars: readonly BarRecord[],
+    barEndTs: number,
+  ): {
+    readonly tlbReversalPrice?: DecimalStr;
+    readonly auxiliarySignals: Array<{
+      readonly pluginId: string;
+      readonly signalName: string;
+      readonly direction: string;
+    }>;
+  } {
+    const curBar = visibleBars[visibleBars.length - 1];
+    let tlbReversalPrice: DecimalStr | undefined;
+    const auxiliarySignals: Array<{
+      readonly pluginId: string;
+      readonly signalName: string;
+      readonly direction: string;
+    }> = [];
+    const auxSlice = visibleBars.slice(-60);
+    if (curBar && auxSlice.length > 0) {
+      const auxCtx = createPluginReadonlyContext({
+        instrument: this.dataset.instrument,
+        timeframe: this.request.timeframe,
+        cutoffTs: barEndTs,
+        bars: auxSlice,
+        derivatives: [],
+      });
+      for (const pluginId of [
+        "indicator.three-line-break",
+        "structure.nison-zones",
+        "signal.liquidity-sweep",
+      ] as const) {
+        const plugin = this.registry.get(pluginId);
+        if (!plugin) continue;
+        try {
+          const validatedParams = this.registry.validateParams(pluginId, {});
+          const result = plugin.compute(auxCtx, validatedParams);
+          if (pluginId === "indicator.three-line-break") {
+            const revSeries = result.series?.tlbReversalLevel;
+            if (revSeries && revSeries.length > 0) {
+              for (let idx = revSeries.length - 1; idx >= 0; idx -= 1) {
+                const pt = revSeries[idx]!;
+                if (pt.value !== null) {
+                  tlbReversalPrice = this.transform.toDisplayPrice(pt.value);
+                  break;
+                }
+              }
+            }
+          }
+          for (const sig of result.signals ?? []) {
+            if (sig.tsEvent === curBar.tsEvent) {
+              auxiliarySignals.push({
+                pluginId,
+                signalName: sig.signalName,
+                direction: sig.direction,
+              });
+            }
+          }
+        } catch {
+          // Ignore missing params / insufficient warmup for optional auxiliary context
+        }
+      }
+    }
+    return { tlbReversalPrice, auxiliarySignals };
+  }
+
   private buildWakeupPacket(params: {
     readonly barEndTs: number;
     readonly visibleBars: readonly BarRecord[];
@@ -1374,11 +1744,21 @@ export class AgentReplayRunStepper {
       readonly direction: TradeDirection;
       readonly title: string;
     }[];
+    readonly precomputedHtfBars?: readonly BarRecord[];
+    readonly precomputedKeyLevels?: readonly AgentReplayKeyLevel[];
+    readonly precomputedAuxiliary?: {
+      readonly tlbReversalPrice?: DecimalStr;
+      readonly auxiliarySignals: Array<{
+        readonly pluginId: string;
+        readonly signalName: string;
+        readonly direction: string;
+      }>;
+    };
   }): AgentReplayWakeupPacket {
     const { barEndTs, visibleBars, triggerReason, pluginSignals } = params;
     const visibleBarIndex = visibleBars.length - 1;
     const curBar = visibleBars[visibleBarIndex]!;
-    const recentSlice = visibleBars.slice(Math.max(0, visibleBars.length - 20));
+    const recentSlice = visibleBars.slice(Math.max(0, visibleBars.length - 48));
     const recentBars: AgentReplayWakeupBar[] = recentSlice.map((b) => ({
       displayTs: this.transform.toDisplayTs(barCloseTs(b.tsEvent, this.request.timeframe)),
       open: this.transform.toDisplayPrice(b.open),
@@ -1451,22 +1831,13 @@ export class AgentReplayRunStepper {
 
     let marketRegime: AgentReplayRegimeContext | undefined;
     let higherTfRegime: AgentReplayRegimeContext | undefined;
-    let htfBarsForLevels: readonly BarRecord[] = this.htfBars;
-
+    const htfBarsForLevels =
+      params.precomputedHtfBars ?? this.resolveVisibleHtfBars(visibleBars, barEndTs);
     if (!this.hasDelayedBarRevisions) {
       marketRegime = this.baseRegimeByTs.get(curBar.tsEvent);
-      if (this.htfTf !== null && this.htfBars.length > 0 && this.htfRegimeByTs.size > 0) {
-        let latestClosedHtf: BarRecord | null = null;
-        for (const hb of this.htfBars) {
-          if (barCloseTs(hb.tsEvent, this.htfTf) <= barEndTs && hb.tsAvailable <= barEndTs) {
-            latestClosedHtf = hb;
-          } else if (hb.tsEvent > barEndTs) {
-            break;
-          }
-        }
-        if (latestClosedHtf) {
-          higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
-        }
+      if (this.htfTf !== null && htfBarsForLevels.length > 0 && this.htfRegimeByTs.size > 0) {
+        const latestClosedHtf = htfBarsForLevels[htfBarsForLevels.length - 1]!;
+        higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
       }
     } else {
       const causalBaseRegime = computeCausalRegimeMap(
@@ -1476,92 +1847,55 @@ export class AgentReplayRunStepper {
         this.request.timeframe,
       );
       marketRegime = causalBaseRegime.get(curBar.tsEvent);
-      if (this.htfTf !== null) {
-        const causalHtfBars = aggregateClosedHigherTfBars(
-          visibleBars,
-          this.request.timeframe,
+      if (this.htfTf !== null && htfBarsForLevels.length > 0) {
+        const causalHtfRegime = computeCausalRegimeMap(
+          this.registry,
+          htfBarsForLevels,
+          this.dataset.instrument,
           this.htfTf,
-        ).filter(
-          (hb) => barCloseTs(hb.tsEvent, this.htfTf!) <= barEndTs && hb.tsAvailable <= barEndTs,
         );
-        htfBarsForLevels = causalHtfBars;
-        if (causalHtfBars.length > 0) {
-          const causalHtfRegime = computeCausalRegimeMap(
-            this.registry,
-            causalHtfBars,
-            this.dataset.instrument,
-            this.htfTf,
-          );
-          const latestClosedHtf = causalHtfBars[causalHtfBars.length - 1]!;
-          higherTfRegime = causalHtfRegime.get(latestClosedHtf.tsEvent);
-        }
-      } else {
-        htfBarsForLevels = [];
+        const latestClosedHtf = htfBarsForLevels[htfBarsForLevels.length - 1]!;
+        higherTfRegime = causalHtfRegime.get(latestClosedHtf.tsEvent);
       }
     }
 
-    const keyLevels = extractCausalKeyLevels({
-      baseBars: visibleBars,
-      barIndex: visibleBarIndex,
-      baseTf: this.request.timeframe,
-      htfBars: htfBarsForLevels,
-      htfTf: this.htfTf,
-      barEndTs,
-      curPrice: curBar.close,
-      transform: this.transform,
-    });
+    const higherTfBars: AgentReplayWakeupBar[] | undefined =
+      this.htfTf !== null && htfBarsForLevels.length > 0
+        ? htfBarsForLevels.slice(-20).map((hb) => ({
+            displayTs: this.transform.toDisplayTs(barCloseTs(hb.tsEvent, this.htfTf!)),
+            open: this.transform.toDisplayPrice(hb.open),
+            high: this.transform.toDisplayPrice(hb.high),
+            low: this.transform.toDisplayPrice(hb.low),
+            close: this.transform.toDisplayPrice(hb.close),
+            volume: hb.volume,
+          }))
+        : undefined;
 
-    let tlbReversalPrice: DecimalStr | undefined;
-    const auxiliarySignals: Array<{
-      readonly pluginId: string;
-      readonly signalName: string;
-      readonly direction: string;
-    }> = [];
-    const auxSlice = visibleBars.slice(-60);
-    if (auxSlice.length > 0) {
-      const auxCtx = createPluginReadonlyContext({
-        instrument: this.dataset.instrument,
-        timeframe: this.request.timeframe,
-        cutoffTs: barEndTs,
-        bars: auxSlice,
-        derivatives: [],
+    const higherTfStructure =
+      this.htfTf !== null && htfBarsForLevels.length > 0
+        ? computeCausalHigherTfStructure({
+            htfBars: htfBarsForLevels,
+            htfTf: this.htfTf,
+            barEndTs,
+            transform: this.transform,
+          })
+        : undefined;
+
+    const keyLevels =
+      params.precomputedKeyLevels ??
+      extractCausalKeyLevels({
+        baseBars: visibleBars,
+        barIndex: visibleBarIndex,
+        baseTf: this.request.timeframe,
+        htfBars: htfBarsForLevels,
+        htfTf: this.htfTf,
+        barEndTs,
+        curPrice: curBar.close,
+        transform: this.transform,
       });
-      for (const pluginId of [
-        "indicator.three-line-break",
-        "structure.nison-zones",
-        "signal.liquidity-sweep",
-      ] as const) {
-        const plugin = this.registry.get(pluginId);
-        if (!plugin) continue;
-        try {
-          const validatedParams = this.registry.validateParams(pluginId, {});
-          const result = plugin.compute(auxCtx, validatedParams);
-          if (pluginId === "indicator.three-line-break") {
-            const revSeries = result.series?.tlbReversalLevel;
-            if (revSeries && revSeries.length > 0) {
-              for (let idx = revSeries.length - 1; idx >= 0; idx -= 1) {
-                const pt = revSeries[idx]!;
-                if (pt.value !== null) {
-                  tlbReversalPrice = this.transform.toDisplayPrice(pt.value);
-                  break;
-                }
-              }
-            }
-          }
-          for (const sig of result.signals ?? []) {
-            if (sig.tsEvent === curBar.tsEvent) {
-              auxiliarySignals.push({
-                pluginId,
-                signalName: sig.signalName,
-                direction: sig.direction,
-              });
-            }
-          }
-        } catch {
-          // Ignore missing params / insufficient warmup for optional auxiliary context
-        }
-      }
-    }
+
+    const { tlbReversalPrice, auxiliarySignals } =
+      params.precomputedAuxiliary ?? this.collectAuxiliaryContext(visibleBars, barEndTs);
 
     const posDesc = activePosition
       ? `OPEN ${activePosition.direction.toUpperCase()} qty=${activePosition.qty} entry=${activePosition.entryAvgPrice} sl=${activePosition.stopLossPrice} upnl=${activePosition.unrealizedPnl}`
@@ -1576,6 +1910,11 @@ export class AgentReplayRunStepper {
     if (higherTfRegime) {
       regimeSummaryParts.push(
         `HTF(${higherTfRegime.timeframe})=${higherTfRegime.regimeCode}:${higherTfRegime.regimeLabel} bftr=${higherTfRegime.bftr}`,
+      );
+    }
+    if (higherTfStructure) {
+      regimeSummaryParts.push(
+        `HTF_Bias(${higherTfStructure.timeframe})=${higherTfStructure.trendBias}`,
       );
     }
     if (keyLevels.length > 0) {
@@ -1625,6 +1964,8 @@ export class AgentReplayRunStepper {
       pluginSignals: [...pluginSignals],
       ...(marketRegime ? { marketRegime } : {}),
       ...(higherTfRegime ? { higherTfRegime } : {}),
+      ...(higherTfBars ? { higherTfBars } : {}),
+      ...(higherTfStructure ? { higherTfStructure } : {}),
       ...(keyLevels.length > 0 ? { keyLevels: [...keyLevels] } : {}),
       ...(tlbReversalPrice !== undefined ? { tlbReversalPrice } : {}),
       ...(auxiliarySignals.length > 0 ? { auxiliarySignals } : {}),
@@ -1762,6 +2103,12 @@ export class AgentReplayRunStepper {
         meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
         meta.lastExitPrice = fillPrice;
         meta.exitReason = "END_OF_BACKTEST";
+        meta.exitFills.push({
+          ts: finalEndTs,
+          price: fillPrice,
+          qty: round.currentQty,
+          reason: "END_OF_BACKTEST",
+        });
         this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
         this.recordClosedRoundTrade(res.round, meta, finalEndTs);
       }
@@ -1934,27 +2281,184 @@ export class AgentReplayRunStepper {
           );
           return barsHeld >= 1 && barsHeld % this.positionStrideBars === 0;
         })();
-        const shouldWake =
+        let shouldWake =
           this.triggerMode === "signal_plugin"
             ? hasPluginSignal
             : this.triggerMode === "signal_and_position"
               ? hasPluginSignal || isPositionCheckpoint
-              : this.triggerMode === "bar_close"
-                ? isStrideBar
-                : hasPluginSignal || isStrideBar;
+              : this.triggerMode === "key_level_and_signal"
+                ? hasPluginSignal || isPositionCheckpoint
+                : this.triggerMode === "bar_close"
+                  ? isStrideBar
+                  : hasPluginSignal || isStrideBar;
+
+        let triggerReason = hasPluginSignal
+          ? `SIGNAL:${pluginSignals[0]!.direction.toUpperCase()} (${pluginSignals[0]!.pluginId})`
+          : openPos
+            ? `POSITION_CHECKPOINT (stride=${this.triggerMode === "signal_and_position" || this.triggerMode === "key_level_and_signal" ? this.positionStrideBars : this.decisionStrideBars})`
+            : `BAR_CLOSE (stride=${this.decisionStrideBars})`;
+
+        let precomputedHtfBars: readonly BarRecord[] | undefined;
+        let precomputedKeyLevels: readonly AgentReplayKeyLevel[] | undefined;
+        let precomputedAuxiliary:
+          | {
+              readonly tlbReversalPrice?: DecimalStr;
+              readonly auxiliarySignals: Array<{
+                readonly pluginId: string;
+                readonly signalName: string;
+                readonly direction: string;
+              }>;
+            }
+          | undefined;
+
+        if (!shouldWake && this.triggerMode === "key_level_and_signal") {
+          const visibleBarIndex = visibleBarsForBar.length - 1;
+          const curBar = visibleBarsForBar[visibleBarIndex]!;
+          precomputedHtfBars = this.resolveVisibleHtfBars(visibleBarsForBar, barEndTs);
+          precomputedKeyLevels = extractCausalKeyLevels({
+            baseBars: visibleBarsForBar,
+            barIndex: visibleBarIndex,
+            baseTf: this.request.timeframe,
+            htfBars: precomputedHtfBars,
+            htfTf: this.htfTf,
+            barEndTs,
+            curPrice: curBar.close,
+            transform: this.transform,
+          });
+          precomputedAuxiliary = this.collectAuxiliaryContext(visibleBarsForBar, barEndTs);
+
+          const atrReal = computeAtrDecimal(visibleBarsForBar, visibleBarIndex, 14);
+          const dispAtr = Number(this.transform.toDisplayPrice(atrReal));
+          const dispOpen = Number(this.transform.toDisplayPrice(curBar.open));
+          const dispHigh = Number(this.transform.toDisplayPrice(curBar.high));
+          const dispLow = Number(this.transform.toDisplayPrice(curBar.low));
+          const dispClose = Number(this.transform.toDisplayPrice(curBar.close));
+
+          const touchedLevels = precomputedKeyLevels
+            .filter((lv) => lv.source !== "range_mid")
+            .filter((lv) => {
+              const lvPrice = Number(lv.price);
+              if (!Number.isFinite(lvPrice) || lvPrice <= 0) return false;
+              const bandHit = dispLow <= lvPrice * 1.0035 && dispHigh >= lvPrice * 0.9965;
+              const nearAtr =
+                Number.isFinite(dispAtr) && dispAtr > 0 && Math.abs(dispClose - lvPrice) <= 0.35 * dispAtr;
+              return bandHit || nearAtr;
+            });
+
+          const opposingRole = openPos
+            ? openPos.direction === "long"
+              ? "resistance"
+              : "support"
+            : null;
+          touchedLevels.sort((a, b) => {
+            if (opposingRole) {
+              const aOpp = a.role === opposingRole ? 0 : 1;
+              const bOpp = b.role === opposingRole ? 0 : 1;
+              if (aOpp !== bOpp) return aOpp - bOpp;
+            }
+            if (this.htfTf) {
+              const aHtf = a.timeframe === this.htfTf ? 0 : 1;
+              const bHtf = b.timeframe === this.htfTf ? 0 : 1;
+              if (aHtf !== bHtf) return aHtf - bHtf;
+            }
+            return Math.abs(Number(a.distancePct)) - Math.abs(Number(b.distancePct));
+          });
+          const bestTouched = touchedLevels[0];
+
+          if (openPos) {
+            const barRange = dispHigh - dispLow;
+            const bodyRatio = barRange > 0 ? Math.abs(dispClose - dispOpen) / barRange : 0;
+            const closePos = barRange > 0 ? (dispClose - dispLow) / barRange : 0.5;
+            const largeBar = Number.isFinite(dispAtr) && dispAtr > 0 && barRange >= 0.8 * dispAtr;
+            const isRejection =
+              openPos.direction === "long"
+                ? largeBar && bodyRatio >= 0.55 && dispClose < dispOpen && closePos <= 0.33
+                : largeBar && bodyRatio >= 0.55 && dispClose > dispOpen && closePos >= 0.67;
+            if (isRejection) {
+              shouldWake = true;
+              triggerReason = `POSITION_REJECTION (${openPos.direction.toUpperCase()})`;
+            } else if (bestTouched && bestTouched.role === opposingRole) {
+              shouldWake = true;
+              triggerReason = `KEY_LEVEL_TOUCH (${bestTouched.timeframe}:${bestTouched.role}@${bestTouched.price})`;
+            }
+          } else {
+            const paSignal = precomputedAuxiliary.auxiliarySignals.find(
+              (sig) =>
+                sig.pluginId === "signal.liquidity-sweep" ||
+                sig.pluginId === "structure.nison-zones",
+            );
+            if (paSignal) {
+              shouldWake = true;
+              triggerReason = `PA_SIGNAL:${paSignal.direction.toUpperCase()} (${paSignal.pluginId}:${paSignal.signalName})`;
+            } else if (bestTouched && i - this.lastKeyLevelWakeupBarIndex >= 2) {
+              shouldWake = true;
+              this.lastKeyLevelWakeupBarIndex = i;
+              triggerReason = `KEY_LEVEL_TOUCH (${bestTouched.timeframe}:${bestTouched.role}@${bestTouched.price})`;
+            } else if (i - this.lastKeyLevelWakeupBarIndex >= 2) {
+              const barRange = dispHigh - dispLow;
+              const body = Math.abs(dispClose - dispOpen);
+              const bodyRatio = barRange > 0 ? body / barRange : 0;
+              const closePos = barRange > 0 ? (dispClose - dispLow) / barRange : 0.5;
+              const upperWick = dispHigh - Math.max(dispOpen, dispClose);
+              const lowerWick = Math.min(dispOpen, dispClose) - dispLow;
+              const prevBar = visibleBarIndex > 0 ? visibleBarsForBar[visibleBarIndex - 1] : undefined;
+              const prevHigh = prevBar ? Number(this.transform.toDisplayPrice(prevBar.high)) : Number.NaN;
+              const prevLow = prevBar ? Number(this.transform.toDisplayPrice(prevBar.low)) : Number.NaN;
+              if (Number.isFinite(dispAtr) && dispAtr > 0 && barRange > 0) {
+                const isBearPin =
+                  barRange >= 0.9 * dispAtr &&
+                  upperWick >= 2 * body &&
+                  upperWick / barRange >= 0.5 &&
+                  closePos <= 0.35;
+                const isBullPin =
+                  barRange >= 0.9 * dispAtr &&
+                  lowerWick >= 2 * body &&
+                  lowerWick / barRange >= 0.5 &&
+                  closePos >= 0.65;
+                const isBullImpulse =
+                  barRange >= 1.2 * dispAtr &&
+                  bodyRatio >= 0.6 &&
+                  closePos >= 0.7 &&
+                  Number.isFinite(prevHigh) &&
+                  dispClose > prevHigh;
+                const isBearImpulse =
+                  barRange >= 1.2 * dispAtr &&
+                  bodyRatio >= 0.6 &&
+                  closePos <= 0.3 &&
+                  Number.isFinite(prevLow) &&
+                  dispClose < prevLow;
+                if (isBullPin) {
+                  shouldWake = true;
+                  this.lastKeyLevelWakeupBarIndex = i;
+                  triggerReason = "PA_BAR:BULLISH (rejection)";
+                } else if (isBearPin) {
+                  shouldWake = true;
+                  this.lastKeyLevelWakeupBarIndex = i;
+                  triggerReason = "PA_BAR:BEARISH (rejection)";
+                } else if (isBullImpulse) {
+                  shouldWake = true;
+                  this.lastKeyLevelWakeupBarIndex = i;
+                  triggerReason = "PA_BAR:BULLISH (impulse)";
+                } else if (isBearImpulse) {
+                  shouldWake = true;
+                  this.lastKeyLevelWakeupBarIndex = i;
+                  triggerReason = "PA_BAR:BEARISH (impulse)";
+                }
+              }
+            }
+          }
+        }
 
         if (shouldWake) {
           this.wakeupCount += 1;
-          const triggerReason = hasPluginSignal
-            ? `SIGNAL:${pluginSignals[0]!.direction.toUpperCase()} (${pluginSignals[0]!.pluginId})`
-            : openPos
-              ? `POSITION_CHECKPOINT (stride=${this.triggerMode === "signal_and_position" ? this.positionStrideBars : this.decisionStrideBars})`
-              : `BAR_CLOSE (stride=${this.decisionStrideBars})`;
           const packet = this.buildWakeupPacket({
             barEndTs,
             visibleBars: visibleBarsForBar,
             triggerReason,
             pluginSignals,
+            ...(precomputedHtfBars !== undefined ? { precomputedHtfBars } : {}),
+            ...(precomputedKeyLevels !== undefined ? { precomputedKeyLevels } : {}),
+            ...(precomputedAuxiliary !== undefined ? { precomputedAuxiliary } : {}),
           });
           this.pendingBarIndex = i;
           this.pendingVisibleBars = visibleBarsForBar;
@@ -2037,7 +2541,21 @@ export class AgentReplayRunStepper {
             )
           : defaultStops.stopLossPrice;
 
-        const effTrailing = decision.trailingStop ?? this.request.strategy.trailingStop;
+        const explicitFullTp =
+          decision.takeProfitPrice !== undefined ||
+          (decision.takeProfitTargets !== undefined &&
+            decision.takeProfitTargets.length > 0 &&
+            decision.takeProfitTargets
+              .reduce((acc, t) => acc.plus(dec(t.ratioPct)), dec("0"))
+              .gte("100"));
+        const effTrailing =
+          decision.trailingStop !== undefined
+            ? decision.trailingStop.enabled
+              ? decision.trailingStop
+              : undefined
+            : explicitFullTp
+              ? undefined
+              : this.request.strategy.trailingStop;
         const takeProfitTargets =
           decision.takeProfitTargets && decision.takeProfitTargets.length > 0
             ? decision.takeProfitTargets.map((t) => ({
@@ -2156,6 +2674,7 @@ export class AgentReplayRunStepper {
             worstLow: dec(entryPrice),
             lastExitPrice: entryPrice,
             exitReason: "END_OF_BACKTEST",
+            exitFills: [],
           });
           this.matcher.submitOrder({
             order: entryOrder,
@@ -2562,10 +3081,16 @@ export async function decideViaLlmEndpoint(params: {
   const systemPrompt =
     cfg.systemPrompt ??
     [
-      "You are a disciplined quantitative futures execution agent.",
+      "You are a disciplined price-action futures execution agent.",
       "You receive ONLY historical point-in-time market context (no future bars).",
+      "Core PA discipline:",
+      "- Respect higherTfStructure.trendBias (bullish/bearish/range). marketRegime.regimeCode is directionless; never treat +2 as bullish during a bearish higher-timeframe trend.",
+      "- Anchor LIMIT entryPrice at real structure retest / key levels (never mechanical close +/- 0.40 ATR).",
+      "- Place stopLossPrice beyond the actual swing invalidation extreme plus 0.3-0.6 ATR buffer (never floating entry +/- 1.50 ATR inside a liquidity pool). If structural stop > 2.5 ATR away, HOLD.",
+      "- Never enter solely on lagging TLB flips. For fixed-target trades pass trailingStop: {\"enabled\": false}.",
+      "- While holding, react immediately to strong opposing key-level rejections or structure breaks even if unrealizedR < 0.85.",
       "Respond strictly with a single JSON object matching:",
-      '{"action":"HOLD|OPEN_PLAN|TIGHTEN_STOP|MOVE_TO_BREAKEVEN|REDUCE_POSITION|CLOSE_POSITION","direction":"long|short (for OPEN_PLAN)","stopLossPrice":"string decimal (optional)","takeProfitPrice":"string decimal (optional)","rUnitPct":"string decimal (optional)","reduceRatioPct":"string decimal (optional)","rationale":"concise reason","confidence":"0.00-1.00"}',
+      '{"action":"HOLD|OPEN_PLAN|TIGHTEN_STOP|MOVE_TO_BREAKEVEN|REDUCE_POSITION|CLOSE_POSITION","direction":"long|short (for OPEN_PLAN)","entryType":"MARKET|LIMIT|POST_ONLY (optional)","entryPrice":"string decimal (optional)","stopLossPrice":"string decimal (optional)","takeProfitPrice":"string decimal (optional)","takeProfitTargets":[{"price":"string","ratioPct":"string","label":"string"}],"trailingStop":{"enabled":true,"activationR":"1.0","callbackPct":"3.5"},"probeRatio":"0.5 (optional)","rUnitPct":"string decimal (optional)","reduceRatioPct":"string decimal (optional)","rationale":"concise PA reason","confidence":"0.00-1.00"}',
     ].join("\n");
 
   const startMs = Date.now();

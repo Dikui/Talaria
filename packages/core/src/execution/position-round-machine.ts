@@ -491,9 +491,10 @@ export class PositionRoundMachine {
       if (reachedR.lt(activationR)) {
         return null;
       }
+      const breakevenFloor = roundPriceToTick(entry, instrument.priceTick, "ceil");
       const candidateRaw = nextAnchor.times(dec("1").minus(callbackRate));
       const candidateTick = roundPriceToTick(candidateRaw, instrument.priceTick, "floor");
-      if (dec(candidateTick).gt(curStop)) {
+      if (dec(candidateTick).gte(dec(breakevenFloor)) && dec(candidateTick).gt(curStop)) {
         return {
           ...round,
           stopLossPrice: candidateTick,
@@ -507,9 +508,10 @@ export class PositionRoundMachine {
       if (reachedR.lt(activationR)) {
         return null;
       }
+      const breakevenCeil = roundPriceToTick(entry, instrument.priceTick, "floor");
       const candidateRaw = nextAnchor.times(dec("1").plus(callbackRate));
       const candidateTick = roundPriceToTick(candidateRaw, instrument.priceTick, "ceil");
-      if (dec(candidateTick).lt(curStop)) {
+      if (dec(candidateTick).lte(dec(breakevenCeil)) && dec(candidateTick).lt(curStop)) {
         return {
           ...round,
           stopLossPrice: candidateTick,

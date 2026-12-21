@@ -1405,4 +1405,124 @@ describe("Execution defects regression suite (01, 02, 03, 04, 05, 06, 10)", () =
     });
     expect(vRetryNoAdapter.status).toBe("ALLOW");
   });
+
+  it("shrinks HARD_STOP and rescales open TAKE_PROFIT orders on REDUCE_RATIO without resurrecting filled TP1", async () => {
+    let clock = 1_700_000_100_000;
+    const stream = new CoreEventStreamImpl();
+    const engine = new ExecutionEngine({
+      eventStream: stream,
+      ledgerDbPath: makeTempDb("talaria-tp-rescale-"),
+      instrumentCatalog: makeCatalog(),
+      initialMode: "ACTIVE",
+      now: () => clock,
+      healthReader: NOOP_HEALTH_READER,
+      paperAdapter: new PaperExecutionAdapter("paper", assertDecimalStr("0")),
+    });
+    engines.push(engine);
+
+    const verdict = await engine.evaluateRisk({
+      plan: makePlan({
+        subAccountId: "paper-default",
+        entryType: "MARKET",
+        entryPrice: assertDecimalStr("50000"),
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitTargets: [
+          { price: assertDecimalStr("52000"), ratioPct: assertDecimalStr("50") },
+          { price: assertDecimalStr("53000"), ratioPct: assertDecimalStr("50") },
+        ],
+        fixedQty: assertDecimalStr("0.1"),
+        validUntilTs: clock + 60_000,
+      }),
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+    });
+    const plan = expectApprovedPlan(verdict);
+    const opened = await engine.submitApprovedPlan(plan);
+    const roundId = opened.round.roundId;
+
+    const initialActive = engine.ledger.listOrders({ roundId, activeOnly: true });
+    expect(initialActive.find((o) => o.purpose === "HARD_STOP")?.requestedQty).toBe("0.1");
+    expect(
+      initialActive
+        .filter((o) => o.purpose === "TAKE_PROFIT")
+        .map((o) => `${o.stopPrice}:${o.requestedQty}`)
+        .sort(),
+    ).toEqual(["52000:0.05", "53000:0.05"]);
+
+    // 1. Reduce 50% while both TP1 & TP2 are open -> HARD_STOP=0.05, TP1=0.025, TP2=0.025
+    clock += 1_000;
+    const reduce1 = await engine.intervene(
+      {
+        commandId: "cmd-reduce-before-tp1",
+        subAccountId: "paper-default",
+        roundId,
+        kind: "REDUCE_RATIO",
+        basedOnLedgerSeq: opened.round.ledgerSeq,
+        reduceRatioPct: assertDecimalStr("50"),
+        actorId: "human",
+        tsUtc: clock,
+      },
+      { principal: "HUMAN" },
+    );
+    expect(reduce1.status).toBe("APPLIED");
+    expect(engine.ledger.getRound(roundId)?.currentQty).toBe("0.05");
+
+    const afterReduce1 = engine.ledger.listOrders({ roundId, activeOnly: true });
+    expect(afterReduce1.find((o) => o.purpose === "HARD_STOP")?.requestedQty).toBe("0.05");
+    expect(
+      afterReduce1
+        .filter((o) => o.purpose === "TAKE_PROFIT")
+        .map((o) => `${o.stopPrice}:${o.requestedQty}`)
+        .sort(),
+    ).toEqual(["52000:0.025", "53000:0.025"]);
+
+    // 2. Fill TP1 (0.025 @ 52000) via real market bar -> HARD_STOP=0.025, only TP2=0.025 active
+    clock += 60_000;
+    await engine.processMarketBar(
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1m",
+        tsEvent: clock - 60_000,
+        tsAvailable: clock,
+        open: assertDecimalStr("50500"),
+        high: assertDecimalStr("52200"),
+        low: assertDecimalStr("50400"),
+        close: assertDecimalStr("52000"),
+        volume: assertDecimalStr("100"),
+        isClosed: true,
+      },
+      clock,
+    );
+    expect(engine.ledger.getRound(roundId)?.currentQty).toBe("0.025");
+    const afterTp1 = engine.ledger.listOrders({ roundId, activeOnly: true });
+    expect(afterTp1.find((o) => o.purpose === "HARD_STOP")?.requestedQty).toBe("0.025");
+    expect(afterTp1.filter((o) => o.purpose === "TAKE_PROFIT")).toHaveLength(1);
+    expect(afterTp1.find((o) => o.purpose === "TAKE_PROFIT")?.stopPrice).toBe("53000");
+
+    // 3. Reduce 40% (closes 0.01 -> leaves 0.015) -> HARD_STOP=0.015, ONLY TP2=0.015 active (TP1 NOT resurrected)
+    clock += 1_000;
+    const reduce2 = await engine.intervene(
+      {
+        commandId: "cmd-reduce-after-tp1",
+        subAccountId: "paper-default",
+        roundId,
+        kind: "REDUCE_RATIO",
+        basedOnLedgerSeq: engine.ledger.getRound(roundId)!.ledgerSeq,
+        reduceRatioPct: assertDecimalStr("40"),
+        actorId: "human",
+        tsUtc: clock,
+      },
+      { principal: "HUMAN" },
+    );
+    expect(reduce2.status).toBe("APPLIED");
+    expect(engine.ledger.getRound(roundId)?.currentQty).toBe("0.015");
+
+    const afterReduce2 = engine.ledger.listOrders({ roundId, activeOnly: true });
+    expect(afterReduce2.find((o) => o.purpose === "HARD_STOP")?.requestedQty).toBe("0.015");
+    const activeTps2 = afterReduce2.filter((o) => o.purpose === "TAKE_PROFIT");
+    expect(activeTps2).toHaveLength(1);
+    expect(activeTps2[0]!.stopPrice).toBe("53000");
+    expect(activeTps2[0]!.requestedQty).toBe("0.015");
+    expect(engine.ledger.verifyAllTransfersBalanced().globalSum).toBe("0");
+  });
 });

@@ -118,12 +118,17 @@ description: >-
    - 初始硬止损设在扫流动性极值外侧再加结构缓冲。
 2. **Branch B — 趋势动量突破与破位回踩（拆两档定仓，避免 3 日 `1D` 迟滞误杀箱体/压缩起爆点）**：
    - 记住 `indicator.market-regime` 的 `regimeCode` **无方向语义**（多空趋势均取 `+2 / +1`），方向只认结构破位与已闭合 `4H` K 线收于有利端三分之一；
-   - **Branch B1 — 全额趋势延续（`rUnitPct: "0.5"`）**：`1D regimeCode >= +1`、`4H regimeCode >= 0`、`4H bftr >= 0.45`（多空趋势适用同一门槛），且已闭合 `4H` K 线强势收于有利端三分之一；
+   - **Branch B1 — 全额趋势延续（`rUnitPct: "0.5"`）**：`1D regimeCode >= +1`、`4H regimeCode >= 0`、`4H bftr >= 0.45`（多空趋势适用同一门槛），**且必须与 `1D` 方向结构同向**（实盘核对 `1D` `structure.bos-choch` / `indicator.kagi-state`，回放核对 `higherTfStructure.trendBias`：`long` 禁止 `bearish`，`short` 禁止 `bullish`）；逆 `1D` 方向一律禁止开全仓顺势单，仅允许走严格 `Branch A` 反转（关键位 `2B` / `1-2-3` CHoCH + `Net R:R >= 2.0`）。同时已闭合 `4H` K 线须强势收于有利端三分之一；
    - **Branch B2 — 铁律 B 箱体/压缩起爆半仓试探（`rUnitPct: "0.5"` + `probeRatio: "0.5"` → 有效风险 `0.25%`）**：`1D regimeCode` 为 `0`（`WIDE_RANGE`）或 `-1`（`COMPRESSION`）（**绝不可为 `-2` `WHIPSAW_CHOP`**）且 `4H` 确认干净的结构边界突破（`4H regimeCode >= +1` 且 `4H bftr >= 0.50`，或 `structure.trading-range` / `structure.nison-zones` 实体突破并强势收于有利端三分之一）。按 Branch B 规则出场（可选 `50%` `TP1_1D_WALL` + 动态 `3×ATR` `trailingStop`），**不要**退回 Branch A 的 `>= 2.0R` 反转门槛；
+   - **严禁算术公式代替价格行为（PA 硬红线）**：
+     - **禁止 `Close ∓ 0.40 ATR` 机械限价挂单**：`LIMIT` 挂单必须锚定真实破位回踩位、摆动极性转换位、`structure.nison-zones` 50% 区或箱体边沿（最多允许 `0.05–0.15 ATR` 轻度提前接单缓冲）；
+     - **禁止 `Entry ∓ 1.50 ATR` 悬空止损**：初始止损必须置于真实结构失效极值（最近有效摆动高/低点或起爆/扫损针尖）外侧再加 `0.3–0.6 ATR` 流动性缓冲，严禁贴在摆动极值内侧或边缘流动性池中；若距真实结构止损 `> 2.5 ATR`，必须等待结构回踩或放弃（`HOLD`），不得把止损硬缩到半空；
+     - **禁止裸 `indicator.three-line-break`（TLB）独立触发开仓**：`TLB` 翻色存在多根滞后，仅作持仓跟踪与出场保护参考；
+     - **禁止区间极端追单**：多单入场位若已位于近 20 根 `4H` 振幅上沿 `>= 80%`（空单 `<= 20%`）且未完成破位回踩、或正顶着 `1D` / 强 `4H` 未测试关键墙，一律禁止市价追单；
    - **参数对齐（`preview_position_sizing` vs 执行/草稿）**：`Branch B2` 必须两侧同步传 `"0.5"` —— `preview_position_sizing` 传**顶层** `probeRatio: "0.5"`（及可选单价 `takeProfitPrice`）；`submit_trade_plan_draft` / `execute_paper_trade_plan` 传 **`payload.probeRatio: "0.5"`**（及可选 `payload.takeProfitTargets` 数组）。`preview_position_sizing` 返回 `qty`、`riskAmount`、`estimatedLeverage`、`appliedLeverage` 等定仓字段，**没有 `approved` 字段**；若被风控拦截会直接返回拒因/错误。
 3. **防瘫痪与 `TP1_1D_WALL` + `3×ATR` 移动止盈**：
    - **严禁**因为距离 `< 1.5 × 4H ATR` 的近处小周期 `4H` 摆动高低点拉低静态 R:R 就否决已确认的 `4H` 突破或破位回踩；改核到下一个**未测试 `1D` 宏观强结构墙**的空间是否 `>= 1.5 × 4H ATR`（或处于价格发现真空区）；
-   - `trailingStop.callbackPct` 按 `round((3 * ATR14 / entryPrice) * 100, 2)` 折算并钳制在 **`"2.5"`..`"8.0"`**（十进制字符串），`activationR` 取 **`"1.0"`–`"1.5"`**（十进制字符串）；
+   - `trailingStop.callbackPct` 按 `round((3 * ATR14 / entryPrice) * 100, 2)` 折算并钳制在 **`"2.5"`..`"5.5"`**（十进制字符串，避免顶死 `8%` 导致 `+5%` 浮盈零保护），`activationR` 取 **`"1.0"`–`"1.5"`**（十进制字符串）；引擎已强制保证 `TRAILING_STOP` 绝不在亏损侧触发，且固定目标 `Branch A` 必须显式传 `trailingStop: { enabled: false }`；
    - 如挂部分止盈，可传 `{ price, ratioPct: "50", label: "TP1_1D_WALL" }` 锚定未测试 `1D` 宏观强墙（`TP1_1D_WALL` 仅作语义标签，各目标 `ratioPct` 总和须严格落在 `0`–`100` 之间，且启用 `trailingStop.enabled: true` 时每个部分止盈目标的全成本净 R:R 必须为正），其余 `50%` 交由 `trailingStop` 与 `indicator.three-line-break` 的 `tlbReversalLevel` 指标输出参考跟随。
 4. **破位回踩限价单（`LIMIT`）与防漂移红线**：
    - 仅在 `LIVE` + `ACTIVE` + `WATCHED` + 健康完整 + 非 `DRY_RUN` + 无冲突活跃回合/挂单时，当已闭合 `4H` K 线确认结构突破且现价偏离突破回踩位 **`> 0.5 × 4H ATR`**（不适于市价追高/追空）时，可先按回踩价调用 `preview_position_sizing`；
@@ -140,10 +145,10 @@ description: >-
    - 止损摆在关键结构外缘再加适当 `ATR` 缓冲（约 `1.2×–1.8×ATR`，加密永续高波动环境严禁设置极窄 `0.3%` 止损，避免被插针洗出后错失整段主升/主跌）；提交 `trade_plan` 草稿时硬止损统一作为市价条件保护底线。
 2. **趋势突破单的 `minNetRR` 与 `trailingStop` 校准规则**：
    - **防 `minNetRR` 误杀突破单**：对顺势动量突破（如 `4H bos-choch(5)` / `Disparity` 突破 / `Nison Zone` 实体破位），**严禁把近处小周期摆动高/低点当成 `takeProfitTargets`**，否则易被七步风控的静态净盈亏比门槛误拦；若需配置部分止盈 `T1`（`ratioPct: "50"`），应锚定在 **`1D` 宏观强结构墙**，其余交由移动保护线跑完趋势。
-   - **将 `3×ATR` 移动防线映射为 `trailingStop.callbackPct`**：当使用核心内置移动跟踪兜底时，按 `callbackPct = round((3 * ATR14 / entryPrice) * 100, 2)` 折算并钳制在 `"2.5"`..`"8.0"`（十进制字符串），`activationR` 取 `"1.0"`–`"1.5"`（十进制字符串），并在草稿备注说明对应 `3×ATR` 与 `tlbReversalLevel` 参考价；每根 `4H` 收盘后结合结构变化再向 `HUMAN` 建议是否手动收紧。
-3. **结合下一关键位反馈与 `BFTR` 的分步出场、`+0.9R` 保护与人工干预指引**：
+   - **将 `3×ATR` 移动防线映射为 `trailingStop.callbackPct`**：当使用核心内置移动跟踪兜底时，按 `callbackPct = round((3 * ATR14 / entryPrice) * 100, 2)` 折算并钳制在 **`"2.5"`..`"5.5"`**（十进制字符串，避免 `8%` 过宽导致浮盈大幅回吐零保护），`activationR` 取 `"1.0"`–`"1.5"`（十进制字符串），并在草稿备注说明对应 `3×ATR` 与 `tlbReversalLevel` 参考价；引擎已保证追踪止损不会在入场价亏损侧激活替代硬止损；固定目标 `Branch A` 必须显式传 `trailingStop: { enabled: false }`。每根 `4H` 收盘后结合结构变化再向 `HUMAN` 建议是否手动收紧。
+3. **结合下一关键位反馈与 `BFTR` 的分步出场、主动 PA 保护与人工干预指引**：
    - 样本内与全盲样本外实证均证实：**“物理气候动态加权 + 经典宽移动跟踪防线（`3×ATR` / `tlbReversalLevel`）”长期复合表现与回撤比最稳健**；
-   - **`+0.9R` 持仓保护纪律（`BAR_4H_CLOSE`）**：持仓期间若浮盈已达 **`>= +0.9R`** 且动能转弱（`4H bftr < 0.38`、`4H regimeCode <= -1`、出现反向拒绝信号或 `tlbReversalLevel` 失守威胁），须主动保护避免 `+0.95R` 盈利单完整回吐成 `-1.0R` 止损：`PAPER_AUTONOMOUS` 模拟子账户调用 `intervene_paper_position`（`REDUCE_RATIO` `"50"`、`TIGHTEN_STOP`，或在**满足子账户 `minProfitRForBreakeven` 门槛**时执行 `MOVE_TO_BREAKEVEN`）；`DRAFT_ONLY` / `live` 则在简报中向 `HUMAN` 明确建议对应保护操作；
+   - **主动 PA 持仓保护纪律（废除僵化 `>= 0.85R / +0.9R` 瘫痪门槛）**：持仓期间只要曾到达 `MFE >= +1.0R` 或触及对侧 `1D` / 强 `4H` 关键位，一旦已闭合 `4H` K 线出现大实体反向吞没 / 拒绝 K（实体 `>= 60%` 且收于不利端三分之一）、跌破/涨破最近 `4H` 阶梯高低点或失守 `tlbReversalLevel`，**即使当前收盘浮盈已回撤至 `+0.3R ~ +0.8R`（低于 `0.85R`）**，也必须立即主动保护避免盈利单完整回吐成止损：`PAPER_AUTONOMOUS` 模拟子账户调用 `intervene_paper_position`（`REDUCE_RATIO` `"50"`、`TIGHTEN_STOP`，或在**满足子账户 `minProfitRForBreakeven` 门槛**时执行 `MOVE_TO_BREAKEVEN`）；`DRAFT_ONLY` / `live` 则在简报中向 `HUMAN` 明确建议对应保护操作；绝不死扛等待滞后反向 `BOS` 地板割肉；
    - 当持仓推进抵达**下一级 `1D` 强结构墙**、**未破坏的活跃箱体边界**，或同步监测到 **`bftr < 0.38`** 或 **`4H regimeCode` 跌回 `-2`** 时：
      - 若 K 线在该阻挡位置出现**放量滞涨、长影拒绝 K（上影 ≥2 倍实体且收于下三分之一）或 `disparity` 顶/底背离**：
        - 若目标子账户处于 `DRAFT_ONLY` 或 `live` 模式：在简报中明确建议 `HUMAN` 于工作台「持仓与风控干预」面板点击 **减仓 `40%–50%`（`REDUCE_RATIO`）**，并建议余下半仓执行 **推至保本（`MOVE_TO_BREAKEVEN`）+ 收紧止损（`TIGHTEN_STOP`）至 `2×ATR` 或最新 `tlbReversalLevel` / `4H` 结构拐点**；
@@ -186,16 +191,23 @@ description: >-
 
 当使用 Talaria Phase 2 的历史盯盘回放评估本方法论时：**创建会话（`create_agent_replay_session`）、跑确定性基线（`submit_backtest_job`）与最终归档（`record_analysis_conclusion`）全部留在主会话执行**；匿名隔离防作弊沙箱（`/mcp?replaySessionId=<id>` 或 `x-talaria-replay-session`）**仅暴露 `get_agent_replay_session`、`submit_agent_replay_decision`、`cancel_agent_replay_session` 3 个工具**（且无主会话 `instructions`、Resources 或 Prompts）：
 
-1. **严格只消费 `pendingWakeup` 点时信息**：
-   - 启用脱敏须传 **`anonymize: { enabled: true }`**（可选 `aliasSymbol`、`timeOffsetMs`、`normalizePriceBase`；非布尔 `anonymize: true`）。启用后 `displaySymbol`（如 `ASSET-A`）、`displayCutoffTs`、`recentBars`、`currentPrice`、`atr14` 与 `keyLevels[i].price` 均已同步做时间平移与价格归一化，严禁尝试猜真实年份或真实标的。
+1. **严格只消费 `pendingWakeup` 点时信息（推荐使用 `triggerMode: "key_level_and_signal"`）**：
+   - 启用脱敏须传 **`anonymize: { enabled: true }`**（可选 `aliasSymbol`、`timeOffsetMs`、`normalizePriceBase`；非布尔 `anonymize: true`）。启用后 `displaySymbol`（如 `ASSET-A`）、`displayCutoffTs`、`recentBars`（最多 **48** 根）、`higherTfBars`（最多 **20** 根）、`higherTfStructure` 各价格字段、`currentPrice`、`atr14` 与 `keyLevels[i].price` 均已同步做时间平移与价格归一化，严禁尝试猜真实年份或真实标的。
+   - 创建 PA 回放会话优先使用 **`triggerMode: "key_level_and_signal"`**：除策略信号与持仓检查点外，会在关键位触达反应（`KEY_LEVEL_TOUCH`）、`signal.liquidity-sweep` / `structure.nison-zones` 辅助信号（不含滞后 `TLB`）及持仓撞墙/强反向拒绝 K（`POSITION_REJECTION`）时即时唤醒。
    - 唤醒包包含以下**可选**无未来泄漏结构与气候上下文（可能因预热不足或配置而缺省，缺省时平滑退回 `recentBars`、`atr14` 与 `pluginSignals`）：
-     - **`marketRegime`**（可选，当前周期 `regimeCode`、`regimeLabel`、`bftr`、`cleanScore`、`volRatio`）；
-     - **`higherTfRegime`**（可选，已严格闭合的上位大周期天气，如 `1h` 对应 `4h`、`4h` 对应 `1d`）；
-     - **`keyLevels`**（可选，因果确认的上下方支撑/阻力/枢轴 `price` 与相对 `distancePct`）。
-2. **六个回放决策动作的映射准则（每次 `submit_agent_replay_decision` 必须携带非空 `rationale`）**：
-   - **`OPEN_PLAN`**：仅在空仓（`activePosition === null`）、`marketRegime` 非 `-2` 铁丝网（或极端收敛边界突破）、`higherTfRegime` 不逆强单边、收盘突破或回踩 `keyLevels` 站稳且留足 `1.2×–1.8×ATR14` 止损缓冲时提交；`rUnitPct` 随 `cleanScore` 与 `bftr` 平滑缩放（`0.35`–`0.75`）。
-   - **`REDUCE_POSITION` (`reduceRatioPct: "50"`)**：已有盈利持仓且价格触达上位 `keyLevels` 强阻挡（`|distancePct| <= 0.35%`）同时 `bftr < 0.38` 或 `marketRegime.regimeCode === -2` 出现滞涨信号时减半锁利。
-   - **`MOVE_TO_BREAKEVEN` / `TIGHTEN_STOP`**：完成减半或浮盈稳固突破 `keyLevels` 后，将止损推进至保本价或新确认结构支撑/阻力外缘（遵守单调收紧，不放大风险）。
-   - **`CLOSE_POSITION`**：上位 `higherTfRegime` 与本地结构同时破坏反转，或贴墙彻底放量拒绝时全平。
-   - **`HOLD`**：铁丝网绞肉（`regimeCode === -2`）、位置不明确、或趋势顺畅持仓中继续让利润奔跑时默认持稳不动。
+     - **`marketRegime`**（可选，当前周期无方向 `regimeCode`、`regimeLabel`、`bftr`、`cleanScore`、`volRatio`）；
+     - **`higherTfRegime`**（可选，已严格闭合上位大周期无方向天气，如 `1h` 对应 `4h`、`4h` 对应 `1d`）；
+     - **`higherTfBars`**（可选，最多 20 根严格闭合上位大周期 K 线，供核对大周期波段位置与拒绝形态）；
+     - **`higherTfStructure`**（可选，严格因果上位大周期方向结构：`trendBias` 取 `"bullish"` / `"bearish"` / `"range"`、最近 `lastBreakKind` / `lastBreakDirection` / `lastBreakLevel`、`recentSwingHigh` / `recentSwingLow` 与 `ema20SlopePct`）；
+     - **`keyLevels`**（可选，因果确认的上下方支撑/阻力/枢轴 `price`、相对 `distancePct`、因果触碰次数 `touchCount` 与形成距今 K 线数 `barsAgo`）。
+2. **六个回放决策动作的价格行为映射准则（每次 `submit_agent_replay_decision` 必须携带非空 `rationale`；沙箱已支持 `takeProfitTargets`、`trailingStop` 含 `{ enabled: false }` 与 `probeRatio`）**：
+   - **`OPEN_PLAN`**：
+     - 仅在空仓（`activePosition === null`）、`marketRegime` 非 `-2` 铁丝网（或极端收敛边界突破）时评估；
+     - **方向门禁**：`marketRegime.regimeCode` 与 `higherTfRegime.regimeCode` 均**无方向**，**必须**消费 `higherTfStructure.trendBias`——禁止在 `trendBias === "bearish"` 时仅因 `+2` 开 `Branch B1` 全仓顺势多单（`short` 同理）；逆大周期方向只允许走严格 `Branch A` 反转（关键位 `2B` / `1-2-3` CHoCH + `Net R:R >= 2.0`，且显式传 `trailingStop: { enabled: false }`）；
+     - **位置与挂单纪律**：严禁用 `Close ∓ 0.40 ATR` 机械公式挂单，严禁用 `Entry ∓ 1.50 ATR` 悬空止损，严禁仅凭滞后 `TLB` 翻色独立入场；`LIMIT` `entryPrice` 必须锚定真实破位回踩位/关键位（至多留 `0.05–0.15 ATR` 缓冲），`stopLossPrice` 必须放在最近有效摆动极值外侧 + `0.3–0.6 ATR` 缓冲（若距离 `> 2.5 ATR` 则 `HOLD` 等待回踩）；多单位于近 20 根 `recentBars` 振幅顶部 `>= 80%`（空单 `<= 20%`）未回踩时禁止市价追单；
+     - **仓位与追踪**：`rUnitPct` 随 `cleanScore` 与 `bftr` 平滑缩放（`0.35`–`0.75`）；`Branch B2` 传 `probeRatio: "0.5"`；趋势追踪 `trailingStop.callbackPct` 控制在 `"2.5"`–`"5.5"`。
+   - **`REDUCE_POSITION` (`reduceRatioPct: "50"`)**：已有持仓且**曾到达 `MFE >= +1.0R`** 或触达上位 `keyLevels` 强阻挡（`|distancePct| <= 0.35%` 或 `KEY_LEVEL_TOUCH`），一旦出现大实体反向吞没/拒绝 K（`POSITION_REJECTION`）或 `bftr < 0.38` / `regimeCode === -2`，**即使当前收盘浮盈 `< 0.85R`** 也须立即减半锁利。
+   - **`MOVE_TO_BREAKEVEN` / `TIGHTEN_STOP`**：完成减半、浮盈稳固突破 `keyLevels` 或出现反向吞没威胁（失守最近结构拐点 / `tlbReversalPrice`）时，将止损推进至保本价或新确认结构支撑/阻力外缘（遵守单调收紧，不放大风险，不因 `< 0.85R` 死扛）。
+   - **`CLOSE_POSITION`**：上位 `higherTfStructure.trendBias` 与本地结构同时破坏反转，或贴强墙彻底放量拒绝时全平。
+   - **`HOLD`**：铁丝网绞肉（`regimeCode === -2`）、无结构位置依据、或趋势顺畅持仓中未触及阻挡且无反向拒绝 K 时保持不动。
 3. **离线全成本批量回测对比与归档（主会话执行）**：若需先跑确定性对照基线再在同区间对比 Agent 分布，在主会话调用 `submit_backtest_job`（含六维成本瀑布与防前视预检），并在回放结束后于主会话调用 `record_analysis_conclusion` 留存复盘结论。

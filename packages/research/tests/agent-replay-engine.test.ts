@@ -20,7 +20,10 @@ import {
   aggregateSyntheticBars,
   generateRandomWalkBars,
 } from "../src/index.js";
-import { extractCausalKeyLevels } from "../src/backtest/agent-replay-engine.js";
+import {
+  computeCausalHigherTfStructure,
+  extractCausalKeyLevels,
+} from "../src/backtest/agent-replay-engine.js";
 
 const tempDirs: string[] = [];
 
@@ -679,12 +682,21 @@ describe("Agent Historical Replay Engine", () => {
       expect(wFull.marketRegime!.regimeCode).toBeLessThanOrEqual(2);
       expect(wFull.higherTfRegime).toBeDefined();
       expect(wFull.higherTfRegime!.timeframe).toBe("4h");
+      expect(wFull.recentBars.length).toBe(48);
+      expect(wFull.higherTfBars?.length).toBeGreaterThan(0);
+      expect(wFull.higherTfBars!.length).toBeLessThanOrEqual(20);
+      expect(wFull.higherTfStructure).toBeDefined();
+      expect(wFull.higherTfStructure!.timeframe).toBe("4h");
+      expect(["bullish", "bearish", "range"]).toContain(wFull.higherTfStructure!.trendBias);
       expect(wFull.keyLevels?.length).toBeGreaterThan(0);
       expect(wFull.keyLevels!.length).toBeLessThanOrEqual(8);
       expect(wFull.keyLevels!.some((l) => l.timeframe === "1h")).toBe(true);
       expect(wFull.keyLevels!.some((l) => l.timeframe === "4h")).toBe(true);
+      expect(wFull.keyLevels!.every((l) => l.touchCount !== undefined && l.touchCount >= 1)).toBe(true);
+      expect(wFull.keyLevels!.every((l) => l.barsAgo !== undefined && l.barsAgo >= 0)).toBe(true);
       expect(wFull.promptSummary).toContain("Regime(1h)=");
       expect(wFull.promptSummary).toContain("HTF(4h)=");
+      expect(wFull.promptSummary).toContain("HTF_Bias(4h)=");
       expect(wFull.promptSummary).toContain("Levels=[");
 
       // Zero Look-Ahead: barIndex=140 wakeup is bit-identical across full, truncated, and future-mutated series
@@ -692,9 +704,13 @@ describe("Agent Historical Replay Engine", () => {
       expect(wFull.displayCutoffTs).toBe(wMut.displayCutoffTs);
       expect(wFull.marketRegime).toEqual(wTrunc.marketRegime);
       expect(wFull.higherTfRegime).toEqual(wTrunc.higherTfRegime);
+      expect(wFull.higherTfBars).toEqual(wTrunc.higherTfBars);
+      expect(wFull.higherTfStructure).toEqual(wTrunc.higherTfStructure);
       expect(wFull.keyLevels).toEqual(wTrunc.keyLevels);
       expect(wFull.marketRegime).toEqual(wMut.marketRegime);
       expect(wFull.higherTfRegime).toEqual(wMut.higherTfRegime);
+      expect(wFull.higherTfBars).toEqual(wMut.higherTfBars);
+      expect(wFull.higherTfStructure).toEqual(wMut.higherTfStructure);
       expect(wFull.keyLevels).toEqual(wMut.keyLevels);
       expect(wFull.promptSummary).toBe(wMut.promptSummary);
 
@@ -719,6 +735,21 @@ describe("Agent Historical Replay Engine", () => {
       for (const lv of wAnon.keyLevels!) {
         expect(Number(lv.price)).toBeGreaterThan(50);
         expect(Number(lv.price)).toBeLessThan(200);
+      }
+      for (const hb of wAnon.higherTfBars ?? []) {
+        expect(Number(hb.close)).toBeGreaterThan(50);
+        expect(Number(hb.close)).toBeLessThan(200);
+        expect(hb.displayTs).toBeLessThan(1_200_000_000_000);
+      }
+      for (const px of [
+        wAnon.higherTfStructure?.lastBreakLevel,
+        wAnon.higherTfStructure?.recentSwingHigh,
+        wAnon.higherTfStructure?.recentSwingLow,
+      ]) {
+        if (px !== undefined) {
+          expect(Number(px)).toBeGreaterThan(50);
+          expect(Number(px)).toBeLessThan(200);
+        }
       }
 
       // Graceful fallback when indicator.market-regime is NOT registered
@@ -1094,17 +1125,21 @@ describe("Agent Historical Replay Engine", () => {
       make15m(4, "115", "114", "107", "109"),
       make15m(5, "109", "111", "105", "107"),
       make15m(6, "107", "110", "104", "108"), // pivot @ 120 confirmed
-      make15m(7, "108", "126", "107", "125"), // breaks above 120 (firstBreakIdx=7 < 17-6=11)
+      make15m(7, "108", "126", "107", "125"), // breaks above 120 (firstBreakIdx=7 < 21-10=11)
       make15m(8, "125", "128", "123", "126"),
       make15m(9, "126", "129", "124", "127"),
       make15m(10, "127", "130", "125", "128"),
-      make15m(11, "128", "134", "126", "132"), // fresh swing high @ 134 (if broken within last 6 bars)
-      make15m(12, "132", "131", "127", "129"),
-      make15m(13, "129", "131", "127", "129"),
-      make15m(14, "129", "131", "127", "130"),
-      make15m(15, "130", "132", "128", "131"),
-      // curBar (idx 16): breaks above 134 with huge wick high=160 and close=135
-      make15m(16, "131", "160", "128", "135"),
+      make15m(11, "128", "130", "126", "128"),
+      make15m(12, "128", "130", "126", "128"),
+      make15m(13, "128", "130", "126", "128"),
+      make15m(14, "128", "130", "126", "128"),
+      make15m(15, "128", "134", "126", "132"), // fresh swing high @ 134 (if broken within last 10 bars)
+      make15m(16, "132", "131", "127", "129"),
+      make15m(17, "129", "131", "127", "129"),
+      make15m(18, "129", "131", "127", "130"),
+      make15m(19, "130", "132", "128", "131"),
+      // curBar (idx 20): breaks above 134 with huge wick high=160 and close=135
+      make15m(20, "131", "160", "128", "135"),
     ];
     const identityTransform = {
       anonymized: false,
@@ -1492,6 +1527,640 @@ describe("Agent Historical Replay Engine", () => {
       expect(report.trades[0]!.exitReason).toBe("TRAILING_STOP");
       expect(Number(report.trades[0]!.exitPrice)).toBeGreaterThan(51300);
       expect(report.waterfall.identityResidual).toBe("0");
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("reports directional higherTfStructure trendBias accurately for bearish and bullish trends", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_006_400_000;
+    const makeDirectionalBars = (slope: number): BarRecord[] => {
+      const out: BarRecord[] = [];
+      for (let i = 0; i < 160; i += 1) {
+        const px = 50_000 + slope * i * 100;
+        const tsEvent = startTs + i * 3_600_000;
+        out.push({
+          instrumentId: instrument.instrumentId,
+          timeframe: "1h",
+          tsEvent,
+          tsAvailable: tsEvent + 3_600_000,
+          open: assertDecimalStr(String(px)),
+          high: assertDecimalStr(String(px + 120)),
+          low: assertDecimalStr(String(px - 120)),
+          close: assertDecimalStr(String(px + slope * 50)),
+          volume: assertDecimalStr("100"),
+          isClosed: true,
+        });
+      }
+      return out;
+    };
+
+    const registry = new PluginRegistry({ includeClassic: false });
+    const downBars = makeDirectionalBars(-1);
+    const upBars = makeDirectionalBars(1);
+    const downMgr = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({
+        dataFoundation: makeFakeDf({ instrument, barsPrimary: downBars, bars1m: [] }),
+        registry,
+      }),
+    });
+    const upMgr = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({
+        dataFoundation: makeFakeDf({ instrument, barsPrimary: upBars, bars1m: [] }),
+        registry,
+      }),
+    });
+    try {
+      const reqBase = {
+        instrumentId: instrument.instrumentId,
+        timeframe: "1h" as const,
+        startTs,
+        endTs: startTs + 159 * 3_600_000,
+        warmupBars: 140,
+        driverMode: "external_mcp" as const,
+        triggerMode: "bar_close" as const,
+        decisionStrideBars: 1,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET" as const,
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      };
+      const downSess = await downMgr.createSession(reqBase);
+      const upSess = await upMgr.createSession(reqBase);
+      expect(downSess.pendingWakeup!.higherTfStructure?.trendBias).toBe("bearish");
+      expect(upSess.pendingWakeup!.higherTfStructure?.trendBias).toBe("bullish");
+    } finally {
+      await downMgr.dispose();
+      await upMgr.dispose();
+    }
+  });
+
+  it("does not silently inject strategy trailingStop on fixed-TP or explicitly disabled OPEN_PLAN", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const bars1m: BarRecord[] = [
+      makeCustom1mBar(startTs + 0 * 60_000, "50000", "50100", "49900", "50000"),
+      makeCustom1mBar(startTs + 1 * 60_000, "50000", "50100", "49900", "50000"), // bar 1: signal
+      makeCustom1mBar(startTs + 2 * 60_000, "50000", "50050", "49950", "50000"), // bar 2: fill @ 50000
+      makeCustom1mBar(startTs + 3 * 60_000, "50000", "51200", "49980", "51100"), // bar 3: +1.2R (if trailing injected w/ 3.5%, would arm/track)
+      makeCustom1mBar(startTs + 4 * 60_000, "51100", "51150", "48900", "48950"), // bar 4: hits HARD_STOP @ 49000
+      makeCustom1mBar(startTs + 5 * 60_000, "48950", "49000", "48900", "48950"),
+    ];
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    const manager = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({ dataFoundation: df, registry }),
+    });
+    try {
+      const commonReq = {
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m" as const,
+        startTs,
+        endTs: startTs + 6 * 60_000,
+        warmupBars: 1,
+        driverMode: "external_mcp" as const,
+        triggerMode: "bar_close" as const,
+        decisionStrideBars: 10,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        slippageModel: { mode: "fixed_bps" as const, fixedBps: assertDecimalStr("0") },
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET" as const,
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+          trailingStop: {
+            enabled: true,
+            activationR: assertDecimalStr("1.0"),
+            callbackPct: assertDecimalStr("0.5"), // tight enough to trigger in profit if mistakenly injected
+          },
+        },
+      };
+
+      // Case 1: explicit takeProfitPrice (fixed 100% TP) must NOT inherit strategy.trailingStop
+      let fixedSess = await manager.createSession(commonReq);
+      fixedSess = manager.submitDecision(fixedSess.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "long",
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitPrice: assertDecimalStr("53000"),
+        expectedWakeupIndex: 1,
+        rationale: "Fixed target Branch A without trailingStop",
+      });
+      expect(fixedSess.status).toBe("completed");
+      expect(fixedSess.runs[0]!.report.trades).toHaveLength(1);
+      expect(fixedSess.runs[0]!.report.trades[0]!.exitReason).toBe("HARD_STOP");
+
+      // Case 2: explicit trailingStop: { enabled: false } must override strategy.trailingStop
+      let offSess = await manager.createSession(commonReq);
+      offSess = manager.submitDecision(offSess.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "long",
+        stopLossPrice: assertDecimalStr("49000"),
+        trailingStop: { enabled: false },
+        expectedWakeupIndex: 1,
+        rationale: "Explicitly disable trailing stop",
+      });
+      expect(offSess.status).toBe("completed");
+      expect(offSess.runs[0]!.report.trades).toHaveLength(1);
+      expect(offSess.runs[0]!.report.trades[0]!.exitReason).toBe("HARD_STOP");
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("wakes on KEY_LEVEL_TOUCH, PA_SIGNAL, and POSITION_REJECTION in key_level_and_signal mode with flat cooldown", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const bars1m: BarRecord[] = [];
+    // Build 12 bars creating a swing high @ 50500 (bar 3), then calm oscillation, then touch 50500 at bars 8 & 9 (cooldown!), then open long @ 8 -> strong bearish rejection @ 10
+    const specs: Array<[string, string, string, string]> = [
+      ["50000", "50100", "49900", "50000"], // 0
+      ["50000", "50150", "49950", "50100"], // 1
+      ["50100", "50250", "50050", "50200"], // 2
+      ["50200", "50500", "50150", "50250"], // 3 swing high @ 50500 (confirmed at bar 6)
+      ["50250", "50300", "49900", "49950"], // 4
+      ["49950", "50050", "49800", "49900"], // 5
+      ["49900", "50050", "49850", "50000"], // 6 confirms swing high 50500
+      ["50000", "50100", "49900", "50000"], // 7 no touch
+      ["50000", "50520", "49980", "50450"], // 8 KEY_LEVEL_TOUCH 50500 (flat)
+      ["50450", "50510", "50350", "50400"], // 9 also touches 50500 -> suppressed by 2-bar flat cooldown if still flat!
+      ["50400", "50420", "49900", "49920"], // 10 strong bearish rejection bar (body ~92%, closePos ~4%)
+      ["49920", "49980", "49880", "49940"], // 11 end
+    ];
+    for (let i = 0; i < specs.length; i += 1) {
+      const [o, h, l, c] = specs[i]!;
+      bars1m.push(makeCustom1mBar(startTs + i * 60_000, o, h, l, c));
+    }
+
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const registry = new PluginRegistry({ includeClassic: false });
+    registry.registerPlugin({
+      manifest: {
+        id: "signal.liquidity-sweep",
+        version: "1.0.0",
+        kind: "signal",
+        displayName: "Liquidity Sweep Test",
+        paramsSchema: {},
+        signalsSchema: {
+          sweep_choch_bullish: { label: "Sweep Bull", direction: "bullish", description: "Test sweep" },
+        },
+      },
+      compute: (ctx) => {
+        const last = ctx.bars[ctx.bars.length - 1]!;
+        return {
+          signals:
+            ctx.bars.length === 8
+              ? [
+                  {
+                    tsEvent: last.tsEvent,
+                    signalName: "sweep_choch_bullish",
+                    direction: "bullish",
+                    price: last.close,
+                  },
+                ]
+              : [],
+        };
+      },
+    });
+
+    const manager = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({ dataFoundation: df, registry }),
+    });
+    try {
+      // Run 1: flat -> verifies PA_SIGNAL at bar 7 and KEY_LEVEL_TOUCH at bar 8 with cooldown suppressing bar 9
+      let cur = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + 12 * 60_000,
+        warmupBars: 7,
+        driverMode: "external_mcp",
+        triggerMode: "key_level_and_signal",
+        positionStrideBars: 10,
+        maxWakeups: 20,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("3"),
+          takeProfitRR: assertDecimalStr("3"),
+        },
+      });
+      expect(cur.pendingWakeup!.triggerReason).toBe(
+        "PA_SIGNAL:BULLISH (signal.liquidity-sweep:sweep_choch_bullish)",
+      );
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "HOLD",
+        rationale: "Wait for key level touch",
+      });
+      expect(cur.pendingWakeup!.triggerReason).toContain("KEY_LEVEL_TOUCH");
+      // Open long on bar 8 -> bar 9 opposing resistance touch wakes immediately (no cooldown while holding), then bar 10 strong bearish candle triggers POSITION_REJECTION
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "long",
+        stopLossPrice: assertDecimalStr("49000"),
+        takeProfitPrice: assertDecimalStr("53000"),
+        rationale: "Long on level touch to verify opposing touch + rejection wakes",
+      });
+      expect(cur.status).toBe("awaiting_decision");
+      expect(cur.pendingWakeup!.triggerReason).toBe("KEY_LEVEL_TOUCH (1m:resistance@50500)");
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "HOLD",
+        rationale: "Hold past resistance touch to verify bar 10 rejection wake",
+      });
+      expect(cur.status).toBe("awaiting_decision");
+      expect(cur.pendingWakeup!.triggerReason).toBe("POSITION_REJECTION (LONG)");
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "CLOSE_POSITION",
+        rationale: "Exit on rejection",
+      });
+      expect(cur.status).toBe("completed");
+
+      // Run 2: stay flat through bar 8 & 9 -> bar 9 KEY_LEVEL_TOUCH is cooled down
+      let flatSess = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + 12 * 60_000,
+        warmupBars: 7,
+        driverMode: "external_mcp",
+        triggerMode: "key_level_and_signal",
+        positionStrideBars: 10,
+        maxWakeups: 20,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("3"),
+          takeProfitRR: assertDecimalStr("3"),
+        },
+      });
+      const reasons: string[] = [];
+      while (flatSess.status === "awaiting_decision") {
+        reasons.push(flatSess.pendingWakeup!.triggerReason);
+        flatSess = manager.submitDecision(flatSess.sessionId, {
+          action: "HOLD",
+          rationale: "Stay flat",
+        });
+      }
+      // Bar 7 (PA_SIGNAL), Bar 8 (KEY_LEVEL_TOUCH), Bar 9 suppressed by cooldown, Bar 10 (KEY_LEVEL_TOUCH again) -> <= 2 touch wakes
+      expect(reasons.filter((r) => r.startsWith("KEY_LEVEL_TOUCH")).length).toBeLessThanOrEqual(2);
+      expect(reasons.filter((r) => r.startsWith("PA_SIGNAL")).length).toBe(1);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("rescales open TAKE_PROFIT orders on REDUCE_POSITION without resurrecting filled TP1 and emits all exitFills", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const makeRegistry = (pluginId: string): PluginRegistry => {
+      const reg = new PluginRegistry({ includeClassic: false });
+      reg.registerPlugin({
+        manifest: {
+          id: pluginId,
+          version: "1.0.0",
+          kind: "signal",
+          displayName: "Single Fire Short",
+          paramsSchema: {},
+          signalsSchema: {
+            enter_short: { label: "Enter Short", direction: "bearish", description: "Short entry" },
+          },
+        },
+        compute: (ctx) => {
+          const last = ctx.bars[ctx.bars.length - 1]!;
+          return {
+            signals:
+              ctx.bars.length === 2
+                ? [{ tsEvent: last.tsEvent, signalName: "enter_short", direction: "bearish", price: last.close }]
+                : [],
+          };
+        },
+      });
+      return reg;
+    };
+
+    // Part 1: REDUCE_POSITION 50% before TP1 -> rescales TP1 & TP2 so TP1 does not swallow remaining qty
+    const barsPart1: BarRecord[] = [
+      makeCustom1mBar(startTs + 0 * 60_000, "50000", "50100", "49900", "50000"),
+      makeCustom1mBar(startTs + 1 * 60_000, "50000", "50100", "49900", "50000"), // signal
+      makeCustom1mBar(startTs + 2 * 60_000, "50000", "50050", "49900", "49950"), // entry fills (barsHeld=0)
+      makeCustom1mBar(startTs + 3 * 60_000, "49950", "50000", "49850", "49900"), // barsHeld=1
+      makeCustom1mBar(startTs + 4 * 60_000, "49900", "49950", "49800", "49850"), // barsHeld=2 -> checkpoint
+      makeCustom1mBar(startTs + 5 * 60_000, "49850", "49900", "49800", "49850"), // REDUCE_POSITION 50% fills
+      makeCustom1mBar(startTs + 6 * 60_000, "49850", "49900", "47900", "48000"), // TP1 fills + trailing arms
+      makeCustom1mBar(startTs + 7 * 60_000, "48000", "48600", "47950", "48500"), // TRAILING_STOP fills
+      makeCustom1mBar(startTs + 8 * 60_000, "48500", "48600", "48400", "48500"),
+    ];
+    const mgr1 = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({
+        dataFoundation: makeFakeDf({ instrument, barsPrimary: barsPart1, bars1m: barsPart1 }),
+        registry: makeRegistry("signal.reduce-rescale-1"),
+      }),
+    });
+    try {
+      let cur = await mgr1.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + 9 * 60_000,
+        warmupBars: 1,
+        driverMode: "external_mcp",
+        triggerMode: "signal_and_position",
+        positionStrideBars: 2,
+        maxWakeups: 10,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          pluginId: "signal.reduce-rescale-1",
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+        },
+      });
+      cur = mgr1.submitDecision(cur.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "short",
+        stopLossPrice: assertDecimalStr("51000"),
+        takeProfitTargets: [
+          { price: assertDecimalStr("48000"), ratioPct: assertDecimalStr("50"), label: "TP1" },
+          { price: assertDecimalStr("46000"), ratioPct: assertDecimalStr("50"), label: "TP2" },
+        ],
+        trailingStop: {
+          enabled: true,
+          activationR: assertDecimalStr("1.5"),
+          callbackPct: assertDecimalStr("1.0"),
+        },
+        expectedWakeupIndex: 1,
+        rationale: "Short with TP1/TP2 and trailing stop",
+      });
+      expect(cur.pendingWakeup!.triggerReason).toBe("POSITION_CHECKPOINT (stride=2)");
+      cur = mgr1.submitDecision(cur.sessionId, {
+        action: "REDUCE_POSITION",
+        reduceRatioPct: assertDecimalStr("50"),
+        expectedWakeupIndex: 2,
+        rationale: "Reduce 50% before TP1",
+      });
+      while (cur.status === "awaiting_decision") {
+        cur = mgr1.submitDecision(cur.sessionId, {
+          action: "HOLD",
+          expectedWakeupIndex: cur.pendingWakeup!.wakeupIndex,
+          rationale: "Let rescaled exits execute",
+        });
+      }
+      expect(cur.status).toBe("completed");
+      const report = cur.runs[0]!.report;
+      expect(report.trades).toHaveLength(1);
+      const trade = report.trades[0]!;
+      expect(trade.exitFills).toBeDefined();
+      expect(trade.exitFills!.map((f) => f.reason)).toEqual([
+        "INTERVENTION_REDUCE",
+        "TAKE_PROFIT",
+        "TRAILING_STOP",
+      ]);
+      const peakQty = Number(trade.qty);
+      const totalExitQty = trade.exitFills!.reduce((acc, f) => acc + Number(f.qty), 0);
+      expect(totalExitQty).toBeCloseTo(peakQty, 6);
+      expect(Number(trade.exitFills![1]!.qty)).toBeLessThan(0.35 * peakQty);
+      expect(Number(trade.exitFills![2]!.qty)).toBeGreaterThanOrEqual(0.2 * peakQty);
+      expect(report.waterfall.identityResidual).toBe("0");
+    } finally {
+      await mgr1.dispose();
+    }
+
+    // Part 2: REDUCE_POSITION 50% after TP1 filled -> must NOT resurrect TP1
+    const barsPart2: BarRecord[] = [
+      makeCustom1mBar(startTs + 0 * 60_000, "50000", "50100", "49900", "50000"),
+      makeCustom1mBar(startTs + 1 * 60_000, "50000", "50100", "49900", "50000"), // signal
+      makeCustom1mBar(startTs + 2 * 60_000, "50000", "50050", "49900", "49950"), // entry fills
+      makeCustom1mBar(startTs + 3 * 60_000, "49950", "50000", "48400", "48600"), // TP1 @ 48500 fills
+      makeCustom1mBar(startTs + 4 * 60_000, "48600", "48700", "48500", "48600"), // checkpoint -> REDUCE 50%
+      makeCustom1mBar(startTs + 5 * 60_000, "48600", "48650", "48400", "48450"), // REDUCE fills, crosses 48500
+      makeCustom1mBar(startTs + 6 * 60_000, "48450", "48550", "48300", "48400"), // crosses 48500 again
+      makeCustom1mBar(startTs + 7 * 60_000, "48400", "48450", "48350", "48400"), // EOD
+    ];
+    const mgr2 = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({
+        dataFoundation: makeFakeDf({ instrument, barsPrimary: barsPart2, bars1m: barsPart2 }),
+        registry: makeRegistry("signal.reduce-no-resurrect"),
+      }),
+    });
+    try {
+      let cur = await mgr2.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + 8 * 60_000,
+        warmupBars: 1,
+        driverMode: "external_mcp",
+        triggerMode: "signal_and_position",
+        positionStrideBars: 2,
+        maxWakeups: 10,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          pluginId: "signal.reduce-no-resurrect",
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+        },
+      });
+      cur = mgr2.submitDecision(cur.sessionId, {
+        action: "OPEN_PLAN",
+        direction: "short",
+        stopLossPrice: assertDecimalStr("51000"),
+        takeProfitTargets: [
+          { price: assertDecimalStr("48500"), ratioPct: assertDecimalStr("50"), label: "TP1" },
+          { price: assertDecimalStr("46000"), ratioPct: assertDecimalStr("50"), label: "TP2" },
+        ],
+        trailingStop: { enabled: false },
+        expectedWakeupIndex: 1,
+        rationale: "Short with TP1/TP2",
+      });
+      cur = mgr2.submitDecision(cur.sessionId, {
+        action: "REDUCE_POSITION",
+        reduceRatioPct: assertDecimalStr("50"),
+        expectedWakeupIndex: 2,
+        rationale: "Reduce runner after TP1 already filled",
+      });
+      while (cur.status === "awaiting_decision") {
+        cur = mgr2.submitDecision(cur.sessionId, {
+          action: "HOLD",
+          expectedWakeupIndex: cur.pendingWakeup!.wakeupIndex,
+          rationale: "Hold to end",
+        });
+      }
+      expect(cur.status).toBe("completed");
+      const report = cur.runs[0]!.report;
+      const trade = report.trades[0]!;
+      expect(trade.exitFills!.map((f) => f.reason)).toEqual([
+        "TAKE_PROFIT",
+        "INTERVENTION_REDUCE",
+        "END_OF_BACKTEST",
+      ]);
+      const totalExitQty = trade.exitFills!.reduce((acc, f) => acc + Number(f.qty), 0);
+      expect(totalExitQty).toBeCloseTo(Number(trade.qty), 6);
+      expect(report.waterfall.identityResidual).toBe("0");
+    } finally {
+      await mgr2.dispose();
+    }
+  });
+
+  it("downgrades stale bearish higherTfStructure trendBias to range after 6 sideways closed HTF bars with zero look-ahead", () => {
+    const startTs = 1_700_006_400_000;
+    const htfMs = 4 * 3_600_000;
+    const make4h = (idx: number, o: string, h: string, l: string, c: string): BarRecord => {
+      const tsEvent = startTs + idx * htfMs;
+      return {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        tsEvent,
+        tsAvailable: tsEvent + htfMs,
+        open: assertDecimalStr(o),
+        high: assertDecimalStr(h),
+        low: assertDecimalStr(l),
+        close: assertDecimalStr(c),
+        volume: assertDecimalStr("100"),
+        quoteVolume: assertDecimalStr("5000000"),
+        isClosed: true,
+      };
+    };
+    const identityTransform = {
+      anonymized: false,
+      displaySymbol: "BTC",
+      toDisplayPrice: (p: ReturnType<typeof assertDecimalStr>) => p,
+      toDisplayPnl: (p: ReturnType<typeof assertDecimalStr>) => p,
+      fromDisplayPrice: (p: ReturnType<typeof assertDecimalStr>) => p,
+      toDisplayTs: (ts: number) => ts,
+    };
+
+    const bars: BarRecord[] = [
+      make4h(0, "51000", "51200", "50500", "50600"),
+      make4h(1, "50600", "50700", "49800", "49900"),
+      make4h(2, "49900", "50000", "49000", "49100"),
+      make4h(3, "49100", "49200", "47800", "48000"),
+      make4h(4, "48000", "48200", "46000", "46500"), // swing low @ 46000
+      make4h(5, "46500", "47400", "46400", "47200"),
+      make4h(6, "47200", "47800", "47000", "47600"),
+      make4h(7, "47600", "47700", "46900", "47000"),
+      make4h(8, "47000", "47100", "44500", "44800"), // sharp breakdown below 46000
+      // 6 sideways consolidation bars holding above prior low 44500
+      make4h(9, "44800", "46600", "44700", "46200"),
+      make4h(10, "46200", "47100", "45800", "46500"),
+      make4h(11, "46500", "47000", "45900", "46100"),
+      make4h(12, "46100", "46900", "45600", "46400"),
+      make4h(13, "46400", "47200", "46000", "46700"),
+      make4h(14, "46700", "47100", "46100", "46800"),
+    ];
+
+    const atBreak = computeCausalHigherTfStructure({
+      htfBars: bars,
+      htfTf: "4h",
+      barEndTs: bars[8]!.tsAvailable,
+      transform: identityTransform,
+    });
+    expect(atBreak?.trendBias).toBe("bearish");
+
+    const afterConsolidation = computeCausalHigherTfStructure({
+      htfBars: bars,
+      htfTf: "4h",
+      barEndTs: bars[14]!.tsAvailable,
+      transform: identityTransform,
+    });
+    expect(afterConsolidation?.trendBias).toBe("range");
+
+    // Zero look-ahead: appending a future crash bar must not change result at bar 14
+    const withFutureCrash = [
+      ...bars,
+      make4h(15, "46800", "46900", "40000", "40200"),
+    ];
+    const atConsolidationWithFuture = computeCausalHigherTfStructure({
+      htfBars: withFutureCrash,
+      htfTf: "4h",
+      barEndTs: bars[14]!.tsAvailable,
+      transform: identityTransform,
+    });
+    expect(atConsolidationWithFuture).toEqual(afterConsolidation);
+  });
+
+  it("wakes on PA_BAR rejection and impulse bars in flat vacuum zones with 2-bar cooldown and no prices", async () => {
+    const instrument = makeInstrument();
+    const startTs = 1_700_000_000_000;
+    const specs: Array<[string, string, string, string]> = [
+      ["50000", "50100", "49900", "50000"], // 0
+      ["50000", "52000", "49950", "50100"], // 1 wide swing high @ 52000
+      ["50100", "50150", "49950", "50000"], // 2
+      ["50000", "50100", "48000", "49950"], // 3 wide swing low @ 48000
+      ["49950", "50050", "49900", "50000"], // 4
+      ["50000", "50050", "49950", "50000"], // 5
+      ["50000", "50050", "49950", "50000"], // 6
+      ["50000", "50050", "49950", "50000"], // 7
+      ["50000", "50050", "49950", "50000"], // 8 (warmup ends after bar 8)
+      ["50000", "50600", "49980", "50010"], // 9 bearish pin rejection in vacuum zone -> wakes!
+      ["50010", "50700", "50000", "50690"], // 10 impulse -> suppressed by 2-bar cooldown
+      ["50690", "51600", "50680", "51590"], // 11 bullish impulse (> prevHigh 50700) -> wakes!
+      ["51590", "51620", "51550", "51580"], // 12 calm
+    ];
+    const bars1m = specs.map(([o, h, l, c], i) =>
+      makeCustom1mBar(startTs + i * 60_000, o, h, l, c),
+    );
+    const df = makeFakeDf({ instrument, barsPrimary: bars1m, bars1m });
+    const manager = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({
+        dataFoundation: df,
+        registry: new PluginRegistry({ includeClassic: false }),
+      }),
+    });
+    try {
+      let cur = await manager.createSession({
+        instrumentId: instrument.instrumentId,
+        timeframe: "1m",
+        startTs,
+        endTs: startTs + 13 * 60_000,
+        warmupBars: 9,
+        driverMode: "external_mcp",
+        triggerMode: "key_level_and_signal",
+        positionStrideBars: 10,
+        maxWakeups: 10,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 500,
+        compareWithDeterministicBaseline: false,
+        strategy: {
+          entryType: "MARKET",
+          rUnitPct: assertDecimalStr("1"),
+          fixedStopLossPct: assertDecimalStr("2"),
+        },
+      });
+      const reasons: string[] = [];
+      while (cur.status === "awaiting_decision") {
+        reasons.push(cur.pendingWakeup!.triggerReason);
+        cur = manager.submitDecision(cur.sessionId, {
+          action: "HOLD",
+          expectedWakeupIndex: cur.pendingWakeup!.wakeupIndex,
+          rationale: "Observe PA_BAR wakeups",
+        });
+      }
+      expect(reasons).toEqual([
+        "PA_BAR:BEARISH (rejection)",
+        "PA_BAR:BULLISH (impulse)",
+      ]);
+      for (const r of reasons) {
+        expect(r).not.toMatch(/\d/);
+      }
     } finally {
       await manager.dispose();
     }

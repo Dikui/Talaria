@@ -1055,6 +1055,8 @@ export interface WorkbenchMessages {
       readonly driverHintLlmEndpoint: string;
       readonly triggerModeLabel: string;
       readonly triggerHybrid: string;
+      readonly triggerKeyLevelAndSignal: string;
+      readonly triggerSignalAndPosition: string;
       readonly triggerBarClose: string;
       readonly triggerSignalPlugin: string;
       readonly strideBarsLabel: string;
@@ -1210,6 +1212,10 @@ export interface WorkbenchMessages {
         readonly barCloseStride: (stride: string) => string;
         readonly positionCheckpointStride: (stride: string) => string;
         readonly signalPrefix: (directionLabel: string, detail: string) => string;
+        readonly keyLevelTouch: (detail: string) => string;
+        readonly paSignalPrefix: (directionLabel: string, detail: string) => string;
+        readonly paBarPrefix: (directionLabel: string, detail: string) => string;
+        readonly positionRejection: (directionLabel: string) => string;
       };
     };
     readonly audit: {
@@ -3191,6 +3197,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       driverHintLlmEndpoint: "由守护进程按历史唤醒包自动调用兼容 OpenAI 接口；密钥仅驻留内存。",
       triggerModeLabel: "唤醒触发条件",
       triggerHybrid: "混合 (信号插件 + 周期检查点)",
+      triggerKeyLevelAndSignal: "关键位反应 + 信号与持仓（PA 推荐）",
+      triggerSignalAndPosition: "信号 + 持仓检查点",
       triggerBarClose: "固定周期检查点",
       triggerSignalPlugin: "仅策略信号触发",
       strideBarsLabel: "检查点步长 (K线数)",
@@ -3400,6 +3408,10 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
         barCloseStride: (stride) => `K线收盘（步长=${stride}）`,
         positionCheckpointStride: (stride) => `持仓检查点（步长=${stride}）`,
         signalPrefix: (directionLabel, detail) => `信号：${directionLabel}${detail}`,
+        keyLevelTouch: (detail) => `关键位触达：${detail}`,
+        paSignalPrefix: (directionLabel, detail) => `PA 信号：${directionLabel}${detail}`,
+        paBarPrefix: (directionLabel, detail) => `PA K线：${directionLabel}（${detail}）`,
+        positionRejection: (directionLabel) => `持仓反向拒绝（${directionLabel}）`,
       },
     },
     audit: {
@@ -5548,6 +5560,8 @@ const EN_MESSAGES: WorkbenchMessages = {
       driverHintLlmEndpoint: "Daemon calls OpenAI-compatible HTTP endpoint per wakeup; API key stays memory-only.",
       triggerModeLabel: "Wakeup Trigger",
       triggerHybrid: "Hybrid (Signal + Stride)",
+      triggerKeyLevelAndSignal: "Key-Level Reaction + Signal & Position (PA)",
+      triggerSignalAndPosition: "Signal + Position Checkpoint",
       triggerBarClose: "Bar Close Stride",
       triggerSignalPlugin: "Signal Plugin Only",
       strideBarsLabel: "Decision Stride (Bars)",
@@ -5757,6 +5771,10 @@ const EN_MESSAGES: WorkbenchMessages = {
         barCloseStride: (stride) => `Bar Close (stride ${stride})`,
         positionCheckpointStride: (stride) => `Position Checkpoint (stride ${stride})`,
         signalPrefix: (directionLabel, detail) => `Signal: ${directionLabel}${detail}`,
+        keyLevelTouch: (detail) => `Key Level Touch (${detail})`,
+        paSignalPrefix: (directionLabel, detail) => `PA Signal: ${directionLabel}${detail}`,
+        paBarPrefix: (directionLabel, detail) => `PA Bar: ${directionLabel} (${detail})`,
+        positionRejection: (directionLabel) => `Position Rejection (${directionLabel})`,
       },
     },
     audit: {
@@ -7416,6 +7434,26 @@ export function localizeReplayTriggerReason(t: WorkbenchMessages, reason: string
   if (signalMatch) {
     const dir = signalMatch[1] === "LONG" ? dirs.long : dirs.short;
     return labels.signalPrefix(dir, signalMatch[2] ?? "");
+  }
+  const keyLevelMatch = /^KEY_LEVEL_TOUCH\s*\((.+)\)$/.exec(reason);
+  if (keyLevelMatch) {
+    return labels.keyLevelTouch(keyLevelMatch[1]!);
+  }
+  const paSignalMatch = /^PA_SIGNAL:([A-Z_]+)(.*)$/.exec(reason);
+  if (paSignalMatch) {
+    const rawDir = paSignalMatch[1]!;
+    const dir = rawDir === "LONG" || rawDir === "BULLISH" ? dirs.long : rawDir === "SHORT" || rawDir === "BEARISH" ? dirs.short : rawDir;
+    return labels.paSignalPrefix(dir, paSignalMatch[2] ?? "");
+  }
+  const paBarMatch = /^PA_BAR:(BULLISH|BEARISH)\s*\((.+)\)$/.exec(reason);
+  if (paBarMatch) {
+    const dir = paBarMatch[1] === "BULLISH" ? dirs.long : dirs.short;
+    return labels.paBarPrefix(dir, paBarMatch[2]!);
+  }
+  const posRejMatch = /^POSITION_REJECTION\s*\((LONG|SHORT)\)$/.exec(reason);
+  if (posRejMatch) {
+    const dir = posRejMatch[1] === "LONG" ? dirs.long : dirs.short;
+    return labels.positionRejection(dir);
   }
   return reason;
 }

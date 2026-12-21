@@ -105,4 +105,77 @@ describe("projectBacktestReportToTradeExecutions (spec)", () => {
     expect(zhMarkers[0]!.tooltip).toBe("回测做多 +0.25");
     expect(zhMarkers[1]!.tooltip).toBe("平多 -0.25 · 回测结束平仓");
   });
+
+  it("projects every partial exit fill in exitFills with exact ts, price, qty, and localized labels", () => {
+    const base = makeReport("TRAILING_STOP");
+    const report: BacktestReport = {
+      ...base,
+      trades: [
+        {
+          ...base.trades[0]!,
+          side: "short",
+          qty: assertDecimalStr("0.039"),
+          exitTs: 1_700_010_800_000,
+          exitPrice: assertDecimalStr("45207.2"),
+          exitFills: [
+            {
+              ts: 1_700_003_600_000,
+              price: assertDecimalStr("47953.2"),
+              qty: assertDecimalStr("0.019"),
+              reason: "INTERVENTION_REDUCE",
+            },
+            {
+              ts: 1_700_007_200_000,
+              price: assertDecimalStr("46182.4"),
+              qty: assertDecimalStr("0.01"),
+              reason: "TAKE_PROFIT",
+            },
+            {
+              ts: 1_700_010_800_000,
+              price: assertDecimalStr("45207.2"),
+              qty: assertDecimalStr("0.01"),
+              reason: "TRAILING_STOP",
+            },
+          ],
+        },
+      ],
+    };
+
+    const enMarkers = projectBacktestReportToTradeExecutions(report, "en");
+    expect(enMarkers).toHaveLength(4);
+    expect(enMarkers[0]).toMatchObject({ kind: "entry", side: "sell", qty: 0.039, label: "BT SHORT" });
+    expect(enMarkers[1]).toMatchObject({
+      kind: "exit",
+      side: "buy",
+      time: 1_700_003_600_000,
+      price: 47953.2,
+      qty: 0.019,
+      label: "INTERVENTION…",
+      tooltip: "EXIT S +0.019 · INTERVENTION_REDUCE",
+    });
+    expect(enMarkers[2]).toMatchObject({
+      kind: "exit",
+      side: "buy",
+      time: 1_700_007_200_000,
+      price: 46182.4,
+      qty: 0.01,
+      label: "TAKE_PROFIT",
+      tooltip: "EXIT S +0.01 · TAKE_PROFIT",
+    });
+    expect(enMarkers[3]).toMatchObject({
+      kind: "exit",
+      side: "buy",
+      time: 1_700_010_800_000,
+      price: 45207.2,
+      qty: 0.01,
+      label: "TRAILING_STOP",
+      tooltip: "EXIT S +0.01 · TRAILING_STOP",
+    });
+
+    const zhMarkers = projectBacktestReportToTradeExecutions(report, "zh-CN");
+    expect(zhMarkers).toHaveLength(4);
+    expect(zhMarkers[1]!.tooltip).toContain("平空 +0.019");
+    expect(zhMarkers[2]!.tooltip).toContain("平空 +0.01");
+    expect(zhMarkers[3]!.tooltip).toContain("平空 +0.01");
+  });
 });

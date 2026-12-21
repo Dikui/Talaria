@@ -268,6 +268,14 @@ export const BacktestRequestSchema = z
   });
 export type BacktestRequest = z.infer<typeof BacktestRequestSchema>;
 
+export const BacktestTradeExitFillSchema = z.object({
+  ts: z.number().int().nonnegative(),
+  price: DecimalStrSchema,
+  qty: DecimalStrSchema,
+  reason: z.string().min(1),
+});
+export type BacktestTradeExitFill = z.infer<typeof BacktestTradeExitFillSchema>;
+
 export const BacktestTradeRecordSchema = z.object({
   roundId: z.string().min(1),
   side: TradeDirectionSchema,
@@ -291,6 +299,7 @@ export const BacktestTradeRecordSchema = z.object({
   maePct: DecimalStrSchema,
   holdingMs: z.number().int().nonnegative(),
   exitReason: z.string().min(1),
+  exitFills: z.array(BacktestTradeExitFillSchema).optional(),
 });
 export type BacktestTradeRecord = z.infer<typeof BacktestTradeRecordSchema>;
 
@@ -442,6 +451,7 @@ export const AGENT_REPLAY_TRIGGER_MODES = [
   "bar_close",
   "signal_plugin",
   "signal_and_position",
+  "key_level_and_signal",
   "hybrid",
 ] as const;
 export const AgentReplayTriggerModeSchema = z.enum(AGENT_REPLAY_TRIGGER_MODES);
@@ -614,6 +624,22 @@ export const AgentReplayRegimeContextSchema = z.object({
 });
 export type AgentReplayRegimeContext = z.infer<typeof AgentReplayRegimeContextSchema>;
 
+export const AGENT_REPLAY_TREND_BIASES = ["bullish", "bearish", "range"] as const;
+export const AgentReplayTrendBiasSchema = z.enum(AGENT_REPLAY_TREND_BIASES);
+export type AgentReplayTrendBias = z.infer<typeof AgentReplayTrendBiasSchema>;
+
+export const AgentReplayHigherTfStructureSchema = z.object({
+  timeframe: TimeframeSchema,
+  trendBias: AgentReplayTrendBiasSchema,
+  lastBreakKind: z.enum(["bos", "choch"]).optional(),
+  lastBreakDirection: z.enum(["bullish", "bearish"]).optional(),
+  lastBreakLevel: DecimalStrSchema.optional(),
+  recentSwingHigh: DecimalStrSchema.optional(),
+  recentSwingLow: DecimalStrSchema.optional(),
+  ema20SlopePct: DecimalStrSchema.optional(),
+});
+export type AgentReplayHigherTfStructure = z.infer<typeof AgentReplayHigherTfStructureSchema>;
+
 export const AGENT_REPLAY_KEY_LEVEL_SOURCES = [
   "swing_high",
   "swing_low",
@@ -638,6 +664,8 @@ export const AgentReplayKeyLevelSchema = z.object({
   role: AgentReplayKeyLevelRoleSchema,
   price: DecimalStrSchema,
   distancePct: DecimalStrSchema,
+  touchCount: z.number().int().nonnegative().optional(),
+  barsAgo: z.number().int().nonnegative().optional(),
 });
 export type AgentReplayKeyLevel = z.infer<typeof AgentReplayKeyLevelSchema>;
 
@@ -667,6 +695,8 @@ export const AgentReplayWakeupPacketSchema = z.object({
   ),
   marketRegime: AgentReplayRegimeContextSchema.optional(),
   higherTfRegime: AgentReplayRegimeContextSchema.optional(),
+  higherTfBars: z.array(AgentReplayWakeupBarSchema).optional(),
+  higherTfStructure: AgentReplayHigherTfStructureSchema.optional(),
   keyLevels: z.array(AgentReplayKeyLevelSchema).optional(),
   tlbReversalPrice: DecimalStrSchema.optional(),
   auxiliarySignals: z

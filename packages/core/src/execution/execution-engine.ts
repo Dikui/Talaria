@@ -43,6 +43,7 @@ import {
   dec,
   fmtDec,
   resolveExecutionInstrumentSpec,
+  roundDownToStep,
   ZERO_DEC,
 } from "./decimal-math.js";
 import {
@@ -1026,6 +1027,8 @@ export class ExecutionEngine implements ExecutionSeam {
     readonly instrument: Instrument;
     readonly pendingTransferId?: string;
   }) {
+    const preRound = this.ledger.getRound(params.roundId);
+    const preQty = preRound ? dec(preRound.currentQty) : dec("0");
     const result = this.roundMachine.recordFill(params);
     this.eventStream.emit({ type: "execution.fill", tsUtc: params.tsUtc, fill: result.fill });
     this.eventStream.emit({ type: "execution.order_updated", tsUtc: params.tsUtc, order: result.order });
@@ -1040,8 +1043,23 @@ export class ExecutionEngine implements ExecutionSeam {
       await this.evaluateSubAccountCircuitBreakers(params.subAccount, params.tsUtc);
     }
 
-    if (result.protectiveStopNeeded && dec(result.round.currentQty).gt("0")) {
+    const isEntry = result.order.purpose === "ENTRY" || result.order.purpose === "ADD_ON";
+    if ((result.protectiveStopNeeded || !isEntry) && dec(result.round.currentQty).gt("0")) {
       await this.syncProtectiveBarriers(result.round, params.subAccount, params.instrument, params.tsUtc);
+    }
+
+    if (
+      result.order.purpose === "INTERVENTION_REDUCE" &&
+      dec(result.round.currentQty).gt("0") &&
+      preQty.gt("0")
+    ) {
+      await this.rescaleOpenTakeProfitOrders(
+        result.round,
+        params.subAccount,
+        params.instrument,
+        preQty,
+        params.tsUtc,
+      );
     }
 
     if (
@@ -1170,6 +1188,91 @@ export class ExecutionEngine implements ExecutionSeam {
         this.ledger.saveOrder(tpOrder);
         this.eventStream.emit({ type: "execution.order_updated", tsUtc, order: tpOrder });
       }
+    }
+  }
+
+  private async rescaleOpenTakeProfitOrders(
+    round: PositionRound,
+    subAccount: SubAccountConfig,
+    instrument: Instrument,
+    preQty: ReturnType<typeof dec>,
+    tsUtc: number,
+  ): Promise<void> {
+    const activeTpOrders = this.ledger
+      .listOrders({ roundId: round.roundId, activeOnly: true })
+      .filter((o) => o.purpose === "TAKE_PROFIT");
+    if (activeTpOrders.length === 0) {
+      return;
+    }
+
+    const adapter = this.getVenueAdapter(subAccount);
+    for (const old of activeTpOrders) {
+      await adapter.cancelOrder({
+        instrument,
+        clientOrderId: old.clientOrderId,
+        exchangeOrderId: old.exchangeOrderId,
+        algoOrderId: old.algoOrderId,
+        isAlgo: true,
+      });
+      const cancelled: ExecutionOrder = { ...old, status: "CANCELLED", updatedTs: tsUtc };
+      this.ledger.saveOrder(cancelled);
+      this.eventStream.emit({ type: "execution.order_updated", tsUtc, order: cancelled });
+    }
+
+    const scaleRatio = dec(round.currentQty).dividedBy(preQty);
+    let remainingBudget = dec(round.currentQty);
+    const stopSide = round.direction === "long" ? "SELL" : "BUY";
+
+    for (const old of activeTpOrders) {
+      if (remainingBudget.lte("0")) break;
+      const prevRem = dec(old.requestedQty).minus(dec(old.filledQty));
+      if (prevRem.lte("0")) continue;
+      const stepped = dec(roundDownToStep(prevRem.times(scaleRatio), instrument.qtyStep));
+      const scaledQty = stepped.gt(remainingBudget) ? remainingBudget : stepped;
+      if (scaledQty.lte("0")) continue;
+      remainingBudget = remainingBudget.minus(scaledQty);
+
+      const tpCid = makeClientOrderId("tp");
+      const tpAck = await adapter.submitOrder({
+        subAccountId: round.subAccountId,
+        roundId: round.roundId,
+        instrument,
+        clientOrderId: tpCid,
+        side: stopSide,
+        type: "TAKE_PROFIT_MARKET",
+        purpose: "TAKE_PROFIT",
+        qty: fmtDec(scaledQty),
+        ...(old.stopPrice !== undefined ? { stopPrice: old.stopPrice } : {}),
+        reduceOnly: true,
+        postOnly: false,
+        marginMode: round.marginMode,
+        leverage: round.leverage,
+        tsUtc,
+      });
+      const tpOrder: ExecutionOrder = {
+        orderId: `ord-${randomUUID()}`,
+        clientOrderId: tpCid,
+        ...(tpAck.exchangeOrderId ? { exchangeOrderId: tpAck.exchangeOrderId } : {}),
+        ...(tpAck.algoOrderId ? { algoOrderId: tpAck.algoOrderId } : {}),
+        subAccountId: round.subAccountId,
+        roundId: round.roundId,
+        instrumentId: round.instrumentId,
+        side: stopSide,
+        type: "TAKE_PROFIT_MARKET",
+        purpose: "TAKE_PROFIT",
+        status: tpAck.status,
+        ...(old.stopPrice !== undefined ? { stopPrice: old.stopPrice } : {}),
+        requestedQty: fmtDec(scaledQty),
+        filledQty: ZERO_DEC,
+        fee: ZERO_DEC,
+        feeAsset: instrument.quoteAsset,
+        reduceOnly: true,
+        postOnly: false,
+        createdTs: tsUtc,
+        updatedTs: tsUtc,
+      };
+      this.ledger.saveOrder(tpOrder);
+      this.eventStream.emit({ type: "execution.order_updated", tsUtc, order: tpOrder });
     }
   }
 

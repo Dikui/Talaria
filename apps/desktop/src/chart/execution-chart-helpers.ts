@@ -234,16 +234,36 @@ export function projectBacktestReportToTradeExecutions(
         tradeId: trade.roundId,
       });
     }
-    if (Number.isFinite(exitPrice) && exitPrice > 0) {
-      const exitSide: "buy" | "sell" = isLong ? "sell" : "buy";
+    const exitSide: "buy" | "sell" = isLong ? "sell" : "buy";
+    const exitDir = isZh
+      ? isLong
+        ? "平多"
+        : "平空"
+      : isLong
+        ? "EXIT L"
+        : "EXIT S";
+    if (trade.exitFills && trade.exitFills.length > 0) {
+      for (const ef of trade.exitFills) {
+        const efPrice = Number(ef.price);
+        const efQty = Number(ef.qty);
+        if (!Number.isFinite(efPrice) || efPrice <= 0) continue;
+        const fullReason = t ? localizeReplayExitReason(t, ef.reason) : ef.reason;
+        const signedQty = formatSignedQty(exitSide, efQty);
+        markers.push({
+          time: ef.ts,
+          price: efPrice,
+          side: exitSide,
+          kind: "exit",
+          label: truncateAnnotationTitle(fullReason, MAX_TRADE_REASON_CHARS),
+          tooltip: signedQty
+            ? `${exitDir} ${signedQty} · ${fullReason}`
+            : `${exitDir} · ${fullReason}`,
+          ...(Number.isFinite(efQty) ? { qty: efQty } : {}),
+          tradeId: trade.roundId,
+        });
+      }
+    } else if (Number.isFinite(exitPrice) && exitPrice > 0) {
       const fullReason = t ? localizeReplayExitReason(t, trade.exitReason) : trade.exitReason;
-      const exitDir = isZh
-        ? isLong
-          ? "平多"
-          : "平空"
-        : isLong
-          ? "EXIT L"
-          : "EXIT S";
       const signedQty = formatSignedQty(exitSide, qtyNum);
       markers.push({
         time: trade.exitTs,
