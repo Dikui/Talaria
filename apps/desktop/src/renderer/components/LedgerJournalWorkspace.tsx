@@ -17,6 +17,8 @@ import { STAGE_ORDER, matchesBlockedGateFilter } from "../../chart/audit-traject
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import { triggerBrowserDownload } from "../lib/download.js";
 import {
+  formatJournalLeakage,
+  formatJournalR,
   formatLocalTimestamp,
   formatReadableDecimal,
   formatSignedReadableDecimal,
@@ -374,7 +376,7 @@ export function LedgerJournalWorkspace() {
           </span>
           <strong className="mono-small is-down">
             {tradeJournalSummary
-              ? `${formatSignedReadableDecimal(tradeJournalSummary.violationPnl, 2)} · ${formatReadableDecimal(tradeJournalSummary.totalComplianceLeakageR, 2)}R`
+              ? `${formatSignedReadableDecimal(tradeJournalSummary.violationPnl, 2)} · ${formatJournalLeakage(tradeJournalSummary, ep.pendingViolations)}`
               : "0 · 0R"}
           </strong>
         </div>
@@ -535,10 +537,10 @@ export function LedgerJournalWorkspace() {
                           {au.complianceStatuses[entry.complianceStatus]}
                         </span>
                       </td>
-                      <td>{formatReadableDecimal(entry.plannedR, 2)}R</td>
+                      <td>{formatJournalR(entry.plannedR)}</td>
                       <td>{formatReadableDecimal(entry.actualR, 2)}R</td>
-                      <td className={Number(entry.complianceLeakageR) < 0 ? "is-down" : ""}>
-                        {formatReadableDecimal(entry.complianceLeakageR, 2)}R
+                      <td className={entry.complianceLeakageR !== null && Number(entry.complianceLeakageR) < 0 ? "is-down" : ""}>
+                        {formatJournalR(entry.complianceLeakageR, ep.pendingEvaluation)}
                       </td>
                       <td className={Number(entry.realizedNetPnl) >= 0 ? "is-up" : "is-down"}>
                         {formatSignedReadableDecimal(entry.realizedNetPnl, 2)}

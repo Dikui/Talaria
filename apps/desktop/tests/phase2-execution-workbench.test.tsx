@@ -1595,3 +1595,38 @@ describe("Phase 2B Desktop & Vela Execution Workbench", () => {
     });
   });
 });
+
+// ADR-0012: a missing target or counterfactual must not be rendered as a numeric R.
+it("shows unevaluated violations in both journal views", () => {
+  const ctx = makeBaseContext({
+    tradeJournalEntries: [{
+      journalId: "early", roundId: "r", subAccountId: "paper-default", instrumentId: "BTC-USDT-PERP",
+      direction: "long", source: "HUMAN", complianceStatus: "VIOLATION_PREMATURE_EXIT",
+      plannedR: null, actualR: assertDecimalStr("0.94"), complianceLeakageR: null,
+      realizedNetPnl: assertDecimalStr("9.795"), interventionCount: 1, interventionsSummary: "Early exit",
+      openedTs: 1_700_000_000_000, closedTs: 1_700_000_060_000,
+    }],
+    tradeJournalSummary: {
+      subAccountId: "paper-default", totalTrades: 1, compliantTrades: 0, violationTrades: 1,
+      compliantPnl: assertDecimalStr("0"), violationPnl: assertDecimalStr("9.795"),
+      compliantTotalR: assertDecimalStr("0"), violationTotalR: assertDecimalStr("0.94"),
+      totalComplianceLeakageR: null, unevaluatedViolationTrades: 1,
+    },
+  });
+  const { container } = render(
+    <WorkbenchContext.Provider value={ctx}>
+      <ExecutionAccountPanel compactHeader />
+      <LedgerJournalWorkspace />
+    </WorkbenchContext.Provider>,
+  );
+  const view = within(container);
+  fireEvent.click(view.getByTestId("execution-tab-journal"));
+  for (const id of ["execution-journal-entry-early", "audit-journal-table"]) {
+    const element = view.getByTestId(id);
+    expect(element.textContent).toContain("0.94R");
+    expect(element.textContent).toContain("Pending evaluation");
+    expect(element.textContent).not.toContain("—R");
+    expect(element.innerHTML).not.toContain("nullR");
+  }
+  expect(view.getByTestId("execution-journal-summary").textContent).toContain("1 pending");
+});

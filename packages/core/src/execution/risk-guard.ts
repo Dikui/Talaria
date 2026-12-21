@@ -428,25 +428,26 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
       ? marketPrice
       : (plan.entryPrice ?? marketPrice);
   const entryDec = dec(refEntryPrice);
-  const stopDec = dec(plan.stopLossPrice);
-  if (entryDec.lte("0") || stopDec.lte("0")) {
-    return deny(1, "system_mode_and_geometry", "INVALID_STOP_GEOMETRY", "Entry and stop loss prices must be positive");
-  }
-  if (plan.direction === "long" && stopDec.gte(entryDec)) {
-    return deny(
-      1,
-      "system_mode_and_geometry",
-      "INVALID_STOP_GEOMETRY",
-      `Long stopLossPrice (${plan.stopLossPrice}) must be strictly below entry (${refEntryPrice})`,
-    );
-  }
-  if (plan.direction === "short" && stopDec.lte(entryDec)) {
-    return deny(
-      1,
-      "system_mode_and_geometry",
-      "INVALID_STOP_GEOMETRY",
-      `Short stopLossPrice (${plan.stopLossPrice}) must be strictly above entry (${refEntryPrice})`,
-    );
+  // An add-on does not amend the round's hard stop. Size and approve against
+  // the same protection that the execution engine will use for the combined qty.
+  const existing = activeRounds.find((r) => r.instrumentId === instrument.instrumentId);
+  const stopLossPrice = isAddOn && existing?.direction === plan.direction
+    ? existing.stopLossPrice
+    : plan.stopLossPrice;
+  const stopDec = dec(stopLossPrice);
+  for (const price of new Set([plan.stopLossPrice, stopLossPrice])) {
+    const stop = dec(price);
+    if (entryDec.lte("0") || stop.lte("0")) {
+      return deny(1, "system_mode_and_geometry", "INVALID_STOP_GEOMETRY", "Entry and stop loss prices must be positive");
+    }
+    if (plan.direction === "long" ? stop.gte(entryDec) : stop.lte(entryDec)) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "INVALID_STOP_GEOMETRY",
+        `${plan.direction} stopLossPrice (${price}) must be strictly ${plan.direction === "long" ? "below" : "above"} entry (${refEntryPrice})`,
+      );
+    }
   }
   for (const tp of plan.takeProfitTargets ?? []) {
     const tpDec = dec(tp.price);
@@ -475,7 +476,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
         instrumentId: instrument.instrumentId,
         direction: plan.direction,
         entryPrice: refEntryPrice,
-        stopLossPrice: plan.stopLossPrice,
+        stopLossPrice,
         ...(primaryTpPrice ? { takeProfitPrice: primaryTpPrice } : {}),
         sizingMode: plan.sizingMode,
         ...(plan.rUnitPct ? { rUnitPct: plan.rUnitPct } : {}),
@@ -544,7 +545,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
         instrumentId: instrument.instrumentId,
         direction: plan.direction,
         entryPrice: refEntryPrice,
-        stopLossPrice: plan.stopLossPrice,
+        stopLossPrice,
         ...(primaryTpPrice ? { takeProfitPrice: primaryTpPrice } : {}),
         sizingMode: "fixed_qty",
         fixedQty: approvedQty,
@@ -647,10 +648,8 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
   });
 
   // Step 3: Single active PositionRound invariant, no-add-to-loser, positive pyramid, & portfolio sum R_open
-  const instrumentRounds = activeRounds.filter((r) => r.instrumentId === instrument.instrumentId);
   let targetRound: PositionRound | null = null;
-  if (instrumentRounds.length > 0) {
-    const existing = instrumentRounds[0]!;
+  if (existing) {
     if (existing.direction !== plan.direction) {
       return deny(
         3,
@@ -786,7 +785,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
         4,
         "margin_and_liquidation_safety",
         "LIQUIDATION_BEFORE_STOP_LOSS",
-        `Stop loss ${plan.stopLossPrice} is past estimated liquidation price ${estLiqPrice}`,
+        `Stop loss ${stopLossPrice} is past estimated liquidation price ${estLiqPrice}`,
         sizing,
       );
     }
@@ -956,7 +955,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     entryPrice: fmtDec(entryDec),
     ...(plan.entryBandLow ? { entryBandLow: plan.entryBandLow } : {}),
     ...(plan.entryBandHigh ? { entryBandHigh: plan.entryBandHigh } : {}),
-    stopLossPrice: plan.stopLossPrice,
+    stopLossPrice,
     qty: approvedQty,
     notional: sizing.notional,
     initialMargin: sizing.initialMargin,
@@ -973,7 +972,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     isAddOn,
     ...(plan.probeRatio ? { probeRatio: plan.probeRatio } : {}),
     exitBarriers: {
-      stopLossPrice: plan.stopLossPrice,
+      stopLossPrice,
       stopOrderType: "STOP_MARKET" as const,
       takeProfitTargets: [...(plan.takeProfitTargets ?? [])],
       ...(plan.trailingStop ? { trailingStop: plan.trailingStop } : {}),

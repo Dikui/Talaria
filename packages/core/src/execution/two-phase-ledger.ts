@@ -31,6 +31,7 @@ import {
   type TradeJournalSummary,
 } from "@talaria/types";
 import { dec, fmtDec, ZERO_DEC } from "./decimal-math.js";
+import { journalAttribution } from "./trade-journal.js";
 
 export interface TwoPhaseLedgerOptions {
   readonly dbPath?: string;
@@ -1383,7 +1384,10 @@ export class TwoPhaseLedger {
   }
 
   saveJournalEntry(entryInput: TradeJournalEntry): TradeJournalEntry {
-    const entry = TradeJournalEntrySchema.parse(entryInput);
+    const parsed = TradeJournalEntrySchema.parse(entryInput);
+    const entry = journalAttribution(parsed, parsed.plannedCounterfactualR === undefined
+      ? this.getRound(parsed.roundId)
+      : null);
     this.db
       .prepare(
         `
@@ -1411,9 +1415,18 @@ export class TwoPhaseLedger {
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = filter?.limit ?? 200;
     const rows = this.db
-      .prepare(`SELECT payload_json FROM trade_journal ${where} ORDER BY ts_utc DESC LIMIT ?`)
-      .all(...params, limit) as { payload_json: string }[];
-    return rows.map((r) => TradeJournalEntrySchema.parse(JSON.parse(r.payload_json)));
+      .prepare(`
+        SELECT j.payload_json,
+          CASE WHEN json_type(j.payload_json, '$.plannedCounterfactualR') IS NULL THEN
+            (SELECT r.payload_json FROM execution_rounds r WHERE r.round_id = j.round_id)
+          END AS legacy_round
+        FROM trade_journal j ${where} ORDER BY ts_utc DESC LIMIT ?
+      `)
+      .all(...params, limit) as { payload_json: string; legacy_round: string | null }[];
+    return rows.map((row) => journalAttribution(
+      TradeJournalEntrySchema.parse(JSON.parse(row.payload_json)),
+      row.legacy_round ? PositionRoundSchema.parse(JSON.parse(row.legacy_round)) : null,
+    ));
   }
 
   getJournalSummary(subAccountId: string): TradeJournalSummary {
@@ -1425,6 +1438,7 @@ export class TwoPhaseLedger {
     let compliantTotalR = dec("0");
     let violationTotalR = dec("0");
     let totalLeakage = dec("0");
+    let unevaluatedViolationTrades = 0;
 
     for (const entry of entries) {
       if (entry.complianceStatus === "COMPLIANT") {
@@ -1435,7 +1449,11 @@ export class TwoPhaseLedger {
         violationTrades += 1;
         violationPnl = violationPnl.plus(dec(entry.realizedNetPnl));
         violationTotalR = violationTotalR.plus(dec(entry.actualR));
-        totalLeakage = totalLeakage.plus(dec(entry.complianceLeakageR));
+        if (entry.complianceLeakageR === null) {
+          unevaluatedViolationTrades += 1;
+        } else {
+          totalLeakage = totalLeakage.plus(dec(entry.complianceLeakageR));
+        }
       }
     }
 
@@ -1448,7 +1466,10 @@ export class TwoPhaseLedger {
       violationPnl: fmtDec(violationPnl),
       compliantTotalR: fmtDec(compliantTotalR),
       violationTotalR: fmtDec(violationTotalR),
-      totalComplianceLeakageR: fmtDec(totalLeakage),
+      unevaluatedViolationTrades,
+      totalComplianceLeakageR: violationTrades > 0 && violationTrades === unevaluatedViolationTrades
+        ? null
+        : fmtDec(totalLeakage),
     };
   }
 

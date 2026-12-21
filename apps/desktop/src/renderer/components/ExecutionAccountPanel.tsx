@@ -13,6 +13,8 @@ import { classifyStopDragIntervention } from "../../chart/execution-chart-helper
 import { useWorkbench } from "../context/WorkbenchContext.js";
 import {
   formatDisplayPrice,
+  formatJournalLeakage,
+  formatJournalR,
   formatLocalTimestamp,
   formatReadableDecimal,
   formatSignedReadableDecimal,
@@ -787,11 +789,11 @@ export function ExecutionAccountPanel({
                 </span>
                 <span
                   className="is-down"
-                  title={`${scopedTradeJournalSummary.violationPnl} / ${scopedTradeJournalSummary.totalComplianceLeakageR}R`}
+                  title={`${scopedTradeJournalSummary.violationPnl} / ${formatJournalLeakage(scopedTradeJournalSummary, ep.pendingViolations, true)}`}
                 >
                   {ep.violationPnlLabel}: {formatReadableDecimal(scopedTradeJournalSummary.violationPnl, 2)} ·{" "}
                   {ep.rLeakageLabel}:{" "}
-                  {formatReadableDecimal(scopedTradeJournalSummary.totalComplianceLeakageR, 2)}R
+                  {formatJournalLeakage(scopedTradeJournalSummary, ep.pendingViolations)}
                 </span>
               </div>
             </div>
@@ -820,12 +822,12 @@ export function ExecutionAccountPanel({
                     </span>
                   </div>
                   <div
-                    title={`${t.executionRoundUi.plannedLabel} ${entry.plannedR}R / ${t.executionRoundUi.actualLabel} ${entry.actualR}R / ${t.executionRoundUi.leakageLabel} ${entry.complianceLeakageR}R / ${t.executionRoundUi.netLabel} ${entry.realizedNetPnl}`}
+                    title={`${t.executionRoundUi.plannedLabel} ${formatJournalR(entry.plannedR, "—", true)} / ${t.executionRoundUi.actualLabel} ${entry.actualR}R / ${t.executionRoundUi.leakageLabel} ${formatJournalR(entry.complianceLeakageR, ep.pendingEvaluation, true)} / ${t.executionRoundUi.netLabel} ${entry.realizedNetPnl}`}
                   >
-                    {t.executionRoundUi.plannedLabel}: {formatReadableDecimal(entry.plannedR, 2)}R ·{" "}
+                    {t.executionRoundUi.plannedLabel}: {formatJournalR(entry.plannedR)} ·{" "}
                     {t.executionRoundUi.actualLabel}: {formatReadableDecimal(entry.actualR, 2)}R ·{" "}
                     {t.executionRoundUi.leakageLabel}:{" "}
-                    {formatReadableDecimal(entry.complianceLeakageR, 2)}R ·{" "}
+                    {formatJournalR(entry.complianceLeakageR, ep.pendingEvaluation)} ·{" "}
                     {t.executionRoundUi.netLabel}:{" "}
                     {formatSignedReadableDecimal(entry.realizedNetPnl, 2)}
                   </div>

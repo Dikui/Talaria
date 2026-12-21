@@ -1,4 +1,4 @@
-import type { Timeframe } from "@talaria/types";
+import type { Timeframe, TradeJournalSummary } from "@talaria/types";
 
 const TIMEFRAME_MS_MAP: Readonly<Record<Timeframe, number>> = {
   "1m": 60_000,
@@ -130,6 +130,23 @@ export function formatReadableDecimal(raw: string | undefined, maxDecimals = 2):
     .replace(/(\.\d*?[1-9])0+$/, "$1")
     .replace(/\.0+$/, "");
   return rounded === "-0" ? "0" : rounded;
+}
+
+export function formatJournalR(value: string | null, missing = "—", exact = false): string {
+  if (value === null) return missing;
+  return `${exact ? value : formatReadableDecimal(value, 2)}R`;
+}
+
+export function formatJournalLeakage(
+  summary: TradeJournalSummary,
+  pendingLabel: (count: number) => string,
+  exact = false,
+): string {
+  const amount = summary.totalComplianceLeakageR;
+  const pending = summary.unevaluatedViolationTrades ?? 0;
+  if (amount === null) return pendingLabel(pending || summary.violationTrades);
+  const total = formatJournalR(amount, "—", exact);
+  return pending ? `${total} (${pendingLabel(pending)})` : total;
 }
 
 export function formatSignedReadableDecimal(raw: string | undefined, maxDecimals = 2): string {

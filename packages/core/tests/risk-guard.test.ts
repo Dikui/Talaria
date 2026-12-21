@@ -218,13 +218,13 @@ describe("7-Step Deterministic Risk Guard", () => {
     expect(nonDecreasing.status).toBe("DENY");
     expect(nonDecreasing.code).toBe("PYRAMID_NOT_DECREASING");
 
-    // Valid positive-pyramid add-on (0.04 < 0.09, in profit) succeeds
-    const validPyramid = evaluateRiskPipeline({
+    // At the shared 49000 stop, 54000 yields only 1.5R BEFORE fees.
+    const pyramid = (target: string) => evaluateRiskPipeline({
       plan: makeBasePlan({
         isAddOn: true,
         entryPrice: assertDecimalStr("51000"),
         stopLossPrice: assertDecimalStr("50000"),
-        takeProfitTargets: [{ price: assertDecimalStr("54000"), ratioPct: assertDecimalStr("100") }],
+        takeProfitTargets: [{ price: assertDecimalStr(target), ratioPct: assertDecimalStr("100") }],
         sizingMode: "fixed_qty",
         fixedQty: assertDecimalStr("0.04"),
       }),
@@ -238,6 +238,9 @@ describe("7-Step Deterministic Risk Guard", () => {
       ledger,
       healthReader: NOOP_HEALTH_READER,
     });
+    expect(pyramid("54000").code).toBe("INSUFFICIENT_NET_RR");
+    const validPyramid = pyramid("55000");
+    expect(validPyramid.approvedPlan?.stopLossPrice).toBe("49000");
     expect(validPyramid.status).toBe("ALLOW");
   });
 
@@ -717,7 +720,7 @@ describe("7-Step Deterministic Risk Guard", () => {
         isAddOn: true,
         entryPrice: assertDecimalStr("51000"),
         stopLossPrice: assertDecimalStr("50000"),
-        takeProfitTargets: [{ price: assertDecimalStr("54000"), ratioPct: assertDecimalStr("100") }],
+        takeProfitTargets: [{ price: assertDecimalStr("55000"), ratioPct: assertDecimalStr("100") }],
         sizingMode: "fixed_qty",
         fixedQty: assertDecimalStr("0.03"),
       }),
@@ -752,7 +755,7 @@ describe("7-Step Deterministic Risk Guard", () => {
         isAddOn: true,
         entryPrice: assertDecimalStr("51000"),
         stopLossPrice: assertDecimalStr("50000"),
-        takeProfitTargets: [{ price: assertDecimalStr("54000"), ratioPct: assertDecimalStr("100") }],
+        takeProfitTargets: [{ price: assertDecimalStr("55000"), ratioPct: assertDecimalStr("100") }],
         sizingMode: "fixed_qty",
         fixedQty: assertDecimalStr("0.03"),
       }),
@@ -779,7 +782,7 @@ describe("7-Step Deterministic Risk Guard", () => {
         isAddOn: true,
         entryPrice: assertDecimalStr("51000"),
         stopLossPrice: assertDecimalStr("50000"),
-        takeProfitTargets: [{ price: assertDecimalStr("54000"), ratioPct: assertDecimalStr("100") }],
+        takeProfitTargets: [{ price: assertDecimalStr("55000"), ratioPct: assertDecimalStr("100") }],
         sizingMode: "fixed_qty",
         fixedQty: assertDecimalStr("0.03"),
       }),

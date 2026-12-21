@@ -962,6 +962,8 @@ export interface WorkbenchMessages {
     readonly compliantLabel: string;
     readonly violationLabel: string;
     readonly rLeakageLabel: string;
+    readonly pendingEvaluation: string;
+    readonly pendingViolations: (count: number) => string;
     readonly compliantPnlLabel: string;
     readonly violationPnlLabel: string;
     readonly emptyJournal: string;
@@ -3104,6 +3106,8 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     compliantLabel: "守规回合",
     violationLabel: "违规回合",
     rLeakageLabel: "违规净 R 漏损",
+    pendingEvaluation: "待评估",
+    pendingViolations: (count) => `${count} 笔待评估`,
     compliantPnlLabel: "守规净盈亏",
     violationPnlLabel: "违规净盈亏",
     emptyJournal: "暂无已平仓回合复盘记录。",
@@ -5467,6 +5471,8 @@ const EN_MESSAGES: WorkbenchMessages = {
     compliantLabel: "Compliant",
     violationLabel: "Violations",
     rLeakageLabel: "R Leakage",
+    pendingEvaluation: "Pending evaluation",
+    pendingViolations: (count) => `${count} pending`,
     compliantPnlLabel: "Compliant PnL",
     violationPnlLabel: "Violation PnL",
     emptyJournal: "No closed trade journal entries yet.",

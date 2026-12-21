@@ -489,6 +489,15 @@ export class ExecutionEngine implements ExecutionSeam {
     });
   }
 
+  // A stop intervention can update the round before the venue acknowledges replacement.
+  private hasConfirmedProtection(round: PositionRound): boolean {
+    return this.ledger.listOrders({ roundId: round.roundId, activeOnly: true }).some((order) =>
+      order.purpose === "HARD_STOP" && order.status === "OPEN" && order.reduceOnly &&
+      order.stopPrice !== undefined && dec(order.stopPrice).eq(round.stopLossPrice) &&
+      dec(order.requestedQty).minus(order.filledQty).eq(round.currentQty),
+    );
+  }
+
   async evaluateRisk(planCandidate: unknown): Promise<ExecutionRiskResult> {
     return this.enqueue(async () => {
       const candidate = planCandidate as {
@@ -538,7 +547,17 @@ export class ExecutionEngine implements ExecutionSeam {
       this.prunePendingNewEntries(nowTs);
 
       const entryKey = `${subAccountId}::${parsedPlan.instrumentId}`;
-      if (!parsedPlan.isAddOn) {
+      if (parsedPlan.isAddOn) {
+        const [round] = this.ledger.listRounds({ subAccountId, instrumentId: parsedPlan.instrumentId, activeOnly: true });
+        if (round && !this.hasConfirmedProtection(round)) {
+          return {
+            status: "DENY",
+            code: "ADD_ON_STOP_UNCONFIRMED",
+            reason: "Add-on requires a confirmed hard stop covering the current position",
+            steps: [],
+          };
+        }
+      } else {
         const existingPending = this.pendingNewEntryByKey.get(entryKey);
         if (existingPending) {
           return {
@@ -823,6 +842,9 @@ export class ExecutionEngine implements ExecutionSeam {
 
           const clientOrderId = makeClientOrderId("tal");
           const preExistingRound = plan.isAddOn ? this.ledger.getRound(plan.roundId) : null;
+          if (preExistingRound && !this.hasConfirmedProtection(preExistingRound)) {
+            throw new Error("ADD_ON_STOP_UNCONFIRMED: current position protection is unconfirmed");
+          }
           const prepared = this.roundMachine.openOrPrepareRound({
             plan,
             mode: subAccount.mode,

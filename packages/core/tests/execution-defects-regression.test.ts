@@ -1,5 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -1525,4 +1526,297 @@ describe("Execution defects regression suite (01, 02, 03, 04, 05, 06, 10)", () =
     expect(activeTps2[0]!.requestedQty).toBe("0.015");
     expect(engine.ledger.verifyAllTransfersBalanced().globalSum).toBe("0");
   });
+});
+
+// ADR-0012: add-ons share the round's hard stop, and journal attribution needs a counterfactual.
+async function openPaperRound(
+  overrides: Partial<TradePlanPayload> = {},
+  maxOpenRiskR = "6",
+) {
+  let clock = 1_700_000_000_000;
+  const ledgerDbPath = makeTempDb();
+  const engine = new ExecutionEngine({
+    eventStream: new CoreEventStreamImpl(),
+    ledgerDbPath,
+    instrumentCatalog: makeCatalog(),
+    initialMode: "ACTIVE",
+    now: () => clock,
+    healthReader: NOOP_HEALTH_READER,
+    paperAdapter: new PaperExecutionAdapter("paper", assertDecimalStr("0")),
+    defaultSubAccount: createDefaultSubAccountConfig("paper-default", clock, {
+      defaultRUnitPct: assertDecimalStr("0.2"),
+      maxOpenRiskR: assertDecimalStr(maxOpenRiskR),
+    }),
+  });
+  engines.push(engine);
+  const plan = makePlan({
+    entryPrice: assertDecimalStr("100"),
+    stopLossPrice: assertDecimalStr("95"),
+    fixedQty: assertDecimalStr("2"),
+    leverage: 2,
+    takeProfitTargets: [],
+    ...overrides,
+  });
+  async function bar(price: string) {
+    clock += 60_000;
+    const px = assertDecimalStr(price);
+    await engine.processDerivativeRecord({
+      instrumentId: plan.instrumentId, kind: "mark_price", tsEvent: clock, tsAvailable: clock, value: px,
+    });
+    await engine.processMarketBar({
+      instrumentId: plan.instrumentId, timeframe: "1m", tsEvent: clock - 60_000, tsAvailable: clock,
+      open: px, high: px, low: px, close: px, volume: assertDecimalStr("50"), isClosed: true,
+    }, clock);
+  }
+  await bar("100");
+  const entry = await engine.evaluateRisk({ plan, principal: "HUMAN" });
+  const { round } = await engine.submitApprovedPlan(expectApprovedPlan(entry));
+  const add = (price: string, stop: string, entryType: TradePlanPayload["entryType"] = "MARKET") => engine.evaluateRisk({
+    principal: "HUMAN",
+    plan: {
+      ...plan, entryType, isAddOn: true, targetRoundId: round.roundId, fixedQty: assertDecimalStr("1"),
+      entryPrice: assertDecimalStr(price), stopLossPrice: assertDecimalStr(stop),
+    },
+  });
+  return { engine, round, bar, add, ledgerDbPath, now: () => clock };
+}
+
+describe("Add-on protection", () => {
+  it.each([
+    ["long", "95", "110", "108"],
+    ["short", "105", "90", "92"],
+  ] as const)("cannot bypass the %s portfolio limit by proposing a tighter stop", async (direction, stop, price, proposed) => {
+    const { bar, add } = await openPaperRound({ direction, stopLossPrice: assertDecimalStr(stop) }, "1");
+    await bar(price);
+    expectDeniedWithCode(await add(price, stop), "PORTFOLIO_OPEN_RISK_EXCEEDED");
+    expectDeniedWithCode(await add(price, proposed), "PORTFOLIO_OPEN_RISK_EXCEEDED");
+  });
+
+  it("approves and protects the combined quantity at the same stop", async () => {
+    const { engine, bar, add } = await openPaperRound();
+    await bar("110");
+    const plan = expectApprovedPlan(await add("110", "108"));
+    expect(plan.stopLossPrice).toBe("95");
+    expect(plan.exitBarriers.stopLossPrice).toBe("95");
+    expect(plan.riskAmount).toBe("15.205");
+    await engine.submitApprovedPlan(plan);
+    const orders = engine.ledger.listOrders({ roundId: plan.roundId, activeOnly: true });
+    expect(orders).toMatchObject([{ purpose: "HARD_STOP", requestedQty: "3", stopPrice: "95" }]);
+  });
+
+  it("protects only the filled portion of an add-on at the approved price", async () => {
+    const { engine, bar, add } = await openPaperRound();
+    await bar("110");
+    const plan = expectApprovedPlan(await add("110", "108"));
+    // Model an initial 0.4-unit fill at the venue boundary.
+    const submit = engine.paperAdapter.submitOrder.bind(engine.paperAdapter);
+    engine.paperAdapter.submitOrder = async (request) => {
+      if (request.purpose !== "ADD_ON") return submit(request);
+      const fill = await submit({ ...request, qty: assertDecimalStr("0.4") });
+      return { ...fill, status: "PARTIALLY_FILLED" };
+    };
+    const { order } = await engine.submitApprovedPlan(plan);
+    expect(order.status).toBe("PARTIALLY_FILLED");
+    const active = engine.ledger.listOrders({ roundId: plan.roundId, activeOnly: true });
+    expect(plan.stopLossPrice).toBe("95");
+    expect(active.filter((o) => o.purpose === "HARD_STOP")).toMatchObject([
+      { requestedQty: "2.4", stopPrice: "95" },
+    ]);
+  });
+
+  it("voids an unsubmitted add-on if protection changes after approval", async () => {
+    const { engine, bar, add, round, now } = await openPaperRound();
+    await bar("110");
+    const plan = expectApprovedPlan(await add("110", "95"));
+    const moved = await engine.intervene({
+      commandId: "tighten", subAccountId: round.subAccountId, roundId: round.roundId,
+      kind: "TIGHTEN_STOP", newStopLossPrice: assertDecimalStr("108"),
+      basedOnLedgerSeq: engine.ledger.getCurrentSeq(), actorId: "human", tsUtc: now(),
+    });
+    expect(moved.status).toBe("APPLIED");
+    await expect(engine.submitApprovedPlan(plan)).rejects.toThrow(/ADD_ON_STOP_CHANGED/);
+    expect(engine.ledger.getTransfer(plan.pendingTransferId)?.status).toBe("void");
+    expect(engine.ledger.getRound(round.roundId)?.currentQty).toBe("2");
+    expect(expectApprovedPlan(await add("110", "95")).stopLossPrice).toBe("108");
+  });
+
+  it("blocks add-ons when the venue has not confirmed the new stop", async () => {
+    const { engine, bar, add, round, now } = await openPaperRound();
+    await bar("110");
+    // Simulate a transport failure at the venue boundary during stop replacement.
+    engine.paperAdapter.replaceStopOrder = async () => { throw new Error("venue timeout"); };
+    await expect(engine.intervene({
+      commandId: "timeout", subAccountId: round.subAccountId, roundId: round.roundId,
+      kind: "TIGHTEN_STOP", newStopLossPrice: assertDecimalStr("108"),
+      basedOnLedgerSeq: engine.ledger.getCurrentSeq(), actorId: "human", tsUtc: now(),
+    })).rejects.toThrow("venue timeout");
+    expectDeniedWithCode(await add("110", "108"), "ADD_ON_STOP_UNCONFIRMED");
+  });
+
+  it("does not widen the shared stop under a resting add-on", async () => {
+    const { engine, bar, add, round, now } = await openPaperRound();
+    await bar("110");
+    const limit = await add("109", "95", "LIMIT");
+    const submitted = await engine.submitApprovedPlan(expectApprovedPlan(limit));
+    expect(submitted.order.status).toBe("OPEN");
+    const result = await engine.intervene({
+      commandId: "widen", subAccountId: round.subAccountId, roundId: round.roundId,
+      kind: "WIDEN_STOP", newStopLossPrice: assertDecimalStr("90"), humanConfirmedRiskIncrease: true,
+      basedOnLedgerSeq: engine.ledger.getCurrentSeq(), actorId: "human", tsUtc: now(),
+    });
+    expect(result.status).toBe("REJECTED");
+    expect(result.round?.stopLossPrice).toBe("95");
+  });
+});
+
+describe("Trade Journal plan and compliance attribution", () => {
+  it.each(["time stop", "trailing stop"])("does not invent a 2R outcome for a %s", async (mode) => {
+    const { engine, bar, round, now } = await openPaperRound(mode === "time stop"
+      ? { maxHoldingMs: 120_000 }
+      : { trailingStop: { enabled: true, activationR: assertDecimalStr("2"), callbackPct: assertDecimalStr("3") } });
+    await bar("105");
+    await engine.intervene({
+      commandId: "early", subAccountId: round.subAccountId, roundId: round.roundId,
+      kind: "CLOSE_ALL", basedOnLedgerSeq: round.ledgerSeq, actorId: "human", tsUtc: now(),
+    });
+    const [entry] = await engine.listJournalEntries();
+    expect(entry).toMatchObject({
+      complianceStatus: "VIOLATION_PREMATURE_EXIT", realizedNetPnl: "9.795",
+      plannedR: null, complianceLeakageR: null,
+    });
+    expect(Number(entry?.actualR)).toBeCloseTo(0.9427334, 6);
+    expect(await engine.getJournalSummary()).toMatchObject({
+      totalTrades: 1, violationTrades: 1, violationPnl: "9.795", violationTotalR: entry?.actualR,
+      totalComplianceLeakageR: null, unevaluatedViolationTrades: 1,
+    });
+  });
+
+  it("weights all original targets without treating a projection as an executed outcome", async () => {
+    const { engine, round, bar, now } = await openPaperRound({
+      takeProfitTargets: [
+        { price: assertDecimalStr("115"), ratioPct: assertDecimalStr("25") },
+        { price: assertDecimalStr("125"), ratioPct: assertDecimalStr("75") },
+      ],
+    });
+    await bar("105");
+    const amended = await engine.intervene({
+      commandId: "amend", subAccountId: round.subAccountId, roundId: round.roundId,
+      kind: "UPDATE_TAKE_PROFIT", basedOnLedgerSeq: round.ledgerSeq, actorId: "human", tsUtc: now(),
+      takeProfitTargets: [{ price: assertDecimalStr("120"), ratioPct: assertDecimalStr("100") }],
+    });
+    expect(amended.status).toBe("APPLIED");
+    await engine.intervene({
+      commandId: "early", subAccountId: round.subAccountId, roundId: round.roundId,
+      kind: "CLOSE_ALL", basedOnLedgerSeq: amended.ledgerSeq, actorId: "human", tsUtc: now(),
+    });
+    const [entry] = await engine.listJournalEntries();
+    // 0.5 units at +15 and 1.5 units at +25, on 10.39 initial risk.
+    expect(Number(entry?.plannedR)).toBeCloseTo(4.331088, 6);
+    expect(entry?.complianceLeakageR).toBeNull();
+  });
+
+  it("does not project the original take-profit over an unpriced add-on", async () => {
+    const { engine, bar, add, round } = await openPaperRound({
+      takeProfitTargets: [{ price: assertDecimalStr("150"), ratioPct: assertDecimalStr("100") }],
+    });
+    await bar("110");
+    const plan = expectApprovedPlan(await add("110", "95"));
+    await engine.submitApprovedPlan(plan);
+    const active = engine.ledger.listOrders({ roundId: round.roundId, activeOnly: true });
+    expect(active.filter((o) => o.purpose === "TAKE_PROFIT")).toMatchObject([{ requestedQty: "2" }]);
+    expect(active.filter((o) => o.purpose === "HARD_STOP")).toMatchObject([{ requestedQty: "3" }]);
+    await bar("95");
+    expect(await engine.listJournalEntries()).toMatchObject([{ plannedR: null, complianceLeakageR: "0" }]);
+  });
+
+  it("keeps the original projection when an add-on was canceled before any fill", async () => {
+    const targets = [{ price: assertDecimalStr("150"), ratioPct: assertDecimalStr("100") }];
+    const { engine, bar, add, round, now } = await openPaperRound({ takeProfitTargets: targets });
+    await bar("110");
+    const limit = await add("109", "95", "LIMIT");
+    const submitted = await engine.submitApprovedPlan(expectApprovedPlan(limit));
+    expect(submitted.order.status).toBe("OPEN");
+    const canceled = await engine.intervene({
+      commandId: "cancel", subAccountId: round.subAccountId, roundId: round.roundId,
+      kind: "CANCEL_ENTRY", basedOnLedgerSeq: submitted.round.ledgerSeq, actorId: "human", tsUtc: now(),
+    });
+    expect(canceled.status).toBe("APPLIED");
+    await bar("95");
+    const [entry] = await engine.listJournalEntries();
+    expect(Number(entry?.plannedR)).toBeCloseTo(9.624639, 6);
+  });
+
+  it("leaves a partial target with a trailing remainder unpriced on a compliant stop", async () => {
+    const { engine, bar } = await openPaperRound({
+      takeProfitTargets: [{ price: assertDecimalStr("115"), ratioPct: assertDecimalStr("50") }],
+      trailingStop: { enabled: true, activationR: assertDecimalStr("2"), callbackPct: assertDecimalStr("3") },
+    });
+    await bar("95");
+    expect(await engine.listJournalEntries()).toMatchObject([{
+      complianceStatus: "COMPLIANT", plannedR: null, complianceLeakageR: "0", realizedNetPnl: "-10.195",
+    }]);
+    expect(await engine.getJournalSummary()).toMatchObject({
+      compliantTrades: 1, totalComplianceLeakageR: "0", unevaluatedViolationTrades: 0,
+    });
+  });
+});
+
+it("excludes legacy synthetic leakage while retaining actual PnL and evaluated violations", async () => {
+  const { engine, bar, round, now } = await openPaperRound({ maxHoldingMs: 120_000 });
+  await bar("105");
+  await engine.intervene({
+    commandId: "early", subAccountId: round.subAccountId, roundId: round.roundId,
+    kind: "CLOSE_ALL", basedOnLedgerSeq: round.ledgerSeq, actorId: "human", tsUtc: now(),
+  });
+  const [entry] = await engine.listJournalEntries();
+  if (!entry) throw new Error("Expected a completed round");
+  // A legacy entry had no counterfactual and used 2R even for a time stop.
+  engine.ledger.saveJournalEntry({
+    ...entry, plannedCounterfactualR: undefined,
+    plannedR: assertDecimalStr("2"), complianceLeakageR: assertDecimalStr("-1.0572666"),
+  });
+  expect(await engine.listJournalEntries()).toMatchObject([{
+    plannedR: null, complianceLeakageR: null, realizedNetPnl: "9.795",
+  }]);
+  engine.ledger.saveJournalEntry({
+    ...entry, roundId: "evaluated", journalId: "evaluated",
+    actualR: assertDecimalStr("0.8"), realizedNetPnl: assertDecimalStr("8"),
+    plannedCounterfactualR: assertDecimalStr("-0.1"),
+  });
+  expect(await engine.getJournalSummary()).toMatchObject({
+    violationTrades: 2, unevaluatedViolationTrades: 1, violationPnl: "17.795", totalComplianceLeakageR: "0.9",
+  });
+});
+
+// Seed the pre-upgrade on-disk format. All assertions use the public journal API.
+it.each([false, true])("reads legacy split targets with prior intervention=%s", async (amended) => {
+  const { engine, ledgerDbPath, bar, round, now } = await openPaperRound({
+    takeProfitTargets: [
+      { price: assertDecimalStr("115"), ratioPct: assertDecimalStr("50") },
+      { price: assertDecimalStr("125"), ratioPct: assertDecimalStr("50") },
+    ],
+  });
+  if (amended) {
+    await engine.intervene({
+      commandId: "amend", subAccountId: round.subAccountId, roundId: round.roundId,
+      kind: "UPDATE_TAKE_PROFIT", basedOnLedgerSeq: round.ledgerSeq, actorId: "human", tsUtc: now(),
+      takeProfitTargets: [{ price: assertDecimalStr("120"), ratioPct: assertDecimalStr("100") }],
+    });
+  }
+  await bar("95");
+  const legacy = new DatabaseSync(ledgerDbPath);
+  try {
+    legacy.exec(`
+      UPDATE execution_rounds SET payload_json = json_remove(payload_json, '$.initialTakeProfitTargets');
+      UPDATE trade_journal SET payload_json = json_set(
+        json_remove(payload_json, '$.plannedCounterfactualR'), '$.plannedR', '2.8873917'
+      );
+    `);
+  } finally {
+    legacy.close();
+  }
+  const [entry] = await engine.listJournalEntries({ subAccountId: round.subAccountId });
+  expect(entry?.realizedNetPnl).toBe("-10.195");
+  if (amended) expect(entry?.plannedR).toBeNull();
+  else expect(Number(entry?.plannedR)).toBeCloseTo(3.849856, 6);
 });

@@ -454,8 +454,10 @@ export const PositionRoundSchema = z.object({
   peakQty: DecimalStrSchema,
   lastEntrySliceQty: DecimalStrSchema,
   addOnCount: z.number().int().nonnegative(),
+  hasAddOnFill: z.boolean().optional(),
   stopLossPrice: DecimalStrSchema,
   initialStopLossPrice: DecimalStrSchema,
+  initialTakeProfitTargets: z.array(TakeProfitTargetSchema).optional(),
   takeProfitTargets: z.array(TakeProfitTargetSchema),
   trailingStop: TrailingStopConfigSchema.optional(),
   trailingAnchorPrice: DecimalStrSchema.optional(),
@@ -630,9 +632,12 @@ export const TradeJournalEntrySchema = z.object({
   draftId: z.string().optional(),
   snapshotId: z.string().optional(),
   complianceStatus: TradeJournalComplianceStatusSchema,
-  plannedR: DecimalStrSchema,
+  // Gross projection for a fully specified fixed exit plan.
+  plannedR: DecimalStrSchema.nullable(),
   actualR: DecimalStrSchema,
-  complianceLeakageR: DecimalStrSchema,
+  // Absent in legacy entries. Null until the unchanged plan's outcome can be evaluated.
+  plannedCounterfactualR: DecimalStrSchema.nullable().optional(),
+  complianceLeakageR: DecimalStrSchema.nullable(),
   realizedNetPnl: DecimalStrSchema,
   interventionCount: z.number().int().nonnegative(),
   interventionsSummary: z.string(),
@@ -650,7 +655,8 @@ export const TradeJournalSummarySchema = z.object({
   violationPnl: DecimalStrSchema,
   compliantTotalR: DecimalStrSchema,
   violationTotalR: DecimalStrSchema,
-  totalComplianceLeakageR: DecimalStrSchema,
+  totalComplianceLeakageR: DecimalStrSchema.nullable(),
+  unevaluatedViolationTrades: z.number().int().nonnegative().optional(),
 });
 export type TradeJournalSummary = z.infer<typeof TradeJournalSummarySchema>;
 

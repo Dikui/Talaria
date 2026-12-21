@@ -23,6 +23,7 @@ import {
 } from "./decimal-math.js";
 import { calculateUnrealizedPnl } from "./leverage-math.js";
 import { evaluateStopWideningRisk } from "./risk-guard.js";
+import { plannedTargetR } from "./trade-journal.js";
 import { utcDayStartTs, type TwoPhaseLedger } from "./two-phase-ledger.js";
 
 export interface CreateRoundFromPlanInput {
@@ -88,6 +89,9 @@ export class PositionRoundMachine {
             `TARGET_ROUND_MISMATCH: add-on plan ${plan.planId} target round ${plan.roundId} (${plan.direction}) does not match active round ${activeOnInst[0]!.roundId} (${activeOnInst[0]!.direction})`,
           );
         }
+        if (!dec(existing.stopLossPrice).eq(plan.stopLossPrice)) {
+          throw new Error("ADD_ON_STOP_CHANGED: re-evaluate the add-on against the current round stop");
+        }
       }
       const isAddOn = existing !== null && plan.isAddOn;
       const round: PositionRound = isAddOn
@@ -119,8 +123,10 @@ export class PositionRoundMachine {
             peakQty: ZERO_DEC,
             lastEntrySliceQty: ZERO_DEC,
             addOnCount: 0,
+            hasAddOnFill: false,
             stopLossPrice: plan.stopLossPrice,
             initialStopLossPrice: plan.stopLossPrice,
+            initialTakeProfitTargets: plan.exitBarriers.takeProfitTargets,
             takeProfitTargets: plan.exitBarriers.takeProfitTargets,
             ...(plan.exitBarriers.trailingStop
               ? { trailingStop: plan.exitBarriers.trailingStop }
@@ -288,6 +294,7 @@ export class PositionRoundMachine {
           ...round,
           status: nextStatus,
           entryAvgPrice: fmtDec(nextAvg),
+          ...(order.purpose === "ADD_ON" && fillQtyDec.gt("0") ? { hasAddOnFill: true } : {}),
           currentQty: fmtDec(nextQty),
           peakQty: dec(round.peakQty).gt(nextQty) ? round.peakQty : fmtDec(nextQty),
           lastEntrySliceQty: fillQtyDec.gt("0") ? fmtDec(fillQtyDec) : round.lastEntrySliceQty,
@@ -390,16 +397,6 @@ export class PositionRoundMachine {
 
           const initRisk = dec(updatedRound.initialRiskAmount);
           const actualR = initRisk.gt("0") ? netPnl.dividedBy(initRisk) : dec("0");
-          const tpTarget = updatedRound.takeProfitTargets[0];
-          const plannedReward = tpTarget
-            ? dec(tpTarget.price).minus(dec(updatedRound.entryAvgPrice)).abs().times(dec(updatedRound.peakQty))
-            : initRisk.times(dec("2"));
-          const plannedR = initRisk.gt("0") ? plannedReward.dividedBy(initRisk) : dec("0");
-          const complianceLeakageR =
-            updatedRound.complianceStatus === "COMPLIANT"
-              ? ZERO_DEC
-              : fmtDec(actualR.minus(plannedR));
-
           journalEntry = this.ledger.saveJournalEntry({
             journalId: `tj-${updatedRound.roundId}`,
             subAccountId: updatedRound.subAccountId,
@@ -410,9 +407,10 @@ export class PositionRoundMachine {
             ...(updatedRound.draftId ? { draftId: updatedRound.draftId } : {}),
             ...(updatedRound.snapshotId ? { snapshotId: updatedRound.snapshotId } : {}),
             complianceStatus: updatedRound.complianceStatus,
-            plannedR: fmtDec(plannedR),
+            plannedR: plannedTargetR(updatedRound),
             actualR: fmtDec(actualR),
-            complianceLeakageR,
+            plannedCounterfactualR: updatedRound.complianceStatus === "COMPLIANT" ? fmtDec(actualR) : null,
+            complianceLeakageR: null,
             realizedNetPnl: fmtDec(netPnl),
             interventionCount: updatedRound.interventionCount,
             interventionsSummary:
@@ -927,6 +925,19 @@ export class PositionRoundMachine {
             kind: intervention.kind,
             status: "REJECTED",
             message: "WIDEN_STOP requires newStopLossPrice",
+            ledgerSeq: this.ledger.getCurrentSeq(),
+            round,
+          });
+        }
+        const pendingAddOn = this.ledger.listOrders({ roundId: round.roundId, activeOnly: true })
+          .some((order) => order.purpose === "ADD_ON");
+        if (pendingAddOn) {
+          return recordAndReturn({
+            commandId: intervention.commandId,
+            roundId: round.roundId,
+            kind: intervention.kind,
+            status: "REJECTED",
+            message: "Cancel outstanding add-on orders before widening the shared stop",
             ledgerSeq: this.ledger.getCurrentSeq(),
             round,
           });
