@@ -20,12 +20,13 @@ import {
   mulDec,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
-import { BinanceCombinedStreamMux } from "./combined-stream-mux.js";
+import { BinanceCombinedStreamMux, ControlAckTimeoutError } from "./combined-stream-mux.js";
 import {
   DEFAULT_BATCH_REST_TIMEOUT_MS,
   DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
   createProxiedFetch,
   createProxiedWebSocket,
+  isRestResetOrTimeout,
   runWithRequestTimeout,
 } from "./proxy-support.js";
 import {
@@ -98,6 +99,8 @@ export interface MarketFeed {
     timeframe: Timeframe,
     signal?: AbortSignal,
   ): AsyncIterable<MarketTickEvent>;
+  /** True while a shared socket is probing/reconnecting on behalf of this stream. */
+  probeBarConnection?(instrument: Instrument, timeframe: Timeframe): boolean;
   streamDerivatives?(
     instrument: Instrument,
     kinds: readonly DerivativeKind[],
@@ -216,6 +219,10 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly fundingSettlementPollIntervalMs?: number;
   readonly fundingSettlementDelayMs?: number;
   readonly proxyUrl?: string | null;
+  /** WebSocket-only override. Omit to share the REST proxy. */
+  readonly wsProxyUrl?: string;
+  /** Retry public polling reads once on socket reset or timeout. */
+  readonly retryRestPoll?: boolean;
   readonly restTimeoutMs?: number;
   readonly batchRestTimeoutMs?: number;
   readonly visionTimeoutMs?: number;
@@ -585,9 +592,6 @@ function isTransientBatchError(err: unknown): boolean {
   if (/Binance HTTP 4\d\d|OKX HTTP 4\d\d/i.test(message)) {
     return false;
   }
-  if (err instanceof Error && err.name === "TimeoutError") {
-    return true;
-  }
   if (/Binance HTTP 5\d\d|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|timed out/i.test(message)) {
     return true;
   }
@@ -629,10 +633,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     "fapi" | "spot",
     Set<(err: ExchangeAccessBlockedError) => void>
   >();
-  private readonly combinedMuxReconnectListeners = new Map<
-    "fapi" | "spot",
-    Set<(streamNames: ReadonlySet<string>) => void>
-  >();
+  private readonly combinedPreviewResets = new Map<string, Set<() => void>>();
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
   private readonly activeTickerSockets = new Set<WebSocketLike>();
@@ -691,7 +692,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     spot: null,
   };
   private readonly derivPollWarnedInstruments = new Set<string>();
-  private readonly explicitProxyUrl: string | null | undefined;
+  private readonly wsProxyUrl: string | null | undefined;
+  private readonly retryRestPoll: boolean;
   private readonly restTimeoutMs: number;
   private readonly batchRestTimeoutMs: number;
   private readonly visionTimeoutMs: number;
@@ -704,7 +706,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
 
   constructor(options: CcxtBinanceUsdmFeedOptions = {}) {
-    this.explicitProxyUrl = options.proxyUrl;
+    this.wsProxyUrl = options.wsProxyUrl ?? options.proxyUrl;
+    this.retryRestPoll = options.retryRestPoll ?? false;
     this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
     this.batchRestTimeoutMs =
       options.batchRestTimeoutMs ?? options.restTimeoutMs ?? DEFAULT_BATCH_REST_TIMEOUT_MS;
@@ -736,7 +739,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.sleepFn = options.sleepFn ?? sleepWithAbort;
     this.fetchFn =
       options.fetchFn ??
-      (createProxiedFetch({ explicitProxy: this.explicitProxyUrl }) as unknown as BinanceFetchLike);
+      (createProxiedFetch({ explicitProxy: options.proxyUrl }) as unknown as BinanceFetchLike);
     this.klineWsFactory = options.klineWsFactory;
     this.markPriceWsFactory = options.markPriceWsFactory;
     this.tickerWsFactory = options.tickerWsFactory;
@@ -827,7 +830,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             streamKey: `binance:${scope}`,
             checkedTs: nowTs,
             message: "Hydrated rate-limit cooldown",
-            details: { market: scope, retryUntilTs: entry.retryUntilTs },
+            // Keep enforcing the saved cooldown, without reviving a prior process's fault.
+            details: { market: scope, retryUntilTs: entry.retryUntilTs, advisory: true },
           });
         }
         if (
@@ -1259,7 +1263,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const scope = this.resolveBinanceScope(url);
     const isBatch = options?.isBatch ?? true;
     const effectiveTimeoutMs = isBatch ? this.batchRestTimeoutMs : this.restTimeoutMs;
-    const maxAttempts = isBatch && effectiveTimeoutMs >= 1_000 ? 2 : 1;
+    const maxAttempts = (isBatch || this.retryRestPoll) && effectiveTimeoutMs >= 1_000 ? 2 : 1;
     const effectiveAbortSignal = signal
       ? AbortSignal.any([signal, this.closeController.signal])
       : this.closeController.signal;
@@ -1346,7 +1350,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           attempt + 1 < maxAttempts &&
           !signal?.aborted &&
           !this.closed &&
-          isTransientBatchError(err)
+          (isRestResetOrTimeout(err) || (isBatch && isTransientBatchError(err)))
         ) {
           await this.sleepFn(BATCH_TRANSIENT_RETRY_DELAY_MS, effectiveAbortSignal);
           continue;
@@ -2729,6 +2733,36 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
     const url =
       scope === "spot" ? BINANCE_SPOT_COMBINED_WS_BASE : BINANCE_FSTREAM_COMBINED_WS_BASE;
+    // The UI has one component per scope. Evidence on one shard cannot clear another's outage.
+    const warnings = new Map<number, string>();
+    const reportWarning = (shardId: number, detail: string): void => {
+      this.health.recordComponentCheck({
+        componentId: `feed:binance:combined_mux:${scope}`,
+        sourceLayer: "data-foundation",
+        status: "warn",
+        venue: BINANCE_VENUE,
+        streamKey: `binance:combined_mux:${scope}:${shardId}`,
+        checkedTs: this.now(),
+        message: `Binance combined stream shard ${shardId} error/disconnect: ${detail}`,
+        details: { advisory: true },
+      });
+    };
+    const clearWarning = (shardId: number): void => {
+      if (!warnings.delete(shardId)) return;
+      const remaining = warnings.entries().next().value;
+      if (remaining) {
+        reportWarning(...remaining);
+        return;
+      }
+      this.health.recordComponentCheck({
+        componentId: `feed:binance:combined_mux:${scope}`,
+        sourceLayer: "data-foundation",
+        status: "pass",
+        venue: BINANCE_VENUE,
+        streamKey: `binance:combined_mux:${scope}:${shardId}`,
+        checkedTs: this.now(),
+      });
+    };
     const mux = new BinanceCombinedStreamMux({
       url,
       wsFactory: this.combinedStreamWsFactory,
@@ -2736,10 +2770,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       controlPaceMs: this.combinedStreamControlPaceMs,
       maxConnectionLifetimeMs: this.combinedStreamMaxLifetimeMs,
       now: this.now,
-      explicitProxyUrl: this.explicitProxyUrl,
+      explicitProxyUrl: this.wsProxyUrl,
       onSocketError: ({ shardId, error }) => {
         const detail = extractWebSocketErrorMessage(error, error instanceof Error ? error.message : String(error));
-        const blockedStatus = parseExchangeAccessBlockedStatus(detail) ?? parseExchangeAccessBlockedStatus(error);
+        const blockedStatus = error instanceof ControlAckTimeoutError
+          ? null
+          : parseExchangeAccessBlockedStatus(detail) ?? parseExchangeAccessBlockedStatus(error);
         if (blockedStatus !== null) {
           const blockedErr = this.recordScopeAccessBlocked({
             scope,
@@ -2755,33 +2791,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
           }
           return;
         }
-        this.health.recordComponentCheck({
-          componentId: `feed:binance:combined_mux:${scope}`,
-          sourceLayer: "data-foundation",
-          status: "warn",
-          venue: BINANCE_VENUE,
-          streamKey: `binance:combined_mux:${scope}:${shardId}`,
-          checkedTs: this.now(),
-          message: `Binance combined stream shard ${shardId} error/disconnect: ${detail}`,
-          details: { advisory: true },
-        });
+        warnings.set(shardId, detail);
+        reportWarning(shardId, detail);
       },
-      onReconnect: ({ shardId, streamNames }) => {
-        const reconnectedSet = new Set(streamNames);
-        const listeners = this.combinedMuxReconnectListeners.get(scope);
-        if (listeners) {
-          for (const listener of Array.from(listeners)) {
-            listener(reconnectedSet);
-          }
+      onSocketActivity: clearWarning,
+      onShardRemoved: clearWarning,
+      onReconnect: ({ streamNames }) => {
+        for (const name of streamNames) {
+          this.combinedPreviewResets.get(`${scope}:${name}`)?.forEach(reset => reset());
         }
-        this.health.recordComponentCheck({
-          componentId: `feed:binance:combined_mux:${scope}`,
-          sourceLayer: "data-foundation",
-          status: "pass",
-          venue: BINANCE_VENUE,
-          streamKey: `binance:combined_mux:${scope}:${shardId}`,
-          checkedTs: this.now(),
-        });
       },
     });
     this.combinedMuxByScope.set(scope, mux);
@@ -2916,6 +2934,16 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     yield* this.streamBarsViaNativeWs(instrument, timeframe, signal);
   }
 
+  probeBarConnection(instrument: Instrument, timeframe: Timeframe): boolean {
+    const scope = instrument.contractType === "spot" ? "spot" : "fapi";
+    const mux = this.combinedMuxByScope.get(scope);
+    const name = `${toBinanceRawSymbol(instrument).toLowerCase()}@kline_${timeframe}`;
+    if (!mux?.probeSharedConnection(name)) return false;
+    // An in-place recovery can skip the closing tick. Never finalize a pre-stall preview.
+    this.combinedPreviewResets.get(`${scope}:${name}`)?.forEach(reset => reset());
+    return true;
+  }
+
   private async *streamBarsViaCombinedMux(
     instrument: Instrument,
     timeframe: Timeframe,
@@ -2948,25 +2976,23 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       notifyWake();
     };
     scopeListeners.add(onFatalError);
-    let reconnectListeners = this.combinedMuxReconnectListeners.get(scope);
-    if (!reconnectListeners) {
-      reconnectListeners = new Set();
-      this.combinedMuxReconnectListeners.set(scope, reconnectListeners);
-    }
-    const onReconnectStream = (streamNames: ReadonlySet<string>): void => {
-      if (streamNames.has(streamName)) {
-        klineState.currentOpenBar = null;
-      }
+    const key = `${scope}:${streamName}`;
+    const resets = this.combinedPreviewResets.get(key) ?? new Set<() => void>();
+    this.combinedPreviewResets.set(key, resets);
+    const resetPreview = (): void => {
+      klineState.currentOpenBar = null;
     };
-    reconnectListeners.add(onReconnectStream);
+    resets.add(resetPreview);
     const unsubscribe = mux.subscribe(streamName, (data) => {
       try {
         if (this.processKlineEnvelope(data, instrument, timeframe, rawSymbol, klineState, queue)) {
           notifyWake();
+          return true;
         }
       } catch {
         // Ignore malformed frame
       }
+      return false;
     });
     signal?.addEventListener("abort", notifyWake, { once: true });
     this.closeController.signal.addEventListener("abort", notifyWake, { once: true });
@@ -2991,7 +3017,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     } finally {
       unsubscribe();
       scopeListeners.delete(onFatalError);
-      reconnectListeners.delete(onReconnectStream);
+      resets.delete(resetPreview);
+      if (resets.size === 0) this.combinedPreviewResets.delete(key);
       signal?.removeEventListener("abort", notifyWake);
       this.closeController.signal.removeEventListener("abort", notifyWake);
     }
@@ -3012,7 +3039,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       this.klineWsFactory ??
       ((wsUrl: string) =>
         createProxiedWebSocket(wsUrl, {
-          explicitProxy: this.explicitProxyUrl,
+          explicitProxy: this.wsProxyUrl,
         }) as unknown as WebSocketLike);
     const socket = factory(url);
     const queue: MarketTickEvent[] = [];
@@ -3175,7 +3202,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return this.markPriceWsFactory(url);
     }
     return createProxiedWebSocket(url, {
-      explicitProxy: this.explicitProxyUrl,
+      explicitProxy: this.wsProxyUrl,
     }) as unknown as WebSocketLike;
   }
 
@@ -3743,7 +3770,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       this.tickerWsFactory ??
       ((wsUrl: string) =>
         createProxiedWebSocket(wsUrl, {
-          explicitProxy: this.explicitProxyUrl,
+          explicitProxy: this.wsProxyUrl,
         }) as unknown as WebSocketLike);
     const socket = factory(url);
 

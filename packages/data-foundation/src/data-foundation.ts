@@ -4779,11 +4779,9 @@ export class TalariaDataFoundation implements DataFoundation {
                 return;
               }
               const rawStart = barCloseTs(lastClosedTsEvent, timeframe);
-              const targetTs = stepBarWindowStart(
-                alignBarOpenFloor(tickTsEvent, timeframe),
-                timeframe,
-                1,
-              );
+              // The event is already a bar boundary on the feed's own grid.
+              // Preserve its offset for fixed intervals and UTC month steps for 1M.
+              const targetTs = stepBarWindowStart(tickTsEvent, timeframe, 1);
               if (targetTs < rawStart) {
                 return;
               }
@@ -4909,9 +4907,22 @@ export class TalariaDataFoundation implements DataFoundation {
                 let lastIntraBarGapCheckTsEvent = -1;
                 let watchdogTimer: ReturnType<typeof setInterval> | null = null;
 
+                let awaitingSharedRecovery = false;
+                const recoverStalledStream = (): void => {
+                  awaitingSharedRecovery = self.feed.probeBarConnection?.(instrument, timeframe) ?? false;
+                  if (!awaitingSharedRecovery) {
+                    stalledByWatchdog = true;
+                    attemptController.abort(STALE_STREAM_ABORT_REASON);
+                  }
+                };
+
                 if (self.feedMode === "LIVE" && self.barStreamWatchdogIntervalMs > 0) {
                   watchdogTimer = setInterval(() => {
                     if (!isChannelActive() || attemptController.signal.aborted) {
+                      return;
+                    }
+                    if (awaitingSharedRecovery) {
+                      recoverStalledStream();
                       return;
                     }
                     const nowTs = self.now();
@@ -4925,7 +4936,6 @@ export class TalariaDataFoundation implements DataFoundation {
                               self.barStreamCloseGraceMs
                             : undefined;
                       if (deadline !== undefined && nowTs >= deadline) {
-                        stalledByWatchdog = true;
                         markedStaleInAttempt = true;
                         self.updateFeedStatus(key, {
                           instrumentId,
@@ -4939,7 +4949,7 @@ export class TalariaDataFoundation implements DataFoundation {
                           gapCount,
                           message: "Missed bar close; catching up and reconnecting",
                         });
-                        attemptController.abort(STALE_STREAM_ABORT_REASON);
+                        recoverStalledStream();
                         return;
                       }
 
@@ -4956,7 +4966,6 @@ export class TalariaDataFoundation implements DataFoundation {
                         (lastTickMarkPriceValue === undefined ||
                           currentMark.value !== lastTickMarkPriceValue);
                       if (markActiveAfterBarSilence) {
-                        stalledByWatchdog = true;
                         markedStaleInAttempt = true;
                         self.updateFeedStatus(key, {
                           instrumentId,
@@ -4970,7 +4979,7 @@ export class TalariaDataFoundation implements DataFoundation {
                           gapCount,
                           message: "Kline stream silent while mark price is updating; reconnecting",
                         });
-                        attemptController.abort(STALE_STREAM_ABORT_REASON);
+                        recoverStalledStream();
                         return;
                       }
 
@@ -4979,7 +4988,6 @@ export class TalariaDataFoundation implements DataFoundation {
                         lastTickAvailableTs !== undefined &&
                         nowTs - lastTickAvailableTs >= self.barStreamMaxSilenceMs;
                       if (prolongedSilence) {
-                        stalledByWatchdog = true;
                         markedStaleInAttempt = true;
                         self.updateFeedStatus(key, {
                           instrumentId,
@@ -4993,7 +5001,7 @@ export class TalariaDataFoundation implements DataFoundation {
                           gapCount,
                           message: "No kline ticks received for prolonged period; reconnecting",
                         });
-                        attemptController.abort(STALE_STREAM_ABORT_REASON);
+                        recoverStalledStream();
                       }
                     } else {
                       const elapsed = nowTs - attemptStartedAt;
@@ -5005,7 +5013,6 @@ export class TalariaDataFoundation implements DataFoundation {
                             self.barStreamCloseGraceMs;
                       const silentReconnectThreshold = self.barStreamInitialTickTimeoutMs * 3;
                       if (missedPersistedClose || elapsed >= silentReconnectThreshold) {
-                        stalledByWatchdog = true;
                         markedStaleInAttempt = true;
                         self.updateFeedStatus(key, {
                           instrumentId,
@@ -5020,7 +5027,7 @@ export class TalariaDataFoundation implements DataFoundation {
                             ? "Missed bar close while stream was silent; catching up and reconnecting"
                             : "No live kline ticks received; reconnecting",
                         });
-                        attemptController.abort(STALE_STREAM_ABORT_REASON);
+                        recoverStalledStream();
                       } else if (
                         !markedStaleInAttempt &&
                         elapsed >= self.barStreamInitialTickTimeoutMs
@@ -5064,6 +5071,7 @@ export class TalariaDataFoundation implements DataFoundation {
                     if (!self.integrityGuard.validateBarTick(tick, instrument)) {
                       continue;
                     }
+                    awaitingSharedRecovery = false;
                     const isFirstLiveTick = !sessionLiveInitialized;
                     if (isFirstLiveTick) {
                       sessionLiveInitialized = true;

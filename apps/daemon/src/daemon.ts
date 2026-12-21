@@ -30,6 +30,7 @@ import {
   type DemoHealthFaultController,
   type DemoHealthFaultScenario,
 } from "./demo-fixtures.js";
+import { readMarketDataProxy } from "./market-data-proxy.js";
 
 export interface StreamTarget {
   readonly instrumentId: string;
@@ -218,6 +219,8 @@ export async function startTalariaDaemon(
   const now = options.now ?? (() => Date.now());
   assertAndRecordDataDirMode(dataDir, mode, now());
 
+  const marketProxy =
+    mode === "live" && !options.marketFeed ? readMarketDataProxy(dataDir) : undefined;
   const ownsHealthMonitor = !options.healthMonitor;
   const { dbPath: configuredHealthDbPath, ...restHealthOptions } = options.healthOptions ?? {};
   const resolvedHealthDbPath =
@@ -252,7 +255,9 @@ export async function startTalariaDaemon(
     feed = new MultiVenueMarketFeed({
       now,
       health: healthMonitor,
+      okxOptions: marketProxy,
       binanceOptions: {
+        ...marketProxy,
         rateLimitStatePath: path.join(dataDir, "binance-rate-limit-state.json"),
       },
     });

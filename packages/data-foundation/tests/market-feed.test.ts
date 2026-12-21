@@ -1031,6 +1031,39 @@ describe("MarketFeed & realtime vs hot-store separation (Seam 2)", () => {
     expect(slowZipRes.bars).toEqual([]);
   });
 
+  it("keeps historical REST off the WebSocket proxy", async () => {
+    const btc = new FileInstrumentCatalog(makeTempDataDir()).get("BTC-USDT-PERP")!;
+    const targets: string[][] = [[], []];
+    const servers = targets.map((seen) => {
+      const server = http.createServer();
+      server.on("connect", (req, socket) => {
+        seen.push(req.url ?? "");
+        socket.end("HTTP/1.1 403 Forbidden\r\n\r\n");
+      });
+      return server;
+    });
+    await Promise.all(servers.map((server) =>
+      new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)),
+    ));
+    const [proxyUrl, wsProxyUrl] = servers.map(
+      (server) => `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    );
+    const feed = new CcxtBinanceUsdmFeed({
+      proxyUrl, wsProxyUrl, useCombinedStreams: false, restTimeoutMs: 500,
+    });
+    try {
+      await expect(feed.fetchHistoricalBars(btc, "1h", { limit: 1 })).rejects.toThrow();
+      await expect(feed.streamBars(btc, "1m")[Symbol.asyncIterator]().next()).rejects.toThrow();
+      expect(targets.map((seen) => [...new Set(seen)])).toEqual([
+        ["fapi.binance.com:443", "data.binance.vision:443"],
+        ["fstream.binance.com:443"],
+      ]);
+    } finally {
+      await feed.close();
+      for (const server of servers) server.close();
+    }
+  });
+
   it("routes default Binance REST fetch and native WebSocket through configured proxyUrl", async () => {
     const dataDir = makeTempDataDir();
     const catalog = new FileInstrumentCatalog(dataDir);

@@ -11,13 +11,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { deflateRawSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import ccxt from "ccxt";
 import {
   isFundingSettlementRecord,
   type DerivativeRecord,
   type MarketTickEvent,
 } from "@talaria/types";
 import {
+  buildCcxtProxyOptions,
   CcxtBinanceUsdmFeed,
   CcxtOkxFeed,
   FileInstrumentCatalog,
@@ -1131,6 +1133,27 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     const staleStep = await staleNextPromise;
     expect(staleStep.done).toBe(true);
     expect(staleCloseCalls).toBe(1);
+  });
+
+  it("keeps CCXT market discovery on REST while its socket uses the streaming proxy", async () => {
+    const proxyUrl = "http://127.0.0.1:7897";
+    const wsProxyUrl = "http://127.0.0.1:17987";
+    const btc = new FileInstrumentCatalog(makeTempDir()).get("OKX:BTC-USDT-PERP")!;
+    const feed = new CcxtOkxFeed({ proxyUrl, wsProxyUrl });
+    const watch = vi.spyOn(ccxt.pro.okx.prototype, "watchOHLCV").mockResolvedValue([]);
+    try {
+      await feed.streamBars(btc, "1m")[Symbol.asyncIterator]().next();
+      const exchange = watch.mock.contexts[0] as unknown as {
+        httpsProxy: string;
+        client(url: string): { options: { agent: unknown } };
+      };
+      expect(exchange.httpsProxy).toBe(proxyUrl);
+      const socket = exchange.client("wss://ws.okx.com:8443/ws/v5/public");
+      expect(socket.options.agent).toBe(buildCcxtProxyOptions(wsProxyUrl).agent);
+    } finally {
+      watch.mockRestore();
+      await feed.close();
+    }
   });
 
   it("enforces explicit restTimeoutMs on OKX REST requests and routes default fetch through proxyUrl", async () => {

@@ -1,12 +1,13 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { assertDecimalStr, type BarRecord } from "@talaria/types";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { assertDecimalStr, NOOP_HEALTH_REPORTER, type BarRecord } from "@talaria/types";
 import {
   BinanceCombinedStreamMux,
   CcxtBinanceUsdmFeed,
   FixtureMarketFeed,
+  MultiVenueMarketFeed,
   TalariaDataFoundation,
   type WebSocketLike,
 } from "../src/index.js";
@@ -98,7 +99,207 @@ class FakeMuxSocket implements WebSocketLike {
   }
 }
 
+const btc = {
+  instrumentId: "BINANCE:BTC-USDT-PERP", venue: "binance", symbol: "BTC/USDT:USDT",
+  baseAsset: "BTC", quoteAsset: "USDT", contractType: "perpetual" as const,
+  priceTick: assertDecimalStr("0.1"), qtyStep: assertDecimalStr("0.001"),
+  priceScale: 1, qtyScale: 3, active: true,
+};
+
+function emitBar(socket: FakeMuxSocket, tf: string, t: number, closed = false, close = "95005"): void {
+  socket.emit("message", { data: {
+    stream: `btcusdt@kline_${tf}`,
+    data: { k: { t, s: "BTCUSDT", i: tf, o: "95000", h: "95010", l: "94990", c: close, v: "10", x: closed } },
+  } });
+}
+
 describe("BinanceCombinedStreamMux", () => {
+  it("does not interpret a local ACK timeout on request 451 as exchange access denial", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const socket = new FakeMuxSocket("wss://test.invalid/stream", { autoAck: false });
+    const feed = new CcxtBinanceUsdmFeed({ combinedStreamWsFactory: () => socket });
+    const ac = new AbortController();
+    const iter = feed.streamBars(btc, "1m", ac.signal)[Symbol.asyncIterator]();
+    const tick = iter.next().catch((error: unknown) => error);
+    cleanups.push(async () => {
+      ac.abort();
+      await iter.return?.();
+      await feed.close();
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    socket.open();
+    await vi.advanceTimersByTimeAsync(1);
+    // Use the exchange's explicit control rejection path to advance request IDs.
+    for (let id = 1; id < 451; id++) {
+      socket.emit("message", { data: { id, code: 2, msg: "retry" } });
+      await vi.advanceTimersByTimeAsync(250);
+    }
+    expect(socket.sent.at(-1)?.payload.id).toBe(451);
+    await vi.advanceTimersByTimeAsync(10_100);
+    emitBar(socket, "1m", Date.UTC(2026, 11, 21));
+    await expect(tick).resolves.toMatchObject({ done: false, value: { timeframe: "1m" } });
+  });
+
+  it("bounds a stalled handshake and ignores a late open after replacement", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const sockets: FakeMuxSocket[] = [];
+    const mux = new BinanceCombinedStreamMux({
+      url: "wss://test.invalid/stream",
+      wsFactory: (url) => {
+        const socket = new FakeMuxSocket(url);
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    cleanups.push(() => mux.close());
+    mux.subscribe("a", () => {});
+    mux.subscribe("b", () => {});
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(sockets[0]?.closed).toBe(true);
+    expect(sockets).toHaveLength(2);
+    sockets[0]!.open();
+    sockets[1]!.open();
+    await vi.advanceTimersByTimeAsync(21_000);
+    expect(sockets[0]!.sent).toHaveLength(0);
+    expect(sockets[1]!.sent[0]?.payload.params).toEqual(["a", "b"]);
+    mux.close();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["ack", "data"])("clears a timeout on valid %s without recycling a responsive socket", async (proof) => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const socket = new FakeMuxSocket("wss://test.invalid/stream", { autoAck: false });
+    const checks: string[] = [];
+    const feed = new CcxtBinanceUsdmFeed({
+      combinedStreamWsFactory: () => socket,
+      health: { ...NOOP_HEALTH_REPORTER, recordComponentCheck: c => checks.push(c.status) },
+    });
+    const ac = new AbortController();
+    const jobs = (["1m", "1h"] as const).map(async (tf) => {
+      for await (const _tick of feed.streamBars(btc, tf, ac.signal)) { /* consume until abort */ }
+    });
+    cleanups.push(async () => {
+      ac.abort();
+      await Promise.all(jobs);
+      await feed.close();
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    socket.open();
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect(checks.at(-1)).toBe("warn");
+    socket.ack(999);
+    socket.emit("message", { data: { stream: "btcusdt@kline_1m", data: {} } });
+    expect(checks.at(-1)).toBe("warn");
+    if (proof === "ack") socket.ack(socket.sent.at(-1)!.payload.id);
+    else emitBar(socket, "1h", Date.UTC(2026, 11, 21));
+    expect(checks.at(-1)).toBe("pass");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(socket.closed).toBe(false);
+  });
+
+  it.each(["replacement", "in-place"])("restores five streams with real gap backfill after %s recovery", async (recovery) => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const t0 = Date.UTC(2026, 11, 21);
+    vi.setSystemTime(t0);
+    const sockets: FakeMuxSocket[] = [];
+    const feed = new MultiVenueMarketFeed({ binanceOptions: {
+      combinedStreamWsFactory: (url) => {
+        const socket = new FakeMuxSocket(url, { autoAck: false });
+        sockets.push(socket);
+        return socket;
+      },
+      fetchFn: async () => Response.json([
+        [t0, "95000", "95010", "94990", "95008", "12", t0 + 59_999],
+      ]),
+    } });
+    const df = new TalariaDataFoundation({ dataDir: makeTempDir(), feed, feedMode: "LIVE" });
+    const ac = new AbortController();
+    df.registerInstrument(btc);
+    const frames = ["1m", "15m", "1h", "4h", "1d"] as const;
+    const received: string[] = [];
+    const backfilled: BarRecord[] = [];
+    df.onBarsBackfilled(event => backfilled.push(...event.bars));
+    const jobs = frames.map(async (tf) => {
+      for await (const tick of df.subscribeRealtime(btc.instrumentId, tf, {
+        signal: ac.signal, persistTarget: "viewing", healPreSubscriptionGap: false, healDerivatives: false,
+      })) received.push(tick.timeframe);
+    });
+    cleanups.push(async () => {
+      ac.abort();
+      await Promise.all(jobs);
+      await df.close();
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    const first = sockets[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(10);
+    first.ack(first.sent[0]!.payload.id);
+    for (const tf of frames) emitBar(first, tf, t0);
+    const replace = recovery === "replacement";
+    await vi.advanceTimersByTimeAsync(replace ? 96_000 : 86_000);
+    expect(first.sent.map(f => f.payload.method)).toEqual(["SUBSCRIBE", "SUBSCRIBE", "SUBSCRIBE"]);
+    expect(first.closed).toBe(replace);
+    expect(sockets).toHaveLength(replace ? 2 : 1);
+    const next = sockets.at(-1)!;
+    if (replace) {
+      next.open();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(next.sent[0]?.payload.params).toEqual(frames.map(tf => `btcusdt@kline_${tf}`));
+    }
+    received.length = 0;
+    next.ack(next.sent.at(-1)!.payload.id);
+    for (const tf of frames) emitBar(next, tf, tf === "1m" ? t0 + 60_000 : t0, false, "95006");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(received.sort()).toEqual([...frames].sort());
+    expect(backfilled).toMatchObject([{ timeframe: "1m", tsEvent: t0, close: "95008" }]);
+  });
+
+  // ADR-0016: a proxy can leave the socket OPEN after all traffic has stopped.
+  it("replaces a silent socket once after two unanswered rounds and restores only current streams", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const sockets: FakeMuxSocket[] = [];
+    const mux = new BinanceCombinedStreamMux({
+      url: "wss://test.invalid/stream",
+      maxStreamsPerControlFrame: 1,
+      wsFactory: (url) => {
+        const socket = new FakeMuxSocket(url, { autoAck: false });
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    cleanups.push(() => mux.close());
+    const ticks: unknown[] = [];
+    mux.subscribe("btc@kline_1m", (tick) => ticks.push(tick));
+    const remove = mux.subscribe("btc@kline_1h", () => {});
+    const first = sockets[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(first.closed).toBe(false); // two concurrent controls are one silent round
+    remove();
+    mux.subscribe("btc@kline_4h", () => {});
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(first.closed).toBe(true);
+    expect(sockets).toHaveLength(2);
+    const next = sockets[1]!;
+    next.open();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(next.sent.map(({ payload }) => payload.params)).toEqual([
+      ["btc@kline_1m"], ["btc@kline_4h"],
+    ]);
+    for (const f of next.sent) next.ack(f.payload.id);
+    for (const socket of [first, next]) {
+      socket.emit("message", { data: { stream: "btc@kline_1m", data: { price: 1 } } });
+    }
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(ticks).toEqual([{ price: 1 }]);
+    expect(sockets).toHaveLength(2);
+  });
+
   it("multiplexes multiple streams onto one socket, shards past maxStreamsPerConnection, and batches control frames", async () => {
     const sockets: FakeMuxSocket[] = [];
     const mux = new BinanceCombinedStreamMux({

@@ -1001,10 +1001,19 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
       if (existingRollup !== undefined) {
         existingRollup.resolveWindowStartTs = undefined;
         existingRollup.pendingResolutionReason = undefined;
+        // One outage lasts until stable recovery. Rechecking the same streams
+        // must neither count another outage nor write/broadcast another event.
+        const previous = existingRollup.record.metadata?.affectedStreams;
+        if (
+          Array.isArray(previous) &&
+          previous.length === affectedStreams.length &&
+          affectedStreams.every((key, index) => previous[index] === key)
+        ) {
+          return;
+        }
         existingRollup.record = {
           ...existingRollup.record,
           message,
-          occurrenceCount: existingRollup.record.occurrenceCount + 1,
           lastSeenTs: Math.max(existingRollup.record.lastSeenTs, ts),
           metadata: {
             ...(existingRollup.record.metadata ?? {}),

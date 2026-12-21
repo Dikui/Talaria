@@ -1360,6 +1360,13 @@ export function createProxiedWebSocket(
   return new WebSocket(wsUrl);
 }
 
+export function isRestResetOrTimeout(error: unknown): boolean {
+  const isReset = (e: unknown) =>
+    e instanceof Error && "code" in e && e.code === "ECONNRESET";
+  return error instanceof Error &&
+    (error.name === "TimeoutError" || isReset(error) || isReset(error.cause));
+}
+
 export const DEFAULT_UPSTREAM_REST_TIMEOUT_MS = 5_000;
 export const DEFAULT_BATCH_REST_TIMEOUT_MS = 15_000;
 

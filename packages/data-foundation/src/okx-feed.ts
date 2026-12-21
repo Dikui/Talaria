@@ -27,6 +27,7 @@ import {
   buildCcxtProxyOptions,
   createProxiedFetch,
   resolveUpstreamProxyUrl,
+  isRestResetOrTimeout,
   runWithRequestTimeout,
 } from "./proxy-support.js";
 import {
@@ -93,9 +94,6 @@ function isTransientOkxBatchError(err: unknown): boolean {
   if (/OKX HTTP 4\d\d|OKX API error/i.test(message)) {
     return false;
   }
-  if (err instanceof Error && err.name === "TimeoutError") {
-    return true;
-  }
   if (/OKX HTTP 5\d\d|ECONNRESET|ETIMEDOUT|EPIPE|socket hang up|fetch failed|timed out/i.test(message)) {
     return true;
   }
@@ -155,6 +153,10 @@ export interface CcxtOkxFeedOptions {
   readonly periodicDerivBucketMs?: number;
   readonly periodicDerivSettleDelayMs?: number;
   readonly proxyUrl?: string | null;
+  /** WebSocket-only override. Omit to share the REST proxy. */
+  readonly wsProxyUrl?: string;
+  /** Retry public polling reads once on socket reset or timeout. */
+  readonly retryRestPoll?: boolean;
   readonly restTimeoutMs?: number;
   readonly batchRestTimeoutMs?: number;
   readonly archiveTimeoutMs?: number;
@@ -402,7 +404,9 @@ export class CcxtOkxFeed implements MarketFeed {
     string,
     Promise<{ readonly rows: readonly (readonly string[])[]; readonly failed: boolean }>
   >();
+  private readonly wsProxyUrl: string | undefined;
   private readonly explicitProxyUrl: string | null | undefined;
+  private readonly retryRestPoll: boolean;
   private readonly restTimeoutMs: number;
   private readonly batchRestTimeoutMs: number;
   private readonly archiveTimeoutMs: number;
@@ -424,6 +428,8 @@ export class CcxtOkxFeed implements MarketFeed {
     this.injectedWsClient = Boolean(options.wsClient);
     this.hasCustomFetchFn = Boolean(options.fetchFn);
     this.explicitProxyUrl = options.proxyUrl;
+    this.wsProxyUrl = options.wsProxyUrl;
+    this.retryRestPoll = options.retryRestPoll ?? false;
     this.restTimeoutMs = options.restTimeoutMs ?? DEFAULT_UPSTREAM_REST_TIMEOUT_MS;
     this.batchRestTimeoutMs =
       options.batchRestTimeoutMs ?? options.restTimeoutMs ?? DEFAULT_BATCH_REST_TIMEOUT_MS;
@@ -473,9 +479,16 @@ export class CcxtOkxFeed implements MarketFeed {
 
   private getWs(): CcxtWsLike {
     if (!this.wsClient) {
+      // CCXT Pro also loads markets over HTTPS. Override only the socket's agent.
+      const targetUrl = "wss://ws.okx.com:8443/ws/v5/public";
+      const wsOptions = this.wsProxyUrl
+        ? buildCcxtProxyOptions(this.wsProxyUrl, { targetUrl })
+        : undefined;
       this.wsClient = new ccxt.pro.okx({
         enableRateLimit: true,
-        ...this.resolveCcxtProxyOptions("wss://ws.okx.com:8443/ws/v5/public"),
+        timeout: this.restTimeoutMs,
+        ...this.resolveCcxtProxyOptions(wsOptions ? OKX_API_BASE : targetUrl),
+        ...(wsOptions ? { options: { ws: { options: { agent: wsOptions.agent } } } } : {}),
       }) as unknown as CcxtWsLike;
     }
     return this.wsClient;
@@ -590,7 +603,7 @@ export class CcxtOkxFeed implements MarketFeed {
   ): Promise<unknown> {
     const isBatch = options?.isBatch ?? true;
     const effectiveTimeoutMs = isBatch ? this.batchRestTimeoutMs : this.restTimeoutMs;
-    const maxAttempts = isBatch && effectiveTimeoutMs >= 1_000 ? 2 : 1;
+    const maxAttempts = (isBatch || this.retryRestPoll) && effectiveTimeoutMs >= 1_000 ? 2 : 1;
     const effectiveAbortSignal = signal
       ? AbortSignal.any([signal, this.closeController.signal])
       : this.closeController.signal;
@@ -720,7 +733,7 @@ export class CcxtOkxFeed implements MarketFeed {
           attempt + 1 < maxAttempts &&
           !signal?.aborted &&
           !this.closed &&
-          isTransientOkxBatchError(err)
+          (isRestResetOrTimeout(err) || (isBatch && isTransientOkxBatchError(err)))
         ) {
           await sleepWithAbort(OKX_BATCH_TRANSIENT_RETRY_DELAY_MS, effectiveAbortSignal);
           continue;

@@ -840,7 +840,7 @@ export class DownloadManager {
       const res = db
         .prepare("UPDATE download_jobs SET state = 'RUNNING', updated_ts = ? WHERE job_id = ? AND state = 'QUEUED'")
         .run(this.now(), job.jobId);
-      if (Number(res.changes) !== 1) {
+      if (res.changes !== 1 && res.changes !== 1n) {
         continue;
       }
       this.runningJobIds.add(job.jobId);

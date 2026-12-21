@@ -6,6 +6,10 @@ export const DEFAULT_COMBINED_STREAM_CONTROL_PACE_MS = 250;
 export const DEFAULT_COMBINED_STREAM_MAX_BATCH = 50;
 export const DEFAULT_COMBINED_STREAM_MAX_LIFETIME_MS = 23 * 60 * 60 * 1_000;
 export const DEFAULT_COMBINED_STREAM_CONTROL_ACK_TIMEOUT_MS = 10_000;
+const HANDSHAKE_TIMEOUT_MS = 20_000;
+
+/** A local control deadline carries a request ID, never an HTTP status. */
+export class ControlAckTimeoutError extends Error {}
 
 export interface BinanceCombinedStreamMuxOptions {
   readonly url: string;
@@ -20,6 +24,8 @@ export interface BinanceCombinedStreamMuxOptions {
   readonly now?: () => number;
   readonly explicitProxyUrl?: string | null;
   readonly onSocketError?: (info: { readonly shardId: number; readonly error: unknown }) => void;
+  readonly onSocketActivity?: (shardId: number) => void;
+  readonly onShardRemoved?: (shardId: number) => void;
   readonly onReconnect?: (info: {
     readonly shardId: number;
     readonly attempt: number;
@@ -27,7 +33,8 @@ export interface BinanceCombinedStreamMuxOptions {
   }) => void;
 }
 
-type StreamDataListener = (data: unknown) => void;
+/** Return false to reject a malformed frame as evidence of a healthy stream. */
+type StreamDataListener = (data: unknown) => unknown;
 
 interface MuxShard {
   readonly id: number;
@@ -52,6 +59,7 @@ interface MuxShard {
   rotatingSocket: WebSocketLike | null;
   rotationPending: boolean;
   socketOpen: boolean;
+  openTimer: ReturnType<typeof setTimeout> | null;
   controlTimer: ReturnType<typeof setTimeout> | null;
   rotatingControlTimer: ReturnType<typeof setTimeout> | null;
   lifetimeTimer: ReturnType<typeof setTimeout> | null;
@@ -59,6 +67,9 @@ interface MuxShard {
   lastControlSentTs: number;
   reconnectAttempt: number;
   nextMsgId: number;
+  nextSilenceCheckId: number;
+  missedAckRound: boolean;
+  lastActivityTs: number | null;
   disposed: boolean;
 }
 
@@ -127,6 +138,8 @@ export class BinanceCombinedStreamMux {
   private readonly reconnectMaxMs: number;
   private readonly now: () => number;
   private readonly onSocketError?: (info: { readonly shardId: number; readonly error: unknown }) => void;
+  private readonly onSocketActivity?: (shardId: number) => void;
+  private readonly onShardRemoved?: (shardId: number) => void;
   private readonly onReconnect?: (info: {
     readonly shardId: number;
     readonly attempt: number;
@@ -168,6 +181,8 @@ export class BinanceCombinedStreamMux {
     this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 15_000);
     this.now = options.now ?? (() => Date.now());
     this.onSocketError = options.onSocketError;
+    this.onSocketActivity = options.onSocketActivity;
+    this.onShardRemoved = options.onShardRemoved;
     this.onReconnect = options.onReconnect;
   }
 
@@ -257,6 +272,23 @@ export class BinanceCombinedStreamMux {
     };
   }
 
+  /** Let all stalled bars on one silent socket share a single paced subscription probe. */
+  probeSharedConnection(streamName: string): boolean {
+    const shard = this.shards.find(s => s.streams.has(streamName));
+    if (!shard || shard.streams.size < 2) return false;
+    if (!shard.socketOpen) return true;
+    if (shard.lastActivityTs !== null && this.now() - shard.lastActivityTs < this.controlAckTimeoutMs) {
+      return false; // Other streams are live. Let the supervisor restart just this stream.
+    }
+    if (shard.pendingSub.size > 0 || shard.pendingUnsub.size > 0) return true;
+    for (const req of shard.pendingControlReqs.values()) {
+      if (req.socket === shard.socket) return true;
+    }
+    shard.pendingSub.add(streamName);
+    this.scheduleControlFlush(shard);
+    return true;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;
@@ -281,6 +313,7 @@ export class BinanceCombinedStreamMux {
       rotatingSocket: null,
       rotationPending: false,
       socketOpen: false,
+      openTimer: null,
       controlTimer: null,
       rotatingControlTimer: null,
       lifetimeTimer: null,
@@ -288,11 +321,18 @@ export class BinanceCombinedStreamMux {
       lastControlSentTs: 0,
       reconnectAttempt: 0,
       nextMsgId: 1,
+      nextSilenceCheckId: 1,
+      missedAckRound: false,
+      lastActivityTs: null,
       disposed: false,
     };
   }
 
   private clearShardTimers(shard: MuxShard): void {
+    if (shard.openTimer !== null) {
+      clearTimeout(shard.openTimer);
+      shard.openTimer = null;
+    }
     if (shard.controlTimer !== null) {
       clearTimeout(shard.controlTimer);
       shard.controlTimer = null;
@@ -314,6 +354,7 @@ export class BinanceCombinedStreamMux {
   private disposeShard(shard: MuxShard): void {
     if (shard.disposed) return;
     shard.disposed = true;
+    this.onShardRemoved?.(shard.id);
     this.clearShardTimers(shard);
     const sockets = [shard.socket, shard.rotatingSocket];
     shard.socket = null;
@@ -349,6 +390,33 @@ export class BinanceCombinedStreamMux {
     }
   }
 
+  private noteActivity(shard: MuxShard): void {
+    shard.lastActivityTs = this.now();
+    shard.nextSilenceCheckId = shard.nextMsgId;
+    shard.missedAckRound = false;
+    shard.reconnectAttempt = 0;
+    this.onSocketActivity?.(shard.id);
+  }
+
+  private dropPrimary(shard: MuxShard, socket: WebSocketLike): void {
+    if (shard.socket !== socket) return;
+    shard.socket = null;
+    shard.socketOpen = false;
+    this.clearPendingReqsForSocket(shard, socket);
+    shard.inFlightUnsub.clear();
+    if (shard.controlTimer !== null) clearTimeout(shard.controlTimer);
+    if (shard.lifetimeTimer !== null) clearTimeout(shard.lifetimeTimer);
+    shard.controlTimer = null;
+    shard.lifetimeTimer = null;
+    try {
+      socket.close();
+    } catch {
+      // The socket may already have closed.
+    }
+    // A rotation already in progress owns the replacement (and its own timeout).
+    if (!shard.rotatingSocket) this.scheduleReconnect(shard);
+  }
+
   private abortRotation(shard: MuxShard, socket: WebSocketLike): void {
     if (shard.rotatingControlTimer !== null) {
       clearTimeout(shard.rotatingControlTimer);
@@ -376,16 +444,31 @@ export class BinanceCombinedStreamMux {
     if (shard.disposed || this.closed || shard.streams.size === 0) {
       return;
     }
-    const socket = this.wsFactory(this.url);
+    let socket: WebSocketLike;
+    try {
+      socket = this.wsFactory(this.url);
+    } catch (error) {
+      shard.rotationPending = isRotation;
+      this.onSocketError?.({ shardId: shard.id, error });
+      this.scheduleReconnect(shard);
+      return;
+    }
     if (isRotation) {
       shard.rotatingSocket = socket;
     } else {
       shard.socket = socket;
       shard.socketOpen = false;
+      shard.rotationPending = false;
     }
 
+    const finishHandshake = (): void => {
+      if (shard.openTimer !== openTimer) return;
+      clearTimeout(openTimer);
+      shard.openTimer = null;
+    };
     const handleOpen = (): void => {
-      if (shard.disposed || this.closed) {
+      finishHandshake();
+      if (shard.disposed || this.closed || (socket !== shard.socket && socket !== shard.rotatingSocket)) {
         try {
           socket.close();
         } catch {
@@ -409,7 +492,9 @@ export class BinanceCombinedStreamMux {
       const wasReconnect = shard.reconnectAttempt > 0;
       const reconnectAttemptNum = shard.reconnectAttempt;
       shard.socketOpen = true;
-      shard.reconnectAttempt = 0;
+      shard.lastActivityTs = null;
+      shard.nextSilenceCheckId = shard.nextMsgId;
+      shard.missedAckRound = false;
       for (const streamName of shard.streams.keys()) {
         shard.pendingSub.add(streamName);
       }
@@ -427,7 +512,7 @@ export class BinanceCombinedStreamMux {
     };
 
     const handleMessage = (event: unknown): void => {
-      if (shard.disposed || this.closed) return;
+      if (shard.disposed || this.closed || (socket !== shard.socket && socket !== shard.rotatingSocket)) return;
       try {
         const msgEvent = event as { data?: unknown };
         const parsed = parseCombinedJson(msgEvent?.data);
@@ -467,6 +552,7 @@ export class BinanceCombinedStreamMux {
         if (msgId !== undefined && record.result === null && req && req.socket === socket) {
           if (req.timer !== null) clearTimeout(req.timer);
           shard.pendingControlReqs.delete(msgId);
+          if (socket === shard.socket) this.noteActivity(shard);
           if (req.isRotation && socket === shard.rotatingSocket) {
             for (const name of req.params) {
               shard.rotatingInFlightSub.delete(name);
@@ -485,52 +571,39 @@ export class BinanceCombinedStreamMux {
         if (typeof envelope.stream !== "string" || envelope.data === undefined) return;
         const listeners = shard.streams.get(envelope.stream);
         if (!listeners || listeners.size === 0) return;
+        let accepted = false;
         for (const listener of listeners) {
           try {
-            listener(envelope.data);
+            if (listener(envelope.data) !== false) accepted = true;
           } catch {
             // Isolate individual stream consumer errors
           }
         }
+        if (accepted) this.noteActivity(shard);
       } catch {
         // Ignore malformed combined stream frame
       }
     };
 
     const handleCloseOrError = (event: unknown): void => {
+      finishHandshake();
       if (shard.disposed || this.closed) return;
-      this.clearPendingReqsForSocket(shard, socket);
       const unwrappedError = extractSocketError(event);
       if (shard.rotatingSocket === socket) {
-        if (shard.rotatingControlTimer !== null) {
-          clearTimeout(shard.rotatingControlTimer);
-          shard.rotatingControlTimer = null;
-        }
-        shard.rotatingPendingSub.clear();
-        shard.rotatingInFlightSub.clear();
-        shard.rotatingAckedSub.clear();
-        shard.rotatingSocket = null;
-        shard.rotationPending = true;
+        this.abortRotation(shard, socket);
         this.onSocketError?.({ shardId: shard.id, error: unwrappedError });
-        if (shard.streams.size > 0 && shard.reconnectTimer === null) {
-          this.scheduleReconnect(shard);
-        }
         return;
       }
       if (shard.socket !== socket) return;
-      shard.socket = null;
-      shard.socketOpen = false;
-      shard.inFlightUnsub.clear();
+      this.dropPrimary(shard, socket);
       this.onSocketError?.({ shardId: shard.id, error: unwrappedError });
-      if (shard.lifetimeTimer !== null) {
-        clearTimeout(shard.lifetimeTimer);
-        shard.lifetimeTimer = null;
-      }
-      if (shard.streams.size > 0 && shard.reconnectTimer === null) {
-        this.scheduleReconnect(shard);
-      }
     };
 
+    const openTimer = setTimeout(() => {
+      handleCloseOrError(new Error(`Combined stream handshake timeout after ${HANDSHAKE_TIMEOUT_MS}ms`));
+    }, HANDSHAKE_TIMEOUT_MS);
+    shard.openTimer = openTimer;
+    openTimer.unref?.();
     socket.addEventListener("open", handleOpen);
     socket.addEventListener("message", handleMessage);
     socket.addEventListener("error", handleCloseOrError);
@@ -682,7 +755,7 @@ export class BinanceCombinedStreamMux {
     shard.rotatingSocket = null;
     shard.rotationPending = false;
     shard.socketOpen = true;
-    shard.reconnectAttempt = 0;
+    this.noteActivity(shard);
     if (oldSocket && oldSocket !== socket) {
       this.clearPendingReqsForSocket(shard, oldSocket);
     }
@@ -741,17 +814,7 @@ export class BinanceCombinedStreamMux {
       sent = this.sendControlFrame(shard, shard.socket, "SUBSCRIBE", batch);
     }
     if (!sent && shard.socket !== null && shard.socket.readyState !== 1) {
-      const deadSocket = shard.socket;
-      shard.socket = null;
-      shard.socketOpen = false;
-      try {
-        deadSocket.close();
-      } catch {
-        // Ignore close error on dead socket
-      }
-      if (shard.streams.size > 0 && shard.reconnectTimer === null) {
-        this.scheduleReconnect(shard);
-      }
+      this.dropPrimary(shard, shard.socket);
       return;
     }
     if (shard.pendingUnsub.size > 0 || shard.pendingSub.size > 0) {
@@ -784,13 +847,23 @@ export class BinanceCombinedStreamMux {
         shard.pendingControlReqs.delete(id);
         this.onSocketError?.({
           shardId: shard.id,
-          error: new Error(`Control ${method} ACK timeout after ${this.controlAckTimeoutMs}ms (id=${id})`),
+          error: new ControlAckTimeoutError(`Control ${method} ACK timeout after ${this.controlAckTimeoutMs}ms (id=${id})`),
         });
         if (entry.isRotation || socket === shard.rotatingSocket) {
           this.abortRotation(shard, socket);
           return;
         }
         if (socket === shard.socket) {
+          // Count independent silent rounds, never multiple frames sent together.
+          // Any data or matching ACK since send invalidates that frame as evidence.
+          if (id >= shard.nextSilenceCheckId) {
+            if (shard.missedAckRound) {
+              this.dropPrimary(shard, socket);
+              return;
+            }
+            shard.missedAckRound = true;
+            shard.nextSilenceCheckId = shard.nextMsgId;
+          }
           if (entry.method === "SUBSCRIBE") {
             for (const name of entry.params) {
               if (shard.streams.has(name)) {

@@ -86,6 +86,41 @@ function makeResponse(body: unknown, status = 200) {
 }
 
 describe("L0 market ticker broadcasts and batch snapshots", () => {
+  it("retries a timed out OKX ticker read only once", async () => {
+    let calls = 0;
+    const feed = new CcxtOkxFeed({
+      retryRestPoll: true,
+      fetchFn: async () => {
+        calls += 1;
+        throw new DOMException("request timed out", "TimeoutError");
+      },
+    });
+    cleanups.push(() => feed.close());
+    await expect(feed.fetchMarketTickerSnapshots("okx")).rejects.toThrow(/timed out/);
+    expect(calls).toBe(2);
+  });
+
+  it.each(["binance", "okx"])("retries a reset once and stops on HTTP 429 for %s", async (venue) => {
+    let calls = 0;
+    const fetchFn = async (url: string) => {
+      if (/ticker\/24hr|market\/tickers/.test(url)) {
+        calls += 1;
+        if (calls === 1) {
+          throw Object.assign(new Error("TLS handshake interrupted"), { code: "ECONNRESET" });
+        }
+        return new Response("{}", { status: 429 });
+      }
+      return new Response("[]");
+    };
+    const feed = venue === "binance"
+      ? new CcxtBinanceUsdmFeed({ fetchFn, retryRestPoll: true })
+      : new CcxtOkxFeed({ fetchFn, retryRestPoll: true });
+    cleanups.push(() => feed.close());
+    await expect(feed.fetchMarketTickerSnapshots(venue)).rejects.toThrow(/429|rate limit/i);
+    await expect(feed.fetchMarketTickerSnapshots(venue)).rejects.toThrow();
+    expect(calls).toBe(2);
+  });
+
   it("merges Binance REST 24hr tickers and premiumIndex while skipping delivery contracts", async () => {
     const feed = new CcxtBinanceUsdmFeed({
       now: () => 1_700_000_000_500,

@@ -294,6 +294,38 @@ describe("@talaria/health SystemHealthMonitor", () => {
     expect(monitor.getInstrumentHealth("BINANCE:ETH-USDT-PERP").pauseAlerts).toBe(false);
   });
 
+  it("counts a venue outage once across repeated checks, membership changes and a recovery flap", () => {
+    let now = 1_700_000_000_000;
+    const monitor = createMonitor({ now: () => now, autoResolveMs: 30_000 });
+    const check = (componentId: string, status: "fail" | "pass") => {
+      now += 100;
+      monitor.recordComponentCheck({ componentId, status, venue: "binance", sourceLayer: "data-foundation" });
+    };
+    const active = () => monitor.listAnomalies({ code: "NET_VENUE_UNREACHABLE", status: "active" });
+    check("a", "fail");
+    check("b", "fail");
+    const opened = active()[0]!;
+    check("a", "fail");
+    check("rest", "pass");
+    expect(active()[0]).toEqual(opened);
+    check("c", "fail");
+    expect(active()[0]?.metadata?.failureCount).toBe(3);
+    check("a", "pass");
+    check("b", "pass");
+    check("b", "fail");
+    now += 31_000;
+    expect(active()[0]).toMatchObject({
+      anomalyId: opened.anomalyId, occurrenceCount: 1,
+      metadata: { affectedStreams: ["component:b", "component:c"] },
+    });
+    check("b", "pass");
+    now += 31_000;
+    expect(active()).toHaveLength(0);
+    check("b", "fail");
+    expect(active()[0]?.anomalyId).not.toBe(opened.anomalyId);
+    expect(active()[0]?.occurrenceCount).toBe(1);
+  });
+
   it("does not double-count an anomaly and component check for the same stream or component in NET_VENUE_UNREACHABLE", () => {
     let clock = 1_700_000_000_000;
     const monitor = createMonitor({
