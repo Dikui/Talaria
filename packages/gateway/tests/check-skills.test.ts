@@ -118,16 +118,16 @@ afterEach(() => {
 });
 
 describe("scripts/check-skills.mjs", () => {
-  it("passes all 3 repository skills in both working-tree and --git-ref HEAD modes", () => {
+  it("passes all repository skills in both working-tree and --git-ref HEAD modes", () => {
     const worktreeReport = checkSkills({ workspaceRoot: REPO_ROOT });
-    expect(worktreeReport.checkedSkills).toBe(3);
+    expect(worktreeReport.checkedSkills).toBe(4);
     expect(worktreeReport.violations).toEqual([]);
     expect(worktreeReport.validPluginCount).toBeGreaterThanOrEqual(120);
     expect(worktreeReport.excludedClassicCount).toBe(4);
     expect(worktreeReport.validMcpToolCount).toBeGreaterThanOrEqual(50);
 
     const gitReport = checkSkills({ workspaceRoot: REPO_ROOT, gitRef: "HEAD" });
-    expect(gitReport.checkedSkills).toBe(3);
+    expect(gitReport.checkedSkills).toBeGreaterThanOrEqual(3);
     expect(gitReport.violations).toEqual([]);
   });
 

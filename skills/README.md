@@ -10,11 +10,12 @@
   - 可选参考文档置于同目录 `references/` 下，并确保相对链接可达；
   - **禁止创建 `skills/_shared/`，禁止任何 `../` 跨技能引用**；每份技能单装即可独立使用。
 
-当前内置 3 份技能：
+当前内置 4 份技能：
 
 - `price-action-pa`：裸 K 与价格行为（PA）默认波段研判与 LWP 门禁
 - `beyond-candlesticks`：Steve Nison《日本蜡烛图技术新解》蜡烛图形态与新价图研判
 - `adaptive-level-commander`：多周期关键位、`indicator.market-regime` 自适应总控与 `AgentReplay` 回放沙箱协议
+- `fangfangtu-price-action`：方方土 × Al Brooks 价格行为学全套体系（市场周期四阶段、`Always In`、`H1/H2` 数 K 线、`MM/AR` 目标与跨市场/期权/A 股适配）
 
 ## 2. 外部宿主接入方式
 
@@ -27,6 +28,7 @@ Talaria **不自造跨平台技能包管理器**，开发期推荐使用以下�
    ln -s /path/to/Talaria/skills/price-action-pa ~/.agents/skills/price-action-pa
    ln -s /path/to/Talaria/skills/beyond-candlesticks ~/.agents/skills/beyond-candlesticks
    ln -s /path/to/Talaria/skills/adaptive-level-commander ~/.agents/skills/adaptive-level-commander
+   ln -s /path/to/Talaria/skills/fangfangtu-price-action ~/.agents/skills/fangfangtu-price-action
    ```
 
 2. **标准社区 CLI**：
