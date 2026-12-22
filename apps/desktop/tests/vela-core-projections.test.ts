@@ -1658,3 +1658,42 @@ describe("vela-core-projections", () => {
     harness.chart.destroy();
   });
 });
+
+it("renders BOS follow-through as localized read-only labels in live and replay charts", () => {
+  const bars = makeSampleOhlcvBars(4);
+  const controller = new VelaCoreProjectionController({ autoRegister: false });
+  const pluginId = "structure.bos-choch";
+  const overlay: ChartOverlay = {
+    overlayId: "bos-choch:bos-bearish:1:2:follow:1",
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    kind: "annotation",
+    source: "SCRIPT",
+    pluginId,
+    title: "Bearish BOS (110) · 1 Hold · boundary +1 · body +0.5 · progress -1 · retest -2 ticks",
+    geometry: {
+      kind: "annotation",
+      anchor: { ts: bars[2]!.time, price: assertDecimalStr("110.2") },
+      text: "1 Hold",
+    },
+    lineage: [],
+    createdTs: BASE_TS,
+    updatedTs: BASE_TS,
+    active: true,
+  };
+  const input = { pluginId, bars, seriesByPlugin: {}, overlays: [overlay] };
+  controller.setLocale("zh-CN");
+  try {
+    expect(projectCorePluginOutput(input).labels).toEqual([
+      expect.objectContaining({
+        x: bars[2]!.time, y: 110.2, style: "label_down", text: "1 守位",
+        tooltip: "看跌 BOS（110） · 1 守位 · 距突破位 +1 · 实体 +0.5 · 较前收 -1 · 极值距突破位 -2 跳",
+      }),
+    ]);
+    expect(localizePluginParamLabel("zh-CN", "showFollowThrough")).toBe("突破后 3 根跟随");
+  } finally {
+    controller.setLocale("en");
+  }
+  expect(projectCorePluginOutput({ ...input, includeEditableOverlays: true }).labels?.[0])
+    .toMatchObject({ text: "1 Hold", tooltip: overlay.title });
+});

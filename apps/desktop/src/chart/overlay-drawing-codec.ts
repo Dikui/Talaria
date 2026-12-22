@@ -243,6 +243,13 @@ export function normalizeDrawingTimestamp(time: number): number {
   return Math.max(0, Math.round(time));
 }
 
+export function isBosFollowThrough(overlay: ChartOverlay): boolean {
+  return overlay.source === "SCRIPT" &&
+    overlay.pluginId === "structure.bos-choch" &&
+    overlay.kind === "annotation" &&
+    /:follow:[123]$/.test(overlay.overlayId);
+}
+
 /**
  * Returns true if the overlay should be rendered as an interactive Vela drawing
  * rather than a read-only core indicator primitive.
@@ -251,7 +258,7 @@ export function isEditableDrawingOverlay(overlay: ChartOverlay): boolean {
   if (!overlay.active) {
     return false;
   }
-  if (overlay.kind === "confluence_band") {
+  if (overlay.kind === "confluence_band" || isBosFollowThrough(overlay)) {
     return false;
   }
   return (

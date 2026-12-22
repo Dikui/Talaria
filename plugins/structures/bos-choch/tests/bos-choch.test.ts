@@ -4,7 +4,7 @@
  * Scale: small | Kind: spec
  */
 import { describe, expect, it } from "vitest";
-import { assertDecimalStr, type BarRecord, type PointInTimeView } from "@talaria/types";
+import { assertDecimalStr, subDec, type BarRecord, type PointInTimeView } from "@talaria/types";
 import { createPluginReadonlyContext } from "@talaria/plugin-sdk";
 import { PLUGIN_BOS_CHOCH_ID, bosChochPlugin } from "../src/index.js";
 
@@ -182,5 +182,82 @@ describe("@talaria/plugin-bos-choch", () => {
     const ctx = createPluginReadonlyContext(makeView([]));
     expect(() => bosChochPlugin.compute(ctx, { confirmBars: 0 })).toThrow(RangeError);
     expect(() => bosChochPlugin.compute(ctx, { maxEvents: 101 })).toThrow(RangeError);
+  });
+});
+
+// ADR-0007: a later close may add evidence, never revise an earlier observation.
+describe("BOS follow-through", () => {
+  const bars = [
+    makeBar(0, "100", "102", "96", "101"),
+    makeBar(1, "101", "110", "99", "108"),
+    makeBar(2, "108", "108", "95", "97"),
+    makeBar(3, "97", "100", "90", "92"),
+    makeBar(4, "92", "105", "91", "104"),
+    makeBar(5, "104", "115", "103", "112"),
+    makeBar(6, "110.5", "113", "109.8", "111"),
+    makeBar(7, "111", "111", "106", "109.9"),
+    makeBar(8, "109.9", "116", "109", "114"),
+    makeBar(9, "114", "115", "110", "111"),
+  ];
+  function observe(input: BarRecord[], cutoffTs?: number) {
+    const ctx = createPluginReadonlyContext(makeView(input, cutoffTs));
+    return bosChochPlugin.compute(ctx, { confirmBars: 1, showFollowThrough: true });
+  }
+
+  it("shows each close separately without converting a hold or a reclaim into a trade signal", () => {
+    const snapshot = observe(bars);
+    expect(snapshot.signals).toEqual([]);
+    const [line, ...notes] = snapshot.overlays!;
+    expect(notes.map((o) => o.geometry)).toEqual([
+      { kind: "annotation", anchor: { ts: bars[6]!.tsEvent, price: "109.8" }, text: "1 Hold" },
+      { kind: "annotation", anchor: { ts: bars[7]!.tsEvent, price: "106" }, text: "2 Inside" },
+      { kind: "annotation", anchor: { ts: bars[8]!.tsEvent, price: "109" }, text: "3 Reclaim" },
+    ]);
+    expect(notes[0]?.key).toBe(`${line!.key}:follow:1`);
+    expect(notes[0]?.title).toContain("body +0.5");
+    expect(notes[0]?.title).toContain("progress -1");
+    expect(notes[0]?.title).toContain("retest -2 ticks");
+  });
+
+  it("distinguishes a close on the level from a directional advance on a bearish BOS", () => {
+    const mirror = (price: BarRecord["close"]) => subDec(assertDecimalStr("220"), price);
+    const bearish = bars.slice(0, 6).map((bar) => ({
+      ...bar, open: mirror(bar.open), high: mirror(bar.low), low: mirror(bar.high), close: mirror(bar.close),
+    }));
+    const notes = observe([
+      ...bearish,
+      makeBar(6, "108", "110.2", "106", "107"),
+      makeBar(7, "107", "111", "107", "110"),
+    ]).overlays!.slice(1);
+    expect(notes.map((o) => o.geometry)).toEqual([
+      { kind: "annotation", anchor: { ts: bars[6]!.tsEvent, price: "110.2" }, text: "1 Advance" },
+      { kind: "annotation", anchor: { ts: bars[7]!.tsEvent, price: "111" }, text: "2 At level" },
+    ]);
+    expect(notes[0]?.title).toBe("Bearish BOS (110) · 1 Advance · boundary +3 · body +1 · progress +1 · retest -2 ticks");
+  });
+
+  it("stops at a missing or open bar and never borrows the next available close", () => {
+    const prefix = bars.slice(0, 7);
+    const cutoff = bars[6]!.tsAvailable;
+    const first = observe(prefix);
+    expect(first.overlays).toHaveLength(2);
+    expect(observe(bars, cutoff)).toEqual(first);
+    expect(observe([...prefix, bars[8]!])).toEqual(first);
+    expect(observe([...prefix, { ...bars[7]!, isClosed: false }])).toEqual(first);
+    expect(observe(bars).overlays!.slice(0, 2)).toEqual(first.overlays);
+  });
+
+  it("leaves original signals intact, never annotates CHoCH and defaults to off", () => {
+    const reversal = [...bars.slice(0, 8), makeBar(8, "109.9", "112", "86", "88")];
+    const ctx = createPluginReadonlyContext(makeView(reversal));
+    const original = bosChochPlugin.compute(ctx, { confirmBars: 1 });
+    expect(original.overlays?.map((o) => o.title)).toEqual(["Bullish BOS (110)", "Bearish CHoCH (90)"]);
+    expect(observe(reversal).signals).toEqual(original.signals);
+    const next = [...reversal, makeBar(9, "88", "89", "84", "85")];
+    const capped = bosChochPlugin.compute(createPluginReadonlyContext(makeView(next)), {
+      confirmBars: 1, showFollowThrough: true, maxEvents: 1,
+    });
+    expect(capped.overlays?.map((o) => o.title)).toEqual(["Bearish CHoCH (90)"]);
+    expect(() => bosChochPlugin.compute(ctx, { showFollowThrough: "false" as unknown as boolean })).toThrow(TypeError);
   });
 });

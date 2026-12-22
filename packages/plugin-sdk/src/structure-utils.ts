@@ -1,4 +1,5 @@
-import { assertDecimalStr, cmpDec, type BarRecord, type DecimalStr } from "@talaria/types";
+import { assertDecimalStr, cmpDec, divDec, subDec, type BarRecord, type DecimalStr } from "@talaria/types";
+import { computeBarCloseTs } from "./context.js";
 
 export type SwingPivotKind = "high" | "low";
 
@@ -198,4 +199,46 @@ export function detectMarketStructureBreaks(
   }
 
   return breaks;
+}
+
+export type FollowThroughState = "Advance" | "Hold" | "Inside" | "At level" | "Reclaim";
+
+const ZERO = assertDecimalStr("0");
+
+/** Input is the same ordered, closed, point-in-time series used to identify the break. */
+export function observeBosFollowThrough(
+  bars: readonly BarRecord[],
+  event: MarketStructureBreak,
+  priceTick: DecimalStr,
+) {
+  const observations = [];
+  if (event.breakKind !== "bos") return [];
+  const bullish = event.direction === "bullish";
+  const distance = (to: DecimalStr, from: DecimalStr) =>
+    bullish ? subDec(to, from) : subDec(from, to);
+  let wasInside = false;
+  for (let step = 1; step <= 3; step++) {
+    const index = event.breakBarIndex + step;
+    const prev = bars[index - 1];
+    const bar = bars[index];
+    if (!prev || !bar || !bar.isClosed) break;
+    if (bar.tsEvent !== computeBarCloseTs(prev.tsEvent, prev.timeframe)) break;
+    const boundary = distance(bar.close, event.levelPrice);
+    const progress = distance(bar.close, prev.close);
+    const side = cmpDec(boundary, ZERO);
+    let state: FollowThroughState;
+    if (side < 0) state = "Inside";
+    else if (side === 0) state = "At level";
+    else if (wasInside) state = "Reclaim";
+    else state = cmpDec(progress, ZERO) > 0 ? "Advance" : "Hold";
+    const extreme = bullish ? bar.low : bar.high;
+    observations.push({
+      step, state, tsEvent: bar.tsEvent, extreme, boundary, progress,
+      body: distance(bar.close, bar.open),
+      retestTicks: divDec(distance(extreme, event.levelPrice), priceTick),
+    });
+    // A touch alone does not undo a previous close back inside the range.
+    if (side !== 0) wasInside = side < 0;
+  }
+  return observations;
 }

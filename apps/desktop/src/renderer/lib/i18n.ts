@@ -6649,6 +6649,7 @@ const PLUGIN_PARAM_LABEL_ZH: Readonly<Record<string, string>> = {
   signalPeriod: "信号线周期",
   resetMode: "重置模式",
   confirmBars: "两侧确认 K 线数",
+  showFollowThrough: "突破后 3 根跟随",
   maxPullbackBars: "最大回踩 K 线数",
   oversold: "超卖阈值",
   overbought: "超买阈值",

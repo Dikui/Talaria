@@ -1,4 +1,6 @@
+import { assertDecimalStr, cmpDec, type DecimalStr } from "@talaria/types";
 import {
+  observeBosFollowThrough,
   detectMarketStructureBreaks,
   type ChartOverlayPrimitive,
   type MarketStructureBreak,
@@ -14,6 +16,7 @@ export const PLUGIN_BOS_CHOCH_ID = "structure.bos-choch" as const;
 export interface BosChochParams {
   readonly confirmBars?: number;
   readonly maxEvents?: number;
+  readonly showFollowThrough?: boolean;
 }
 
 const DEFAULT_CONFIRM_BARS = 3;
@@ -25,7 +28,7 @@ const MAX_MAX_EVENTS = 100;
 
 export const BOS_CHOCH_MANIFEST: PluginManifest = {
   id: PLUGIN_BOS_CHOCH_ID,
-  version: "0.1.0",
+  version: "0.2.0",
   kind: "structure",
   displayName: "BOS / CHoCH",
   description:
@@ -38,6 +41,12 @@ export const BOS_CHOCH_MANIFEST: PluginManifest = {
       defaultValue: DEFAULT_CONFIRM_BARS,
       min: MIN_CONFIRM_BARS,
       max: MAX_CONFIRM_BARS,
+    },
+    showFollowThrough: {
+      type: "boolean",
+      label: "Show 3-bar BOS follow-through",
+      description: "Annotate the next three closes against the original level and previous close. No extra signals.",
+      defaultValue: false,
     },
     maxEvents: {
       type: "integer",
@@ -87,6 +96,9 @@ function resolveAndValidateParams(params: BosChochParams = {}): {
   readonly confirmBars: number;
   readonly maxEvents: number;
 } {
+  if (params.showFollowThrough !== undefined && typeof params.showFollowThrough !== "boolean") {
+    throw new TypeError("showFollowThrough must be boolean");
+  }
   const confirmBars = params.confirmBars ?? DEFAULT_CONFIRM_BARS;
   const maxEvents = params.maxEvents ?? DEFAULT_MAX_EVENTS;
   validateIntParam("confirmBars", confirmBars, MIN_CONFIRM_BARS, MAX_CONFIRM_BARS);
@@ -113,6 +125,14 @@ function buildBreakSignalName(
 ): "bos_bullish" | "bos_bearish" | "choch_bullish" | "choch_bearish" {
   return `${evt.breakKind}_${evt.direction}`;
 }
+
+const ZERO = assertDecimalStr("0");
+
+function signed(value: DecimalStr): string {
+  return cmpDec(value, ZERO) > 0 ? `+${value}` : value;
+}
+
+export { observeBosFollowThrough };
 
 export const bosChochPlugin: TalariaPlugin<BosChochParams, PluginComputedResult> = {
   manifest: BOS_CHOCH_MANIFEST,
@@ -147,6 +167,30 @@ export const bosChochPlugin: TalariaPlugin<BosChochParams, PluginComputedResult>
         extendRight: false,
       },
     }));
+
+    if (params.showFollowThrough) {
+      for (const event of recentBreaks) {
+        const key = buildBreakOverlayKey(ctx.instrument.instrumentId, ctx.timeframe, event);
+        const observations = observeBosFollowThrough(visibleClosedBars, event, ctx.instrument.priceTick);
+        for (const point of observations) {
+          const text = `${point.step} ${point.state}`;
+          overlays.push({
+            key: `${key}:follow:${point.step}`,
+            kind: "annotation",
+            timeframe: ctx.timeframe,
+            title: [
+              formatBreakTitle(event),
+              text,
+              `boundary ${signed(point.boundary)}`,
+              `body ${signed(point.body)}`,
+              `progress ${signed(point.progress)}`,
+              `retest ${signed(point.retestTicks)} ticks`,
+            ].join(" · "),
+            geometry: { kind: "annotation", anchor: { ts: point.tsEvent, price: point.extreme }, text },
+          });
+        }
+      }
+    }
 
     const latestBarTs = visibleClosedBars.reduce(
       (maxTs, bar) => (bar.tsEvent > maxTs ? bar.tsEvent : maxTs),

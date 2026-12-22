@@ -510,7 +510,7 @@ describe("Look-Ahead Parity Audit", () => {
     await extDf.close();
   });
 
-  it("verifies look-ahead and future-append invariance for structure.auto-trendlines (dual engines) and structure.auto-fibonacci", async () => {
+  it("verifies look-ahead and future-append invariance for BOS follow-through, auto-trendlines and auto-fibonacci", async () => {
     const pastDir = makeTempDir();
     const extDir = makeTempDir();
     const pastDf = new TalariaDataFoundation({ dataDir: pastDir, flushThreshold: 100 });
@@ -556,9 +556,13 @@ describe("Look-Ahead Parity Audit", () => {
     ];
 
     const configs: Array<{
-      readonly pluginId: "structure.auto-trendlines" | "structure.auto-fibonacci";
+      readonly pluginId: "structure.bos-choch" | "structure.auto-trendlines" | "structure.auto-fibonacci";
       readonly params: Record<string, unknown>;
     }> = [
+      {
+        pluginId: "structure.bos-choch",
+        params: { confirmBars: 2, showFollowThrough: true },
+      },
       {
         pluginId: "structure.auto-trendlines",
         params: {
@@ -639,6 +643,9 @@ describe("Look-Ahead Parity Audit", () => {
           registry.validateParams(cfg.pluginId, cfg.params),
         );
       expect(out.overlays?.length ?? 0).toBeGreaterThan(0);
+      if (cfg.pluginId === "structure.bos-choch") {
+        expect(out.overlays?.some((item) => item.kind === "annotation")).toBe(true);
+      }
 
       const lookAheadReport = await scanner.runLookAheadAudit({
         instrumentId: "BTC-USDT-PERP",

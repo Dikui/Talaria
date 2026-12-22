@@ -64,7 +64,7 @@ import {
   localizePluginSeriesLabel,
   type WorkbenchLocale,
 } from "../renderer/lib/i18n.js";
-import { isEditableDrawingOverlay } from "./overlay-drawing-codec.js";
+import { isBosFollowThrough, isEditableDrawingOverlay } from "./overlay-drawing-codec.js";
 import {
   buildActiveRoundBarrierPriceLines,
   projectBacktestReportToTradeExecutions,
@@ -1181,7 +1181,8 @@ function projectOverlaysToNativePrimitives(
         break;
       case "annotation": {
         const isTrigger = overlay.overlayId.startsWith("replay-trigger:");
-        const isShort = /\bSHORT\b/i.test(g.text);
+        const follow = isBosFollowThrough(overlay);
+        const isShort = follow ? overlay.title.startsWith("Bearish BOS") : /\bSHORT\b/i.test(g.text);
         labels.push({
           id: overlay.overlayId,
           paneId: "price",
@@ -1189,7 +1190,8 @@ function projectOverlaysToNativePrimitives(
           x: g.anchor.ts,
           y: Number(g.anchor.price),
           yloc: "price",
-          text: g.text,
+          text: follow ? localizePluginOverlayTitle(g.text, projectionRegistry.locale) : g.text,
+          ...(follow ? { tooltip: localizePluginOverlayTitle(overlay.title, projectionRegistry.locale) } : {}),
           style: isShort ? "label_down" : "label_up",
           color: isTrigger ? "#f59e0b" : color,
           textColor: isTrigger ? "#0f172a" : "#ffffff",

@@ -681,11 +681,29 @@ export function localizeAgentReplayRationale(
   return rationale;
 }
 
+const BOS_FOLLOW_STATES: Readonly<Record<string, string>> = {
+  Advance: "推进",
+  Hold: "守位",
+  "At level": "触线",
+  Inside: "收回",
+  Reclaim: "重返",
+};
+
 export function localizePluginOverlayTitle(
   title: string,
   locale: DesktopLocale,
 ): string {
   if (locale !== "zh-CN") return title;
+
+  const follow = /^([123]) (Advance|Hold|At level|Inside|Reclaim)$/.exec(title);
+  if (follow) return `${follow[1]} ${BOS_FOLLOW_STATES[follow[2]!]}`;
+
+  const details = /^((?:Bullish|Bearish) BOS \([^)]+\)) · ([123] [^·]+) · boundary (\S+) · body (\S+) · progress (\S+) · retest (\S+) ticks$/.exec(title);
+  if (details) {
+    const level = localizePluginOverlayTitle(details[1]!, locale);
+    const state = localizePluginOverlayTitle(details[2]!, locale);
+    return `${level} · ${state} · 距突破位 ${details[3]} · 实体 ${details[4]} · 较前收 ${details[5]} · 极值距突破位 ${details[6]} 跳`;
+  }
 
   let m = /^Swing (High|Low) \(([^)]+)\)$/.exec(title);
   if (m) return `波段${m[1] === "High" ? "高点" : "低点"}（${m[2]}）`;

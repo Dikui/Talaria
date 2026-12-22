@@ -83,6 +83,7 @@ describe("PluginRegistry", () => {
     });
 
     expect(registry.validateParams("structure.bos-choch", {})).toEqual({
+      showFollowThrough: false,
       confirmBars: 3,
       maxEvents: 20,
     });
