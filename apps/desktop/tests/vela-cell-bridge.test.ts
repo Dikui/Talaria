@@ -91,6 +91,28 @@ function makeBarRecords(
   }));
 }
 
+function makeZone(endTs?: number): ChartOverlay {
+  return {
+    overlayId: endTs === undefined ? "open" : "fixed",
+    instrumentId: INSTRUMENTS[0]!.instrumentId,
+    timeframe: "4h",
+    kind: "zone",
+    source: "AI",
+    title: "Test zone",
+    geometry: {
+      kind: "zone",
+      startTs: BASE_TS,
+      ...(endTs !== undefined ? { endTs } : {}),
+      upperPrice: assertDecimalStr("50100"),
+      lowerPrice: assertDecimalStr("50050"),
+    },
+    lineage: [],
+    createdTs: BASE_TS,
+    updatedTs: BASE_TS,
+    active: true,
+  };
+}
+
 function createSpyCell(
   id: string,
   initialSymbol: string,
@@ -206,7 +228,7 @@ function createSpyCell(
   };
 
   const dataFeed: MarketDataFeed = {
-    load: async () => bars.map((b) => ({ ...b })),
+    load: async (cfg) => (cfg.data ?? bars).map((b) => ({ ...b })),
     subscribe: () => () => {},
   };
 
@@ -510,6 +532,59 @@ afterEach(() => {
 });
 
 describe("vela-cell-bridge", () => {
+  it("extends an open zone to the cell's last loaded bar and follows the replay cursor", async () => {
+    const c = createSpyCell("c1", INSTRUMENTS[0]!.instrumentId, "60", makeOhlcvBars());
+    await c.cell.chart.ready();
+    const handle = attachVelaCoreBridge(createFakeWorkspace([c]).ws, {
+      gatewayClient: makeFakeGatewayClient({ listOverlays: async () => [makeZone()] }),
+      instruments: INSTRUMENTS,
+    });
+    try {
+      await handle.refreshAll();
+      const end = () => c.getSyncedDrawings()[0]?.anchors[1]?.time;
+      expect(end()).toBe(BASE_TS + 4 * STEP_MS);
+      await c.cell.chart.replay.start({ from: BASE_TS + STEP_MS });
+      expect(end()).toBe(BASE_TS + STEP_MS);
+      handle.syncMarketData(c.cell.symbol, "1h", { bars: makeBarRecords() });
+      expect(end()).toBe(BASE_TS + STEP_MS);
+      c.cell.chart.replay.step();
+      expect(end()).toBe(BASE_TS + 2 * STEP_MS);
+      c.cell.chart.replay.stop();
+      expect(end()).toBe(BASE_TS + 4 * STEP_MS);
+      await c.cell.chart.setMarket({ data: makeOhlcvBars(7), force: true });
+      expect(end()).toBe(BASE_TS + 6 * STEP_MS);
+    } finally {
+      handle.detach();
+      c.cell.chart.destroy();
+    }
+  });
+
+  it("extends only open zones when bars arrive after overlays without creating undo steps", async () => {
+    const c = createSpyCell("c1", INSTRUMENTS[0]!.instrumentId, "60", []);
+    await c.cell.chart.ready();
+    const gatewayClient = makeFakeGatewayClient({
+      listOverlays: async () => [makeZone(), makeZone(BASE_TS + STEP_MS)],
+    });
+    const handle = attachVelaCoreBridge(createFakeWorkspace([c]).ws, { gatewayClient, instruments: INSTRUMENTS });
+    try {
+      await handle.refreshAll();
+      const ends = () => c.getSyncedDrawings().map((d) => d.anchors[1]?.time);
+      const fixed = BASE_TS + STEP_MS;
+      handle.syncMarketData(c.cell.symbol, "1h", { bars: makeBarRecords() });
+      expect(ends()).toEqual([BASE_TS + 4 * STEP_MS, fixed]);
+      handle.syncMarketData(c.cell.symbol, "1h", { bars: makeBarRecords(c.cell.symbol, 6) });
+      expect(ends()).toEqual([BASE_TS + 5 * STEP_MS, fixed]);
+      handle.syncMarketData(c.cell.symbol, "1h", { bars: makeBarRecords() });
+      handle.syncMarketData(c.cell.symbol, "4h", { bars: makeBarRecords(c.cell.symbol, 8) });
+      expect(ends()).toEqual([BASE_TS + 5 * STEP_MS, fixed]);
+      expect(c.cell.chart.drawings.canUndo()).toBe(false);
+      expect(gatewayClient.editOverlayAsHuman).not.toHaveBeenCalled();
+    } finally {
+      handle.detach();
+      c.cell.chart.destroy();
+    }
+  });
+
   it("manages DrawingBridge lifecycle via cell:created and cell:destroyed", async () => {
     const c1 = createSpyCell("c1", "BINANCE:BTC-USDT-PERP", "60", makeOhlcvBars());
     await c1.cell.chart.ready();

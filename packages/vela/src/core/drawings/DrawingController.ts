@@ -348,6 +348,23 @@ export class DrawingController {
         }
     }
 
+    /** Only move edges still at the previous clock time. A user-resized edge stays fixed. */
+    syncBoxEndTimes(ids: ReadonlySet<string>, previous: number | undefined, next: number | undefined): void {
+        if (!ids.size || previous === next) return;
+        const move = (box: Pick<SerializedDrawing, 'type' | 'anchors'>): boolean => {
+            const [start, end] = box.anchors;
+            if (box.type !== 'box' || !start || !end || end.time !== Math.max(start.time, previous ?? start.time)) return false;
+            const time = Math.max(start.time, next ?? start.time);
+            if (time === end.time) return false;
+            end.time = time;
+            return true;
+        };
+        this.history.rebase(({ drawings }) => {
+            for (const drawing of drawings) if (ids.has(drawing.id)) move(drawing);
+        });
+        this.store.rebase(ids, move);
+    }
+
     /** Apply several partial records as ONE undo step (e.g. hiding/locking/reordering a group). */
     updateMany(patches: ReadonlyArray<{ id: string; patch: Partial<SerializedDrawing> }>): void {
         this.history.begin(this.store.serialize());

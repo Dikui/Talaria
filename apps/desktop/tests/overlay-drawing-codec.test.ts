@@ -411,6 +411,25 @@ describe("overlay-drawing-codec", () => {
     });
   });
 
+  it("places the complete price zone title outside its right edge", () => {
+    const zone = makeOverlay({
+      overlayId: "ai-zone",
+      kind: "zone",
+      source: "AI",
+      title: "前高区｜观察回踩",
+      geometry: {
+        kind: "zone",
+        lowerPrice: assertDecimalStr("50000"),
+        upperPrice: assertDecimalStr("50050"),
+        startTs: 1_700_000_000_000,
+      },
+    });
+    expect(overlayToSerializedDrawing(zone)?.text).toMatchObject({
+      value: zone.title,
+      outsideRight: true,
+    });
+  });
+
   it("enables dashed 50% Box midline props for structure.trading-range zones without altering ordinary zones", () => {
     const rangeOverlay = makeOverlay({
       overlayId: "ov-range-codec-1",

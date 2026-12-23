@@ -225,8 +225,22 @@ export class DrawingBridge {
     this.notifyToolbarListeners();
   }
 
+  /** A new bar changes the projected right edge even when the persisted zone is unchanged. */
+  syncFallbackEndTs(next: number | undefined): void {
+    const previous = this.context.fallbackEndTs;
+    if (previous === next) return;
+    this.context = { ...this.context, fallbackEndTs: next };
+    if (!this.chart || this.readOnly) return;
+    const ids = new Set<string>();
+    for (const [id, overlay] of this.knownOverlayByDrawingId) {
+      if (overlay.geometry.kind === "zone" && overlay.geometry.endTs === undefined) ids.add(id);
+    }
+    if (ids.size) this.chart.drawings.syncBoxEndTimes(ids, previous, next);
+  }
+
   syncOverlays(overlays: readonly ChartOverlay[], context: DrawingBridgeContext): void {
     const prevInstrumentId = this.context.instrumentId;
+    if (prevInstrumentId === context.instrumentId) this.syncFallbackEndTs(context.fallbackEndTs);
     this.context = context;
     if (!this.chart) return;
 

@@ -1361,6 +1361,8 @@ describe("vela-core-projections", () => {
     expect(fibOut.boxes![0]).toMatchObject({
       borderStyle: "dashed",
       hAlign: "right",
+      textOutsideRight: true,
+      extend: "none",
     });
     expect(fibOut.priceLines).toHaveLength(2);
     expect(fibOut.priceLines![0]).toMatchObject({

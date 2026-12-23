@@ -11,6 +11,7 @@ import type { VelaTheme } from '../../core/options';
 import { sampleScaledLinePoints } from '../../core/drawings/scale-curve';
 import { dashPattern, extendEndpoints, contrastColor, namedFontSize, autoFontSize } from './drawing-geometry';
 import { wrapTextLines } from './text-wrap';
+import { paintBoxSideLabel } from './box-side-label';
 
 /** The full set of Pine drawings for one indicator, batched into one pass. */
 export interface DrawingSet {
@@ -497,7 +498,17 @@ export class DrawingSceneRenderer {
                 ctx.strokeRect(left, top, w, h);
                 ctx.setLineDash([]);
             }
-            if (bx.text) this.drawBoxText(ctx, bx, left, top, w, h);
+            if (bx.text && bx.textOutsideRight) {
+                const size = fontSizePx(bx.textSize);
+                const family = bx.fontFamily === 'monospace' ? 'monospace' : this.deps.theme.fontFamily;
+                ctx.font = `${bx.italic ? 'italic ' : ''}${bx.bold ? 'bold ' : ''}${size}px ${family}`;
+                ctx.fillStyle = bx.textColor ?? contrastColor(bx.bgColor);
+                paintBoxSideLabel(
+                    ctx, bx.text, size, { right, top, bottom },
+                    { width: W, top: 0, height: H, bodySpacing: Math.abs(xOf(1) - xOf(0)) },
+                    this.deps.theme.background,
+                );
+            } else if (bx.text) this.drawBoxText(ctx, bx, left, top, w, h);
         }
     }
 

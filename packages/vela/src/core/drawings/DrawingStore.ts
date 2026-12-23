@@ -67,6 +67,16 @@ export class DrawingStore {
         return d;
     }
 
+    /** Rebase host-driven geometry in one renderer update, without replacing the drawings. */
+    rebase(ids: ReadonlySet<string>, apply: (drawing: Drawing) => boolean): void {
+        let changed = false;
+        for (const id of ids) {
+            const drawing = this.byId.get(id);
+            if (drawing && apply(drawing)) changed = true;
+        }
+        if (changed) this.emit();
+    }
+
     /** Every drawing in paint order (ascending z). */
     all(): Drawing[] {
         return [...this.byId.values()].sort((a, b) => a.zIndex - b.zIndex);

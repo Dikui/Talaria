@@ -59,6 +59,15 @@ function placed(type: SerializedDrawing['type'], extra: Partial<SerializedDrawin
 }
 
 describe('a tool remembers its settings for the next drawing', () => {
+    it('keeps a price zone title placement local to its box', () => {
+        const { ctrl } = setup();
+        ctrl.add('box', {
+            anchors: ANCHORS,
+            text: { value: 'Range', size: 'tiny', hAlign: 'right', vAlign: 'center', outsideRight: true },
+        });
+        expect(ctrl.toolDefaults().box?.text?.outsideRight).toBeUndefined();
+    });
+
     it('a trend line drawn after a styled one keeps its color, width and label styling, but not its words', () => {
         const { port, ctrl } = setup();
         port.fire({ kind: 'create', doc: placed('trendline') });

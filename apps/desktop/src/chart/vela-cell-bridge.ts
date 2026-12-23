@@ -519,6 +519,10 @@ function supportsPricePaneMetrics(chart: Vela | undefined): boolean {
   return typeof renderer?.getPricePaneMetrics === "function";
 }
 
+function lastChartBarTime(chart: Vela): number | undefined {
+  return chart.bars?.().at(-1)?.time;
+}
+
 interface CellBindingRecord {
   readonly cell: VelaWorkspaceCellLike;
   readonly drawingBridge: DrawingBridge;
@@ -717,6 +721,8 @@ export class VelaCellBridgeCoordinator {
       const nextInstrumentId = this.resolveCellInstrumentId(binding.cell);
       if (nextInstrumentId !== binding.instrumentId) {
         binding.instrumentId = nextInstrumentId;
+        binding.bars = [];
+        binding.fallbackEndTs = lastChartBarTime(binding.cell.chart);
         binding.drawingBridge.onInstrumentChanged(nextInstrumentId);
         this.projectionController.setChartMarket(
           binding.cell.id,
@@ -1364,6 +1370,8 @@ export class VelaCellBridgeCoordinator {
         }
         binding.instrumentId = prevCtx.instrumentId;
         binding.timeframe = prevTalariaTf;
+        binding.bars = [];
+        binding.fallbackEndTs = lastChartBarTime(binding.cell.chart);
         binding.drawingBridge.onInstrumentChanged(prevCtx.instrumentId);
         this.projectionController.setChartMarket(
           binding.cell.id,
@@ -1667,7 +1675,8 @@ export class VelaCellBridgeCoordinator {
 
     const instrumentId = this.resolveCellInstrumentId(cell);
     const timeframe = this.resolveCellTimeframe(cell);
-    const context = this.buildDrawingContext(instrumentId, undefined, cell.chart);
+    const fallbackEndTs = lastChartBarTime(cell.chart);
+    const context = this.buildDrawingContext(instrumentId, fallbackEndTs, cell.chart);
 
     const drawingBridge = new DrawingBridge(context);
     const record: CellBindingRecord = {
@@ -1676,6 +1685,7 @@ export class VelaCellBridgeCoordinator {
       unsubs: [],
       instrumentId,
       timeframe,
+      fallbackEndTs,
       readOnly: false,
       persistedOverlays: [],
       projectedOverlays: [],
@@ -1755,6 +1765,17 @@ export class VelaCellBridgeCoordinator {
         cell.chart.on("market:changed", () => {
           this.handleCellMarketChanged(record);
         }),
+        cell.chart.on("load:end", () => {
+          // A switch loads the new series before market:changed commits the new binding.
+          if (
+            this.resolveCellInstrumentId(cell) !== record.instrumentId ||
+            this.resolveCellTimeframe(cell) !== record.timeframe
+          ) return;
+          this.syncZoneEnd(record, lastChartBarTime(cell.chart));
+        }),
+        cell.chart.on("bar", (bar) => this.syncZoneEnd(record, bar.time)),
+        cell.chart.on("replay:start", ({ cursorTime }) => this.syncZoneEnd(record, cursorTime)),
+        cell.chart.on("replay:end", () => this.syncZoneEnd(record, lastChartBarTime(cell.chart))),
       );
       record.unsubs.push(
         (
@@ -1864,6 +1885,8 @@ export class VelaCellBridgeCoordinator {
 
     record.instrumentId = nextInstrumentId;
     record.timeframe = nextTimeframe;
+    record.bars = [];
+    record.fallbackEndTs = lastChartBarTime(record.cell.chart);
     if (this.rangePickAnchorCellId === record.cell.id) {
       this.rangePickAnchorTs = null;
       this.rangePickAnchorCellId = null;
@@ -3492,6 +3515,12 @@ export class VelaCellBridgeCoordinator {
     }
   }
 
+  private syncZoneEnd(binding: CellBindingRecord, next: number | undefined): void {
+    if (binding.readOnly || binding.applyingSnapshotMarket || binding.fallbackEndTs === next) return;
+    binding.fallbackEndTs = next;
+    binding.drawingBridge.syncFallbackEndTs(next);
+  }
+
   syncMarketData(
     instrumentId: string,
     timeframe: Timeframe,
@@ -3501,6 +3530,15 @@ export class VelaCellBridgeCoordinator {
       if (binding.readOnly || binding.instrumentId !== instrumentId) continue;
       if (data.bars && binding.timeframe === timeframe) {
         binding.bars = data.bars;
+        // The workbench feed may trail the chart's forming candle or continue during replay.
+        const last = data.bars.at(-1)?.tsEvent;
+        if (
+          last !== undefined &&
+          (binding.fallbackEndTs === undefined || last > binding.fallbackEndTs) &&
+          !binding.cell.chart.replay?.state.active
+        ) {
+          this.syncZoneEnd(binding, last);
+        }
       }
       if (data.derivatives) {
         binding.derivatives = data.derivatives;

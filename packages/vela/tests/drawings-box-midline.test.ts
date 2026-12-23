@@ -41,7 +41,7 @@ interface Stroke {
 /** A canvas that records each stroked path (its color, width, dash and segments), each stroked
  *  rectangle, and each filled one, in paint order. */
 function recordingCtx() {
-    const ops: Array<{ kind: 'stroke'; s: Stroke } | { kind: 'strokeRect' | 'fillRect'; rect: number[] } | { kind: 'text'; text: string }> = [];
+    const ops: Array<{ kind: 'stroke'; s: Stroke } | { kind: 'strokeRect' | 'fillRect'; rect: number[] } | { kind: 'text'; text: string; x: number; y: number; align: string }> = [];
     let dash: number[] = [];
     let path: Array<[number, number, number, number]> = [];
     let at: [number, number] = [0, 0];
@@ -86,8 +86,8 @@ function recordingCtx() {
         restore() {},
         translate() {},
         rotate() {},
-        fillText(text: string) {
-            ops.push({ kind: 'text', text });
+        fillText(text: string, x: number, y: number) {
+            ops.push({ kind: 'text', text, x, y, align: ctx.textAlign });
         },
         strokeText() {},
         measureText: (text: string) => ({ width: text.length * 8 }), // 8px per character
@@ -198,6 +198,58 @@ describe("a rectangle midline and the box's label", () => {
             [10, 60, 34, 60],
             [86, 60, 110, 60],
         ]);
+    });
+
+    it('keeps a side label past the rightmost handle and leaves the midline whole', () => {
+        const r = labelled('Range');
+        r.text!.outsideRight = true;
+        r.anchors.reverse();
+        expect(lines(r)[0]!.segments).toEqual([[10, 60, 110, 60]]);
+        const label = paint(r).find((o) => o.kind === 'text')!;
+        expect(label.x).toBeGreaterThan(110);
+        expect(label).toMatchObject({ align: 'left', y: 60 });
+    });
+
+    it('wraps a long title around the vertical midpoint before reaching the price axis', () => {
+        const r = labelled('Range level');
+        r.text!.outsideRight = true;
+        const labels = paint(r, { ...linear, width: 195 }).filter((o) => o.kind === 'text');
+        expect(labels.map((l) => l.text)).toEqual(['Range', 'level']);
+        expect((labels[0]!.y + labels[1]!.y) / 2).toBe(60);
+        for (const l of labels) {
+            expect(l.x).toBeGreaterThan(110);
+            expect(l.x + l.text.length * 8).toBeLessThan(195);
+        }
+    });
+
+    it('clears wide candles and wraps at the title separator without modifying the saved text', () => {
+        const r = labelled('前高区｜收复后观察');
+        r.text!.outsideRight = true;
+        const labels = paint(r, { ...linear, width: 200, bodySpacing: 48 }).filter((o) => o.kind === 'text');
+        expect(labels.map((l) => l.text)).toEqual(['前高区', '收复后观察']);
+        expect(labels[0]!.x).toBeGreaterThan(110 + 24);
+        expect(r.serialize().text?.value).toBe('前高区｜收复后观察');
+    });
+
+    it('keeps the title visible above the right corner when the axis touches the box', () => {
+        const r = labelled('Range');
+        r.text!.outsideRight = true;
+        const label = paint(r, { ...linear, width: 110 }).find((o) => o.kind === 'text')!;
+        expect(label.align).toBe('right');
+        expect(label.x).toBeLessThan(110);
+        expect(label.y).toBeLessThan(40);
+    });
+
+    it('paints the side label exactly once over the series without lifting the fill', () => {
+        const painter = new DrawingPainter();
+        const r = labelled('Range');
+        r.text!.outsideRight = true;
+        const back = recordingCtx();
+        const front = recordingCtx();
+        painter.paintAll(back.ctx, [r], linear, theme, { deferSideLabels: true });
+        painter.paintSideLabels(front.ctx, [r], linear, theme);
+        expect(back.ops.map((o) => o.kind)).toEqual(['fillRect', 'stroke', 'strokeRect']);
+        expect(front.ops.map((o) => o.kind)).toEqual(['text']);
     });
 
     it('paints over the fill, under the border and under the label', () => {

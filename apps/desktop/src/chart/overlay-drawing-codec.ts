@@ -414,8 +414,9 @@ export function overlayToSerializedDrawing(
                 value: overlay.title,
                 color: baseStyle.lineColor,
                 size: "tiny",
-                hAlign: isAutoFibGp ? "right" : "left",
-                vAlign: "top",
+                hAlign: "right",
+                vAlign: "center",
+                outsideRight: true,
               },
             }
           : {}),

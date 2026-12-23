@@ -581,6 +581,8 @@ describe("DrawingBridge", () => {
     await bridge.getPendingMutations();
     expect(onCreateOverlay).toHaveBeenCalledTimes(1);
 
+    // A new bar changes the projected edge in both the live drawing and the undo snapshot.
+    bridge.syncFallbackEndTs(1_700_000_120_000);
     bridge.undo();
     await bridge.getPendingMutations();
 
@@ -589,6 +591,14 @@ describe("DrawingBridge", () => {
     expect(onDeactivateOverlay).toHaveBeenCalledWith("ov-human-temp");
     expect(chart.drawings.all()).toHaveLength(1);
     expect(chart.drawings.all()[0]!.style.lineStyle).toBe("dashed");
+    expect(chart.drawings.all()[0]!.anchors[1]!.time).toBe(1_700_000_120_000);
+
+    bridge.syncFallbackEndTs(1_700_000_180_000);
+    bridge.redo();
+    await bridge.getPendingMutations();
+    expect(chart.drawings.all()).toHaveLength(2);
+    expect(chart.drawings.all()[0]!.anchors[1]!.time).toBe(1_700_000_180_000);
+    expect(onEditOverlayGeometry).not.toHaveBeenCalled();
   });
 
   it("supports bidirectional selection sync and restores selection after filter hide/re-enable", () => {

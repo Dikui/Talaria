@@ -65,6 +65,8 @@ export interface Projector {
     paneRect?(paneId: string): { top: number; height: number } | null;
     /** Approximate whole bars between two times (for measurement labels); optional. */
     barsBetween?(t1: number, t2: number): number;
+    /** Width allotted to a candle body in media pixels, for placing adjacent labels. */
+    readonly bodySpacing?: number;
     /**
      * OHLC(V) bars whose time falls within `[from, to]` (inclusive), in ascending time —
      * the data a statistical drawing (e.g. a regression channel or anchored VWAP) fits

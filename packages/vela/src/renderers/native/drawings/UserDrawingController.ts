@@ -103,7 +103,7 @@ export interface UserDrawingDeps {
 }
 
 /** No interaction targets on the interleave layers — handles always paint in front. */
-const EMPTY_TARGETS: PaintTargets = {};
+const SLICE_TARGETS: PaintTargets = { deferSideLabels: true };
 
 /**
  * Which interleave layer a drawing belongs to: the first series boundary at-or-above its z —
@@ -1210,7 +1210,7 @@ export class UserDrawingController implements IDrawingsRendererPort {
             sctx.clearRect(0, 0, canvas.width / dpr, canvas.height / dpr);
             this.painter.seriesLook = this.deps.seriesLook();
             this.painter.i18n = this.i18n();
-            this.painter.paintAll(sctx, drawings, proj, theme, EMPTY_TARGETS);
+            this.painter.paintAll(sctx, drawings, proj, theme, SLICE_TARGETS);
             const slices = out.get(paneId) ?? [];
             slices.push({ beforeZ, canvas });
             out.set(paneId, slices);
@@ -1241,14 +1241,15 @@ export class UserDrawingController implements IDrawingsRendererPort {
             mutedLabel: edited instanceof TextLabel ? edited.id : null,
         };
         // Front (non-interleaved) drawings paint fully here; the ones interleaved into the series
-        // stack painted their bodies on the backend layers, so only their handles come back on top
-        // — buried under the candles they'd be unusable.
+        // stack painted their bodies on the backend layers. Their side labels and handles stay on top.
         this.painter.seriesLook = this.deps.seriesLook();
         this.painter.i18n = this.i18n();
         const onTop = (d: Drawing) => !this.isInterleaved(d) || this.lifted.has(d.id);
         const shown = this.onScreen();
         this.painter.paintAll(ctx, shown.filter(onTop), proj, this.deps.theme(), targets);
-        this.painter.paintHighlights(ctx, shown.filter((d) => !onTop(d)), proj, handleIdsFor(targets));
+        const behind = shown.filter((d) => !onTop(d));
+        this.painter.paintSideLabels(ctx, behind, proj, this.deps.theme());
+        this.painter.paintHighlights(ctx, behind, proj, handleIdsFor(targets));
         if (this.intersectionHighlights.size > 0) {
             const theme = this.deps.theme();
             for (const d of shown) {

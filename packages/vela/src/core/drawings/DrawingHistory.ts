@@ -89,6 +89,13 @@ export class DrawingHistory {
         return this.redoStack.length > 0;
     }
 
+    /** Keep externally driven coordinates current across undo, redo and an in-progress drag. */
+    rebase(apply: (snapshot: DrawingsDocument) => void): void {
+        this.undoStack.forEach(apply);
+        this.redoStack.forEach(apply);
+        if (this.pending) apply(this.pending);
+    }
+
     /** Drop all history (context switch — e.g. `fromJSON`). */
     clear(): void {
         this.undoStack = [];

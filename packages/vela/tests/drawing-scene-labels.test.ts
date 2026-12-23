@@ -87,6 +87,21 @@ function paint(labels: DrawingLabel[]) {
 // label_down at (100, 100) → body rect left 89, top 67.5.
 const BUBBLE = { left: 89, right: 111, top: 67.5, bottom: 93 };
 
+it('places an outside box title beside its right edge at the midpoint of the price band', () => {
+    const scene = new DrawingSceneRenderer({ timeToLogical: (ms) => ms, barAt: () => null, theme }, {
+        ...EMPTY_DRAWING_SET,
+        boxes: [{
+            id: 'zone', paneId: 'price', xloc: 'bar_time', left: 40, right: 170, top: 50, bottom: 90,
+            extend: 'none', borderWidth: 1, borderStyle: 'solid', text: 'Range', textOutsideRight: true,
+            textSize: 'tiny', hAlign: 'right', vAlign: 'center', wrap: false, fontFamily: 'default', bold: false, italic: false,
+        }],
+    });
+    const { ctx, texts } = recordingCtx();
+    scene.render(ctx, 800, 400, xOf, yOf);
+    expect(texts[0]).toMatchObject({ text: 'Range', y: 70, align: 'left' });
+    expect(texts[0]!.x).toBeGreaterThan(170);
+});
+
 describe('bubble labels — textalign', () => {
     it('centers by default', () => {
         const { texts } = paint([label({})]);

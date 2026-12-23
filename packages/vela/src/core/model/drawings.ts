@@ -65,6 +65,8 @@ export interface DrawingBox {
     borderStyle: LineStyle;
     /** Box text. `undefined`/empty → no text drawn. */
     text?: string;
+    /** Place the label beside the right time anchor instead of inside the box. */
+    textOutsideRight?: boolean;
     /** Text color. `undefined` → auto-contrast against the fill. */
     textColor?: string;
     textSize: BoxTextSize;

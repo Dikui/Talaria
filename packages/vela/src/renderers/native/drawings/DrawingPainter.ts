@@ -1,6 +1,7 @@
 import type { Drawing, Projector, DrawingStyle, LineIntersectionHighlight } from '../../../core/drawings';
 import { Box, SegmentDrawing, TrendLine, FibRatios, RadialFib, FibSpiral, GannSquare, GANN_SQUARE_ARCS, DedekindTessellation, MachFigure, MeasureBox, PositionTool, PatternDrawing, CalloutBase, Callout, Comment, PriceNote, Signpost, Note, PriceLabel, ArrowMark, GlyphStamp, RegressionChannel, AnchoredVwap, FixedRangeVolumeProfile, Magnifier, PriceActionZone, Liquidity, magnifierTimeframeLabel, lineSegmentIntersection, effectiveFillColor, VALID_FILL, INVALID_FILL, DEFAULT_DRAWING_COLOR } from '../../../core/drawings';
 import type { VelaTheme } from '../../../core/options';
+import { paintBoxSideLabel } from '../../shared/box-side-label';
 import { contrastColor, dashPattern, extendEndpoints, namedFontSize, labelLineHeight, TEXT_FRAME_INSET, TEXT_FRAME_RISE, uprightLineAngle } from '../../shared/drawing-geometry';
 import { BEARISH, BULLISH, NEUTRAL, SLATE, SLATE_DEEP } from '../../../core/palette';
 import { toHex6, withAlpha } from '../../../core/color';
@@ -63,6 +64,8 @@ export interface PaintTargets {
     hovered?: string | null;
     dragged?: string | null;
     mutedLabel?: string | null;
+    /** Interleaved boxes leave their side labels for the foreground canvas. */
+    deferSideLabels?: boolean;
 }
 
 /** The ids whose handles show for `targets`: selected ∪ dragged ∪ hovered, minus the muted
@@ -138,6 +141,15 @@ export class DrawingPainter {
         for (const d of drawings) {
             if (d.visible && highlightIds.has(d.id)) {
                 this.paintClipped(ctx, d, proj, () => this.paintHandles(ctx, d.handlePoints(proj)));
+            }
+        }
+    }
+
+    /** Keep the text legible over candles while its zone fill remains behind the series. */
+    paintSideLabels(ctx: CanvasRenderingContext2D, drawings: readonly Drawing[], proj: Projector, theme: VelaTheme): void {
+        for (const d of drawings) {
+            if (d.visible && d.type === 'box' && d.text?.outsideRight) {
+                this.paintClipped(ctx, d, proj, () => this.paintLabel(ctx, d, proj, theme));
             }
         }
     }
@@ -770,7 +782,7 @@ export class DrawingPainter {
      *  reach that row. Measured with the same font {@link paintLabel} draws it in. */
     private boxLabelGap(ctx: CanvasRenderingContext2D, d: Drawing, proj: Projector, theme: VelaTheme, y: number): [number, number] | null {
         const text = d.text;
-        if (!text || !text.value) return null;
+        if (!text || !text.value || text.outsideRight) return null;
         const layout = labelLayout(d, proj);
         if (!layout) return null;
         const fs = namedFontSize(text.size);
@@ -789,6 +801,7 @@ export class DrawingPainter {
     private paintLabel(ctx: CanvasRenderingContext2D, d: Drawing, proj: Projector, theme: VelaTheme): void {
         const text = d.text;
         if (!text || !text.value || d.id === this.targets.mutedLabel) return;
+        if (d.type === 'box' && text.outsideRight && this.targets.deferSideLabels) return;
         const layout = labelLayout(d, proj);
         if (!layout) return;
         const fs = namedFontSize(text.size);
@@ -798,6 +811,21 @@ export class DrawingPainter {
             ctx.rotate(layout.rotate.angle);
         }
         ctx.font = `${text.bold ? 'bold ' : ''}${text.italic ? 'italic ' : ''}${fs}px ${theme.fontFamily}`;
+        if (d.type === 'box' && text.outsideRight) {
+            const bounds = d.bounds(proj);
+            if (bounds && bounds.x <= proj.width) {
+                ctx.fillStyle = text.color ?? theme.textColor;
+                const pane = proj.paneRect?.(d.paneId);
+                paintBoxSideLabel(
+                    ctx, text.value, fs,
+                    { right: bounds.x + bounds.w, top: bounds.y, bottom: bounds.y + bounds.h },
+                    { width: proj.width, top: pane?.top ?? 0, height: pane?.height ?? proj.height, bodySpacing: proj.bodySpacing },
+                    theme.background,
+                );
+            }
+            ctx.restore();
+            return;
+        }
         ctx.textBaseline = 'top';
         ctx.textAlign = layout.align;
         const lh = labelLineHeight(fs);

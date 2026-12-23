@@ -22,7 +22,7 @@ export interface DrawingToolDefaults {
 export function captureToolDefaults(d: Drawing): DrawingToolDefaults {
     const out: DrawingToolDefaults = { style: { ...d.style } };
     if (d.text) {
-        const { value: _value, ...styling } = d.text;
+        const { value: _value, outsideRight: _placement, ...styling } = d.text;
         out.text = styling;
     }
     const props = d.serialize().props;

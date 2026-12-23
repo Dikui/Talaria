@@ -53,6 +53,7 @@ export function createProjector(
             return { top: p.bounds.top, height: p.collapsed ? 0 : p.bounds.height };
         },
         barsBetween: (t1: number, t2: number): number => Math.abs(coords.timeToLogical(t2) - coords.timeToLogical(t1)),
+        bodySpacing: coords.bodySpacing(),
         barsInRange: barsInRange ? (from: number, to: number): ReadonlyArray<ProjectorBar> => barsInRange(from, to) : undefined,
         seriesInRange,
         priceDecimals,

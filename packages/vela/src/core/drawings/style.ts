@@ -30,6 +30,8 @@ export interface DrawingText {
     size: 'tiny' | 'small' | 'normal' | 'large' | 'huge' | 'auto';
     hAlign: 'left' | 'center' | 'right';
     vAlign: 'top' | 'center' | 'bottom';
+    /** Place a box title beyond its right edge, vertically centered on the price range. */
+    outsideRight?: boolean;
     bold?: boolean;
     italic?: boolean;
     /** Where a line's label sits along it (line tools); absent = the middle. */

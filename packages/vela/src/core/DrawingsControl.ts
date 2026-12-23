@@ -116,6 +116,11 @@ export class DrawingsControl {
         return this;
     }
 
+    /** Move the right edge of host-managed open boxes with the chart clock, outside user edits. */
+    syncBoxEndTimes(ids: ReadonlySet<string>, previous: number | undefined, next: number | undefined): void {
+        this.ctrl.syncBoxEndTimes(ids, previous, next);
+    }
+
     /** Apply several partial records as one undo step (group hide/lock/reorder from a host UI). */
     updateMany(patches: ReadonlyArray<{ id: string; patch: Partial<SerializedDrawing> }>): this {
         this.ctrl.updateMany(patches);
