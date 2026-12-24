@@ -1,3 +1,4 @@
+import { overlayCaption, levelWidth, statusColor } from "./overlay-lifecycle.js";
 import type {
   DrawingStyle,
   DrawingText,
@@ -303,6 +304,9 @@ export function overlayToSerializedDrawing(
   }
 
   const baseStyle = getOverlayDrawingStyle(overlay.source);
+  const width = levelWidth(overlay);
+  if (width) baseStyle.lineWidth = width;
+  if (baseStyle.lineColor) baseStyle.lineColor = statusColor(overlay, baseStyle.lineColor);
   const id = opts?.drawingId ?? overlay.overlayId;
   const zIndex = opts?.zIndex ?? 0;
   const g = overlay.geometry;
@@ -331,7 +335,7 @@ export function overlayToSerializedDrawing(
         (!opts?.suppressInlineKeyLevelLabel && overlay.source !== "HUMAN")
           ? {
               text: {
-                value: overlay.title,
+                value: overlayCaption(overlay),
                 color: baseStyle.lineColor,
                 size: "tiny",
                 hAlign: "right",
@@ -368,10 +372,10 @@ export function overlayToSerializedDrawing(
         ...(g.priceScaleMode !== undefined
           ? { props: { priceScaleMode: g.priceScaleMode } }
           : {}),
-        ...(opts?.includeLabelText || isAutoTrendline
+        ...(opts?.includeLabelText || overlay.lifecycle?.level || isAutoTrendline
           ? {
               text: {
-                value: overlay.title,
+                value: overlayCaption(overlay),
                 color: baseStyle.lineColor,
                 size: "tiny",
                 hAlign: "center",
@@ -411,7 +415,7 @@ export function overlayToSerializedDrawing(
         ...(opts?.includeLabelText || overlay.source !== "HUMAN"
           ? {
               text: {
-                value: overlay.title,
+                value: overlayCaption(overlay),
                 color: baseStyle.lineColor,
                 size: "tiny",
                 hAlign: "right",
@@ -456,10 +460,10 @@ export function overlayToSerializedDrawing(
           ...baseStyle,
           ...(g.extendRight ? { extendRight: true } : {}),
         },
-        ...(opts?.includeLabelText
+        ...(opts?.includeLabelText || overlay.lifecycle?.level
           ? {
               text: {
-                value: overlay.title,
+                value: overlayCaption(overlay),
                 color: baseStyle.lineColor,
                 size: "tiny",
                 hAlign: "center",
@@ -509,6 +513,8 @@ export function overlayToSerializedDrawing(
         });
       }
       const style = buildSerializedDrawingStyle(g.drawingType, g.style, baseStyle);
+      if (width) style.lineWidth = width;
+      if (overlay.lifecycle && overlay.source !== "HUMAN") style.lineColor = baseStyle.lineColor;
       const text = g.text ? toVelaDrawingText(g.text) : undefined;
       const props = clonePlainJsonRecord(g.props);
       return {

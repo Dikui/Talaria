@@ -1,3 +1,4 @@
+import { matchesOverlayView } from "../src/chart/overlay-lifecycle.js";
 import { describe, expect, it } from "vitest";
 import { assertDecimalStr, type ChartOverlay } from "@talaria/types";
 import {
@@ -25,6 +26,30 @@ function makeOverlay(partial: Partial<ChartOverlay> & Pick<ChartOverlay, "overla
 }
 
 describe("overlay-drawing-codec", () => {
+  it("uses structural level independently from analysis timeframe and keeps legacy marks visible", () => {
+    const legacy = makeOverlay({
+      overlayId: "trend", source: "AI", timeframe: "15m", kind: "trendline",
+      geometry: { kind: "trendline", start: { ts: 100, price: assertDecimalStr("10") },
+        end: { ts: 200, price: assertDecimalStr("12") } },
+    });
+    expect(matchesOverlayView(legacy, {}, "1w")).toBe(true);
+    const trend: ChartOverlay = { ...legacy, lifecycle: {
+      level: "1d", status: "active", reason: "daily lows",
+      purposes: [{ kind: "structure", description: "support" }, { kind: "trade", description: "target" }],
+    } };
+    expect(matchesOverlayView(trend, { purpose: "trade" }, "4h")).toBe(true);
+    expect(matchesOverlayView(trend, {}, "1w")).toBe(false);
+    expect(matchesOverlayView(trend, { level: "all" }, "1w")).toBe(true);
+    expect(matchesOverlayView(trend, { purpose: "observation" })).toBe(false);
+    expect(overlayToSerializedDrawing(trend, { includeLabelText: true })).toMatchObject({
+      style: { lineWidth: 2.5, lineColor: "#a855f7" }, text: { value: "[1D] Test Overlay" },
+    });
+    trend.lifecycle!.status = "dormant";
+    expect(matchesOverlayView(trend)).toBe(false);
+    expect(matchesOverlayView(trend, { status: "dormant" })).toBe(true);
+    expect(overlayToSerializedDrawing(trend)?.style.lineColor).toBe("#a855f780");
+  });
+
   it("quantizes canvas prices to DecimalStr by priceTick or priceScale without IEEE-754 noise", () => {
     expect(resolvePriceTick({ priceTick: "0.10", priceScale: 2 })).toBe("0.1");
     expect(resolvePriceTick({ priceScale: 2 })).toBe("0.01");

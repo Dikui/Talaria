@@ -139,3 +139,10 @@ description: >-
 - [ ] **《三猿》反应核查**：[放量滞涨 / 该跌不跌等异常检查]
 - [ ] **市场变色龙收盘证伪位**：**`[精确价格]`**（已在主图以 AI 标记标出；**收盘价**穿透即作废）
 ```
+
+### Talaria 实盘图表标记维护
+
+实盘维护图表标记时，先用 `get_active_overlays_and_alerts` 查询该标的，传 `overlayStatuses: ["active","dormant"]`。回测和匿名回放禁止查询实时标记。只维护 AI 来源，返回当前结构附近时复核休眠标记。
+- 使用 `upsert_chart_overlay`，同一结构与锚点沿用原 `overlayId` 和几何，按快照提交完整剩余用途。示例字段 `lifecycle: {level:"1d",role:"支撑",status:"active",reason:"前高回踩确认",purposes:[{kind:"structure",description:"日线前高",invalidWhen:"收破且反抽失败"}]}`。级别取结构来源，分析周期另存 `timeframe`。不得移动历史锚点，改变角色需记录理由。
+- 计划结束仅移除对应 `trade`，观察完成仅移除对应 `observation`，保留仍有效的 `structure`。暂时无关时改为 `dormant`，复核有效且重新相关时改为 `active`。所有用途结束才用 `deactivate_chart_overlay` 并传 `reason`。距离和数量均不能作为失效依据。
+- 水平位与区域复核价格反应和支阻转换，趋势线与通道复核原趋势和突破后的反抽，箱体复核边界，斐波那契复核原波段，风险收益框跟随计划，箭头与文字作为历史事件保留。

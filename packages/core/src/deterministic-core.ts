@@ -6,6 +6,7 @@ import {
   MAX_PINNED_COLLECTORS,
   NOOP_HEALTH_READER,
   NOOP_HEALTH_REPORTER,
+  OverlayLifecycleSchema,
   ScannerConfigSchema,
   UpdateScannerConfigInputSchema,
   addDec,
@@ -1275,8 +1276,9 @@ export class DeterministicCore implements DeterministicCorePort {
   async deactivateOverlay(
     overlayId: string,
     allowedSources?: readonly OutputSource[],
+    reason?: string,
   ): Promise<ChartOverlay> {
-    const deactivated = this.store.deactivateOverlay(overlayId, this.now(), allowedSources);
+    const deactivated = this.store.deactivateOverlay(overlayId, this.now(), allowedSources, reason);
     this.eventStreamImpl.emit({
       type: "overlay.updated",
       tsUtc: this.now(),
@@ -2457,11 +2459,12 @@ export class DeterministicCore implements DeterministicCorePort {
       source: "SCRIPT",
       title: primitive.title,
       geometry: primitive.geometry,
+      ...(primitive.lifecycle && { lifecycle: OverlayLifecycleSchema.parse(primitive.lifecycle) }),
       lineage: [],
       pluginId: plugin.manifest.id,
       createdTs: cutoffTs,
       updatedTs: cutoffTs,
-      active: true,
+      active: primitive.lifecycle?.status !== "invalid",
     }));
   }
 

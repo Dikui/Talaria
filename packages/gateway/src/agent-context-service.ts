@@ -13,6 +13,7 @@ import {
   cmpDec,
   resolveAlertSource,
   resolveAlertStatus,
+  overlayStatus,
   subDec,
   type AlertRule,
   type AlertTriggerEvent,
@@ -1220,10 +1221,12 @@ export async function getAggregatedContextForGateway(
       host.core.listAlertTriggers(50),
     ]);
 
-    const visibleOverlays =
-      initialScope.analysisMode === "BACKTEST"
-        ? allOverlays.filter((o) => o.createdTs <= initialScope.hardCutoffTs)
-        : allOverlays;
+    const visibleOverlays = allOverlays.filter(o =>
+      overlayStatus(o) === "active" &&
+      (initialScope.analysisMode !== "BACKTEST" ||
+        (o.createdTs <= initialScope.hardCutoffTs && o.updatedTs <= initialScope.hardCutoffTs &&
+          !o.history?.some(revision => revision.updatedTs > initialScope.hardCutoffTs))));
+
     const visibleBriefings =
       initialScope.analysisMode === "BACKTEST"
         ? allBriefings.filter((b) => {

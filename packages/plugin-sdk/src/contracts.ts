@@ -1,6 +1,7 @@
 import type {
   BarRecord,
   ChartOverlayGeometry,
+  OverlayLifecycle,
   ChartOverlayKind,
   DecimalStr,
   DerivativeKind,
@@ -100,6 +101,7 @@ export interface ChartOverlayPrimitive {
   readonly kind: ChartOverlayKind;
   readonly title: string;
   readonly geometry: ChartOverlayGeometry;
+  readonly lifecycle?: OverlayLifecycle;
   readonly timeframe?: Timeframe;
 }
 

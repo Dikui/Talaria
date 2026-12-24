@@ -537,9 +537,17 @@ describe("Ticket 04: Toolbar merge & Manage AI outputs", () => {
     const ws = createTopbarTestWorkspace({ locale: "zh-CN" });
     const gw = makeGatewayMock();
     const toggleSourceFilter = vi.fn();
+    const setOverlayView = vi.fn();
+    const retired: ChartOverlay = {
+      instrumentId: "BINANCE:BTC-USDT-PERP", overlayId: "retired", source: "AI",
+      kind: "key_level", geometry: { kind: "key_level", price: assertDecimalStr("12"), startTs: BASE_TS },
+      title: "旧支撑", active: false, createdTs: BASE_TS, updatedTs: BASE_TS, lineage: [],
+      lifecycle: { level: "1d", status: "invalid", reason: "回踩失败", purposes: [] },
+    };
+    vi.mocked(gw.listOverlays).mockImplementation(async (_, __, filter) => filter?.includeInactive ? [retired] : []);
 
     const { rerender } = render(
-      <WorkbenchContext.Provider value={makeCtxValue({ activeSources: ["HUMAN", "SCRIPT", "AI"], toggleSourceFilter })}>
+      <WorkbenchContext.Provider value={makeCtxValue({ activeSources: ["HUMAN", "SCRIPT", "AI"], toggleSourceFilter, setOverlayView })}>
         <VelaWorkbenchHost
           gatewayClient={gw}
           venues={VENUES}
@@ -562,6 +570,17 @@ describe("Ticket 04: Toolbar merge & Manage AI outputs", () => {
     expect(within(popover).getAllByRole("menuitemcheckbox")).toHaveLength(3);
     expect(popover.querySelectorAll("button")).toHaveLength(3);
     expect(popover.textContent).not.toContain("清理 AI");
+    fireEvent.change(within(popover).getByRole("combobox", { name: "结构级别" }), { target: { value: "1d" } });
+    expect(setOverlayView).toHaveBeenCalledWith({ level: "1d" });
+    fireEvent.change(within(popover).getByRole("combobox", { name: "用途" }), { target: { value: "structure" } });
+    expect(setOverlayView).toHaveBeenCalledWith({ purpose: "structure" });
+    fireEvent.change(within(popover).getByRole("combobox", { name: "状态" }), { target: { value: "dormant" } });
+    expect(setOverlayView).toHaveBeenCalledWith({ status: "dormant" });
+    fireEvent.click(within(popover).getByText("标记详情与历史"));
+    fireEvent.click(within(popover).getByLabelText("查看失效记录"));
+    const retiredRow = await within(popover).findByText(/旧支撑/);
+    fireEvent.click(retiredRow);
+    expect(within(popover).getByText(/回踩失败/)).toBeTruthy();
     fireEvent.click(within(popover).getByTestId("source-toggle-AI"));
     expect(toggleSourceFilter).toHaveBeenCalledWith("AI");
 

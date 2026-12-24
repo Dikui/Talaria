@@ -12026,6 +12026,44 @@ html[data-workbench-theme="light"] #root {
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.42);
 }
 
+.talaria-layers-popover {
+  max-height: min(70vh, 600px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.overlay-view {
+  border-top: 1px solid var(--talaria-border);
+  margin-top: 6px;
+  padding-top: 6px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.overlay-view label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 32px;
+}
+.overlay-view select {
+  width: 140px;
+  font: inherit;
+  color: inherit;
+  background: var(--talaria-surface);
+  border: 1px solid var(--talaria-border);
+  border-radius: 4px;
+  padding: 3px;
+}
+.overlay-view summary {
+  cursor: pointer;
+  padding: 5px 0;
+}
+.overlay-revision {
+  padding: 6px 0;
+  border-top: 1px solid var(--talaria-border);
+}
+.overlay-revision time { opacity: .75; font-size: 11px; }
+
 .talaria-topbar-popover.theme-light {
   box-shadow: 0 14px 30px rgba(15, 23, 42, 0.16);
 }

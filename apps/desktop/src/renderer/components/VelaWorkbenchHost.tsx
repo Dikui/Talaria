@@ -409,10 +409,11 @@ export function VelaWorkbenchHost({
   const effectiveOverlayFilter = useMemo<OverlayFilterCriteria>(
     () =>
       overlayFilterProp ?? {
+        view: workbenchCtx?.overlayView,
         sources: workbenchCtx?.activeSources ?? ALL_OUTPUT_SOURCES,
         kindGroups: workbenchCtx?.activeKindGroups ?? ALL_OVERLAY_KIND_GROUPS,
       },
-    [overlayFilterProp, workbenchCtx?.activeSources, workbenchCtx?.activeKindGroups],
+    [overlayFilterProp, workbenchCtx?.overlayView, workbenchCtx?.activeSources, workbenchCtx?.activeKindGroups],
   );
   const effectiveSnapshotReplayRequest =
     snapshotReplayProp !== undefined
@@ -3289,6 +3290,11 @@ export function VelaWorkbenchHost({
                 hostEl={workspaceRef.current?.root ?? null}
                 activeSources={workbenchCtx.activeSources}
                 overlays={workbenchCtx.overlays}
+                view={workbenchCtx.overlayView}
+                onView={workbenchCtx.setOverlayView}
+                historyClient={snapshotReplayState.active || replayState.active || effectiveSnapshotReplayRequest || effectiveSnapshotId ? undefined : gatewayClient}
+                instrumentId={activeInstrumentId}
+                timeframe={activeTimeframe}
                 onToggleSource={(source) => workbenchCtx.toggleSourceFilter(source)}
                 onClose={(restore) => handleCloseTopbarMenu("layers", restore)}
               />

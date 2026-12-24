@@ -39,6 +39,54 @@ afterEach(() => {
 });
 
 describe("CoreStateStore", () => {
+  it("preserves prior purposes and geometry across retirement, restart and legacy undo", () => {
+    const dbPath = makeTempDbPath();
+    const store = new CoreStateStore({ dbPath });
+    const drawing: ChartOverlay = {
+      overlayId: "trend", instrumentId: "TEST", source: "HUMAN", kind: "trendline",
+      geometry: { kind: "trendline", start: { ts: 1, price: assertDecimalStr("1") },
+        end: { ts: 2, price: assertDecimalStr("2") } },
+      title: "Support", active: true, createdTs: 3, updatedTs: 3, lineage: [],
+    };
+    store.upsertOverlay(drawing);
+    store.deactivateOverlay("trend", 4);
+    expect(store.upsertOverlay({ ...drawing, updatedTs: 5 }).active).toBe(true);
+    const managed: ChartOverlay = { ...drawing, updatedTs: 6, lifecycle: {
+      level: "1d", status: "dormant", reason: "monitor later",
+      purposes: [{ kind: "structure", description: "swing support" }],
+    } };
+    store.upsertOverlay(managed);
+    store.deactivateOverlay("trend", 7, ["HUMAN"], "channel replaced");
+    store.close();
+    const reopened = new CoreStateStore({ dbPath });
+    const saved = reopened.getOverlay("trend")!;
+    expect(saved.active).toBe(false);
+    expect(saved.lifecycle).toMatchObject({ status: "invalid", reason: "channel replaced", purposes: [] });
+    expect(saved.history?.at(-1)).toMatchObject({ geometry: drawing.geometry, lifecycle: managed.lifecycle });
+    const restored = reopened.upsertOverlay({ ...managed, updatedTs: 8, history: [] });
+    expect(restored.history?.at(-1)?.updatedTs).toBe(7);
+    expect(restored.history?.length).toBe(5);
+    reopened.close();
+  });
+
+  it("keeps managed plugin history after a structure leaves the projection", () => {
+    const store = new CoreStateStore({ dbPath: makeTempDbPath() });
+    const zone: ChartOverlay = {
+      overlayId: "range", instrumentId: "TEST", timeframe: "4h", source: "SCRIPT", pluginId: "ranges",
+      kind: "zone", title: "Range", active: true, createdTs: 1, updatedTs: 1, lineage: [],
+      geometry: { kind: "zone", upperPrice: assertDecimalStr("2"), lowerPrice: assertDecimalStr("1"), startTs: 1 },
+      lifecycle: { status: "active", level: "4h", reason: "range",
+        purposes: [{ kind: "structure", description: "range" }] },
+    };
+    store.syncScriptOverlays("TEST", "4h", "ranges", [zone], 1, true);
+    store.syncScriptOverlays("TEST", "4h", "ranges", [], 2, true);
+    expect(store.getOverlay("range")?.lifecycle?.status).toBe("invalid");
+    store.syncScriptOverlays("TEST", "4h", "ranges", [{ ...zone, updatedTs: 3 }], 3, true);
+    store.deactivateAllOverlaysForPlugin("ranges", 4);
+    expect(store.getOverlay("range")?.history?.map(h => h.lifecycle?.status)).toEqual(["active", "invalid", "active"]);
+    store.close();
+  });
+
   it("persists plugin configs, alert rules, trigger history, and overlays in WAL sqlite across restarts", () => {
     const dbPath = makeTempDbPath();
     const store1 = new CoreStateStore({ dbPath });

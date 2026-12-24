@@ -162,7 +162,10 @@ description: >-
 
 1. **图上关键位置与气候标绘（`upsert_chart_overlay`）**：
    - **快照复用与新冻结规则**：若 `WakeupEvent` 已携带以 `"snap-"` 开头的 `snapshotId`，**直接复用该 `snapshotId`**，不要重复调用 `freeze_or_get_snapshot`；仅当无 `"snap-"` 快照时，落图、发简报或执行前先调用 `freeze_or_get_snapshot({ instrumentId, timeframe, cutoffTs, includeDerivatives: true, reason: "AGENT_PROPOSAL" })`（严禁传 `{}`，也严禁仅为读插件而冻结快照；无快照场景改用 `record_analysis_conclusion`）；
-   - **图元卫生**：单标的活跃 `AI` 图元保持精简（**`<= 6` 个**），及时调用 `deactivate_chart_overlay` 清理过时（偏离现价 `> 5%` 或已失效）及重复图元；**严禁**将既有 `overlayId` 覆写到不同价位或翻转支撑/阻力角色；
+   - **图表标记保留规则**。实盘维护图表标记时，先用 `get_active_overlays_and_alerts` 查询该标的，传 `overlayStatuses: ["active","dormant"]`。回测和匿名回放禁止查询实时标记。只维护 AI 来源，返回当前结构附近时复核休眠标记。
+     - 使用 `upsert_chart_overlay`，同一结构与锚点沿用原 `overlayId` 和几何，按快照提交完整剩余用途。示例字段 `lifecycle: {level:"1d",role:"支撑",status:"active",reason:"前高回踩确认",purposes:[{kind:"structure",description:"日线前高",invalidWhen:"收破且反抽失败"}]}`。级别取结构来源，分析周期另存 `timeframe`。不得移动历史锚点，改变角色需记录理由。
+     - 计划结束仅移除对应 `trade`，观察完成仅移除对应 `observation`，保留仍有效的 `structure`。暂时无关时改为 `dormant`，复核有效且重新相关时改为 `active`。所有用途结束才用 `deactivate_chart_overlay` 并传 `reason`。距离和数量均不能作为失效依据。
+     - 水平位与区域复核价格反应和支阻转换，趋势线与通道复核原趋势和突破后的反抽，箱体复核边界，斐波那契复核原波段，风险收益框跟随计划，箭头与文字作为历史事件保留。
    - 关键进场/防守观察区（`kind: "zone"`）与结构破位证伪红线（`kind: "key_level"`，`SL` 收盘作废价）；
    - 下一级关键位反馈目标线 `T1` / `T2`（`kind: "key_level"`，标注到达后分步减仓规则）。
 2. **健康门禁预检 → 风控预演与交易计划提交（`get_system_health` → `preview_position_sizing` → `submit_trade_plan_draft` 或 `execute_paper_trade_plan`）**：

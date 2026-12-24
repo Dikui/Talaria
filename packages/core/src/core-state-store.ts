@@ -199,6 +199,8 @@ function rowToModeTransition(row: SystemModeHistoryRow): SystemTradingModeTransi
 }
 
 interface OverlayRow {
+  readonly lifecycle_json: string | null;
+  readonly history_json: string | null;
   readonly overlay_id: string;
   readonly instrument_id: string;
   readonly timeframe: string | null;
@@ -291,6 +293,8 @@ function normalizeLineageEntries(rawLineage: unknown): unknown {
 function rowToOverlay(row: OverlayRow): ChartOverlay {
   return ChartOverlaySchema.parse({
     overlayId: row.overlay_id,
+    ...(row.lifecycle_json ? { lifecycle: JSON.parse(row.lifecycle_json) } : {}),
+    ...(row.history_json ? { history: JSON.parse(row.history_json) } : {}),
     instrumentId: row.instrument_id,
     ...(row.timeframe !== null ? { timeframe: row.timeframe } : {}),
     kind: row.kind,
@@ -652,6 +656,12 @@ export class CoreStateStore {
     this.ensureAlertRulesColumns();
     this.ensureAlertTriggersColumns();
     this.ensureMarketBriefingsColumns();
+    const columns = this.db.prepare("PRAGMA table_info(chart_overlays)").all();
+    for (const name of ["lifecycle_json", "history_json"]) {
+      if (!columns.some(col => col.name === name)) {
+        this.db.exec(`ALTER TABLE chart_overlays ADD COLUMN ${name} TEXT`);
+      }
+    }
     this.migrateLegacyOutputSources();
   }
 
@@ -992,14 +1002,46 @@ export class CoreStateStore {
     return rows.map(rowToOverlay);
   }
 
+  // History is derived from persisted state, never accepted from the client.
+  private saveRevision(next: ChartOverlay, previous: ChartOverlay | null, reason?: string): ChartOverlay {
+    const { history: _ignored, ...data } = next;
+    const overlay: ChartOverlay = data;
+    // Legacy undo sends the original active row without lifecycle metadata.
+    if (previous?.active || !next.active) overlay.lifecycle ??= previous?.lifecycle;
+    if (!overlay.active && previous?.active && overlay.lifecycle?.status !== "invalid") {
+      overlay.lifecycle = {
+        ...previous.lifecycle,
+        status: "invalid", purposes: [], reason: reason ?? "已停用",
+      };
+    }
+    if (overlay.lifecycle) {
+      overlay.active = overlay.lifecycle.status !== "invalid";
+    } else {
+      delete overlay.lifecycle;
+    }
+    if (previous) {
+      const { title, geometry, lifecycle, active, updatedTs, snapshotId } = previous;
+      const changed = active !== overlay.active || title !== overlay.title ||
+        JSON.stringify(geometry) !== JSON.stringify(overlay.geometry) ||
+        JSON.stringify(lifecycle) !== JSON.stringify(overlay.lifecycle);
+      if (changed) {
+        overlay.history = [...(previous.history ?? []), {
+          title, geometry, active, updatedTs, ...(lifecycle && { lifecycle }), ...(snapshotId && { snapshotId }),
+        }];
+      } else if (previous.history) overlay.history = previous.history;
+    }
+    this.writeOverlayRow(overlay);
+    return overlay;
+  }
+
   private writeOverlayRow(overlay: ChartOverlay): void {
     this.db
       .prepare(
         `INSERT INTO chart_overlays (
            overlay_id, instrument_id, timeframe, kind, source, title,
            geometry_json, lineage_json, plugin_id, snapshot_id,
-           created_ts, updated_ts, active
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           created_ts, updated_ts, active, lifecycle_json, history_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(overlay_id) DO UPDATE SET
            instrument_id = excluded.instrument_id,
            timeframe = excluded.timeframe,
@@ -1008,6 +1050,8 @@ export class CoreStateStore {
            title = excluded.title,
            geometry_json = excluded.geometry_json,
            lineage_json = excluded.lineage_json,
+           lifecycle_json = excluded.lifecycle_json,
+           history_json = excluded.history_json,
            plugin_id = excluded.plugin_id,
            snapshot_id = excluded.snapshot_id,
            updated_ts = excluded.updated_ts,
@@ -1027,6 +1071,8 @@ export class CoreStateStore {
         overlay.createdTs,
         overlay.updatedTs,
         overlay.active ? 1 : 0,
+        overlay.lifecycle ? JSON.stringify(overlay.lifecycle) : null,
+        overlay.history ? JSON.stringify(overlay.history) : null,
       );
   }
 
@@ -1056,11 +1102,14 @@ export class CoreStateStore {
           createdTs: existing?.createdTs ?? candidate.createdTs,
           lineage: existing?.lineage ?? candidate.lineage,
         });
-        visibleProjected.push(resolved);
-        activeIds.add(resolved.overlayId);
+        let saved = resolved;
+        if (resolved.lifecycle) resolved.active = resolved.lifecycle.status !== "invalid";
         if (persist) {
-          this.writeOverlayRow(resolved);
+          if (resolved.lifecycle || existing?.lifecycle) saved = this.saveRevision(resolved, existing);
+          else this.writeOverlayRow(resolved);
         }
+        if (saved.active) visibleProjected.push(saved);
+        activeIds.add(saved.overlayId);
       }
 
       if (persist) {
@@ -1110,12 +1159,13 @@ export class CoreStateStore {
 
         const existingScriptRows = this.db
           .prepare(
-            `SELECT overlay_id, active FROM chart_overlays
+            `SELECT overlay_id, active, lifecycle_json FROM chart_overlays
              WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'SCRIPT'`,
           )
           .all(instrumentId, timeframe, pluginId) as Array<{
           overlay_id: string;
           active: number;
+          lifecycle_json: string | null;
         }>;
 
         const deactivateStmt = this.db.prepare(
@@ -1127,7 +1177,9 @@ export class CoreStateStore {
           if (activeIds.has(row.overlay_id)) {
             continue;
           }
-          if (protectedIds.has(row.overlay_id)) {
+          if (row.lifecycle_json) {
+            if (row.active) this.retireScriptOverlay(row.overlay_id, updatedTs);
+          } else if (protectedIds.has(row.overlay_id)) {
             if (row.active === 1) {
               deactivateStmt.run(updatedTs, row.overlay_id);
             }
@@ -1151,29 +1203,31 @@ export class CoreStateStore {
     return new Set(rows.map((r) => r.plugin_id));
   }
 
-  deactivatePluginOverlays(
-    instrumentId: string,
-    timeframe: Timeframe,
-    pluginId: string,
-    updatedTs: number,
-  ): void {
-    this.db
-      .prepare(
-        `UPDATE chart_overlays
-         SET active = 0, updated_ts = ?
-         WHERE instrument_id = ? AND timeframe = ? AND plugin_id = ? AND source = 'SCRIPT' AND active = 1`,
-      )
-      .run(updatedTs, instrumentId, timeframe, pluginId);
+  private retireScriptOverlay(overlayId: string, updatedTs: number): void {
+    const previous = this.getOverlay(overlayId);
+    if (previous?.source === "SCRIPT" && previous.active) {
+      this.saveRevision({ ...previous, active: false, updatedTs }, previous, "插件停止输出");
+    }
+  }
+
+  private retirePluginRows(pluginId: string, updatedTs: number, instrumentId?: string, timeframe?: Timeframe): void {
+    const scope = instrumentId && timeframe ? " AND instrument_id = ? AND timeframe = ?" : "";
+    const params = instrumentId && timeframe ? [pluginId, instrumentId, timeframe] : [pluginId];
+    const where = "plugin_id = ? AND source = 'SCRIPT' AND active = 1" + scope;
+    const managed = this.db.prepare(
+      `SELECT overlay_id FROM chart_overlays WHERE ${where} AND lifecycle_json IS NOT NULL`,
+    ).all(...params);
+    for (const row of managed) this.retireScriptOverlay(String(row.overlay_id), updatedTs);
+    this.db.prepare(`UPDATE chart_overlays SET active = 0, updated_ts = ? WHERE ${where}`)
+      .run(updatedTs, ...params);
+  }
+
+  deactivatePluginOverlays(instrumentId: string, timeframe: Timeframe, pluginId: string, updatedTs: number): void {
+    this.retirePluginRows(pluginId, updatedTs, instrumentId, timeframe);
   }
 
   deactivateAllOverlaysForPlugin(pluginId: string, updatedTs: number): void {
-    this.db
-      .prepare(
-        `UPDATE chart_overlays
-         SET active = 0, updated_ts = ?
-         WHERE plugin_id = ? AND source = 'SCRIPT' AND active = 1`,
-      )
-      .run(updatedTs, pluginId);
+    this.retirePluginRows(pluginId, updatedTs);
   }
 
   deletePluginConfig(pluginId: string): void {
@@ -1196,8 +1250,7 @@ export class CoreStateStore {
           updatedTs: patch.editedTs,
           active: true,
         });
-        this.writeOverlayRow(updated);
-        return updated;
+        return this.saveRevision(updated, existing);
       }
 
       return this.editOverlayAsHumanInternal(existing, patch);
@@ -1226,11 +1279,9 @@ export class CoreStateStore {
         const lastParentId = parsed.lineage[parsed.lineage.length - 1]!.parentOverlayId;
         const parent = this.getOverlay(lastParentId);
         if (parent && parent.source !== "HUMAN" && parent.active) {
-          this.writeOverlayRow({
-            ...parent,
-            active: false,
-            updatedTs: parsed.updatedTs,
-          });
+          this.saveRevision({
+            ...parent, active: false, updatedTs: parsed.updatedTs,
+          }, parent, "人工创建新版本");
         }
       }
 
@@ -1240,8 +1291,7 @@ export class CoreStateStore {
             createdTs: existing.createdTs,
           })
         : parsed;
-      this.writeOverlayRow(toWrite);
-      return toWrite;
+      return this.saveRevision(toWrite, existing);
     });
   }
 
@@ -1252,6 +1302,7 @@ export class CoreStateStore {
     overlayId: string,
     updatedTs: number,
     allowedSources?: readonly OutputSource[],
+    reason?: string,
   ): ChartOverlay {
     return this.runInTransaction(() => {
       const existing = this.getOverlay(overlayId);
@@ -1276,8 +1327,7 @@ export class CoreStateStore {
         updatedTs,
         active: false,
       });
-      this.writeOverlayRow(deactivated);
-      return deactivated;
+      return this.saveRevision(deactivated, existing, reason);
     });
   }
 
@@ -1461,8 +1511,7 @@ export class CoreStateStore {
           active: false,
           updatedTs,
         });
-        this.writeOverlayRow(next);
-        return next;
+        return this.saveRevision(next, parsed, "批量清理 AI 标记");
       });
 
       const briefingRows = (
@@ -1506,7 +1555,7 @@ export class CoreStateStore {
       active: false,
       updatedTs: patch.editedTs,
     });
-    this.writeOverlayRow(hiddenOriginal);
+    this.saveRevision(hiddenOriginal, existing, "人工创建新版本");
 
     const rootOverlayId = existing.lineage[0]?.rootOverlayId ?? existing.overlayId;
     const nextOverlay = ChartOverlaySchema.parse({

@@ -1,3 +1,4 @@
+import { type OverlayView } from "../../chart/overlay-lifecycle.js";
 import { createContext, useContext } from "react";
 import type {
   AgentReplayDecisionInput,
@@ -253,6 +254,8 @@ export interface WorkbenchContextValue {
   readonly overlays: readonly ChartOverlay[];
   readonly filteredOverlays: readonly ChartOverlay[];
   readonly activeSources: readonly OutputSource[];
+  readonly overlayView?: OverlayView;
+  readonly setOverlayView?: (view: OverlayView) => void;
   readonly activeKindGroups: readonly OverlayKindFilterGroup[];
   readonly plugins: readonly PluginDescriptor[];
   readonly briefings?: readonly MarketBriefing[];

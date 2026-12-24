@@ -1,3 +1,4 @@
+import { overlayCaption, levelWidth, statusColor } from "./overlay-lifecycle.js";
 import type {
   Background,
   DataControl,
@@ -969,14 +970,13 @@ function projectOverlaysToNativePrimitives(
 
   for (const overlay of overlays) {
     if (!overlay.active) continue;
-    const color = SOURCE_COLORS[overlay.source];
+    const color = statusColor(overlay, SOURCE_COLORS[overlay.source]);
+    const width = levelWidth(overlay);
+    const caption = overlayCaption(overlay, overlay.source === "SCRIPT"
+      ? localizePluginOverlayTitle(overlay.title, projectionRegistry.locale) : overlay.title);
     const g = overlay.geometry;
     switch (g.kind) {
       case "key_level": {
-        const displayTitle =
-          overlay.source === "SCRIPT"
-            ? localizePluginOverlayTitle(overlay.title, projectionRegistry.locale)
-            : overlay.title;
         const isAutoFib = overlay.pluginId === "structure.auto-fibonacci";
         const isFibExt = isAutoFib && overlay.overlayId.includes(":ext:");
         const isFibKey =
@@ -994,8 +994,8 @@ function projectOverlaysToNativePrimitives(
             : overlay.source === "HUMAN"
               ? "solid"
               : "dashed",
-          width: overlay.source === "HUMAN" ? 2 : isFibKey ? 1.5 : 1,
-          title: displayTitle,
+          width: width ?? (overlay.source === "HUMAN" ? 2 : isFibKey ? 1.5 : 1),
+          title: caption,
           ...(isFibExt ? { includeInAutoscale: false } : {}),
         });
         if (isAutoFib && Number.isFinite(priceNum) && overlay.title.trim().length > 0) {
@@ -1006,7 +1006,7 @@ function projectOverlaysToNativePrimitives(
             x: lastTs,
             y: priceNum,
             yloc: "price",
-            text: displayTitle,
+            text: caption,
             style: "none",
             color,
             textColor: color,
@@ -1035,13 +1035,10 @@ function projectOverlaysToNativePrimitives(
           extend: g.kind === "zone" || g.endTs ? "none" : "right",
           bgColor: isAutoFibGp ? `${color}33` : `${color}26`,
           borderColor: color,
-          borderWidth: 1,
+          borderWidth: width ?? 1,
           borderStyle:
             g.kind === "confluence_band" || isAutoFibGp ? "dashed" : "solid",
-          text:
-            overlay.source === "SCRIPT"
-              ? localizePluginOverlayTitle(overlay.title, projectionRegistry.locale)
-              : overlay.title,
+          text: caption,
           textColor: color,
           textSize: "tiny",
           hAlign: g.kind === "zone" || isAutoFibGp ? "right" : "left",
@@ -1096,7 +1093,7 @@ function projectOverlaysToNativePrimitives(
           ...(scaleMode !== undefined ? { priceScaleMode: scaleMode } : {}),
           color,
           invisible: false,
-          width: isChannelRail ? 1.5 : 2,
+          width: width ?? (isChannelRail ? 1.5 : 2),
           style: isChannelRail
             ? "dotted"
             : overlay.source === "HUMAN"
@@ -1125,10 +1122,7 @@ function projectOverlaysToNativePrimitives(
               x: labelTs,
               y: labelPrice,
               yloc: "price",
-              text:
-                overlay.source === "SCRIPT"
-                  ? localizePluginOverlayTitle(overlay.title, projectionRegistry.locale)
-                  : overlay.title,
+              text: caption,
               style: "none",
               color,
               textColor: color,
@@ -1155,7 +1149,7 @@ function projectOverlaysToNativePrimitives(
             ...(g.priceScaleMode !== undefined ? { priceScaleMode: g.priceScaleMode } : {}),
             color,
             invisible: false,
-            width: 1.5,
+            width: width ?? 1.5,
             style: overlay.source === "HUMAN" ? "solid" : "dashed",
             arrowLeft: false,
             arrowRight: false,
@@ -1173,7 +1167,7 @@ function projectOverlaysToNativePrimitives(
             ...(g.priceScaleMode !== undefined ? { priceScaleMode: g.priceScaleMode } : {}),
             color,
             invisible: false,
-            width: 1.5,
+            width: width ?? 1.5,
             style: overlay.source === "HUMAN" ? "solid" : "dashed",
             arrowLeft: false,
             arrowRight: false,

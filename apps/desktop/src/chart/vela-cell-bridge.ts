@@ -1,3 +1,4 @@
+import { matchesOverlayView, type OverlayView } from "./overlay-lifecycle.js";
 import type {
   Background,
   InputValue,
@@ -143,6 +144,7 @@ export interface VelaWorkspaceBridgeTarget {
 }
 
 export interface OverlayFilterCriteria {
+  readonly view?: OverlayView;
   readonly sources?: readonly OutputSource[];
   readonly kinds?: readonly ChartOverlayKind[];
   readonly kindGroups?: readonly OverlayKindFilterGroup[];
@@ -265,6 +267,7 @@ export function resolveInstrumentForSymbol(
 export function filterChartOverlays(
   overlays: readonly ChartOverlay[],
   filter: OverlayFilterCriteria = {},
+  chartTimeframe?: Timeframe,
 ): ChartOverlay[] {
   const allowedSources = filter.sources ? new Set(filter.sources) : null;
   const allowedKinds = new Set<ChartOverlayKind>();
@@ -284,6 +287,7 @@ export function filterChartOverlays(
   }
 
   return overlays.filter((ov) => {
+    if (ov.active && !matchesOverlayView(ov, filter.view, chartTimeframe)) return false;
     if (!filter.includeInactive && !ov.active) {
       return false;
     }
@@ -674,6 +678,7 @@ export class VelaCellBridgeCoordinator {
     }
     this.defaultMarketSubpanes = [...(options.enabledMarketSubpanes ?? [])];
     this.overlayFilter = {
+      view: options.initialOverlayFilter?.view,
       sources: options.initialOverlayFilter?.sources ?? [...ALL_OUTPUT_SOURCES],
       ...(options.initialOverlayFilter?.kinds
         ? { kinds: [...options.initialOverlayFilter.kinds] }
@@ -756,6 +761,7 @@ export class VelaCellBridgeCoordinator {
 
   setOverlayFilter(filter: OverlayFilterCriteria): void {
     this.overlayFilter = {
+      view: filter.view,
       ...(filter.sources ? { sources: [...filter.sources] } : {}),
       ...(filter.kinds ? { kinds: [...filter.kinds] } : {}),
       ...(filter.kindGroups ? { kindGroups: [...filter.kindGroups] } : {}),
@@ -770,6 +776,7 @@ export class VelaCellBridgeCoordinator {
 
   getOverlayFilter(): OverlayFilterCriteria {
     return {
+      view: this.overlayFilter.view,
       ...(this.overlayFilter.sources ? { sources: [...this.overlayFilter.sources] } : {}),
       ...(this.overlayFilter.kinds ? { kinds: [...this.overlayFilter.kinds] } : {}),
       ...(this.overlayFilter.kindGroups
@@ -1290,7 +1297,7 @@ export class VelaCellBridgeCoordinator {
     this.projectionController.setChartReadOnly(targetCell.id, true, highlightBarRange);
     this.projectionController.syncChartState(targetCell.id, {
       ...payload,
-      overlays: filterChartOverlays(this.activeSnapshotOverlays, this.overlayFilter),
+      overlays: filterChartOverlays(this.activeSnapshotOverlays, this.overlayFilter, binding.timeframe),
     });
     this.projectionController.syncMarketData(targetCell.id, {
       bars: sortedBars,
@@ -2292,6 +2299,7 @@ export class VelaCellBridgeCoordinator {
       const filteredSnapshot = filterChartOverlays(
         this.activeSnapshotOverlays,
         this.overlayFilter,
+        record.timeframe,
       );
       record.visibleEditableOverlays = [];
       record.drawingBridge.syncOverlays([], context);
@@ -2306,7 +2314,7 @@ export class VelaCellBridgeCoordinator {
       this.drafts,
       record.instrumentId,
     );
-    const filtered = filterChartOverlays(combined, this.overlayFilter);
+    const filtered = filterChartOverlays(combined, this.overlayFilter, record.timeframe);
     const editable = filtered.filter((ov) => isEditableDrawingOverlay(ov));
     const readOnlyProjected = filtered.filter((ov) => !isEditableDrawingOverlay(ov));
 

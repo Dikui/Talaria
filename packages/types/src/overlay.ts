@@ -137,6 +137,34 @@ export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
 
 export type ChartOverlayGeometry = z.infer<typeof ChartOverlayGeometrySchema>;
 
+export const OverlayStatusSchema = z.enum(["active", "dormant", "invalid"]);
+export const OverlayPurposeKindSchema = z.enum(["structure", "trade", "observation"]);
+export const OverlayLifecycleSchema = z.object({
+  level: TimeframeSchema.optional(),
+  role: z.string().trim().min(1).optional(),
+  status: OverlayStatusSchema,
+  reason: z.string().trim().min(1),
+  // The current uses only. Retired uses remain in the previous revision.
+  purposes: z.array(z.object({
+    kind: OverlayPurposeKindSchema,
+    description: z.string().trim().min(1),
+    invalidWhen: z.string().trim().min(1).optional(),
+  })),
+}).refine(value => (value.status === "invalid") === (value.purposes.length === 0), {
+  message: "Only invalid overlays have no remaining purposes",
+});
+export type OverlayLifecycle = z.infer<typeof OverlayLifecycleSchema>;
+export type OverlayStatus = z.infer<typeof OverlayStatusSchema>;
+
+const OverlayRevisionSchema = z.object({
+  title: z.string(),
+  geometry: ChartOverlayGeometrySchema,
+  lifecycle: OverlayLifecycleSchema.optional(),
+  active: z.boolean(),
+  updatedTs: z.number().int().nonnegative(),
+  snapshotId: z.string().optional(),
+});
+
 export const ChartOverlaySchema = z.object({
   overlayId: z.string().min(1),
   instrumentId: z.string().min(1),
@@ -146,6 +174,8 @@ export const ChartOverlaySchema = z.object({
   title: z.string().min(1),
   geometry: ChartOverlayGeometrySchema,
   lineage: z.array(OverlayLineageSchema),
+  lifecycle: OverlayLifecycleSchema.optional(),
+  history: z.array(OverlayRevisionSchema).optional(),
   pluginId: z.string().min(1).optional(),
   instanceId: z.string().min(1).optional(),
   snapshotId: z.string().min(1).optional(),
@@ -155,6 +185,10 @@ export const ChartOverlaySchema = z.object({
 });
 
 export type ChartOverlay = z.infer<typeof ChartOverlaySchema>;
+
+export function overlayStatus(overlay: ChartOverlay): OverlayStatus {
+  return overlay.active ? overlay.lifecycle?.status ?? "active" : "invalid";
+}
 
 export const MarketBriefingSchema = z.object({
   briefingId: z.string().min(1),

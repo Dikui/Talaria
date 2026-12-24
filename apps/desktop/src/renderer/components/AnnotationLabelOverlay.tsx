@@ -1,3 +1,4 @@
+import { overlayCaption, statusColor } from "../../chart/overlay-lifecycle.js";
 import {
   useCallback,
   useEffect,
@@ -205,10 +206,10 @@ export function AnnotationLabelOverlay({
         overlay.source === "SCRIPT"
           ? localizePluginOverlayTitle(overlay.title, locale)
           : overlay.title;
-      const color = getOverlayDrawingStyle(overlay.source).lineColor ?? "#a855f7";
+      const color = statusColor(overlay, getOverlayDrawingStyle(overlay.source).lineColor ?? "#a855f7");
       items.push({
         overlayId: overlay.overlayId,
-        title,
+        title: overlayCaption(overlay, title),
         price: overlay.geometry.price,
         source: overlay.source,
         color,

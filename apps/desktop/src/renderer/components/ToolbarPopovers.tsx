@@ -18,6 +18,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { TIMEFRAMES, overlayStatus, type Timeframe } from "@talaria/types";
+import { levelLabel, matchesOverlayView, overlayCaption, type OverlayView } from "../../chart/overlay-lifecycle.js";
 import type {
   ChartOverlay,
   OutputSource,
@@ -121,6 +123,11 @@ function toPosStyle(pos: AnchoredPos): CSSProperties {
 }
 
 export interface LayersPopoverProps {
+  readonly view?: OverlayView;
+  readonly onView?: (view: OverlayView) => void;
+  readonly historyClient?: TalariaGatewayClient;
+  readonly instrumentId?: string;
+  readonly timeframe?: Timeframe;
   readonly open: boolean;
   readonly locale: WorkbenchLocale;
   readonly theme: "dark" | "light";
@@ -139,6 +146,7 @@ export function LayersPopover({
   anchorEl,
   hostEl,
   activeSources,
+  view, onView, historyClient, instrumentId, timeframe,
   overlays,
   onToggleSource,
   onClose,
@@ -190,9 +198,88 @@ export function LayersPopover({
           );
         })}
       </div>
+      {onView && <OverlayControls {...{ locale, activeSources, overlays, view, onView, historyClient, instrumentId, timeframe }} />}
       <div className="talaria-topbar-popover-note">{mt.layersDisplayOnlyNote}</div>
     </div>
   );
+}
+
+function OverlayControls({
+  locale, activeSources, overlays, view = {}, onView, historyClient, instrumentId, timeframe,
+}: Pick<LayersPopoverProps, "locale" | "activeSources" | "overlays" | "view" | "onView" | "historyClient" | "instrumentId" | "timeframe">) {
+  const zh = locale === "zh-CN";
+  const purposes = zh
+    ? { structure: "市场结构", trade: "交易计划", observation: "临时观察" }
+    : { structure: "Structure", trade: "Trade plan", observation: "Observation" };
+  const statuses = zh
+    ? { active: "活跃", dormant: "休眠", invalid: "失效" }
+    : { active: "Active", dormant: "Dormant", invalid: "Invalid" };
+  const [expanded, setExpanded] = useState(false);
+  const [archived, setArchived] = useState(false);
+  const [history, setHistory] = useState<readonly ChartOverlay[] | null>();
+  useEffect(() => {
+    setHistory(undefined);
+    if (!historyClient) setArchived(false);
+    if (!archived || !historyClient || !instrumentId) return;
+    let cancelled = false;
+    historyClient.listOverlays(instrumentId, timeframe, { includeInactive: true })
+      .then(rows => { if (!cancelled) setHistory(rows.filter(r => !r.active)); })
+      .catch(() => { if (!cancelled) setHistory(null); });
+    return () => { cancelled = true; };
+  }, [archived, historyClient, instrumentId, timeframe]);
+
+  const list = !expanded ? [] : (archived ? (historyClient ? history ?? [] : []) : overlays).filter(ov =>
+    activeSources.includes(ov.source) && (archived
+      ? matchesOverlayView(ov, { ...view, purpose: undefined, status: "all" }, timeframe) &&
+        (!view.purpose || ov.history?.some(h => h.lifecycle?.purposes.some(p => p.kind === view.purpose)))
+      : ov.active && matchesOverlayView(ov, view, timeframe)));
+  const all = zh ? "全部" : "All";
+  return <div className="overlay-view">
+    <label>{zh ? "结构级别" : "Level"}
+      <select value={view.level ?? ""} onChange={e => onView?.({ ...view, level: e.target.value as OverlayView["level"] || undefined })}>
+        <option value="">{zh ? "当前及更大周期" : "Current & higher"}</option>
+        <option value="all">{all}</option>
+        {TIMEFRAMES.map(tf => <option key={tf} value={tf}>{levelLabel(tf)}</option>)}
+        <option value="unclassified">{zh ? "未分级" : "Unclassified"}</option>
+      </select>
+    </label>
+    <label>{zh ? "用途" : "Purpose"}
+      <select value={view.purpose ?? ""} onChange={e => onView?.({ ...view, purpose: e.target.value as OverlayView["purpose"] || undefined })}>
+        <option value="">{all}</option>
+        {Object.entries(purposes).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+      </select>
+    </label>
+    <label>{zh ? "状态" : "Status"}
+      <select value={view.status ?? "active"} onChange={e => onView?.({ ...view, status: e.target.value as OverlayView["status"] })}>
+        <option value="active">{statuses.active}</option>
+        <option value="dormant">{statuses.dormant}</option>
+        <option value="all">{zh ? "活跃和休眠" : "Active & dormant"}</option>
+      </select>
+    </label>
+    <details onToggle={e => {
+      setExpanded(e.currentTarget.open);
+      if (!e.currentTarget.open) setArchived(false);
+    }}>
+      <summary>{zh ? "标记详情与历史" : "Details & history"}</summary>
+      {historyClient && <label>{zh ? "查看失效记录" : "View invalid records"}
+        <input type="checkbox" checked={archived} onChange={e => setArchived(e.target.checked)} />
+      </label>}
+      {list.length === 0 && <p>{archived && history === null ? (zh ? "读取失败" : "Read failed")
+        : archived && history === undefined ? "…" : zh ? "暂无匹配标记" : "No matching overlays"}</p>}
+      {list.map(ov => <details key={ov.overlayId}>
+        <summary><span className={`source-dot source-dot-${ov.source.toLowerCase()}`} /> {overlayCaption(ov)} · {statuses[overlayStatus(ov)]}</summary>
+        {[ov, ...[...(ov.history ?? [])].reverse()].map((r,i) => <div key={i} className="overlay-revision">
+          <time>{new Date(r.updatedTs).toLocaleString(locale)}</time>
+          {i > 0 && <div>{r.lifecycle?.level && levelLabel(r.lifecycle.level)} {r.title}</div>}
+          <div>{statuses[r.active ? r.lifecycle?.status ?? "active" : "invalid"]} {r.lifecycle?.role}</div>
+          {r.lifecycle?.purposes.map((p,j) => <div key={j}><strong>{purposes[p.kind]}</strong> · {p.description}
+            {p.invalidWhen && <div>{zh ? "失效条件" : "Invalid when"} · {p.invalidWhen}</div>}
+          </div>)}
+          {r.lifecycle && <div>{zh ? "原因" : "Reason"} · {r.lifecycle.reason}</div>}
+        </div>)}
+      </details>)}
+    </details>
+  </div>;
 }
 
 export interface ReplayMenuPopoverProps {

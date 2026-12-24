@@ -307,6 +307,36 @@ describe("Talaria MCP Server", () => {
       "MCP AI Key Level Updated",
     );
 
+    const maintain = (status: string, purposes: string[], price = "50250.0") => client.callTool({
+      name: "upsert_chart_overlay",
+      arguments: {
+        overlayId: "ov-mcp-ai-1", instrumentId: "BTC-USDT-PERP", timeframe: "1m",
+        snapshotId: frozen.snapshotId, title: "MCP AI Key Level Updated",
+        geometry: { kind: "key_level", price, startTs: baseTs },
+        lifecycle: { level: "1d", status, reason: "review", purposes: purposes.map(kind => ({ kind, description: kind })) },
+      },
+    });
+    expect((await maintain("active", ["structure", "trade"])).isError).toBeFalsy();
+    expect((await maintain("active", [])).isError).toBe(true);
+    expect((await maintain("invalid", ["structure"])).isError).toBe(true);
+    expect((await maintain("active", ["structure"], "50251.0")).isError).toBe(true);
+    expect((await maintain("dormant", ["structure"])).isError).toBeFalsy();
+    const query = async (overlayStatuses?: string[]) => {
+      const response = await client.callTool({
+        name: "get_active_overlays_and_alerts", arguments: { instrumentId: "BTC-USDT-PERP", overlayStatuses },
+      });
+      return (parseTextContent(response as never) as { overlays: { overlayId: string }[] })
+        .overlays.find(o => o.overlayId === "ov-mcp-ai-1");
+    };
+    expect(await query()).toBeUndefined();
+    expect(await query(["dormant"])).toMatchObject({
+      lifecycle: { level: "1d", status: "dormant", purposes: [{ kind: "structure" }] },
+      history: expect.arrayContaining([expect.objectContaining({
+        lifecycle: expect.objectContaining({ purposes: [expect.objectContaining({ kind: "structure" }), expect.objectContaining({ kind: "trade" })] }),
+      })]),
+    });
+    expect((await maintain("active", ["structure"])).isError).toBeFalsy();
+
     const badOvRes = await client.callTool({
       name: "upsert_chart_overlay",
       arguments: {
@@ -395,13 +425,19 @@ describe("Talaria MCP Server", () => {
       otherTfState.overlays.some((o) => o.overlayId === "ov-mcp-ai-1" && o.timeframe === "1m"),
     ).toBe(true);
 
+    expect((await client.callTool({
+      name: "deactivate_chart_overlay", arguments: { overlayId: "ov-mcp-ai-1" },
+    })).isError).toBe(true);
     const deactOvRes = await client.callTool({
       name: "deactivate_chart_overlay",
-      arguments: { overlayId: "ov-mcp-ai-1" },
+      arguments: { overlayId: "ov-mcp-ai-1", reason: "support broken" },
     });
     expect(deactOvRes.isError).toBeFalsy();
     expect((parseTextContent(deactOvRes as never) as { active: boolean }).active).toBe(false);
 
+    expect(await query(["invalid"])).toMatchObject({
+      active: false, lifecycle: { status: "invalid", reason: "support broken", purposes: [] },
+    });
     const deactBriefRes = await client.callTool({
       name: "deactivate_briefing",
       arguments: { briefingId: "brief-mcp-1" },
@@ -984,6 +1020,10 @@ export const plugin = {
       },
     );
 
+    const original = core.getOverlay("ov-human-1")!;
+    await core.upsertOverlay({ ...original, overlayId: "reviewed-later" });
+    await core.upsertOverlay({ ...original, overlayId: "reviewed-later",
+      title: "future review", updatedTs: backtestCutoff + 1 });
     // 2. get_aggregated_context around wakeupId enforces BACKTEST cutoff and returns 3-source annotations + plugins + derivatives
     const ctxRes = await client.callTool({
       name: "get_aggregated_context",
@@ -1016,6 +1056,7 @@ export const plugin = {
       ),
     ).toBe(true);
     expect(ctxPayload.annotations.overlaysBySource.HUMAN.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(ctxPayload.annotations.overlaysBySource)).not.toContain("future review");
     expect(ctxPayload.annotations.alertsBySource.HUMAN.length).toBeGreaterThanOrEqual(1);
     // In BACKTEST mode, future funding_rate (0.0099 at tsAvailable > cutoffTs) MUST NOT leak
     expect(ctxPayload.derivativesSummary.latestByKind.funding_rate?.value).toBe("0.0005");

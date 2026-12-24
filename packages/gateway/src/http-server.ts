@@ -1971,7 +1971,7 @@ export class GatewayServer {
       if (method === "DELETE" && pathname.startsWith("/api/overlays/")) {
         const overlayId = decodePathParam(pathname.slice("/api/overlays/".length));
         const snapshotId = url.searchParams.get("snapshotId") ?? undefined;
-        const deactivated = await this.gateway.deactivateOverlay(ctx, overlayId, snapshotId);
+        const deactivated = await this.gateway.deactivateOverlay(ctx, overlayId, snapshotId, url.searchParams.get("reason")?.trim() || undefined);
         sendJson(res, 200, deactivated);
         return;
       }

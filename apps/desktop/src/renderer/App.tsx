@@ -1,3 +1,4 @@
+import { matchesOverlayView, type OverlayView } from "../chart/overlay-lifecycle.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Bell, Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
@@ -879,6 +880,7 @@ export function App({
   const [activeSources, setActiveSources] = useState<readonly OutputSource[]>([
     ...OUTPUT_SOURCES,
   ]);
+  const [overlayView, setOverlayView] = useState<OverlayView>({});
   const [activeKindGroups, setActiveKindGroups] = useState<readonly OverlayKindFilterGroup[]>([
     ...ALL_KIND_GROUPS,
   ]);
@@ -2372,8 +2374,9 @@ export function App({
   }, []);
 
   const filteredOverlays = useMemo(
-    () => filterOverlays(overlays, activeSources, activeKindGroups),
-    [overlays, activeSources, activeKindGroups],
+    () => filterOverlays(overlays, activeSources, activeKindGroups)
+      .filter(ov => matchesOverlayView(ov, overlayView, timeframe)),
+    [overlays, activeSources, activeKindGroups, overlayView, timeframe],
   );
 
   const setLocale = useCallback((next: WorkbenchLocale) => {
@@ -4678,6 +4681,7 @@ export function App({
     : overlays;
   const focusedEffectiveFilteredOverlays = focusedReplay
     ? buildReplayFilteredOverlays(focusedReplay, activeSources, activeKindGroups)
+      .filter(ov => ov === focusedReplay.triggerOverlay || matchesOverlayView(ov, overlayView, focusedEffectiveTimeframe))
     : filteredOverlays;
   const focusedEffectiveLatestDerivatives = focusedReplay
     ? focusedReplay.latestDerivatives
@@ -4738,6 +4742,7 @@ export function App({
     viewingCacheStats,
     overlays: focusedEffectiveOverlays,
     filteredOverlays: focusedEffectiveFilteredOverlays,
+    overlayView, setOverlayView,
     activeSources,
     activeKindGroups,
     plugins,

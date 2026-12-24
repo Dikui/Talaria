@@ -24,6 +24,8 @@ import {
   BacktestValidationConfigSchema,
   ChartOverlayGeometrySchema,
   ChartOverlayKindSchema,
+  OverlayLifecycleSchema,
+  OverlayStatusSchema,
   ContractTypeSchema,
   DecimalStrSchema,
   DecisionTraceSchema,
@@ -576,15 +578,16 @@ export function createMcpServer(
     "get_active_overlays_and_alerts",
     {
       description:
-        "Read active official ChartOverlays, AlertRules, and MarketBriefings across HUMAN, SCRIPT, and AI sources for an instrument.",
+        "Read overlays with revision history (active by default, request dormant for review or invalid for history), active alerts and briefings.",
       inputSchema: {
+        overlayStatuses: z.array(OverlayStatusSchema).min(1).optional(),
         instrumentId: z.string().min(1),
         timeframe: TimeframeSchema.optional(),
       },
     },
     async (args) =>
       runTool(() =>
-        gateway.getActiveOverlaysAndAlerts(ctxFor(), args.instrumentId, args.timeframe),
+        gateway.getActiveOverlaysAndAlerts(ctxFor(), args.instrumentId, args.timeframe, args.overlayStatuses),
       ),
   );
 
@@ -695,7 +698,7 @@ export function createMcpServer(
     "upsert_chart_overlay",
     {
       description:
-        "Directly create or update an AI-sourced ChartOverlay bound to an existing EvidenceSnapshot (cannot mutate HUMAN or SCRIPT overlays). AI overlays display across all timeframes on the instrument (like HUMAN drawings); optional timeframe records originating analysis context only.",
+        "Directly create or update an AI-sourced ChartOverlay bound to an existing EvidenceSnapshot (cannot mutate HUMAN or SCRIPT overlays). timeframe is analysis context. lifecycle.level is structural scale. Supply all remaining purposes with a reason on each change, empty only for invalid. Retain anchors.",
       inputSchema: {
         overlayId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
@@ -703,6 +706,7 @@ export function createMcpServer(
         snapshotId: z.string().min(1),
         title: z.string().min(1),
         geometry: ChartOverlayGeometrySchema,
+        lifecycle: OverlayLifecycleSchema.optional(),
       },
     },
     async (args) =>
@@ -716,6 +720,7 @@ export function createMcpServer(
           source: "AI",
           title: args.title,
           geometry: args.geometry,
+          ...(args.lifecycle && { lifecycle: args.lifecycle }),
         }),
       ),
   );
@@ -724,14 +729,15 @@ export function createMcpServer(
     "deactivate_chart_overlay",
     {
       description:
-        "Soft-deactivate an AI-sourced ChartOverlay while preserving history (rejects HUMAN and SCRIPT overlays).",
+        "Retire an AI overlay only when all uses have ended. Provide reason for managed overlays. Preserves history and rejects HUMAN and SCRIPT.",
       inputSchema: {
         overlayId: z.string().min(1),
         snapshotId: z.string().min(1).optional(),
+        reason: z.string().trim().min(1).optional(),
       },
     },
     async (args) =>
-      runTool(() => gateway.deactivateOverlay(ctxFor(), args.overlayId, args.snapshotId)),
+      runTool(() => gateway.deactivateOverlay(ctxFor(), args.overlayId, args.snapshotId, args.reason)),
   );
 
   server.registerTool(

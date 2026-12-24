@@ -1,3 +1,4 @@
+import { overlayCaption } from "./overlay-lifecycle.js";
 import type {
   DrawingMode,
   DrawingTypeKey,
@@ -67,7 +68,14 @@ export interface DrawingToolStateSnapshot {
   readonly canRedo: boolean;
 }
 
+function unprefixedTitle(text: string | undefined, overlay?: ChartOverlay) {
+  if (!overlay?.lifecycle?.level || !text || overlay.kind === "drawing" || overlay.kind === "annotation") return text;
+  const prefix = overlayCaption(overlay, "");
+  return text.startsWith(prefix) ? text.slice(prefix.length) : text;
+}
+
 interface SyncedOverlayRecord {
+  readonly lifecycle?: ChartOverlay["lifecycle"];
   readonly geometry: ChartOverlayGeometry;
   readonly source: OutputSource;
   readonly title: string;
@@ -310,6 +318,7 @@ export class DrawingBridge {
             geometry: ov.geometry,
             source: ov.source,
             title: ov.title,
+            lifecycle: ov.lifecycle,
           });
         }
       }
@@ -349,6 +358,7 @@ export class DrawingBridge {
                 geometry: ov.geometry,
                 source: ov.source,
                 title: ov.title,
+                lifecycle: ov.lifecycle,
               });
             }
           } else {
@@ -364,6 +374,8 @@ export class DrawingBridge {
           prevMeta !== undefined &&
           prevMeta.source === ov.source &&
           prevMeta.title === ov.title &&
+          prevMeta.lifecycle?.level === ov.lifecycle?.level &&
+          prevMeta.lifecycle?.status === ov.lifecycle?.status &&
           areOverlayGeometriesEquivalent(prevMeta.geometry, ov.geometry);
         if (unchanged) {
           continue;
@@ -383,6 +395,7 @@ export class DrawingBridge {
           geometry: ov.geometry,
           source: ov.source,
           title: ov.title,
+          lifecycle: ov.lifecycle,
         });
       }
       this.applyDesiredSelectionInGuard(true);
@@ -639,6 +652,7 @@ export class DrawingBridge {
         geometry: ov.geometry,
         source: ov.source,
         title: ov.title,
+        lifecycle: ov.lifecycle,
       });
     }
 
@@ -884,7 +898,7 @@ export class DrawingBridge {
     );
     if (!nextGeometry) return;
 
-    const rawText = drawing.text?.value?.trim();
+    const rawText = unprefixedTitle(drawing.text?.value?.trim(), this.knownOverlayByDrawingId.get(drawingId));
     const nextTitle =
       drawing.type === "text" && nextGeometry.kind === "annotation"
         ? nextGeometry.text.slice(0, 48)
@@ -1025,7 +1039,7 @@ export class DrawingBridge {
       );
       if (!nextGeometry) continue;
 
-      const rawText = drawing.text?.value?.trim();
+      const rawText = unprefixedTitle(drawing.text?.value?.trim(), known);
       const nextTitle =
         drawing.type === "text" && nextGeometry.kind === "annotation"
           ? nextGeometry.text.slice(0, 48)

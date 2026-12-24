@@ -15,6 +15,8 @@ import {
   BacktestRequestSchema,
   ChartOverlayGeometrySchema,
   ChartOverlaySchema,
+  overlayStatus,
+  type OverlayStatus,
   CreateDownloadJobInputSchema,
   DecisionTraceSchema,
   ExecutionInterventionSchema,
@@ -2118,13 +2120,16 @@ export class PermissionGateway {
     ctx: GatewayCallerContext,
     instrumentId: string,
     timeframe?: Timeframe,
+    statuses: readonly OverlayStatus[] = ["active"],
   ): Promise<{
     readonly overlays: readonly ChartOverlay[];
     readonly alerts: readonly AlertRule[];
     readonly briefings: readonly MarketBriefing[];
   }> {
     this.authorizeOrThrow(ctx, "core.read", `overlays_and_alerts:${instrumentId}`);
-    const overlays = await this.core.listOverlays(instrumentId, timeframe);
+    const overlays = (await this.core.listOverlays(instrumentId, timeframe, {
+      includeInactive: statuses.includes("invalid"),
+    })).filter(overlay => statuses.includes(overlayStatus(overlay)));
     const alerts = (
       await this.core.listAlertRules(instrumentId, { statuses: ["active"] })
     ).filter((rule) => timeframe === undefined || rule.timeframe === timeframe);
@@ -2285,6 +2290,17 @@ export class PermissionGateway {
           snapRef,
         );
       }
+      if (existing && existing.instrumentId !== parsed.data.instrumentId) {
+        this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "Cannot move an overlay across instruments", snapRef);
+      }
+      if (existing?.lifecycle && !parsed.data.lifecycle &&
+          (raw.active === false || !existing.active)) {
+        this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "Include lifecycle and reason when changing status", snapRef);
+      }
+      if (existing && (existing.lifecycle || parsed.data.lifecycle) &&
+          JSON.stringify(existing.geometry) !== JSON.stringify(parsed.data.geometry)) {
+        this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "Create a new overlay for changed anchors", snapRef);
+      }
       const { instrument, snapshot } = await this.requireInstrumentAndSnapshot(
         ctx,
         "overlay.write",
@@ -2300,7 +2316,10 @@ export class PermissionGateway {
         snapshot,
         parsed.data.geometry,
       );
-      const saved = await this.core.upsertOverlay(parsed.data, ctx.actorId);
+      const saved = await this.core.upsertOverlay({
+        ...parsed.data,
+        ...(parsed.data.lifecycle && { active: parsed.data.lifecycle.status !== "invalid", updatedTs: nowTs }),
+      }, ctx.actorId);
       this.recordAudit(
         ctx,
         "overlay.write",
@@ -2470,6 +2489,9 @@ export class PermissionGateway {
       effectiveSnapshotId,
     );
     const nextGeometry = parsedPatch.data.geometry ?? existing.geometry;
+    if (existing.lifecycle && JSON.stringify(nextGeometry) !== JSON.stringify(existing.geometry)) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "Create a new overlay for changed anchors", rawSnap);
+    }
     await this.validateGeometryAgainstSnapshot(
       ctx,
       "overlay.write",
@@ -2509,6 +2531,7 @@ export class PermissionGateway {
     ctx: GatewayCallerContext,
     overlayId: string,
     snapshotId?: string,
+    reason?: string,
   ): Promise<ChartOverlay> {
     const normalizedId = typeof overlayId === "string" ? overlayId.trim() : "";
     const resource = `overlay:${normalizedId || "unknown"}`;
@@ -2538,6 +2561,9 @@ export class PermissionGateway {
         if (existing.source !== "AI") {
           throw new CrossSourceMutationError(normalizedId, existing.source, "AI");
         }
+        if (existing.lifecycle && existing.active && !reason?.trim()) {
+          this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "A reason is required to retire a managed overlay", reqSnap);
+        }
         if (reqSnap) {
           const { snapshot } = await this.requireInstrumentAndSnapshot(
             ctx,
@@ -2552,6 +2578,7 @@ export class PermissionGateway {
       const deactivated = await this.core.deactivateOverlay(
         normalizedId,
         ctx.principal === "EXTERNAL_AGENT" ? ["AI"] : undefined,
+        reason,
       );
       this.recordAudit(
         ctx,
