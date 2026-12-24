@@ -114,6 +114,22 @@ function makeHarness(
 }
 
 describe("AnnotationLabelOverlay (spec)", () => {
+  it("centers labels on their lines when the axis chip and volume bars are outside the label column", () => {
+    const h = makeHarness([
+      makeKeyLevel("axis", "Resistance", "66900"),
+      makeKeyLevel("low", "Support", "66300"),
+      makeKeyLevel("lower", "Daily low", "66100"),
+    ]);
+    try {
+      render(<AnnotationLabelOverlay bridge={h.bridge} cell={h.cell} locale="zh-CN" />);
+      const rows = Array.from(h.host.querySelectorAll<HTMLElement>(".annotation-label-row"));
+      expect(rows.map((row) => row.style.top)).toEqual(["310px", "430px", "470px"]);
+      expect(rows.map((row) => row.style.width)).toEqual(["186px", "186px", "186px"]);
+    } finally {
+      h.cleanup();
+    }
+  });
+
   it("clusters adjacent key-level labels, preserves full title tooltip, expands +N via keyboard, selects item, and closes on Esc returning focus", () => {
     const longTitle = "AI Multi-Timeframe Weekly Institutional Resistance Zone";
     const overlays = [

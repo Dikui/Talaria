@@ -54,6 +54,7 @@ const DEFAULT_RIGHT_INSET = 6;
 const PANE_EDGE_PAD = 4;
 const PRICE_CHIP_PAD = 3;
 const LEGEND_PAD = 4;
+const LAST_BAR_PAD = 8;
 
 const SOURCE_PRIORITY: Readonly<Record<OutputSource, number>> = {
   HUMAN: 3,
@@ -121,7 +122,7 @@ function resolveWidthBudget(input: AnnotationLabelLayoutInput): {
   if (tightRightEdge) {
     maxWidthPx = Math.min(maxWidthPx, Math.max(108, Math.min(168, input.width * 0.28)));
   } else if (rightWhitespace !== null && rightWhitespace >= 140 && rightWhitespace < maxWidthPx) {
-    maxWidthPx = Math.max(120, Math.floor(rightWhitespace - 8));
+    maxWidthPx = Math.max(120, Math.floor(rightWhitespace - LAST_BAR_PAD));
   }
 
   const defaultChars = tightRightEdge ? 14 : isNarrow ? 16 : 24;
@@ -175,9 +176,16 @@ export function layoutAnnotationLabels(
   }
 
   const { maxWidthPx, maxTitleChars, rightInsetPx } = resolveWidthBudget(input);
+  const labelRight = input.width - rightInsetPx;
+  const labelLeft = Math.max(0, labelRight - maxWidthPx);
+  // Volume ends at the last bar, leaving the space to its right usable.
+  const clearsVolume =
+    typeof input.lastBarX === "number" &&
+    Number.isFinite(input.lastBarX) &&
+    input.lastBarX + LAST_BAR_PAD <= labelLeft;
+  const volumeHeight = clearsVolume ? 0 : Math.max(0, input.volumeHeight ?? 0);
   const minY = paneTop + PANE_EDGE_PAD;
-  const safeBottom =
-    paneBottom - Math.max(0, input.volumeHeight ?? 0) - PANE_EDGE_PAD;
+  const safeBottom = paneBottom - volumeHeight - PANE_EDGE_PAD;
   const maxY = Math.max(minY, safeBottom - labelHeight);
 
   const chipBand =
@@ -191,8 +199,6 @@ export function layoutAnnotationLabels(
         }
       : null;
 
-  const labelRight = input.width - rightInsetPx;
-  const labelLeft = Math.max(0, labelRight - maxWidthPx);
   const legendRect = input.legendAvoidRect ?? null;
   const legendHorizontalOverlap =
     legendRect !== null &&
@@ -213,7 +219,7 @@ export function layoutAnnotationLabels(
       let y = idealTop;
       if (y > maxY) {
         y = maxY;
-        if ((input.volumeHeight ?? 0) > 0 && anchorY > safeBottom) {
+        if (volumeHeight > 0 && anchorY > safeBottom) {
           clampedFromVolume = true;
         }
       } else if (y < minY) {

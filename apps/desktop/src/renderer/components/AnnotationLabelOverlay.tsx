@@ -223,8 +223,7 @@ export function AnnotationLabelOverlay({
       pricePaneTop: metrics.pricePaneTop,
       pricePaneHeight: metrics.pricePaneHeight,
       volumeHeight: metrics.volumeHeight,
-      lastPriceChipTop: metrics.lastPriceChipTop,
-      lastPriceChipBottom: metrics.lastPriceChipBottom,
+      // Vela draws the latest-price chip in the axis gutter, outside this overlay.
       lastBarX: metrics.lastBarX,
       legendAvoidRect: measureLegendAvoidRect(cell?.host, metrics),
     });
@@ -347,7 +346,7 @@ export function AnnotationLabelOverlay({
             style={{
               top: `${cluster.y - metrics.pricePaneTop}px`,
               right: `${cluster.rightInsetPx}px`,
-              maxWidth: `${cluster.maxWidthPx}px`,
+              width: `${cluster.maxWidthPx}px`,
               borderColor: primary.color,
             }}
           >
