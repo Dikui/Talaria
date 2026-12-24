@@ -995,8 +995,11 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
 
     unsubscribe();
     closeLiveStream();
+    const barStatus = () => foundation.getFeedStatuses().find((s) => s.streamKey === targetId + ":1m");
     await iter1.return?.();
+    expect(barStatus()?.mode).toBe("LIVE");
     await iter2.return?.();
+    expect(barStatus()).toBeUndefined();
     await foundation.close();
   });
 

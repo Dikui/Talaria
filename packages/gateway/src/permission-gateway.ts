@@ -807,6 +807,7 @@ export class PermissionGateway {
   private ownsResearchJobManager: boolean;
   private readonly maxPendingDraftsPerInstrument: number;
   private readonly now: () => number;
+  private focusRevision = 0;
   private readonly inFlightDraftReviews = new Set<string>();
   private readonly lastRoundWakeupState = new Map<
     string,
@@ -5708,9 +5709,15 @@ export class PermissionGateway {
     if (!parsed.success) {
       this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
     }
+    // Warmups may finish out of order. Only the latest validated request owns chart focus.
+    const revision = ++this.focusRevision;
     if (this.dataFoundation.ensureRecentHistory) {
       for (const target of parsed.data.targets) {
         await this.dataFoundation.ensureRecentHistory(target.instrumentId, target.timeframe).catch(() => {});
+        if (revision !== this.focusRevision) {
+          this.recordAudit(ctx, "catalog.write", resource, "ALLOW", "Superseded by a newer focus request");
+          return parsed.data;
+        }
       }
     }
     if (this.core.setFocusedStreams) {

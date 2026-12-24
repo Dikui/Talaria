@@ -4658,6 +4658,7 @@ export class TalariaDataFoundation implements DataFoundation {
             channel.abortController.abort();
             if (self.channels.get(key) === channel) {
               self.channels.delete(key);
+              self.feedStatuses.delete(key);
             }
           }
           if (options?.onTickDiscarded && queue.length > 0) {

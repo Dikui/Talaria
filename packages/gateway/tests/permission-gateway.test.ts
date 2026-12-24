@@ -152,6 +152,29 @@ const AGENT_CTX: GatewayCallerContext = { principal: "EXTERNAL_AGENT", actorId: 
 const SCRIPT_CTX: GatewayCallerContext = { principal: "RESEARCH_SCRIPT", actorId: "scan-cli" };
 
 describe("PermissionGateway", () => {
+  it("keeps the latest chart focus when an earlier history warmup finishes last", async () => {
+    let release!: () => void;
+    const pendingHistory = new Promise<void>((resolve) => { release = resolve; });
+    const { gateway, core } = await setupGateway({
+      dataFoundationOverrides: {
+        async ensureRecentHistory(_, timeframe) {
+          if (timeframe === "15m") await pendingHistory;
+        },
+      },
+    });
+    const instrumentId = "BTC-USDT-PERP";
+    const earlier = gateway.setFocusedStreams(HUMAN_CTX, {
+      targets: [{ instrumentId, timeframe: "15m" }],
+    });
+    await gateway.setFocusedStreams(HUMAN_CTX, {
+      targets: [{ instrumentId, timeframe: "30m" }],
+    });
+    release();
+    await earlier;
+    expect(core.getManagedStreamKeys()).toContain(instrumentId + ":30m");
+    expect(core.getManagedStreamKeys()).not.toContain(instrumentId + ":15m");
+  });
+
   it("records ALLOW and DENY audit records synchronously for every request", async () => {
     const { gateway } = await setupGateway();
 
