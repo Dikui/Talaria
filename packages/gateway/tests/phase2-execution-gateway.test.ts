@@ -413,6 +413,132 @@ async function setupPhase2Gateway(
   };
 }
 
+// ADR-0012: both approval paths check decision drift before sizing a resting order.
+describe("Trade plan price drift", () => {
+  const human = { principal: "HUMAN", actorId: "reviewer" } as const;
+  const agent = { principal: "EXTERNAL_AGENT", actorId: "paper-agent" } as const;
+
+  async function setupTrade() {
+    const env = await setupPhase2Gateway();
+    const { gateway, snapshot, getClock } = env;
+    const [account] = await gateway.listSubAccounts(human);
+    await gateway.upsertSubAccount(human, { ...account!, agentAutonomyMode: "PAPER_AUTONOMOUS" });
+    await gateway.setTradingMode(human, "ACTIVE", "Price drift test");
+    const plan = {
+      kind: "trade_plan" as const,
+      instrumentId: snapshot.instrumentId,
+      snapshotId: snapshot.snapshotId,
+      title: "Short on retest",
+      rationale: "Rest above the 50000 snapshot close",
+      evidenceRefs: [`${snapshot.snapshotId}#close`],
+      payload: {
+        instrumentId: snapshot.instrumentId,
+        direction: "short",
+        entryType: "LIMIT",
+        entryPrice: "51000",
+        stopLossPrice: "52000",
+        takeProfitTargets: [{ price: "48000", ratioPct: "100" }],
+        sizingMode: "r_unit",
+        rUnitPct: "0.5",
+        validUntilTs: getClock() + 600_000,
+      },
+    };
+    return { ...env, plan };
+  }
+
+  it.each(["LIMIT", "POST_ONLY"])("rests a distant %s at its own price at exactly 50 bps of drift", async (entryType) => {
+    const { gateway, core, getClock, plan } = await setupTrade();
+    await core.processMarketTick(makeTick(getClock(), "50250"));
+    const result = await gateway.executePaperTradePlan(agent, {
+      ...plan, payload: { ...plan.payload, entryType },
+    });
+    expect(result.executionResult).toMatchObject({
+      round: { status: "PENDING_ENTRY" },
+      order: { type: entryType, price: "51000", status: "OPEN", filledQty: "0" },
+    });
+  });
+
+  it("blocks autonomous execution when the market drifts close to the limit but far from the snapshot", async () => {
+    const { gateway, core, getClock, plan } = await setupTrade();
+    await core.processMarketTick(makeTick(getClock(), "50750"));
+    await expect(gateway.executePaperTradePlan(agent, plan)).rejects.toMatchObject({
+      code: "DRAFT_STALE",
+      details: { referencePrice: "50000", latestPrice: "50750", driftBps: "150.00", maxPriceDriftBps: 50 },
+    });
+  });
+
+  it("fills a reviewed buy limit at its target only after the market trades through it", async () => {
+    const { gateway, core, getClock, plan } = await setupTrade();
+    const draft = await gateway.submitDraft(agent, {
+      ...plan,
+      title: "Long on pullback",
+      rationale: "Rest below the 50000 snapshot close",
+      payload: {
+        ...plan.payload,
+        direction: "long",
+        entryPrice: "49000",
+        stopLossPrice: "48000",
+        takeProfitTargets: [{ price: "52000", ratioPct: "100" }],
+      },
+    });
+    await gateway.reviewDraft(human, draft.draftId, { decision: "APPROVED" });
+    await core.processMarketTick(makeTick(getClock(), "49000"));
+    expect(await gateway.listExecutionFills(human)).toHaveLength(0);
+    const tick = makeTick(getClock() + 60_000, "49000");
+    await core.processMarketTick({
+      ...tick,
+      bar: { ...tick.bar, low: assertDecimalStr("48999.9") },
+    });
+    expect(await gateway.listExecutionFills(human)).toMatchObject([
+      { side: "BUY", price: "49000", isMaker: true },
+    ]);
+  });
+
+  it("checks human approval against the snapshot with the configured threshold and explicit override", async () => {
+    const { gateway, core, getClock, plan } = await setupTrade();
+    const draft = await gateway.submitDraft(agent, {
+      ...plan, payload: { ...plan.payload, maxPriceDriftBps: 10 },
+    });
+    await core.processMarketTick(makeTick(getClock(), "50100"));
+    await expect(gateway.reviewDraft(human, draft.draftId, { decision: "APPROVED" })).rejects.toMatchObject({
+      code: "DRAFT_STALE",
+      details: { referencePrice: "50000", driftBps: "20.00", maxPriceDriftBps: 10 },
+    });
+    const result = await gateway.reviewDraft(human, draft.draftId, {
+      decision: "APPROVED", acknowledgeStale: true,
+    });
+    expect(result.executionResult).toMatchObject({ order: { price: "51000", status: "OPEN" } });
+  });
+
+  it("keeps an explicit MARKET reference price ahead of the snapshot close", async () => {
+    const { gateway, plan } = await setupTrade();
+    await expect(gateway.executePaperTradePlan(agent, {
+      ...plan, payload: { ...plan.payload, entryType: "MARKET" },
+    })).rejects.toMatchObject({ code: "DRAFT_STALE", details: { referencePrice: "51000" } });
+  });
+
+  it("rejects a limit without a snapshot close even when the reviewer acknowledges drift", async () => {
+    const { gateway, df, plan, snapshot } = await setupTrade();
+    const draft = await gateway.submitDraft(agent, plan);
+    // Simulate a snapshot whose bar data is unavailable at review time.
+    vi.spyOn(df, "getEvidenceSnapshot").mockResolvedValueOnce({ ...snapshot, view: undefined });
+    await expect(gateway.reviewDraft(human, draft.draftId, {
+      decision: "APPROVED", acknowledgeStale: true,
+    })).rejects.toMatchObject({ code: "SNAPSHOT_INVALID" });
+  });
+
+  it("never substitutes the limit snapshot for a missing current quote", async () => {
+    const { gateway, core, df, plan } = await setupTrade();
+    const draft = await gateway.submitDraft(agent, plan);
+    // Neither the execution engine nor the historical feed can supply a quote.
+    vi.spyOn(core.executionSeam, "getLatestMarketPrice").mockReturnValue(undefined);
+    vi.spyOn(df, "queryPit").mockRejectedValue(new Error("Feed unavailable"));
+    await expect(gateway.reviewDraft(human, draft.draftId, {
+      decision: "APPROVED",
+    })).rejects.toMatchObject({ code: "NO_MARKET_PRICE" });
+  });
+});
+
 describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
   it("enforces EXTERNAL_AGENT RBAC boundaries, bypass denials, DRAFT_EXPIRED, DRAFT_STALE, and optimistic concurrency", async () => {
     const env = await setupPhase2Gateway();

@@ -29,6 +29,8 @@ status: accepted
      - 模拟自治同样不绕过任何风控红线、连亏/回撤熔断与 `Latching Stop` 单向锁死；`live` 实盘红线、禁用 `trade_plan.approve` / `execution.intervene`、`set_trading_mode` 与 `releaseLatchingStop` 仍 100% 保持人工独占；
    - **7×24 无人值守长跑保流与反向生命周期唤醒**：`DeterministicCore` 将存在活跃 `PositionRound` 的标的（`1m` 柱、衍生品与盘口摘要）自动并入常驻流协调器，避免切换视图或未手动钉选时漏触发模拟盘保护单；网关在真实持仓状态跃迁（开仓成交、减仓/部分止盈、平仓/强平/撤单）及系统切入 `REDUCING` / `LATCHED_STOP` 时自动向 `WakeupHub` 与 `NotificationHub` 发布反向唤醒与告警事件。
 
+   人工审批与模拟盘自治共用交易计划防漂移校验。`LIMIT` 和 `POST_ONLY` 用证据快照最后一根 K 线收盘价作为决策参考价，挂单价 `entryPrice` 用于定仓和撮合。缺少有效快照收盘价或独立行情时拒绝执行限价计划。`MARKET` 仍优先用显式 `entryPrice`，省略时用快照收盘价。当前市场价相对参考价的绝对偏离超过 `maxPriceDriftBps`（默认 50 个基点）时触发 `DRAFT_STALE`，仅人工审批可显式确认该偏离。
+
 4. **实盘止损托管位置：交易所条件单 + 本地核心监控双保险**
    - 入场成交（含首笔部分成交）后，硬止损保护立即按已成交实际数量**同步挂出交易所条件市价单**——Binance USD-M 严格使用 `POST /fapi/v1/algoOrder`（`algoType=CONDITIONAL`、`STOP_MARKET`、`workingType=MARK_PRICE`，规避 `/fapi/v1/order` 的 `-4120` 报错；改价走撤旧建新），OKX v5 使用主单 `attachAlgoOrds`（`slOrdPx: "-1"`、`slTriggerPxType: "mark"`）或独立条件单——同时由本地核心持续监控兜底，防止断网或本机宕机造成裸奔；
    - 移动止损（Trailing Stop）与最大持仓时间止损（`maxHoldingMs`）由本地确定性核心状态机维护并按需通过只减风险通道收紧或触发平仓。

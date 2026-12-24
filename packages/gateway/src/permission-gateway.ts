@@ -4746,42 +4746,15 @@ export class PermissionGateway {
         }
 
         const snapshot = await this.dataFoundation.getEvidenceSnapshot(existing.snapshotId);
-        const latestPrice = await this.resolveCurrentExecutionPrice(
-          existing.instrumentId,
+        const latestPrice = await this.checkTradePlanPrice(ctx, {
+          action: "trade_plan.approve",
+          resource: approveResource,
+          plan: parsedPlan.data,
           snapshot,
+          snapshotId: existing.snapshotId,
           reviewedTs,
-        );
-        const snapshotRefPrice =
-          snapshot?.view && snapshot.view.bars.length > 0
-            ? snapshot.view.bars[snapshot.view.bars.length - 1]!.close
-            : undefined;
-        const refPrice = parsedPlan.data.entryPrice ?? snapshotRefPrice ?? latestPrice;
-
-        if (latestPrice && refPrice) {
-          const refDec = new Decimal(refPrice);
-          const latestDec = new Decimal(latestPrice);
-          if (refDec.gt(0)) {
-            const driftBps = latestDec.minus(refDec).abs().dividedBy(refDec).times(10_000);
-            const maxDriftBps = parsedPlan.data.maxPriceDriftBps ?? 50;
-            if (driftBps.gt(maxDriftBps) && !review.acknowledgeStale) {
-              this.denyGate(
-                ctx,
-                "trade_plan.approve",
-                approveResource,
-                "DRAFT_STALE",
-                409,
-                `DRAFT_STALE: market price ${latestPrice} drifted ${driftBps.toFixed(2)} bps from reference ${refPrice} (limit ${maxDriftBps} bps)`,
-                existing.snapshotId,
-                {
-                  latestPrice,
-                  referencePrice: refPrice,
-                  driftBps: driftBps.toFixed(2),
-                  maxPriceDriftBps: maxDriftBps,
-                },
-              );
-            }
-          }
-        }
+          acknowledgeStale: review.acknowledgeStale,
+        });
 
         deliberationMs = review.deliberationMs ?? Math.max(0, reviewedTs - existing.createdTs);
         riskVerdict = await seam.evaluateRisk({
@@ -5264,41 +5237,14 @@ export class PermissionGateway {
       );
     }
 
-    const latestPrice = await this.resolveCurrentExecutionPrice(
-      input.instrumentId,
+    const latestPrice = await this.checkTradePlanPrice(ctx, {
+      action: "paper_agent.execute",
+      resource,
+      plan: parsedTradePlan.data,
       snapshot,
+      snapshotId: snapshot.snapshotId,
       reviewedTs,
-    );
-    const snapshotRefPrice =
-      snapshot.view && snapshot.view.bars.length > 0
-        ? snapshot.view.bars[snapshot.view.bars.length - 1]!.close
-        : undefined;
-    const refPrice = parsedTradePlan.data.entryPrice ?? snapshotRefPrice ?? latestPrice;
-    if (latestPrice && refPrice) {
-      const refDec = new Decimal(refPrice);
-      const latestDec = new Decimal(latestPrice);
-      if (refDec.gt(0)) {
-        const driftBps = latestDec.minus(refDec).abs().dividedBy(refDec).times(10_000);
-        const maxDriftBps = parsedTradePlan.data.maxPriceDriftBps ?? 50;
-        if (driftBps.gt(maxDriftBps)) {
-          this.denyGate(
-            ctx,
-            "paper_agent.execute",
-            resource,
-            "DRAFT_STALE",
-            409,
-            `DRAFT_STALE: market price ${latestPrice} drifted ${driftBps.toFixed(2)} bps from reference ${refPrice} (limit ${maxDriftBps} bps)`,
-            snapshot.snapshotId,
-            {
-              latestPrice,
-              referencePrice: refPrice,
-              driftBps: driftBps.toFixed(2),
-              maxPriceDriftBps: maxDriftBps,
-            },
-          );
-        }
-      }
-    }
+    });
 
     const trimmedTitle = input.title.trim();
     const trimmedRationale = input.rationale.trim();
@@ -6399,16 +6345,85 @@ export class PermissionGateway {
     }
   }
 
+  private async checkTradePlanPrice(
+    ctx: GatewayCallerContext,
+    input: {
+      action: "trade_plan.approve" | "paper_agent.execute";
+      resource: string;
+      plan: TradePlanPayload;
+      snapshot: EvidenceSnapshot | null;
+      snapshotId: string;
+      reviewedTs: number;
+      acknowledgeStale?: boolean;
+    },
+  ): Promise<DecimalStr | undefined> {
+    const { action, resource, plan, snapshot, snapshotId, reviewedTs } = input;
+    const isMarket = plan.entryType === "MARKET";
+    const snapshotPrice = snapshot?.view?.bars.at(-1)?.close;
+    // LIMIT and POST_ONLY use entryPrice for sizing and matching only.
+    const referencePrice = isMarket ? plan.entryPrice ?? snapshotPrice : snapshotPrice;
+    const ref = referencePrice && new Decimal(referencePrice);
+    if (!isMarket && (!ref || ref.lte(0))) {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "SNAPSHOT_INVALID",
+        400,
+        `Cannot check ${plan.entryType} price drift without a positive snapshot close`,
+        snapshotId,
+      );
+    }
+
+    // Only MARKET keeps the legacy fallback to the frozen quote.
+    const currentPrice = await this.resolveCurrentExecutionPrice(
+      plan.instrumentId,
+      reviewedTs,
+      isMarket ? snapshot?.timeframe : "1m",
+    );
+    const latestPrice = currentPrice ?? (isMarket ? snapshotPrice : undefined);
+    const latest = latestPrice && new Decimal(latestPrice);
+    if (!isMarket && (!latest || latest.lte(0))) {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "NO_MARKET_PRICE",
+        422,
+        `No current market price available for ${plan.instrumentId}`,
+        snapshotId,
+      );
+    }
+    if (!latest || !ref || ref.lte(0)) return latestPrice;
+
+    const driftBps = latest.minus(ref).abs().dividedBy(ref).times(10_000);
+    const maxPriceDriftBps = plan.maxPriceDriftBps ?? 50;
+    const acknowledged = action === "trade_plan.approve" && input.acknowledgeStale;
+    if (driftBps.gt(maxPriceDriftBps) && !acknowledged) {
+      this.denyGate(
+        ctx,
+        action,
+        resource,
+        "DRAFT_STALE",
+        409,
+        `DRAFT_STALE: market price ${latestPrice} drifted ${driftBps.toFixed(2)} bps from reference ${referencePrice} (limit ${maxPriceDriftBps} bps)`,
+        snapshotId,
+        { latestPrice, referencePrice, driftBps: driftBps.toFixed(2), maxPriceDriftBps },
+      );
+    }
+    return latestPrice;
+  }
+
   private async resolveCurrentExecutionPrice(
     instrumentId: string,
-    snapshot: EvidenceSnapshot | null,
     asOfTs: number,
+    timeframe: Timeframe = "1m",
   ): Promise<DecimalStr | undefined> {
     const enginePrice = this.core.executionSeam.getLatestMarketPrice?.(instrumentId);
     if (enginePrice) {
       return enginePrice;
     }
-    for (const tf of [snapshot?.timeframe ?? "1m", "1m"] as const) {
+    for (const tf of new Set<Timeframe>([timeframe, "1m"])) {
       try {
         const pit = await this.dataFoundation.queryPit({
           instrumentId,
@@ -6417,15 +6432,11 @@ export class PermissionGateway {
           limitBars: 1,
           includeDerivatives: false,
         });
-        if (pit.bars.length > 0) {
-          return pit.bars[pit.bars.length - 1]!.close;
-        }
+        const close = pit.bars.at(-1)?.close;
+        if (close) return close;
       } catch {
         // Fall back to next source
       }
-    }
-    if (snapshot?.view && snapshot.view.bars.length > 0) {
-      return snapshot.view.bars[snapshot.view.bars.length - 1]!.close;
     }
     return undefined;
   }

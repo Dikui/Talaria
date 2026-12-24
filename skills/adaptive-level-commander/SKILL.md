@@ -133,7 +133,8 @@ description: >-
 4. **破位回踩限价单（`LIMIT`）与防漂移红线**：
    - 仅在 `LIVE` + `ACTIVE` + `WATCHED` + 健康完整 + 非 `DRY_RUN` + 无冲突活跃回合/挂单时，当已闭合 `4H` K 线确认结构突破且现价偏离突破回踩位 **`> 0.5 × 4H ATR`**（不适于市价追高/追空）时，可先按回踩价调用 `preview_position_sizing`；
    - 若拟挂回踩单，使用 `payload.entryType: "LIMIT"`、`payload.entryPrice: "<retestPrice>"`，并传正整数 `payload.validUntilTs: <cutoffTs + 8 * 3600 * 1000>`（所有交易计划均必填正整数 `validUntilTs`；`LIMIT` 模式下约 2 根 `4H` K 线过期）；
-   - **防漂移红线（禁止自动放宽）**：网关会强制校验 `maxPriceDriftBps`（默认 `50 bps`）。若回踩价偏离现价超过默认阈值而被 `DRAFT_STALE` 拒绝（例如回踩价 `100`、现价 `101` 偏离 `100 bps`），延长 `validUntilTs` 也无法消除偏离——**严禁自动调大 `maxPriceDriftBps` 或放宽防漂移校验**，须如实记录拒因、挂设结构回踩预警并观望（`HOLD`）。
+   - **限价与防漂移分别判断**。`LIMIT` / `POST_ONLY` 按结构挂单价 `entryPrice` 定仓和撮合。网关用提交时的市场价与决策快照最后一根 K 线的收盘价计算漂移，默认上限为 `50 bps`。即使挂单价距现价超过 0.5%，也不能仅凭这段距离放弃符合条件的挂单或把挂单价移向现价。
+   - 例如快照收盘价为 `100`，现价为 `100.2`，计划在 `98` 回踩做多，漂移仅为 `20 bps`。若现价已跌至 `98.1`，即使接近挂单价，漂移也达到 `190 bps`。遇到 `DRAFT_STALE` 时须记录拒因、挂设结构回踩预警并观望（`HOLD`）。**严禁自动调大 `maxPriceDriftBps` 或更换快照绕过校验**。
 5. **强制 `preview_position_sizing` 审计留痕**：
    - 凡 `LIVE` + `SystemTradingMode === "ACTIVE"` + `exposureMode === "WATCHED"` + 核心 K 线健康完整，且方向性论点或前次声明的确认条件已在闭合 `4H` K 线满足时，决定 `ENTER_LONG` / `ENTER_SHORT` 或 `HOLD` 前**必须**先调用 `preview_position_sizing`，并在 `publish_briefing` 的 `keyFindings` 中引用返回的定仓/风险数值或精确拒因；严禁不调用 `preview_position_sizing` 就自行抬高入场门槛拒单。
 
