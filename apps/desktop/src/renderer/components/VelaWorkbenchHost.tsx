@@ -1310,6 +1310,7 @@ export function VelaWorkbenchHost({
       live: true,
       theme: boot.theme,
       locale: toVelaLocale(boot.locale),
+      timezone: "Asia/Shanghai",
       sidebar: true,
       drawingToolbar: true,
       drawings: { clearOnSymbolChange: true },

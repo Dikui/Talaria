@@ -445,6 +445,7 @@ describe("VelaWorkbenchHost", () => {
 
     expect(spy.createWorkspace).toHaveBeenCalledTimes(1);
     const opts = spy.getOptions()!;
+    expect(opts.timezone).toBe("Asia/Shanghai");
     expect(opts.layout).toBe("1");
     expect(opts.sidebar).toBe(true);
     expect(opts.drawingToolbar).toBe(true);
