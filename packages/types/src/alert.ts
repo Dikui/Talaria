@@ -17,7 +17,9 @@ export const INDICATOR_CONDITION_OPERATORS = [
   "cross_above",
   "cross_below",
   "gt",
+  "gte",
   "lt",
+  "lte",
 ] as const;
 export const IndicatorConditionOperatorSchema = z.enum(INDICATOR_CONDITION_OPERATORS);
 export type IndicatorConditionOperator = z.infer<typeof IndicatorConditionOperatorSchema>;
@@ -91,6 +93,7 @@ export const AlertRuleSchema = z.object({
   status: AlertRuleStatusSchema.optional(),
   enabled: z.boolean(),
   cooldownMs: z.number().int().nonnegative(),
+  triggerOnce: z.boolean().optional(),
   snapshotId: z.string().min(1).optional(),
   actorId: z.string().min(1).optional(),
   traceRef: z.string().min(1).optional(),
@@ -111,6 +114,12 @@ export function resolveAlertStatus(
     return rule.status;
   }
   return rule.enabled ? "active" : "paused";
+}
+
+export function resolveAlertTriggerOnce(
+  rule: Pick<AlertRule, "triggerOnce">,
+): boolean {
+  return rule.triggerOnce === true;
 }
 
 export const AlertTriggerEventSchema = z.object({

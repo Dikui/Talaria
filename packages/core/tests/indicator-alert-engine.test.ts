@@ -525,4 +525,225 @@ describe("Generic indicator_condition Alert Engine (DeterministicCore)", () => {
 
     core.close();
   });
+
+  it("catches first pullback with lte/gte after a breakout bar spanning the threshold and auto-deactivates triggerOnce rules", async () => {
+    // Bar 0: breakout bar whose wick spans 48828.3 (low 48600 < 48828.3 < close 49354.7)
+    // Bar 1: first pullback penetrates to 48800 -> cross_below misses, lte triggers
+    // Bar 2: deeper pullback to 48455 -> triggerOnce lte rule stays deactivated even with cooldownMs: 0, cross_below still misses
+    // Bar 3: bounce touches exactly 50010 -> gte triggers on exact equality and auto-deactivates
+    // Bar 4: pushes to 50020 -> gte triggerOnce stays silent
+    const bars = [
+      makeBar(0, "48700", "49500", "48600", "49354.7"),
+      makeBar(1, "49354.7", "49400", "48800", "49100"),
+      makeBar(2, "49100", "49200", "48455", "48664.5"),
+      makeBar(3, "49800", "50010", "49750", "49850"),
+      makeBar(4, "49850", "50020", "49800", "49900"),
+    ];
+    const df = new InMemoryDataFoundation(bars.slice(0, 1));
+    const core = new DeterministicCore({
+      dataFoundation: df,
+      now: () => bars[4]!.tsAvailable,
+    });
+    const events: CoreEvent[] = [];
+    core.eventStream.subscribe((ev) => events.push(ev));
+
+    await core.upsertAlertRule({
+      alertId: "alert-pullback-cross-miss",
+      instrumentId: bars[0]!.instrumentId,
+      timeframe: "1m",
+      name: "Cross below miss",
+      condition: {
+        kind: "indicator_condition",
+        lhs: { kind: "price", field: "low" },
+        op: "cross_below",
+        rhs: { kind: "constant", value: assertDecimalStr("48828.3") },
+        evaluationMode: "on_bar_close",
+      },
+      source: "AI",
+      status: "active",
+      enabled: true,
+      cooldownMs: 0,
+      createdTs: bars[0]!.tsAvailable,
+      updatedTs: bars[0]!.tsAvailable,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "alert-pullback-lte-once",
+      instrumentId: bars[0]!.instrumentId,
+      timeframe: "1m",
+      name: "First pullback lte once",
+      condition: {
+        kind: "indicator_condition",
+        lhs: { kind: "price", field: "low" },
+        op: "lte",
+        rhs: { kind: "constant", value: assertDecimalStr("48828.3") },
+        evaluationMode: "on_bar_close",
+      },
+      source: "AI",
+      status: "active",
+      enabled: true,
+      cooldownMs: 0,
+      triggerOnce: true,
+      createdTs: bars[0]!.tsAvailable,
+      updatedTs: bars[0]!.tsAvailable,
+    });
+
+    await core.upsertAlertRule({
+      alertId: "alert-retest-gte-once",
+      instrumentId: bars[0]!.instrumentId,
+      timeframe: "1m",
+      name: "Short retest gte once",
+      condition: {
+        kind: "indicator_condition",
+        lhs: { kind: "price", field: "high" },
+        op: "gte",
+        rhs: { kind: "constant", value: assertDecimalStr("50010") },
+        evaluationMode: "on_bar_close",
+      },
+      source: "AI",
+      status: "active",
+      enabled: true,
+      cooldownMs: 0,
+      triggerOnce: true,
+      createdTs: bars[3]!.tsAvailable,
+      updatedTs: bars[3]!.tsAvailable,
+    });
+
+    // Bar 1: exact touch after breakout bar spanning 48828.3
+    df.bars.push(bars[1]!);
+    const t1 = await core.processMarketTick({
+      instrumentId: bars[1]!.instrumentId,
+      timeframe: "1m",
+      tsEvent: bars[1]!.tsEvent,
+      tsAvailable: bars[1]!.tsAvailable,
+      bar: bars[1]!,
+      isBarClosed: true,
+    });
+    expect(t1.map((t) => t.alertId)).toEqual(["alert-pullback-lte-once"]);
+
+    const updatedEvtIdx = events.findIndex(
+      (e) =>
+        e.type === "alert.updated" &&
+        e.alert.alertId === "alert-pullback-lte-once" &&
+        e.alert.status === "deactivated",
+    );
+    const triggeredEvtIdx = events.findIndex(
+      (e) => e.type === "alert.triggered" && e.trigger.alertId === "alert-pullback-lte-once",
+    );
+    expect(updatedEvtIdx).toBeGreaterThanOrEqual(0);
+    expect(triggeredEvtIdx).toBeGreaterThan(updatedEvtIdx);
+
+    const savedAfter = (await core.listAlertRules(bars[0]!.instrumentId, { includeDeactivated: true })).find(
+      (r) => r.alertId === "alert-pullback-lte-once",
+    );
+    expect(savedAfter?.status).toBe("deactivated");
+    expect(savedAfter?.enabled).toBe(false);
+    expect(savedAfter?.triggerOnce).toBe(true);
+
+    // Bar 2: penetrates below 48828.3; triggerOnce rule must NOT fire again, cross_below still misses
+    df.bars.push(bars[2]!);
+    const t2 = await core.processMarketTick({
+      instrumentId: bars[2]!.instrumentId,
+      timeframe: "1m",
+      tsEvent: bars[2]!.tsEvent,
+      tsAvailable: bars[2]!.tsAvailable,
+      bar: bars[2]!,
+      isBarClosed: true,
+    });
+    expect(t2).toHaveLength(0);
+
+    // Bar 3 (high 50010 exact touch) -> gte triggers once and deactivates; Bar 4 (high 50020) stays silent
+    df.bars.push(bars[3]!);
+    const t3 = await core.processMarketTick({
+      instrumentId: bars[3]!.instrumentId,
+      timeframe: "1m",
+      tsEvent: bars[3]!.tsEvent,
+      tsAvailable: bars[3]!.tsAvailable,
+      bar: bars[3]!,
+      isBarClosed: true,
+    });
+    expect(t3.map((t) => t.alertId)).toEqual(["alert-retest-gte-once"]);
+
+    df.bars.push(bars[4]!);
+    const t4 = await core.processMarketTick({
+      instrumentId: bars[4]!.instrumentId,
+      timeframe: "1m",
+      tsEvent: bars[4]!.tsEvent,
+      tsAvailable: bars[4]!.tsAvailable,
+      bar: bars[4]!,
+      isBarClosed: true,
+    });
+    expect(t4).toHaveLength(0);
+    expect(core.getManagedStreamKeys()).not.toContain(`${bars[0]!.instrumentId}:1m`);
+
+    core.close();
+  });
+
+  it("drops the managed 15m stream when the last active triggerOnce 15m rule auto-deactivates", async () => {
+    const inst = makeInstrument();
+    const t0 = 1_700_000_000_000;
+    const tf15m = 15 * 60_000;
+    const bar0: BarRecord = {
+      instrumentId: inst.instrumentId,
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t0 + tf15m,
+      open: assertDecimalStr("49000"),
+      high: assertDecimalStr("49500"),
+      low: assertDecimalStr("48500"),
+      close: assertDecimalStr("49300"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    };
+    const bar1: BarRecord = {
+      instrumentId: inst.instrumentId,
+      timeframe: "15m",
+      tsEvent: t0 + tf15m,
+      tsAvailable: t0 + 2 * tf15m,
+      open: assertDecimalStr("49300"),
+      high: assertDecimalStr("49350"),
+      low: assertDecimalStr("48800"),
+      close: assertDecimalStr("49000"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    };
+    const df = new InMemoryDataFoundation([bar0]);
+    const core = new DeterministicCore({ dataFoundation: df, now: () => bar1.tsAvailable });
+
+    await core.upsertAlertRule({
+      alertId: "alert-15m-once",
+      instrumentId: inst.instrumentId,
+      timeframe: "15m",
+      name: "15m pullback once",
+      condition: {
+        kind: "indicator_condition",
+        lhs: { kind: "price", field: "low" },
+        op: "lte",
+        rhs: { kind: "constant", value: assertDecimalStr("48828.3") },
+        evaluationMode: "on_bar_close",
+      },
+      source: "AI",
+      status: "active",
+      enabled: true,
+      cooldownMs: 0,
+      triggerOnce: true,
+      createdTs: bar0.tsAvailable,
+      updatedTs: bar0.tsAvailable,
+    });
+    expect(core.getManagedStreamKeys()).toContain(`${inst.instrumentId}:15m`);
+
+    df.bars.push(bar1);
+    const triggers = await core.processMarketTick({
+      instrumentId: inst.instrumentId,
+      timeframe: "15m",
+      tsEvent: bar1.tsEvent,
+      tsAvailable: bar1.tsAvailable,
+      bar: bar1,
+      isBarClosed: true,
+    });
+    expect(triggers.map((t) => t.alertId)).toEqual(["alert-15m-once"]);
+    expect(core.getManagedStreamKeys()).not.toContain(`${inst.instrumentId}:15m`);
+
+    core.close();
+  });
 });

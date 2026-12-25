@@ -14,6 +14,7 @@ import {
   cmpDec,
   mulDec,
   resolveAlertStatus,
+  resolveAlertTriggerOnce,
   resolveWatchlistAlertStatus,
   subDec,
   type AlertCondition,
@@ -3243,6 +3244,7 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     const triggered: AlertTriggerEvent[] = [];
+    let shouldRefreshStreams = false;
 
     for (const rule of rules) {
       const lastTriggered = this.lastTriggerTsByAlert.get(rule.alertId);
@@ -3327,11 +3329,36 @@ export class DeterministicCore implements DeterministicCorePort {
       this.lastTriggerTsByAlert.set(rule.alertId, tick.tsAvailable);
       triggered.push(triggerEvent);
 
+      if (resolveAlertTriggerOnce(rule)) {
+        const latestRule = this.store.getAlertRule(rule.alertId);
+        if (
+          latestRule &&
+          latestRule.updatedTs === rule.updatedTs &&
+          resolveAlertStatus(latestRule) === "active"
+        ) {
+          const deactivated = this.store.setAlertRuleStatus(
+            rule.alertId,
+            "deactivated",
+            this.now(),
+          );
+          this.eventStreamImpl.emit({
+            type: "alert.updated",
+            tsUtc: this.now(),
+            alert: deactivated,
+          });
+          shouldRefreshStreams = true;
+        }
+      }
+
       this.eventStreamImpl.emit({
         type: "alert.triggered",
         tsUtc: this.now(),
         trigger: triggerEvent,
       });
+    }
+
+    if (shouldRefreshStreams) {
+      await this.refreshManagedStreams();
     }
 
     return triggered;

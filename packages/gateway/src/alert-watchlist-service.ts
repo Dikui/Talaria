@@ -59,6 +59,7 @@ export interface UpsertAlertRuleInput {
   readonly status?: AlertRuleStatus;
   readonly enabled?: boolean;
   readonly cooldownMs?: number;
+  readonly triggerOnce?: boolean;
   readonly snapshotId?: string;
   readonly actorId?: string;
   readonly traceRef?: string;
@@ -71,6 +72,7 @@ export interface PatchAlertRuleInput {
   readonly timeframe?: Timeframe;
   readonly condition?: AlertCondition;
   readonly cooldownMs?: number;
+  readonly triggerOnce?: boolean;
   readonly status?: "active" | "paused";
   readonly source?: OutputSource;
   readonly snapshotId?: string;
@@ -171,6 +173,7 @@ const UpsertAlertInputSchema = z.object({
   status: AlertRuleStatusSchema.optional(),
   enabled: z.boolean().optional(),
   cooldownMs: z.number().int().nonnegative().optional(),
+  triggerOnce: z.boolean().optional(),
   snapshotId: z.string().min(1).optional(),
   actorId: z.string().min(1).optional(),
   traceRef: z.string().min(1).optional(),
@@ -183,6 +186,7 @@ const PatchAlertInputSchema = z.object({
   timeframe: TimeframeSchema.optional(),
   condition: AlertConditionSchema.optional(),
   cooldownMs: z.number().int().nonnegative().optional(),
+  triggerOnce: z.boolean().optional(),
   status: z.enum(["active", "paused"]).optional(),
   source: OutputSourceSchema.optional(),
   snapshotId: z.string().min(1).optional(),
@@ -533,6 +537,7 @@ export async function upsertAlertRuleForGateway(
   const nowTs = host.now();
   const resolvedStatus: AlertRuleStatus =
     parsed.data.status ?? (parsed.data.enabled === false ? "paused" : "active");
+  const resolvedTriggerOnce = parsed.data.triggerOnce ?? existing?.triggerOnce ?? false;
   const rule = AlertRuleSchema.parse({
     alertId,
     instrumentId: parsed.data.instrumentId,
@@ -543,6 +548,7 @@ export async function upsertAlertRuleForGateway(
     status: resolvedStatus,
     enabled: resolvedStatus === "active",
     cooldownMs: parsed.data.cooldownMs ?? existing?.cooldownMs ?? 60_000,
+    ...(resolvedTriggerOnce ? { triggerOnce: true } : {}),
     ...(parsed.data.snapshotId !== undefined
       ? { snapshotId: parsed.data.snapshotId }
       : existing?.snapshotId !== undefined
@@ -658,12 +664,15 @@ export async function patchAlertRuleForGateway(
   );
 
   const nextStatus = parsed.data.status ?? resolveAlertStatus(existing);
+  const nextTriggerOnce = parsed.data.triggerOnce ?? existing.triggerOnce ?? false;
+  const { triggerOnce: _prevTriggerOnce, ...existingBase } = existing;
   const updated = AlertRuleSchema.parse({
-    ...existing,
+    ...existingBase,
     ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
     ...(parsed.data.timeframe !== undefined ? { timeframe: parsed.data.timeframe } : {}),
     condition: nextCondition,
     cooldownMs: parsed.data.cooldownMs ?? existing.cooldownMs,
+    ...(nextTriggerOnce ? { triggerOnce: true } : {}),
     source: existingSource,
     status: nextStatus,
     enabled: nextStatus === "active",

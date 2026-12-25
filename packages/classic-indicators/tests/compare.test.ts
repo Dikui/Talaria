@@ -6,6 +6,7 @@ import {
     evaluateIndicatorOperator,
     roundIndicatorValue9,
 } from '../src/compare.js';
+import { evaluateIndicatorOperatorFromStrings } from '../src/bridge.js';
 
 describe('9-decimal indicator comparison & crossing helpers', () => {
     it('exports the TradingView-aligned 9-decimal scale constant', () => {
@@ -74,13 +75,31 @@ describe('9-decimal indicator comparison & crossing helpers', () => {
         expect(detectSeriesCrossing(49, 50, Number.NaN, 50)).toBeNull();
     });
 
-    it('evaluates gt, lt, cross_above, and cross_below uniformly', () => {
+    it('evaluates gt, gte, lt, lte, cross_above, and cross_below uniformly', () => {
         expect(evaluateIndicatorOperator('gt', 0, 0, 50.000000001, 50)).toBe(true);
         expect(evaluateIndicatorOperator('gt', 0, 0, 0.1 + 0.2, 0.3)).toBe(false);
+        expect(evaluateIndicatorOperator('gte', 0, 0, 50, 50)).toBe(true);
+        expect(evaluateIndicatorOperator('gte', 0, 0, 0.1 + 0.2, 0.3)).toBe(true);
+        expect(evaluateIndicatorOperator('gte', 0, 0, 49.999999999, 50)).toBe(false);
+        expect(evaluateIndicatorOperator('gte', 0, 0, Number.NaN, 50)).toBe(false);
         expect(evaluateIndicatorOperator('lt', 0, 0, 49.999999999, 50)).toBe(true);
         expect(evaluateIndicatorOperator('lt', 0, 0, Number.NaN, 50)).toBe(false);
+        expect(evaluateIndicatorOperator('lte', 0, 0, 50, 50)).toBe(true);
+        expect(evaluateIndicatorOperator('lte', 0, 0, 0.1 + 0.2, 0.3)).toBe(true);
+        expect(evaluateIndicatorOperator('lte', 0, 0, 50.000000001, 50)).toBe(false);
+        expect(evaluateIndicatorOperator('lte', 0, 0, Number.NaN, 50)).toBe(false);
         expect(evaluateIndicatorOperator('cross_above', 49, 50, 51, 50)).toBe(true);
         expect(evaluateIndicatorOperator('cross_below', 49, 50, 51, 50)).toBe(false);
         expect(evaluateIndicatorOperator('cross_below', 51, 50, 49, 50)).toBe(true);
+    });
+
+    it('evaluates gte and lte from strings without requiring prev operands', () => {
+        expect(evaluateIndicatorOperatorFromStrings('lte', null, null, '48828.3', '48828.3')).toBe(true);
+        expect(evaluateIndicatorOperatorFromStrings('lte', null, null, '48828.2', '48828.3')).toBe(true);
+        expect(evaluateIndicatorOperatorFromStrings('lte', null, null, '48828.4', '48828.3')).toBe(false);
+        expect(evaluateIndicatorOperatorFromStrings('lte', null, null, null, '48828.3')).toBe(false);
+        expect(evaluateIndicatorOperatorFromStrings('gte', null, null, '48828.3', '48828.3')).toBe(true);
+        expect(evaluateIndicatorOperatorFromStrings('gte', null, null, '48828.4', '48828.3')).toBe(true);
+        expect(evaluateIndicatorOperatorFromStrings('gte', null, null, '48828.2', '48828.3')).toBe(false);
     });
 });

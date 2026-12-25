@@ -248,6 +248,7 @@ interface AlertRuleRow {
   readonly status: string;
   readonly enabled: number;
   readonly cooldown_ms: number;
+  readonly trigger_once?: number | null;
   readonly snapshot_id: string | null;
   readonly actor_id: string | null;
   readonly trace_ref: string | null;
@@ -268,6 +269,7 @@ function rowToAlertRule(row: AlertRuleRow): AlertRule {
     status,
     enabled: status === "active",
     cooldownMs: row.cooldown_ms,
+    ...(row.trigger_once === 1 ? { triggerOnce: true } : {}),
     ...(row.snapshot_id !== null ? { snapshotId: row.snapshot_id } : {}),
     ...(row.actor_id !== null ? { actorId: row.actor_id } : {}),
     ...(row.trace_ref !== null ? { traceRef: row.trace_ref } : {}),
@@ -518,6 +520,7 @@ export class CoreStateStore {
         status TEXT NOT NULL DEFAULT 'active',
         enabled INTEGER NOT NULL,
         cooldown_ms INTEGER NOT NULL,
+        trigger_once INTEGER NOT NULL DEFAULT 0,
         snapshot_id TEXT,
         actor_id TEXT,
         trace_ref TEXT,
@@ -715,6 +718,9 @@ export class CoreStateStore {
     }
     if (!colNames.has("trace_ref")) {
       this.db.exec("ALTER TABLE alert_rules ADD COLUMN trace_ref TEXT;");
+    }
+    if (!colNames.has("trigger_once")) {
+      this.db.exec("ALTER TABLE alert_rules ADD COLUMN trigger_once INTEGER NOT NULL DEFAULT 0;");
     }
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_alert_rules_source_status ON alert_rules (instrument_id, status, source);",
@@ -1623,9 +1629,9 @@ export class CoreStateStore {
       .prepare(
         `INSERT INTO alert_rules (
            alert_id, instrument_id, timeframe, name, condition_json,
-           source, status, enabled, cooldown_ms, snapshot_id, actor_id, trace_ref,
+           source, status, enabled, cooldown_ms, trigger_once, snapshot_id, actor_id, trace_ref,
            created_ts, updated_ts
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(alert_id) DO UPDATE SET
            instrument_id = excluded.instrument_id,
            timeframe = excluded.timeframe,
@@ -1635,6 +1641,7 @@ export class CoreStateStore {
            status = excluded.status,
            enabled = excluded.enabled,
            cooldown_ms = excluded.cooldown_ms,
+           trigger_once = excluded.trigger_once,
            snapshot_id = excluded.snapshot_id,
            actor_id = excluded.actor_id,
            trace_ref = excluded.trace_ref,
@@ -1650,6 +1657,7 @@ export class CoreStateStore {
         status,
         status === "active" ? 1 : 0,
         rule.cooldownMs,
+        rule.triggerOnce === true ? 1 : 0,
         rule.snapshotId ?? null,
         rule.actorId ?? null,
         rule.traceRef ?? null,
@@ -1674,11 +1682,17 @@ export class CoreStateStore {
       }
       const resolvedStatus = resolveAlertStatus(parsed);
       const resolvedEnabled = resolvedStatus === "active";
+      const resolvedTriggerOnce =
+        parsed.triggerOnce !== undefined
+          ? parsed.triggerOnce
+          : existing?.triggerOnce === true;
+      const { triggerOnce: _ignoredTriggerOnce, ...parsedBase } = parsed;
       const toWrite = AlertRuleSchema.parse({
-        ...parsed,
+        ...parsedBase,
         source: resolvedSource,
         status: resolvedStatus,
         enabled: resolvedEnabled,
+        ...(resolvedTriggerOnce ? { triggerOnce: true } : {}),
         createdTs: existing?.createdTs ?? parsed.createdTs,
         ...(parsed.snapshotId !== undefined
           ? { snapshotId: parsed.snapshotId }

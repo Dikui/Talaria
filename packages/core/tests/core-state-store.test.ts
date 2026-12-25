@@ -639,8 +639,9 @@ describe("CoreStateStore", () => {
       ["legacy-disabled", "HUMAN", "deactivated", false],
       ["legacy-enabled", "HUMAN", "active", true],
     ]);
+    expect(migratedAll.every((r) => r.triggerOnce === undefined)).toBe(true);
 
-    // Create AI alert with attribution
+    // Create AI alert with attribution and triggerOnce
     const aiAlert = store.upsertAlertRule({
       alertId: "alert-ai-1",
       instrumentId: "BINANCE:BTC-USDT-PERP",
@@ -651,6 +652,7 @@ describe("CoreStateStore", () => {
       status: "active",
       enabled: true,
       cooldownMs: 60_000,
+      triggerOnce: true,
       snapshotId: "snap-1",
       actorId: "antigravity",
       traceRef: "trace-1",
@@ -658,6 +660,23 @@ describe("CoreStateStore", () => {
       updatedTs: baseTs + 1000,
     });
     expect(aiAlert.source).toBe("AI");
+    expect(aiAlert.triggerOnce).toBe(true);
+    expect(store.getAlertRule("alert-ai-1")?.triggerOnce).toBe(true);
+    // Omitting triggerOnce on update preserves true; explicit false clears it
+    const preserved = store.upsertAlertRule({
+      ...aiAlert,
+      triggerOnce: undefined,
+      name: "AI Breakout Preserved",
+      updatedTs: baseTs + 1100,
+    });
+    expect(preserved.triggerOnce).toBe(true);
+    const cleared = store.upsertAlertRule({
+      ...preserved,
+      triggerOnce: false,
+      updatedTs: baseTs + 1200,
+    });
+    expect(cleared.triggerOnce).toBeUndefined();
+    expect(store.getAlertRule("alert-ai-1")?.triggerOnce).toBeUndefined();
     expect(aiAlert.snapshotId).toBe("snap-1");
     expect(aiAlert.traceRef).toBe("trace-1");
 

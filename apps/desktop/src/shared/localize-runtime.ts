@@ -95,7 +95,9 @@ const INDICATOR_OP_LABELS: Readonly<
   cross_above: { zh: "上穿", en: "crosses above" },
   cross_below: { zh: "下穿", en: "crosses below" },
   gt: { zh: "大于", en: ">" },
+  gte: { zh: "大于等于", en: ">=" },
   lt: { zh: "小于", en: "<" },
+  lte: { zh: "小于等于", en: "<=" },
 };
 
 const SIGNAL_DIR_LABELS: Readonly<
@@ -141,7 +143,7 @@ export function localizeAlertTriggerMessage(
   const isZh = locale === "zh-CN";
 
   const indicatorMatch =
-    /^Indicator condition triggered:\s*(.+?)\s+(cross_above|cross_below|gt|lt)\s+(.+?)\s*\(lhs=([^,]+),\s*rhs=([^)]+)\)$/.exec(
+    /^Indicator condition triggered:\s*(.+?)\s+(cross_above|cross_below|gte|lte|gt|lt)\s+(.+?)\s*\(lhs=([^,]+),\s*rhs=([^)]+)\)$/.exec(
       message,
     );
   if (indicatorMatch) {

@@ -1052,7 +1052,7 @@ export function createMcpServer(
     "upsert_alert",
     {
       description:
-        "Create or modify an AI-sourced AlertRule (price cross, overlay touch, plugin_signal, or closed-bar indicator_condition). Cannot mutate HUMAN or SCRIPT alerts.",
+        "Create or modify an AI-sourced AlertRule (price cross, overlay touch, plugin_signal, or closed-bar indicator_condition supporting cross_above, cross_below, gt, gte, lt, lte). Set triggerOnce: true to auto-deactivate after the first trigger (use for one-shot pullback/zone alerts). Cannot mutate HUMAN or SCRIPT alerts.",
       inputSchema: {
         alertId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
@@ -1061,6 +1061,7 @@ export function createMcpServer(
         condition: AlertConditionSchema,
         status: z.enum(["active", "paused"]).optional(),
         cooldownMs: z.number().int().nonnegative().optional(),
+        triggerOnce: z.boolean().optional(),
         snapshotId: z.string().min(1).optional(),
         traceRef: z.string().min(1).optional(),
       },
@@ -1076,6 +1077,7 @@ export function createMcpServer(
           source: "AI",
           ...(args.status !== undefined ? { status: args.status } : {}),
           ...(args.cooldownMs !== undefined ? { cooldownMs: args.cooldownMs } : {}),
+          ...(args.triggerOnce !== undefined ? { triggerOnce: args.triggerOnce } : {}),
           ...(args.snapshotId !== undefined ? { snapshotId: args.snapshotId } : {}),
           ...(args.traceRef !== undefined ? { traceRef: args.traceRef } : {}),
         }),

@@ -12,7 +12,7 @@ const SAFE_DIRECT_SCALE_LIMIT = 9_000_000;
 
 export type IndicatorComparison = -1 | 0 | 1;
 export type CrossingDirection = 'cross_above' | 'cross_below';
-export type IndicatorConditionOperator = CrossingDirection | 'gt' | 'lt';
+export type IndicatorConditionOperator = CrossingDirection | 'gt' | 'gte' | 'lt' | 'lte';
 
 /**
  * Round a finite number to 9 fractional digits, normalizing `-0` to `0`.
@@ -71,7 +71,7 @@ export function detectSeriesCrossing(
 }
 
 /**
- * Evaluate a generic indicator alert operator (`cross_above`, `cross_below`, `gt`, `lt`)
+ * Evaluate a generic indicator alert operator (`cross_above`, `cross_below`, `gt`, `gte`, `lt`, `lte`)
  * using 9-decimal comparison rounding. Non-finite operands safely return `false`.
  */
 export function evaluateIndicatorOperator(
@@ -82,6 +82,14 @@ export function evaluateIndicatorOperator(
     currRhs: number,
 ): boolean {
     if (op === 'gt') return compareIndicatorValues(currLhs, currRhs) === 1;
+    if (op === 'gte') {
+        const cmp = compareIndicatorValues(currLhs, currRhs);
+        return cmp !== null && cmp >= 0;
+    }
     if (op === 'lt') return compareIndicatorValues(currLhs, currRhs) === -1;
+    if (op === 'lte') {
+        const cmp = compareIndicatorValues(currLhs, currRhs);
+        return cmp !== null && cmp <= 0;
+    }
     return detectSeriesCrossing(prevLhs, prevRhs, currLhs, currRhs) === op;
 }

@@ -7,6 +7,7 @@ import {
   isInstrumentAlertsPaused,
   resolveAlertSource,
   resolveAlertStatus,
+  resolveAlertTriggerOnce,
   resolveWatchlistAlertSource,
   resolveWatchlistAlertStatus,
   type AlertConditionKind,
@@ -1583,6 +1584,14 @@ export function AlertsAuditPanel({ section = "all" }: AlertsAuditPanelProps = {}
                             data-testid={`alert-eval-mode-${rule.alertId}`}
                           >
                             {t.indicatorAlert.onBarCloseBadge}
+                          </span>
+                        )}
+                        {resolveAlertTriggerOnce(rule) && (
+                          <span
+                            className="kind-badge"
+                            data-testid={`alert-trigger-once-${rule.alertId}`}
+                          >
+                            {t.alertTriggerOnceBadge}
                           </span>
                         )}
                         {isReferencedPluginDisabled && (

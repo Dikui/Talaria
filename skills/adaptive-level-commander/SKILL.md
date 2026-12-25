@@ -82,6 +82,7 @@ description: >-
    - 若要直接在 `1H` 级别执行趋势跟随，**仅允许使用高滤噪新价图 `indicator.renko-state`（默认 `brickMode` 为 `"percent"`，ATR 模式必须显式传 `brickMode: "atr", atrLength: 14, atrMult: "2.0"`，且 `atrMult` 为十进制字符串 `"2.0"` 而非数值 `2.0`）**（盲测证明裸 `1H` 回踩期望为负，而高门槛 `1H Renko 2×ATR` 稳健盈利）。
 4. **`15m`（工具传参 `"15m"`）严格禁止独立开单**：
    - 仅用于短周期路径验真、对比 `Last`/`Mark`/`Index` 与 `indicator.perp-derivatives` 的插针偏离及进场精细化核验（按 ADR-0013 已退场单所盘口深度/实时强平流，禁止要求查看盘口深度或从 OHLCV 归因真实爆仓/盘口薄厚），绝不拿 `15m` 信号逆势对抗 `4H / 1D` 位置。
+   - **首次回踩提前唤醒**：当 `4H` 已确认突破并确立回踩观察计划后，用 **`15m` 收盘预警（`evaluationMode: "on_bar_close"`）**提前唤醒检查承接与入场条件（`1H` 负责确认企稳或失守，`4H` 负责结构失效）。
 
 ### `LIVE` 标准多周期插件配置（`pluginInstances`）
 
@@ -176,6 +177,15 @@ description: >-
      - 顶层必填：`{ instrumentId, snapshotId, title, rationale, evidenceRefs（非空数组，至少包含焦点闭合 K 线与 indicator.market-regime / 关键位证据索引）, payload }`（可选 `actorId`）
      - `payload`: `{ subAccountId?, instrumentId, snapshotId?, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop?: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct? ("0.4"~"0.5"), leverage?（默认省略走自动下单杠杆；仅长持或事件窗口时显式压低）, marginMode?: "isolated", validUntilTs, maxPriceDriftBps?, source?: "AI" }`
 3. **“位置 + 状态”双重预警闭环（`upsert_alert`）**：
+   - **多周期预警分工**：
+     - **`1D`**：宏观方向、结构强墙及 `1D` `indicator.market-regime` 的 `plugin_signal` 预警；
+     - **`4H`**：突破确认 / 交易计划确立，以及结构失效红线（`price.close`）；
+     - **`15m`（首次回踩唤醒）**：`4H` 突破计划确立后，首次回踩预警默认设在 **`timeframe: "15m"`** 已闭合 K 线（`indicator_condition`，`evaluationMode: "on_bar_close"`），提前唤醒检查承接与入场条件；
+     - **`1H`（回踩确认 / 失守）**：用 `timeframe: "1h"` 已闭合 K 线 `price.close` 判断企稳收复或跌破失效。
+   - **防漏报规则（首次回踩禁用穿越算子）**：首次回踩预警**禁止**使用 `price.low cross_below` 或 `price.high cross_above`（突破 K 线自身影线常已跨过阈值导致 `prevBar.low < level` / `prevBar.high > level`，静默漏掉第一次回踩）。改用计划建立后的首次触达判定：
+     - 多单首次回踩支撑区：`lhs: { kind: "price", field: "low" }, op: "lte", rhs: { kind: "constant", value: "<upperBound>" }`；
+     - 空单首次反抽阻力区：`lhs: { kind: "price", field: "high" }, op: "gte", rhs: { kind: "constant", value: "<lowerBound>" }`。
+   - **防重复唤醒规则**：所有 `15m` 首次回踩预警（及一次性触区预警）**必须**传 **`triggerOnce: true`**；核心在首次触发后自动将其软停用（`deactivated`），同一区域只唤醒 AI 一次。触发后切勿复用已停用 `alertId`，也不要在价格仍停留在该区域时重挂同区 `15m` 回踩预警，按需新建下一阶段规则（如 `1H` 确认/失效）。
    - **空仓与持仓预警分化**：空仓（无活跃回合与挂单）时，结构位置预警默认使用闭合 K 线触发的 `indicator_condition`（`evaluationMode: "on_bar_close"`）；盘中触价预警（`price_cross_above` / `price_cross_below`）原则上仅留给活跃持仓或挂单保护；单标的活跃 `AI` 预警保持 `<= 8` 条，及时停用失效、已突破或冗余规则，且**绝不**修改/停用 `HUMAN` 或 `SCRIPT` 预警；
    - **位置触达预警**（`overlay_touch` 或 `price_cross_above` / `price_cross_below`）：价格抵达 `1D/4H` 关键位立即唤醒 AI 检查下级周期 K 线反应；
    - **气候变化唤醒预警**（`kind: "plugin_signal"`）：每条规则只接受 `{ kind: "plugin_signal", pluginId: "indicator.market-regime", signalName }` 单一信号名（按需为 `regime_trend_expansion`、`regime_trend_moderate`、`regime_wide_range`、`regime_whipsaw_chop`、`regime_compression`、`regime_bftr_low`、`regime_bftr_healthy` 分别建立规则），**不附 `evaluationMode`**（`evaluationMode: "on_bar_close"` 仅属于 `kind: "indicator_condition"`）；当外部定时调度器已按每根 `4H` 收盘（`BAR_4H_CLOSE`）评估时，**不要**新增 `4H` `indicator.market-regime` 的 `plugin_signal` 规则，并可调用 `control_alert` 停用既有 **`4H`** `market-regime` `plugin_signal` 规则以释放单标的 `<= 8` 条 `AI` 预警配额（**勿误删 `1D` 宏观气候预警**）。未配置定时调度时，即使尚未到达边界价位，一旦盘面从铁丝网转晴或突破延续率跌破 `0.38`，仍立即唤醒 AI 调整全盘权重与止盈松紧。

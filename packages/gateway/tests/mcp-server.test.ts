@@ -1557,6 +1557,145 @@ export const plugin = {
     expect(submittedJob.request.indicatorConditions).toHaveLength(1);
   });
 
+  it("upsert_alert accepts gte/lte and triggerOnce: true, exposes triggerOnce in list_alerts, and auto-deactivates on first trigger", async () => {
+    const { client, core, dataFoundation, baseTs } = await setupMcpTest();
+    const tf15m = 15 * 60_000;
+    const bar0Ts = baseTs;
+    const bar1Ts = baseTs + tf15m;
+    await dataFoundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: bar0Ts,
+      tsAvailable: bar0Ts + tf15m,
+      open: assertDecimalStr("48700.0"),
+      high: assertDecimalStr("49500.0"),
+      low: assertDecimalStr("48600.0"),
+      close: assertDecimalStr("49354.7"),
+      volume: assertDecimalStr("100.000"),
+      isClosed: true,
+    });
+
+    const createRes = await client.callTool({
+      name: "upsert_alert",
+      arguments: {
+        alertId: "alert-mcp-15m-pullback",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "15m",
+        name: "15m first pullback",
+        triggerOnce: true,
+        cooldownMs: 0,
+        condition: {
+          kind: "indicator_condition",
+          lhs: { kind: "price", field: "low" },
+          op: "lte",
+          rhs: { kind: "constant", value: "48828.3" },
+          evaluationMode: "on_bar_close",
+        },
+      },
+    });
+    expect(createRes.isError).toBeFalsy();
+    const created = parseTextContent(createRes as never) as AlertRule;
+    expect(created.triggerOnce).toBe(true);
+    expect(created.timeframe).toBe("15m");
+    expect(created.condition.kind).toBe("indicator_condition");
+
+    const listedActive = parseTextContent(
+      (await client.callTool({
+        name: "list_alerts",
+        arguments: { instrumentId: "BTC-USDT-PERP" },
+      })) as never,
+    ) as AlertRule[];
+    expect(listedActive.find((r) => r.alertId === "alert-mcp-15m-pullback")?.triggerOnce).toBe(true);
+
+    // First closed 15m bar reaching 48828.3 triggers and auto-deactivates even though prev bar low was 48600
+    const bar1 = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      tsEvent: bar1Ts,
+      tsAvailable: bar1Ts + tf15m,
+      open: assertDecimalStr("49354.7"),
+      high: assertDecimalStr("49400.0"),
+      low: assertDecimalStr("48828.3"),
+      close: assertDecimalStr("49050.0"),
+      volume: assertDecimalStr("80.000"),
+      isClosed: true,
+    };
+    await dataFoundation.ingestBar(bar1);
+    const firstTriggers = await core.processMarketTick({
+      instrumentId: bar1.instrumentId,
+      timeframe: "15m",
+      tsEvent: bar1.tsEvent,
+      tsAvailable: bar1.tsAvailable,
+      bar: bar1,
+      isBarClosed: true,
+    });
+    expect(firstTriggers.map((t) => t.alertId)).toEqual(["alert-mcp-15m-pullback"]);
+
+    const listedAfter = parseTextContent(
+      (await client.callTool({
+        name: "list_alerts",
+        arguments: { instrumentId: "BTC-USDT-PERP" },
+      })) as never,
+    ) as AlertRule[];
+    expect(listedAfter.find((r) => r.alertId === "alert-mcp-15m-pullback")).toBeUndefined();
+
+    const listedWithDeactivated = parseTextContent(
+      (await client.callTool({
+        name: "list_alerts",
+        arguments: { instrumentId: "BTC-USDT-PERP", includeDeactivated: true },
+      })) as never,
+    ) as AlertRule[];
+    const deactivatedRule = listedWithDeactivated.find((r) => r.alertId === "alert-mcp-15m-pullback");
+    expect(deactivatedRule?.status).toBe("deactivated");
+    expect(deactivatedRule?.triggerOnce).toBe(true);
+
+    // Subsequent closed 15m bar stays silent
+    const bar2Ts = bar1Ts + tf15m;
+    const bar2 = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      tsEvent: bar2Ts,
+      tsAvailable: bar2Ts + tf15m,
+      open: assertDecimalStr("49050.0"),
+      high: assertDecimalStr("49100.0"),
+      low: assertDecimalStr("48500.0"),
+      close: assertDecimalStr("48600.0"),
+      volume: assertDecimalStr("80.000"),
+      isClosed: true,
+    };
+    await dataFoundation.ingestBar(bar2);
+    const secondTriggers = await core.processMarketTick({
+      instrumentId: bar2.instrumentId,
+      timeframe: "15m",
+      tsEvent: bar2.tsEvent,
+      tsAvailable: bar2.tsAvailable,
+      bar: bar2,
+      isBarClosed: true,
+    });
+    expect(secondTriggers).toHaveLength(0);
+
+    // Also verify gte operator accepted via upsert_alert
+    const gteRes = await client.callTool({
+      name: "upsert_alert",
+      arguments: {
+        alertId: "alert-mcp-15m-gte",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "15m",
+        name: "15m short bounce",
+        triggerOnce: true,
+        condition: {
+          kind: "indicator_condition",
+          lhs: { kind: "price", field: "high" },
+          op: "gte",
+          rhs: { kind: "constant", value: "50500" },
+          evaluationMode: "on_bar_close",
+        },
+      },
+    });
+    expect(gteRes.isError).toBeFalsy();
+    expect((parseTextContent(gteRes as never) as AlertRule).triggerOnce).toBe(true);
+  });
+
   it("computes requested disabled pluginIds with >= 200 warmup bars in get_aggregated_context while trimming series to limitBars and enforcing BACKTEST cutoff", async () => {
     const { client, core, dataFoundation, baseTs } = await setupMcpTest();
 

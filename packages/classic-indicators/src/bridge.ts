@@ -298,7 +298,7 @@ export function evaluateClassicSpecFromStrings(
 }
 
 /**
- * Evaluates a generic indicator alert operator (`cross_above`, `cross_below`, `gt`, `lt`)
+ * Evaluates a generic indicator alert operator (`cross_above`, `cross_below`, `gt`, `gte`, `lt`, `lte`)
  * from decimal-string operands using standardized 9-decimal comparison rounding.
  * Safely returns `false` when any required `prev` or `curr` value is null/empty/non-finite.
  */
@@ -315,7 +315,7 @@ export function evaluateIndicatorOperatorFromStrings(
     const cR = Number(currRhs);
     if (!Number.isFinite(cL) || !Number.isFinite(cR)) return false;
 
-    if (op === 'gt' || op === 'lt') {
+    if (op === 'gt' || op === 'gte' || op === 'lt' || op === 'lte') {
         return evaluateIndicatorOperator(op, 0, 0, cL, cR);
     }
 

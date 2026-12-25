@@ -341,6 +341,7 @@ export interface AlertRulePatchInput {
   readonly timeframe?: Timeframe;
   readonly condition?: AlertCondition;
   readonly cooldownMs?: number;
+  readonly triggerOnce?: boolean;
   readonly status?: "active" | "paused";
   readonly snapshotId?: string;
   readonly traceRef?: string;

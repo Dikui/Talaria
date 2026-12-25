@@ -526,6 +526,7 @@ export interface WorkbenchMessages {
   readonly alertSignalRequiredError: string;
   readonly emptyAlerts: string;
   readonly alertStatuses: Readonly<Record<AlertRuleStatus, string>>;
+  readonly alertTriggerOnceBadge: string;
   readonly alertsHealthPausedBanner: (instrumentId: string) => string;
   readonly alertsHealthPausedAction: string;
   readonly alertHealthPausedBadge: string;
@@ -2458,7 +2459,9 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
       cross_above: "上穿",
       cross_below: "下穿",
       gt: "大于 (>)",
+      gte: "大于等于 (≥)",
       lt: "小于 (<)",
+      lte: "小于等于 (≤)",
     },
     operandKinds: {
       series: "指标序列",
@@ -2496,6 +2499,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     paused: "已暂停",
     deactivated: "已停用",
   },
+  alertTriggerOnceBadge: "单次",
   alertsHealthPausedBanner: (instrumentId) =>
     `${instrumentId} 当前存在严重行情/网络/数据异常，后台预警求值已自动暂停，待异常恢复后自动重启。`,
   alertsHealthPausedAction: "查看健康详情",
@@ -4821,7 +4825,9 @@ const EN_MESSAGES: WorkbenchMessages = {
       cross_above: "Crosses Above",
       cross_below: "Crosses Below",
       gt: "Greater Than (>)",
+      gte: "Greater or Equal (≥)",
       lt: "Less Than (<)",
+      lte: "Less or Equal (≤)",
     },
     operandKinds: {
       series: "Indicator Series",
@@ -4859,6 +4865,7 @@ const EN_MESSAGES: WorkbenchMessages = {
     paused: "Paused",
     deactivated: "Deactivated",
   },
+  alertTriggerOnceBadge: "Once",
   alertsHealthPausedBanner: (instrumentId) =>
     `Alert evaluation for ${instrumentId} is auto-paused due to active data/network anomalies and will resume once healthy.`,
   alertsHealthPausedAction: "Inspect Health",
