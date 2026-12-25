@@ -299,7 +299,7 @@ export class BinanceFuturesExecutionAdapter implements ExecutionVenuePort {
         type: request.type,
         quantity: request.qty,
         triggerPrice: request.stopPrice ?? request.price ?? ZERO_DEC,
-        workingType: "MARK_PRICE",
+        workingType: request.reduceOnly ? "MARK_PRICE" : "CONTRACT_PRICE",
         reduceOnly: request.reduceOnly ? "true" : "false",
         clientAlgoId: request.clientOrderId,
       });

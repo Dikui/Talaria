@@ -6400,7 +6400,7 @@ export class PermissionGateway {
     const { action, resource, plan, snapshot, snapshotId, reviewedTs } = input;
     const isMarket = plan.entryType === "MARKET";
     const snapshotPrice = snapshot?.view?.bars.at(-1)?.close;
-    // LIMIT and POST_ONLY use entryPrice for sizing and matching only.
+    // LIMIT, POST_ONLY, and STOP_MARKET use entryPrice for sizing and matching only.
     const referencePrice = isMarket ? plan.entryPrice ?? snapshotPrice : snapshotPrice;
     const ref = referencePrice && new Decimal(referencePrice);
     if (!isMarket && (!ref || ref.lte(0))) {

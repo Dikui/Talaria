@@ -308,6 +308,25 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
       }
     }
 
+    if (request.type === "STOP_MARKET" && !request.reduceOnly && request.stopPrice && refPx) {
+      const stopPx = dec(request.stopPrice);
+      const ref = dec(refPx);
+      const wouldTrigger =
+        request.side === "BUY" ? stopPx.lte(ref) : stopPx.gte(ref);
+      if (wouldTrigger) {
+        return {
+          clientOrderId: request.clientOrderId,
+          status: "REJECTED",
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: request.instrument.quoteAsset,
+          isMaker: false,
+          rejectReason: "STOP_WOULD_IMMEDIATELY_TRIGGER",
+          tsUtc: request.tsUtc,
+        };
+      }
+    }
+
     this.openOrders.set(request.clientOrderId, {
       request,
       remainingQty: request.qty,
@@ -469,13 +488,22 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
 
       if (req.type === "STOP_MARKET" && req.stopPrice) {
         const stopPx = dec(req.stopPrice);
-        const triggered =
-          req.side === "SELL"
+        const isEntryOrder = !req.reduceOnly && (req.purpose === "ENTRY" || req.purpose === "ADD_ON");
+        const triggered = isEntryOrder
+          ? req.side === "BUY"
+            ? barHigh.gte(stopPx)
+            : barLow.lte(stopPx)
+          : req.side === "SELL"
             ? barLow.lte(stopPx) || markDec.lte(stopPx)
             : barHigh.gte(stopPx) || markDec.gte(stopPx);
         if (triggered) {
           this.openOrders.delete(clientOrderId);
-          closeRoundOnBar(req.roundId);
+          if (isEntryOrder) {
+            const prev = this.positionQtyByRound.get(req.roundId) ?? dec("0");
+            this.positionQtyByRound.set(req.roundId, prev.plus(dec(item.remainingQty)));
+          } else {
+            closeRoundOnBar(req.roundId);
+          }
           // Gap-through handling: if bar opens past stop, settle at effOpen + slippage
           const gapThrough =
             req.side === "SELL" ? barOpen.lt(stopPx) : barOpen.gt(stopPx);
@@ -483,7 +511,9 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
           const { fillPrice } = this.applySlippage(refBase, req.side, req.instrument);
           const qtyDec = dec(item.remainingQty);
           const fee = fmtDec(qtyDec.times(dec(fillPrice)).times(dec(spec.defaultTakerFeeRate)));
-          const slipCost = fmtDec(dec(fillPrice).minus(stopPx).abs().times(qtyDec));
+          const slipCost = fmtDec(
+            dec(fillPrice).minus(isEntryOrder ? dec(refBase) : stopPx).abs().times(qtyDec),
+          );
           fills.push({
             clientOrderId,
             subAccountId: req.subAccountId,

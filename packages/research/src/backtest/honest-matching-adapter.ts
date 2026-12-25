@@ -46,6 +46,41 @@ export interface BacktestRejectedOrder {
   readonly tsUtc: number;
 }
 
+function timeframeToMinutes(tf: BarRecord["timeframe"]): number {
+  switch (tf) {
+    case "1m":
+      return 1;
+    case "3m":
+      return 3;
+    case "5m":
+      return 5;
+    case "15m":
+      return 15;
+    case "30m":
+      return 30;
+    case "1h":
+      return 60;
+    case "2h":
+      return 120;
+    case "4h":
+      return 240;
+    case "6h":
+      return 360;
+    case "8h":
+      return 480;
+    case "12h":
+      return 720;
+    case "1d":
+      return 1440;
+    case "3d":
+      return 4320;
+    case "1w":
+      return 10080;
+    case "1M":
+      return 43200;
+  }
+}
+
 export class BacktestMatchingAdapter {
   private readonly slippageModel: BacktestSlippageModel;
   private readonly makerFeeRateOverride?: DecimalStr;
@@ -104,14 +139,19 @@ export class BacktestMatchingAdapter {
     const barQuoteVol = bar.quoteVolume
       ? dec(bar.quoteVolume)
       : dec(bar.volume).times(closeDec);
-    const volShare = barQuoteVol.gt("0") ? notional.dividedBy(barQuoteVol) : dec("0");
+    const barMinutes = timeframeToMinutes(bar.timeframe);
+    const effectiveRangeRatio =
+      barMinutes > 1 ? rangeRatio.dividedBy(dec(String(barMinutes)).sqrt()) : rangeRatio;
+    const effectiveQuoteVol =
+      barMinutes > 1 ? barQuoteVol.dividedBy(dec(String(barMinutes))) : barQuoteVol;
+    const volShare = effectiveQuoteVol.gt("0") ? notional.dividedBy(effectiveQuoteVol) : dec("0");
     const impactFactor = dec(this.slippageModel.impactFactor ?? assertDecimalStr("0.1"));
 
     if (this.slippageModel.mode === "fixed_bps") {
       return fixedRate;
     }
 
-    return fixedRate.plus(impactFactor.times(rangeRatio.plus(volShare)));
+    return fixedRate.plus(impactFactor.times(effectiveRangeRatio.plus(volShare)));
   }
 
   private applyAdverseSlippage(
@@ -288,9 +328,17 @@ export class BacktestMatchingAdapter {
 
       if (order.type === "STOP_MARKET" && order.stopPrice) {
         const stopPx = dec(order.stopPrice);
-        const triggeredByBar =
-          order.side === "SELL" ? barLow.lte(stopPx) : barHigh.gte(stopPx);
+        const isEntryOrder =
+          !order.reduceOnly && (order.purpose === "ENTRY" || order.purpose === "ADD_ON");
+        const triggeredByBar = isEntryOrder
+          ? order.side === "BUY"
+            ? barHigh.gte(stopPx)
+            : barLow.lte(stopPx)
+          : order.side === "SELL"
+            ? barLow.lte(stopPx)
+            : barHigh.gte(stopPx);
         const triggeredByMark =
+          !isEntryOrder &&
           markDec !== null &&
           (order.side === "SELL" ? markDec.lte(stopPx) : markDec.gte(stopPx));
         if (triggeredByBar || triggeredByMark) {
@@ -307,25 +355,45 @@ export class BacktestMatchingAdapter {
           const fillPrice = this.applyAdverseSlippage(beforeSlip, order.side, slipRate, instrument);
           const qtyDec = dec(order.requestedQty);
           const fee = fmtDec(qtyDec.times(dec(fillPrice)).times(takerRate));
-          // Closed round direction is opposite of exit order side
-          const posDirSign = order.side === "SELL" ? dec("1") : dec("-1");
-          // exit ideal = order.stopPrice, beforeSlip = gap open or stopPrice
-          const gapDrift = stopPx.minus(dec(beforeSlip)).times(qtyDec).times(posDirSign);
-          const slipCost = dec(beforeSlip).minus(dec(fillPrice)).times(qtyDec).times(posDirSign);
+          if (isEntryOrder) {
+            const dirSign = order.side === "BUY" ? dec("1") : dec("-1");
+            const slipCost = fmtDec(dec(fillPrice).minus(dec(beforeSlip)).abs().times(qtyDec));
+            const latencyDrift = dec(beforeSlip)
+              .minus(dec(item.signalRefPrice))
+              .times(qtyDec)
+              .times(dirSign);
+            fills.push({
+              order,
+              fillPrice,
+              fillQty: order.requestedQty,
+              fee,
+              feeAsset: instrument.quoteAsset,
+              isMaker: false,
+              slippageCost: slipCost,
+              latencyDriftCost: fmtDec(latencyDrift),
+              tsUtc: Math.max(bar.tsEvent, item.eligibleTs),
+            });
+          } else {
+            // Closed round direction is opposite of exit order side
+            const posDirSign = order.side === "SELL" ? dec("1") : dec("-1");
+            // exit ideal = order.stopPrice, beforeSlip = gap open or stopPrice
+            const gapDrift = stopPx.minus(dec(beforeSlip)).times(qtyDec).times(posDirSign);
+            const slipCost = dec(beforeSlip).minus(dec(fillPrice)).times(qtyDec).times(posDirSign);
 
-          fills.push({
-            order,
-            fillPrice,
-            fillQty: order.requestedQty,
-            fee,
-            feeAsset: instrument.quoteAsset,
-            isMaker: false,
-            slippageCost: fmtDec(slipCost),
-            latencyDriftCost: fmtDec(gapDrift),
-            refExitPrice: order.stopPrice,
-            tsUtc: barCloseTs,
-          });
-          closedRoundsThisBar.add(order.roundId);
+            fills.push({
+              order,
+              fillPrice,
+              fillQty: order.requestedQty,
+              fee,
+              feeAsset: instrument.quoteAsset,
+              isMaker: false,
+              slippageCost: fmtDec(slipCost),
+              latencyDriftCost: fmtDec(gapDrift),
+              refExitPrice: order.stopPrice,
+              tsUtc: barCloseTs,
+            });
+            closedRoundsThisBar.add(order.roundId);
+          }
         }
         continue;
       }

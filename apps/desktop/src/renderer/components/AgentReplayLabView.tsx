@@ -736,6 +736,7 @@ export function AgentReplayLabView() {
                 <option value="MARKET">{ar.entryTypes.MARKET}</option>
                 <option value="LIMIT">{ar.entryTypes.LIMIT}</option>
                 <option value="POST_ONLY">{ar.entryTypes.POST_ONLY}</option>
+                <option value="STOP_MARKET">{ar.entryTypes.STOP_MARKET}</option>
               </select>
             </label>
 

@@ -162,6 +162,7 @@ describe("Look-Ahead Parity Audit", () => {
       "signal.bos-pullback",
       "signal.candlestick-patterns",
       "signal.liquidity-sweep",
+      "signal.pa-pullback",
       "signal.record-sessions",
       "signal.structure-touch",
       "structure.auto-fibonacci",

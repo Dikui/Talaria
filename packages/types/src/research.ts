@@ -200,6 +200,16 @@ export const BacktestStrategyConfigSchema = z.object({
   signalName: z.string().min(1).optional(),
   pluginParams: z.record(z.string(), z.unknown()).optional(),
   indicatorConditions: z.array(IndicatorAlertConditionSchema).min(1).optional(),
+  extraSignalPlugins: z
+    .array(
+      z.object({
+        pluginId: z.string().min(1),
+        signalName: z.string().min(1).optional(),
+        pluginParams: z.record(z.string(), z.unknown()).optional(),
+      }),
+    )
+    .max(8)
+    .optional(),
   directionFilter: z.enum(["both", "long", "short"]).optional(),
   stopLossAtrMultiplier: DecimalStrSchema.optional(),
   fixedStopLossPct: DecimalStrSchema.optional(),
@@ -562,6 +572,7 @@ export const AgentReplayDecisionInputSchema = z.object({
   action: AgentReplayActionTypeSchema,
   direction: TradeDirectionSchema.optional(),
   entryType: EntryOrderTypeSchema.optional(),
+  entryExpiryBars: z.number().int().min(1).max(20).optional(),
   entryPrice: DecimalStrSchema.optional(),
   stopLossPrice: DecimalStrSchema.optional(),
   takeProfitPrice: DecimalStrSchema.optional(),

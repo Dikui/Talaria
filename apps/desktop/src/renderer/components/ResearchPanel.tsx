@@ -1059,6 +1059,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                   <option value="MARKET">{t.benchmarkUi.agentReplay.entryTypes.MARKET}</option>
                   <option value="LIMIT">{t.benchmarkUi.agentReplay.entryTypes.LIMIT}</option>
                   <option value="POST_ONLY">{t.benchmarkUi.agentReplay.entryTypes.POST_ONLY}</option>
+                  <option value="STOP_MARKET">{t.benchmarkUi.agentReplay.entryTypes.STOP_MARKET}</option>
                 </select>
               </label>
               <label className="research-field">

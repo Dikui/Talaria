@@ -381,6 +381,7 @@ export function StrategyLabWorkspace() {
                   <option value="MARKET">{bu.agentReplay.entryTypes.MARKET}</option>
                   <option value="LIMIT">{bu.agentReplay.entryTypes.LIMIT}</option>
                   <option value="POST_ONLY">{bu.agentReplay.entryTypes.POST_ONLY}</option>
+                  <option value="STOP_MARKET">{bu.agentReplay.entryTypes.STOP_MARKET}</option>
                 </select>
               </label>
             </div>

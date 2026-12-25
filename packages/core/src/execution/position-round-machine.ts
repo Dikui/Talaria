@@ -164,7 +164,11 @@ export class PositionRoundMachine {
         type: plan.entryType,
         purpose: isAddOn ? "ADD_ON" : "ENTRY",
         status: "OPEN",
-        ...(plan.entryType !== "MARKET" ? { price: plan.entryPrice } : {}),
+        ...(plan.entryType === "STOP_MARKET"
+          ? { stopPrice: plan.entryPrice }
+          : plan.entryType !== "MARKET"
+            ? { price: plan.entryPrice }
+            : {}),
         requestedQty: plan.qty,
         filledQty: ZERO_DEC,
         fee: ZERO_DEC,

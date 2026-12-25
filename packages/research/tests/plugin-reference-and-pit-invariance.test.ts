@@ -362,7 +362,7 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
 
   it("verifies per-bar causal replay and zero future leakage across all signal plugins", { timeout: 15_000 }, () => {
     const signalPlugins = registry.list().filter((p) => p.manifest.kind === "signal");
-    expect(signalPlugins.length).toBe(5);
+    expect(signalPlugins.length).toBe(6);
 
     const anyNeedsDeriv = signalPlugins.some((p) => (p.manifest.dataRequirements?.derivativeKinds?.length ?? 0) > 0);
 

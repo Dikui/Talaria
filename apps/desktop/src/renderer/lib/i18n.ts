@@ -3300,6 +3300,7 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
         MARKET: "市价",
         LIMIT: "限价",
         POST_ONLY: "只做挂单",
+        STOP_MARKET: "突破止入市价",
       },
       actionTypes: {
         HOLD: "观望",
@@ -5668,6 +5669,7 @@ const EN_MESSAGES: WorkbenchMessages = {
         MARKET: "Market",
         LIMIT: "Limit",
         POST_ONLY: "Post Only",
+        STOP_MARKET: "Stop Market",
       },
       actionTypes: {
         HOLD: "Hold",
@@ -6629,6 +6631,7 @@ export const PLUGIN_NAME_ZH: Readonly<Record<string, string>> = {
   "structure.liquidation-clusters": "预估爆仓清算密集区",
   "signal.structure-touch": "结构触及与突破信号",
   "signal.bos-pullback": "BOS 回踩信号",
+  "signal.pa-pullback": "均线回调 H1/H2 (L1/L2) 信号",
   "structure.nison-zones": "长实体支撑阻力与窗口 (Nison)",
   "signal.candlestick-patterns": "蜡烛反转形态 (Nison)",
   "signal.record-sessions": "迭创新高/新低 (酒田骨架)",
@@ -6883,6 +6886,7 @@ export const PLUGIN_NAME_EN: Readonly<Record<string, string>> = {
   "structure.liquidation-clusters": "Estimated Liquidation Clusters",
   "signal.structure-touch": "Structure Touch & Breakout Signals",
   "signal.bos-pullback": "BOS Pullback Signals",
+  "signal.pa-pullback": "PA EMA20 Pullback (H1/H2 & L1/L2)",
   "structure.nison-zones": "Nison Long-Body Zones & Windows",
   "signal.candlestick-patterns": "Nison Candlestick Patterns",
   "signal.record-sessions": "Record Sessions (Sakata Count)",

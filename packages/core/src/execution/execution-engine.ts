@@ -874,6 +874,7 @@ export class ExecutionEngine implements ExecutionSeam {
             purpose: entryOrder.purpose,
             qty: entryOrder.requestedQty,
             ...(entryOrder.price ? { price: entryOrder.price } : {}),
+            ...(entryOrder.stopPrice ? { stopPrice: entryOrder.stopPrice } : {}),
             reduceOnly: false,
             postOnly: entryOrder.postOnly,
             marginMode: plan.marginMode,
@@ -1475,6 +1476,8 @@ export class ExecutionEngine implements ExecutionSeam {
                 instrument,
                 clientOrderId: ord.clientOrderId,
                 exchangeOrderId: ord.exchangeOrderId,
+                algoOrderId: ord.algoOrderId,
+                isAlgo: ord.type === "STOP_MARKET" || ord.type === "TAKE_PROFIT_MARKET",
               });
               const cancelled = { ...ord, status: "CANCELLED" as const, updatedTs: intervention.tsUtc };
               this.ledger.saveOrder(cancelled);
@@ -1581,8 +1584,9 @@ export class ExecutionEngine implements ExecutionSeam {
       if (!this.latestMarkByInstrument.has(bar.instrumentId)) {
         this.latestMarkByInstrument.set(bar.instrumentId, bar.close);
       }
-      await this.sweepExpiredPendingReservesInternal(tsUtc);
+      await this.sweepExpiredPendingReservesInternal(bar.tsEvent);
       const paperFills = this.paperAdapter.onMarketBar(bar, tsUtc);
+      await this.sweepExpiredPendingReservesInternal(tsUtc);
       for (const pf of paperFills) {
         const order = this.ledger.getOrderByClientOrderId(pf.clientOrderId);
         const round = this.ledger.getRound(pf.roundId);

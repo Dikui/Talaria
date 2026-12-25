@@ -18,7 +18,7 @@ export const ORDER_SIDES = ["BUY", "SELL"] as const;
 export const OrderSideSchema = z.enum(ORDER_SIDES);
 export type OrderSide = z.infer<typeof OrderSideSchema>;
 
-export const ENTRY_ORDER_TYPES = ["MARKET", "LIMIT", "POST_ONLY"] as const;
+export const ENTRY_ORDER_TYPES = ["MARKET", "LIMIT", "POST_ONLY", "STOP_MARKET"] as const;
 export const EntryOrderTypeSchema = z.enum(ENTRY_ORDER_TYPES);
 export type EntryOrderType = z.infer<typeof EntryOrderTypeSchema>;
 

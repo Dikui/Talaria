@@ -423,6 +423,26 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     }
   }
 
+  if (plan.entryType === "STOP_MARKET") {
+    if (!plan.entryPrice) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "MISSING_STOP_ENTRY_PRICE",
+        "STOP_MARKET entry requires explicit entryPrice",
+      );
+    }
+    const marketDec = dec(marketPrice);
+    const stopEntryDec = dec(plan.entryPrice);
+    if (plan.direction === "long" ? stopEntryDec.lte(marketDec) : stopEntryDec.gte(marketDec)) {
+      return deny(
+        1,
+        "system_mode_and_geometry",
+        "STOP_ENTRY_WOULD_IMMEDIATELY_TRIGGER",
+        `${plan.direction} STOP_MARKET entryPrice (${plan.entryPrice}) must be strictly ${plan.direction === "long" ? "above" : "below"} market price (${marketPrice})`,
+      );
+    }
+  }
   const refEntryPrice =
     plan.entryType === "MARKET"
       ? marketPrice

@@ -226,6 +226,14 @@ export const BUILTIN_CORE_PLUGINS: readonly BuiltinCorePluginSpec[] = [
     perpetualOnly: false,
   },
   {
+    pluginId: "signal.pa-pullback",
+    defaultTitle: "PA EMA20 Pullback (H1/H2 & L1/L2)",
+    shortTitle: "PA-H1/H2",
+    paneHint: "price",
+    overlay: true,
+    perpetualOnly: false,
+  },
+  {
     pluginId: "signal.structure-touch",
     defaultTitle: "Structure Touch & Break",
     shortTitle: "Touch",

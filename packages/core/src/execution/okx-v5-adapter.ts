@@ -267,30 +267,45 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
 
     if (request.type === "STOP_MARKET" || request.type === "TAKE_PROFIT_MARKET") {
       const isTp = request.type === "TAKE_PROFIT_MARKET";
+      const isEntryTrigger = request.type === "STOP_MARKET" && !request.reduceOnly;
       const rows = await this.requestJson<Record<string, unknown>[]>(
         "POST",
         "/api/v5/trade/order-algo",
-        {
-          instId,
-          tdMode,
-          side: request.side.toLowerCase(),
-          posSide: "net",
-          ordType: "conditional",
-          sz,
-          reduceOnly: request.reduceOnly,
-          algoClOrdId: request.clientOrderId,
-          ...(isTp
-            ? {
-                tpTriggerPx: request.stopPrice ?? request.price ?? ZERO_DEC,
-                tpOrdPx: "-1",
-                tpTriggerPxType: "mark",
-              }
-            : {
-                slTriggerPx: request.stopPrice ?? request.price ?? ZERO_DEC,
-                slOrdPx: "-1",
-                slTriggerPxType: "mark",
-              }),
-        },
+        isEntryTrigger
+          ? {
+              instId,
+              tdMode,
+              side: request.side.toLowerCase(),
+              posSide: "net",
+              ordType: "trigger",
+              sz,
+              reduceOnly: false,
+              algoClOrdId: request.clientOrderId,
+              triggerPx: request.stopPrice ?? request.price ?? ZERO_DEC,
+              orderPx: "-1",
+              triggerPxType: "last",
+            }
+          : {
+              instId,
+              tdMode,
+              side: request.side.toLowerCase(),
+              posSide: "net",
+              ordType: "conditional",
+              sz,
+              reduceOnly: request.reduceOnly,
+              algoClOrdId: request.clientOrderId,
+              ...(isTp
+                ? {
+                    tpTriggerPx: request.stopPrice ?? request.price ?? ZERO_DEC,
+                    tpOrdPx: "-1",
+                    tpTriggerPxType: "mark",
+                  }
+                : {
+                    slTriggerPx: request.stopPrice ?? request.price ?? ZERO_DEC,
+                    slOrdPx: "-1",
+                    slTriggerPxType: "mark",
+                  }),
+            },
       );
       const first = rows[0] ?? {};
       return {
@@ -463,7 +478,7 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           status: mapOkxState(String(first.state ?? "live")),
           qty: okxContractsToCoins(normalizeApiDecimalStr(first.sz ?? "0"), params.instrument),
           filledQty: ZERO_DEC,
-          stopPrice: normalizeApiDecimalStr(first.slTriggerPx ?? first.tpTriggerPx ?? "0"),
+          stopPrice: normalizeApiDecimalStr(first.triggerPx ?? first.slTriggerPx ?? first.tpTriggerPx ?? "0"),
           reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
           updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
         };

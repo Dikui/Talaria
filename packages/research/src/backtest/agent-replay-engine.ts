@@ -73,8 +73,13 @@ import {
 import { barCloseTs, timeframeToMs } from "@talaria/data-foundation";
 import { resolveIndicatorConditionsPlan } from "../indicator-condition.js";
 import { createSeededPrng } from "../synthetic-noise.js";
-import { BacktestEngine, applyFundingSettlementWindow, computeAtrDecimal } from "./backtest-engine.js";
-import { BacktestMatchingAdapter } from "./honest-matching-adapter.js";
+import {
+  BacktestEngine,
+  applyFundingSettlementWindow,
+  computeAtrDecimal,
+  resolveMarkSampleTiming,
+} from "./backtest-engine.js";
+import { BacktestMatchingAdapter, type BacktestSimulatedFill } from "./honest-matching-adapter.js";
 import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
 import { PitBarTimeline } from "./pit-timeline.js";
 
@@ -827,6 +832,7 @@ export class AgentReplayRunStepper {
   private latestMarkPrice: DecimalStr;
   private latestMarkSample: DecimalStr | null = null;
   private latestMarkTs: number | null = null;
+  private latestMarkIsKline = false;
   private latestFundingRate: DecimalStr | undefined;
   private orderSeq = 0;
   private planSeq = 0;
@@ -1050,9 +1056,10 @@ export class AgentReplayRunStepper {
   private submitProtectiveOrders(
     round: PositionRound,
     eligibleTs: number,
-    options?: { readonly stopOnly?: boolean },
+    options?: { readonly stopOnly?: boolean; readonly tpEligibleTs?: number },
   ): void {
     const stopOnly = options?.stopOnly === true;
+    const effTpEligibleTs = options?.tpEligibleTs ?? eligibleTs;
     const activeOrders = this.ledger.listOrders({
       roundId: round.roundId,
       activeOnly: true,
@@ -1137,13 +1144,13 @@ export class AgentReplayRunStepper {
           feeAsset: this.subAccount.quoteAsset,
           reduceOnly: true,
           postOnly: false,
-          createdTs: eligibleTs,
-          updatedTs: eligibleTs,
+          createdTs: effTpEligibleTs,
+          updatedTs: effTpEligibleTs,
         };
         this.ledger.saveOrder(tpOrder);
         this.matcher.submitOrder({
           order: tpOrder,
-          eligibleTs,
+          eligibleTs: effTpEligibleTs,
           signalRefPrice: tp.price,
         });
       }
@@ -1298,17 +1305,125 @@ export class AgentReplayRunStepper {
     });
   }
 
+  private applySimulatedFills(
+    fills: readonly BacktestSimulatedFill[],
+    execBar: BarRecord,
+    execCloseTs: number,
+  ): readonly BacktestSimulatedFill[] {
+    const entryFills: BacktestSimulatedFill[] = [];
+    for (const fill of fills) {
+      const isEntry = fill.order.purpose === "ENTRY" || fill.order.purpose === "ADD_ON";
+      let effectiveFillQty = fill.fillQty;
+      let effectiveFee = fill.fee;
+      let effectiveSlippageCost = fill.slippageCost;
+      let effectiveLatencyDriftCost = fill.latencyDriftCost;
+      let preExitQty: ReturnType<typeof dec> | undefined;
+
+      if (!isEntry) {
+        const preRound = this.ledger.getRound(fill.order.roundId);
+        if (!preRound || dec(preRound.currentQty).lte("0")) {
+          continue;
+        }
+        const preQty = dec(preRound.currentQty);
+        preExitQty = preQty;
+        const rawQty = dec(fill.fillQty);
+        if (rawQty.gt("0") && preQty.lt(rawQty)) {
+          effectiveFillQty = fmtDec(preQty);
+          effectiveFee = fmtDec(
+            dec(fill.fee).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+          );
+          effectiveSlippageCost = fmtDec(
+            dec(fill.slippageCost).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+          );
+          effectiveLatencyDriftCost = fmtDec(
+            dec(fill.latencyDriftCost).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
+          );
+        }
+      }
+
+      const res = this.machine.recordFill({
+        roundId: fill.order.roundId,
+        orderId: fill.order.orderId,
+        fillPrice: fill.fillPrice,
+        fillQty: effectiveFillQty,
+        fee: effectiveFee,
+        feeAsset: fill.feeAsset,
+        isMaker: fill.isMaker,
+        slippageCost: effectiveSlippageCost,
+        latencyDriftCost: effectiveLatencyDriftCost,
+        tsUtc: fill.tsUtc,
+        subAccount: this.subAccount,
+        pendingTransferId: fill.order.planId ? `pend-${fill.order.planId}` : undefined,
+      });
+      this.turnoverNotional = this.turnoverNotional.plus(
+        dec(effectiveFillQty).times(dec(fill.fillPrice)),
+      );
+      this.totalTradingFees = this.totalTradingFees.plus(dec(effectiveFee));
+      this.totalSlippage = this.totalSlippage.plus(dec(effectiveSlippageCost));
+      this.totalLatencyDrift = this.totalLatencyDrift.plus(dec(effectiveLatencyDriftCost));
+
+      const meta = this.roundAnalytics.get(fill.order.roundId);
+      if (meta) {
+        meta.slippageCost = meta.slippageCost.plus(dec(effectiveSlippageCost));
+        meta.latencyDriftCost = meta.latencyDriftCost.plus(dec(effectiveLatencyDriftCost));
+      }
+
+      if (isEntry && res.protectiveStopNeeded && dec(res.round.currentQty).gt("0")) {
+        if (execBar.timeframe === "1m") {
+          this.submitProtectiveOrders(res.round, execCloseTs);
+        } else {
+          this.submitProtectiveOrders(res.round, fill.tsUtc, { tpEligibleTs: execCloseTs + 1 });
+        }
+        entryFills.push(fill);
+      } else if (!isEntry) {
+        if (meta) {
+          const dirSign = res.round.direction === "long" ? dec("1") : dec("-1");
+          const refExit = fill.refExitPrice ?? fill.fillPrice;
+          const sliceGrossTheo = dec(refExit)
+            .minus(dec(meta.signalRefPrice))
+            .times(dec(effectiveFillQty))
+            .times(dirSign);
+          meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
+          meta.lastExitPrice = fill.fillPrice;
+          meta.exitReason = fill.order.purpose;
+          meta.exitFills.push({
+            ts: fill.tsUtc,
+            price: fill.fillPrice,
+            qty: effectiveFillQty,
+            reason: fill.order.purpose,
+          });
+          this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
+        }
+        if (res.round.status === "CLOSED" || res.round.status === "LIQUIDATED") {
+          this.matcher.cancelOrdersForRound(res.round.roundId);
+          if (meta) {
+            this.recordClosedRoundTrade(res.round, meta, execCloseTs);
+          }
+        } else if (dec(res.round.currentQty).gt("0")) {
+          this.submitProtectiveOrders(res.round, execCloseTs, { stopOnly: true });
+          if (fill.order.purpose === "INTERVENTION_REDUCE" && preExitQty && preExitQty.gt("0")) {
+            this.rescaleOpenTakeProfitOrders(res.round, preExitQty, execCloseTs);
+          }
+        }
+      }
+    }
+    return entryFills;
+  }
+
   private processSettlementOnSubBar(execBar: BarRecord, execCloseTs: number): void {
     const markPrices = this.dataset.markPrices;
-    while (this.markIdx < markPrices.length && markPrices[this.markIdx]!.tsEvent <= execCloseTs) {
+    while (this.markIdx < markPrices.length) {
+      const timing = resolveMarkSampleTiming(markPrices[this.markIdx]!);
+      if (timing.effectiveTs > execCloseTs) break;
       this.latestMarkSample = markPrices[this.markIdx]!.value;
-      this.latestMarkTs = markPrices[this.markIdx]!.tsEvent;
+      this.latestMarkTs = timing.effectiveTs;
+      this.latestMarkIsKline = timing.isKline;
       this.markIdx += 1;
     }
     this.latestMarkPrice =
       this.latestMarkSample !== null &&
       this.latestMarkTs !== null &&
-      this.latestMarkTs >= execBar.tsEvent
+      (this.latestMarkIsKline ? this.latestMarkTs > execBar.tsEvent : this.latestMarkTs >= execBar.tsEvent)
         ? this.latestMarkSample
         : execBar.close;
     this.applyDuePendingStopUpdates(execCloseTs);
@@ -1437,95 +1552,17 @@ export class AgentReplayRunStepper {
       }
     }
 
-    for (const fill of fills) {
-      const isEntry = fill.order.purpose === "ENTRY" || fill.order.purpose === "ADD_ON";
-      let effectiveFillQty = fill.fillQty;
-      let effectiveFee = fill.fee;
-      let effectiveSlippageCost = fill.slippageCost;
-      let effectiveLatencyDriftCost = fill.latencyDriftCost;
-      let preExitQty: ReturnType<typeof dec> | undefined;
-
-      if (!isEntry) {
-        const preRound = this.ledger.getRound(fill.order.roundId);
-        if (!preRound || dec(preRound.currentQty).lte("0")) {
-          continue;
-        }
-        const preQty = dec(preRound.currentQty);
-        preExitQty = preQty;
-        const rawQty = dec(fill.fillQty);
-        if (rawQty.gt("0") && preQty.lt(rawQty)) {
-          effectiveFillQty = fmtDec(preQty);
-          effectiveFee = fmtDec(
-            dec(fill.fee).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
-          );
-          effectiveSlippageCost = fmtDec(
-            dec(fill.slippageCost).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
-          );
-          effectiveLatencyDriftCost = fmtDec(
-            dec(fill.latencyDriftCost).times(preQty).dividedBy(rawQty).toDecimalPlaces(12),
-          );
-        }
-      }
-
-      const res = this.machine.recordFill({
-        roundId: fill.order.roundId,
-        orderId: fill.order.orderId,
-        fillPrice: fill.fillPrice,
-        fillQty: effectiveFillQty,
-        fee: effectiveFee,
-        feeAsset: fill.feeAsset,
-        isMaker: fill.isMaker,
-        slippageCost: effectiveSlippageCost,
-        latencyDriftCost: effectiveLatencyDriftCost,
-        tsUtc: fill.tsUtc,
-        subAccount: this.subAccount,
-        pendingTransferId: fill.order.planId ? `pend-${fill.order.planId}` : undefined,
+    const entryFills = this.applySimulatedFills(fills, execBar, execCloseTs);
+    const enteredRoundIdsThisBar = new Set(entryFills.map((f) => f.order.roundId));
+    if (execBar.timeframe !== "1m" && entryFills.length > 0) {
+      const postEntry = this.matcher.processExecutionBar({
+        bar: { ...execBar, open: entryFills[entryFills.length - 1]!.fillPrice },
+        barCloseTs: execCloseTs,
+        instrument: this.dataset.instrument,
+        markPrice: execBar.close,
       });
-      this.turnoverNotional = this.turnoverNotional.plus(
-        dec(effectiveFillQty).times(dec(fill.fillPrice)),
-      );
-      this.totalTradingFees = this.totalTradingFees.plus(dec(effectiveFee));
-      this.totalSlippage = this.totalSlippage.plus(dec(effectiveSlippageCost));
-      this.totalLatencyDrift = this.totalLatencyDrift.plus(dec(effectiveLatencyDriftCost));
-
-      const meta = this.roundAnalytics.get(fill.order.roundId);
-      if (meta) {
-        meta.slippageCost = meta.slippageCost.plus(dec(effectiveSlippageCost));
-        meta.latencyDriftCost = meta.latencyDriftCost.plus(dec(effectiveLatencyDriftCost));
-      }
-
-      if (isEntry && res.protectiveStopNeeded && dec(res.round.currentQty).gt("0")) {
-        this.submitProtectiveOrders(res.round, execCloseTs);
-      } else if (!isEntry) {
-        if (meta) {
-          const dirSign = res.round.direction === "long" ? dec("1") : dec("-1");
-          const refExit = fill.refExitPrice ?? fill.fillPrice;
-          const sliceGrossTheo = dec(refExit)
-            .minus(dec(meta.signalRefPrice))
-            .times(dec(effectiveFillQty))
-            .times(dirSign);
-          meta.grossTheoreticalPnl = meta.grossTheoreticalPnl.plus(sliceGrossTheo);
-          meta.lastExitPrice = fill.fillPrice;
-          meta.exitReason = fill.order.purpose;
-          meta.exitFills.push({
-            ts: fill.tsUtc,
-            price: fill.fillPrice,
-            qty: effectiveFillQty,
-            reason: fill.order.purpose,
-          });
-          this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
-        }
-        if (res.round.status === "CLOSED" || res.round.status === "LIQUIDATED") {
-          this.matcher.cancelOrdersForRound(res.round.roundId);
-          if (meta) {
-            this.recordClosedRoundTrade(res.round, meta, execCloseTs);
-          }
-        } else if (dec(res.round.currentQty).gt("0")) {
-          this.submitProtectiveOrders(res.round, execCloseTs, { stopOnly: true });
-          if (fill.order.purpose === "INTERVENTION_REDUCE" && preExitQty && preExitQty.gt("0")) {
-            this.rescaleOpenTakeProfitOrders(res.round, preExitQty, execCloseTs);
-          }
-        }
+      if (postEntry.fills.length > 0) {
+        this.applySimulatedFills(postEntry.fills, execBar, execCloseTs);
       }
     }
 
@@ -1571,9 +1608,36 @@ export class AgentReplayRunStepper {
           eligibleTs: execCloseTs,
           signalRefPrice: trailed.stopLossPrice,
         });
+        if (execBar.timeframe !== "1m" && !enteredRoundIdsThisBar.has(trailed.roundId)) {
+          const retracedThroughTrail =
+            trailed.direction === "long"
+              ? dec(execBar.close).lte(dec(trailed.stopLossPrice))
+              : dec(execBar.close).gte(dec(trailed.stopLossPrice));
+          if (retracedThroughTrail) {
+            const postTrail = this.matcher.processExecutionBar({
+              bar:
+                trailed.direction === "long"
+                  ? { ...execBar, open: execBar.high, high: execBar.high, low: execBar.close }
+                  : { ...execBar, open: execBar.low, low: execBar.low, high: execBar.close },
+              barCloseTs: execCloseTs,
+              instrument: this.dataset.instrument,
+              markPrice: execBar.close,
+            });
+            if (postTrail.fills.length > 0) {
+              this.applySimulatedFills(postTrail.fills, execBar, execCloseTs);
+            }
+          }
+        }
       }
 
-      const latestRound = trailed ?? round;
+      const latestRound = this.ledger.getRound(round.roundId) ?? (trailed ?? round);
+      if (
+        latestRound.status === "CLOSED" ||
+        latestRound.status === "LIQUIDATED" ||
+        dec(latestRound.currentQty).lte("0")
+      ) {
+        continue;
+      }
       if (this.machine.isTimeStopTriggered(latestRound, execCloseTs)) {
         this.matcher.cancelOrdersForRound(latestRound.roundId);
         const exitSide = latestRound.direction === "long" ? "SELL" : "BUY";
@@ -1639,8 +1703,45 @@ export class AgentReplayRunStepper {
         direction: sig.direction,
         title: `${sig.direction.toUpperCase()} trigger`,
       });
-    } else if (this.request.strategy.pluginId) {
-      // No signal on this bar
+    }
+    const extraPlugins = this.request.strategy.extraSignalPlugins ?? [];
+    if (extraPlugins.length > 0) {
+      const curBar = visibleBars[visibleBars.length - 1]!;
+      const extraSlice = visibleBars.slice(-120);
+      const extraCtx = createPluginReadonlyContext({
+        instrument: this.dataset.instrument,
+        timeframe: this.request.timeframe,
+        cutoffTs,
+        bars: extraSlice,
+        derivatives: [],
+      });
+      const seen = new Set(out.map((item) => `${item.pluginId}:${item.direction}`));
+      const dirFilter = this.request.strategy.directionFilter ?? "both";
+      for (const spec of extraPlugins) {
+        const plugin = this.registry.get(spec.pluginId);
+        if (!plugin) continue;
+        try {
+          const validatedParams = this.registry.validateParams(spec.pluginId, spec.pluginParams ?? {});
+          const result = plugin.compute(extraCtx, validatedParams);
+          for (const s of result.signals ?? []) {
+            if (s.tsEvent !== curBar.tsEvent) continue;
+            if (spec.signalName && s.signalName !== spec.signalName) continue;
+            if (s.direction !== "bullish" && s.direction !== "bearish") continue;
+            const dir: TradeDirection = s.direction === "bullish" ? "long" : "short";
+            if (dirFilter !== "both" && dir !== dirFilter) continue;
+            const key = `${spec.pluginId}:${dir}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            out.push({
+              pluginId: spec.pluginId,
+              direction: dir,
+              title: s.signalName,
+            });
+          }
+        } catch {
+          // Ignore optional extra signal plugin warmup/param errors
+        }
+      }
     }
     return out;
   }
@@ -1700,6 +1801,7 @@ export class AgentReplayRunStepper {
         "indicator.three-line-break",
         "structure.nison-zones",
         "signal.liquidity-sweep",
+        "signal.pa-pullback",
       ] as const) {
         const plugin = this.registry.get(pluginId);
         if (!plugin) continue;
@@ -2293,7 +2395,10 @@ export class AgentReplayRunStepper {
                   : hasPluginSignal || isStrideBar;
 
         let triggerReason = hasPluginSignal
-          ? `SIGNAL:${pluginSignals[0]!.direction.toUpperCase()} (${pluginSignals[0]!.pluginId})`
+          ? pluginSignals[0]!.title &&
+            pluginSignals[0]!.title !== `${pluginSignals[0]!.direction.toUpperCase()} trigger`
+            ? `SIGNAL:${pluginSignals[0]!.direction.toUpperCase()} (${pluginSignals[0]!.pluginId}:${pluginSignals[0]!.title})`
+            : `SIGNAL:${pluginSignals[0]!.direction.toUpperCase()} (${pluginSignals[0]!.pluginId})`
           : openPos
             ? `POSITION_CHECKPOINT (stride=${this.triggerMode === "signal_and_position" || this.triggerMode === "key_level_and_signal" ? this.positionStrideBars : this.decisionStrideBars})`
             : `BAR_CLOSE (stride=${this.decisionStrideBars})`;
@@ -2385,7 +2490,8 @@ export class AgentReplayRunStepper {
             const paSignal = precomputedAuxiliary.auxiliarySignals.find(
               (sig) =>
                 sig.pluginId === "signal.liquidity-sweep" ||
-                sig.pluginId === "structure.nison-zones",
+                sig.pluginId === "structure.nison-zones" ||
+                sig.pluginId === "signal.pa-pullback",
             );
             if (paSignal) {
               shouldWake = true;
@@ -2517,11 +2623,34 @@ export class AgentReplayRunStepper {
         const entryType = decision.entryType ?? this.request.strategy.entryType ?? "MARKET";
         let entryPrice = bar.close;
         if (decision.entryPrice) {
-          entryPrice = this.transform.fromDisplayPrice(
-            decision.entryPrice,
-            this.dataset.instrument.priceTick,
-            direction === "long" ? "floor" : "ceil",
-          );
+          if (entryType === "STOP_MARKET") {
+            entryPrice = this.transform.fromDisplayPrice(
+              decision.entryPrice,
+              this.dataset.instrument.priceTick,
+              direction === "long" ? "ceil" : "floor",
+            );
+            const displayClose = this.transform.toDisplayPrice(bar.close);
+            const tick = dec(this.dataset.instrument.priceTick);
+            if (
+              direction === "long" &&
+              dec(decision.entryPrice).gt(dec(displayClose)) &&
+              dec(entryPrice).lte(dec(bar.close))
+            ) {
+              entryPrice = fmtDec(dec(bar.close).plus(tick));
+            } else if (
+              direction === "short" &&
+              dec(decision.entryPrice).lt(dec(displayClose)) &&
+              dec(entryPrice).gte(dec(bar.close))
+            ) {
+              entryPrice = fmtDec(dec(bar.close).minus(tick));
+            }
+          } else {
+            entryPrice = this.transform.fromDisplayPrice(
+              decision.entryPrice,
+              this.dataset.instrument.priceTick,
+              direction === "long" ? "floor" : "ceil",
+            );
+          }
         }
 
         const defaultStops = this.backtestEngine.resolveStopsAndTargets({
@@ -2613,9 +2742,11 @@ export class AgentReplayRunStepper {
               ? { probeRatio: this.request.strategy.probeRatio }
               : {}),
           validUntilTs:
-            entryType === "LIMIT" || entryType === "POST_ONLY"
-              ? barEndTs + 2 * timeframeToMs(this.request.timeframe)
-              : this.request.endTs + 86_400_000,
+            entryType === "STOP_MARKET"
+              ? barEndTs + (decision.entryExpiryBars ?? 1) * timeframeToMs(this.request.timeframe)
+              : entryType === "LIMIT" || entryType === "POST_ONLY"
+                ? barEndTs + (decision.entryExpiryBars ?? 2) * timeframeToMs(this.request.timeframe)
+                : this.request.endTs + 86_400_000,
           source: "AI",
         };
 
@@ -2681,7 +2812,7 @@ export class AgentReplayRunStepper {
             eligibleTs,
             signalRefPrice: entryPrice,
             pendingTransferId: plan.pendingTransferId,
-            ...(entryType === "LIMIT" || entryType === "POST_ONLY"
+            ...(entryType === "LIMIT" || entryType === "POST_ONLY" || entryType === "STOP_MARKET"
               ? { expiresAtTs: plan.expiresAtTs }
               : {}),
           });
@@ -3090,7 +3221,7 @@ export async function decideViaLlmEndpoint(params: {
       "- Never enter solely on lagging TLB flips. For fixed-target trades pass trailingStop: {\"enabled\": false}.",
       "- While holding, react immediately to strong opposing key-level rejections or structure breaks even if unrealizedR < 0.85.",
       "Respond strictly with a single JSON object matching:",
-      '{"action":"HOLD|OPEN_PLAN|TIGHTEN_STOP|MOVE_TO_BREAKEVEN|REDUCE_POSITION|CLOSE_POSITION","direction":"long|short (for OPEN_PLAN)","entryType":"MARKET|LIMIT|POST_ONLY (optional)","entryPrice":"string decimal (optional)","stopLossPrice":"string decimal (optional)","takeProfitPrice":"string decimal (optional)","takeProfitTargets":[{"price":"string","ratioPct":"string","label":"string"}],"trailingStop":{"enabled":true,"activationR":"1.0","callbackPct":"3.5"},"probeRatio":"0.5 (optional)","rUnitPct":"string decimal (optional)","reduceRatioPct":"string decimal (optional)","rationale":"concise PA reason","confidence":"0.00-1.00"}',
+      '{"action":"HOLD|OPEN_PLAN|TIGHTEN_STOP|MOVE_TO_BREAKEVEN|REDUCE_POSITION|CLOSE_POSITION","direction":"long|short (for OPEN_PLAN)","entryType":"MARKET|LIMIT|POST_ONLY|STOP_MARKET (optional)","entryExpiryBars":1,"entryPrice":"string decimal (optional)","stopLossPrice":"string decimal (optional)","takeProfitPrice":"string decimal (optional)","takeProfitTargets":[{"price":"string","ratioPct":"string","label":"string"}],"trailingStop":{"enabled":true,"activationR":"1.0","callbackPct":"3.5"},"probeRatio":"0.5 (optional)","rUnitPct":"string decimal (optional)","reduceRatioPct":"string decimal (optional)","rationale":"concise PA reason","confidence":"0.00-1.00"}',
     ].join("\n");
 
   const startMs = Date.now();

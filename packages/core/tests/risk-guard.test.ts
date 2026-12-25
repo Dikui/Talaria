@@ -998,4 +998,71 @@ describe("7-Step Deterministic Risk Guard", () => {
     expect(denied.code).toBe("INSUFFICIENT_NET_RR");
     expect(denied.reason).toContain("must be positive after full-cost friction");
   });
+
+  it("validates STOP_MARKET entry price presence and breakout trigger direction", () => {
+    const ledger = new TwoPhaseLedger();
+    const inst = makeInstrument();
+    const sub = createDefaultSubAccountConfig("paper-stop-entry", 1_700_000_000_000);
+    ledger.ensureSubAccount(sub);
+
+    const missingPrice = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: sub.subAccountId,
+        entryType: "STOP_MARKET",
+        entryPrice: undefined,
+      }),
+      instrument: inst,
+      subAccount: sub,
+      systemMode: "ACTIVE",
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(missingPrice.status).toBe("DENY");
+    expect(missingPrice.code).toBe("MISSING_STOP_ENTRY_PRICE");
+
+    const badLong = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: sub.subAccountId,
+        direction: "long",
+        entryType: "STOP_MARKET",
+        entryPrice: assertDecimalStr("49900"),
+        stopLossPrice: assertDecimalStr("49000"),
+      }),
+      instrument: inst,
+      subAccount: sub,
+      systemMode: "ACTIVE",
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(badLong.status).toBe("DENY");
+    expect(badLong.code).toBe("STOP_ENTRY_WOULD_IMMEDIATELY_TRIGGER");
+
+    const validLong = evaluateRiskPipeline({
+      plan: makeBasePlan({
+        subAccountId: sub.subAccountId,
+        direction: "long",
+        entryType: "STOP_MARKET",
+        entryPrice: assertDecimalStr("50100"),
+        stopLossPrice: assertDecimalStr("49100"),
+        takeProfitTargets: [{ price: assertDecimalStr("52600"), ratioPct: assertDecimalStr("100") }],
+      }),
+      instrument: inst,
+      subAccount: sub,
+      systemMode: "ACTIVE",
+      principal: "HUMAN",
+      marketPrice: assertDecimalStr("50000"),
+      nowTs: 1_700_000_000_000,
+      ledger,
+      healthReader: NOOP_HEALTH_READER,
+    });
+    expect(validLong.status).toBe("ALLOW");
+    expect(validLong.approvedPlan?.entryType).toBe("STOP_MARKET");
+    expect(validLong.approvedPlan?.entryPrice).toBe("50100");
+  });
 });
