@@ -25,6 +25,8 @@ export const PitQueryOptionsSchema = z.object({
   localOnly: z.boolean().optional(),
   /** When true on a non-strict live query, synchronously await tail catch-up (bounded by timeout) before returning. */
   awaitTailCatchup: z.boolean().optional(),
+  /** When true on a non-strict, non-localOnly open-ended live query, append the in-memory live forming bar if strictly contiguous (never persisted; ADR-0003). */
+  includeLiveFormingBar: z.boolean().optional(),
 });
 
 export type PitQueryOptions = z.infer<typeof PitQueryOptionsSchema>;

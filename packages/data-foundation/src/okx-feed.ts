@@ -1877,6 +1877,7 @@ export class CcxtOkxFeed implements MarketFeed {
     instrument: Instrument,
     timeframe: Timeframe,
     signal?: AbortSignal,
+    _callbacks?: import("./market-feed.js").BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
     const ws = this.getWs();
     let currentOpenBar: BarRecord | null = null;

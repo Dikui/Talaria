@@ -501,6 +501,10 @@ export interface TalariaGatewayClient {
     beforeTs?: number,
     signal?: AbortSignal,
     localOnly?: boolean,
+    options?: {
+      readonly awaitTailCatchup?: boolean;
+      readonly includeForming?: boolean;
+    },
   ): Promise<PointInTimeView>;
   computeChartState(
     instrumentId: string,
@@ -857,6 +861,10 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     beforeTs?: number,
     signal?: AbortSignal,
     localOnly?: boolean,
+    options?: {
+      readonly awaitTailCatchup?: boolean;
+      readonly includeForming?: boolean;
+    },
   ): Promise<PointInTimeView> {
     const params = new URLSearchParams({
       instrumentId,
@@ -872,6 +880,12 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     }
     if (localOnly) {
       params.set("localOnly", "true");
+    }
+    if (options?.awaitTailCatchup) {
+      params.set("awaitTailCatchup", "true");
+    }
+    if (options?.includeForming) {
+      params.set("includeForming", "true");
     }
     return this.requestJson(
       `/api/bars?${params.toString()}`,

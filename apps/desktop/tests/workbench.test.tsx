@@ -3040,6 +3040,150 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     });
   });
 
+  it("triggers refreshMarketData and chart reload on online and WS reconnect", async () => {
+    const hMs = 3_600_000;
+    const latestClosedTs = Math.floor((Date.now() - hMs) / hMs) * hMs;
+    const healthyBars: BarRecord[] = [0, 1, 2].map((idx) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: latestClosedTs - (2 - idx) * hMs,
+      tsAvailable: latestClosedTs - (1 - idx) * hMs,
+      open: assertDecimalStr("49000"),
+      high: assertDecimalStr("49200"),
+      low: assertDecimalStr("48900"),
+      close: assertDecimalStr("49100"),
+      volume: assertDecimalStr("1000"),
+      isClosed: true,
+    }));
+    const gappedBars: BarRecord[] = [
+      { ...healthyBars[0]!, tsEvent: latestClosedTs - 5 * hMs, tsAvailable: latestClosedTs - 4 * hMs },
+      healthyBars[2]!,
+    ];
+
+    let repaired = false;
+    const statusListeners: Array<(status: "connected" | "disconnected") => void> = [];
+    const { client } = makeFakeGatewayClient();
+    const origQueryBars = client.queryBars.bind(client);
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+      const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+      return { ...view, bars: repaired ? healthyBars : gappedBars };
+    };
+    const origSubscribeEvents = client.subscribeEvents.bind(client);
+    client.subscribeEvents = (onEvent, onStatus) => {
+      if (onStatus) statusListeners.push(onStatus);
+      return origSubscribeEvents(onEvent, onStatus);
+    };
+    const refreshMarketDataSpy = vi.fn(async (input) => ({
+      instrumentId: input.instrumentId,
+      timeframe: input.timeframe,
+      barsIngested: repaired ? 0 : 3,
+      gapsHealed: repaired ? 0 : 1,
+      remainingGaps: repaired ? 0 : 1,
+      reconnectedStream: true,
+      degraded: false,
+    }));
+    client.refreshMarketData = refreshMarketDataSpy;
+
+    const ws = createWorkbenchTestWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    expect(await screen.findByTestId("statusbar-gap-indicator")).toBeTruthy();
+    const chart = ws.getChart()!;
+    const setMarketSpy = vi.spyOn(chart, "setMarket");
+
+    expect(refreshMarketDataSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      window.dispatchEvent(new Event("online"));
+    });
+    await waitFor(() => {
+      expect(refreshMarketDataSpy).toHaveBeenCalledTimes(1);
+      expect(setMarketSpy).toHaveBeenCalledWith({ force: true });
+    });
+
+    repaired = true;
+    act(() => {
+      for (const cb of statusListeners) cb("disconnected");
+      for (const cb of statusListeners) cb("connected");
+    });
+    await waitFor(() => {
+      expect(refreshMarketDataSpy).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId("statusbar-gap-indicator")).toBeNull();
+    });
+  });
+
+  it("triggers delayed bounded silent auto-heal after 3s when focusedBarGaps persists", async () => {
+    const hMs = 3_600_000;
+    const latestClosedTs = Math.floor((Date.now() - hMs) / hMs) * hMs;
+    const healthyBars: BarRecord[] = [0, 1, 2].map((idx) => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: latestClosedTs - (2 - idx) * hMs,
+      tsAvailable: latestClosedTs - (1 - idx) * hMs,
+      open: assertDecimalStr("49000"),
+      high: assertDecimalStr("49200"),
+      low: assertDecimalStr("48900"),
+      close: assertDecimalStr("49100"),
+      volume: assertDecimalStr("1000"),
+      isClosed: true,
+    }));
+    const gappedBars: BarRecord[] = [
+      { ...healthyBars[0]!, tsEvent: latestClosedTs - 5 * hMs, tsAvailable: latestClosedTs - 4 * hMs },
+      healthyBars[2]!,
+    ];
+
+    let repaired = false;
+    const { client } = makeFakeGatewayClient();
+    const origQueryBars = client.queryBars.bind(client);
+    client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+      const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+      return { ...view, bars: repaired ? healthyBars : gappedBars };
+    };
+    const refreshMarketDataSpy = vi.fn(async (input) => {
+      repaired = true;
+      return {
+        instrumentId: input.instrumentId,
+        timeframe: input.timeframe,
+        barsIngested: 3,
+        gapsHealed: 1,
+        remainingGaps: 0,
+        reconnectedStream: true,
+        degraded: false,
+      };
+    });
+    client.refreshMarketData = refreshMarketDataSpy;
+
+    const ws = createWorkbenchTestWorkspace();
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+
+    expect(await screen.findByTestId("statusbar-gap-indicator")).toBeTruthy();
+    expect(refreshMarketDataSpy).not.toHaveBeenCalled();
+
+    await waitFor(
+      () => {
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(1);
+        expect(screen.queryByTestId("statusbar-gap-indicator")).toBeNull();
+      },
+      { timeout: 4_500 },
+    );
+  });
+
   // Provenance: Ticket 05 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec
   it("creates indicator_condition alerts (constant threshold, price comparison, and dual-series cross with independent params) across zh-CN/en and 390px/1440px", async () => {
     const setViewportWidth = (width: number) => {

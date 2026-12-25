@@ -194,7 +194,17 @@ export interface DataFoundationPort {
   getViewingCacheStats?(): ViewingCacheStats;
   clearViewingCache?(instrumentId?: string): Promise<ClearViewingCacheResult>;
   deleteArchivedDataset?(instrumentId: string): Promise<DeleteArchivedDatasetResult>;
-  ensureRecentHistory?(instrumentId: string, timeframe: Timeframe, limitBars?: number): Promise<void>;
+  ensureRecentHistory?(
+    instrumentId: string,
+    timeframe: Timeframe,
+    limitBars?: number,
+    options?: {
+      readonly persistTarget?: "auto" | "viewing";
+      readonly includeDerivatives?: boolean;
+      readonly signal?: AbortSignalLike;
+      readonly shouldContinue?: () => boolean;
+    },
+  ): Promise<void>;
   refreshMarketData?(
     instrumentId: string,
     timeframe: Timeframe,

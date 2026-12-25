@@ -40,6 +40,7 @@ import {
   type EvidenceSnapshot,
   type ExecutionIntervention,
   type ExecutionInterventionReceipt,
+  type FeedConnectionMode,
   type FeedStreamStatus,
   type IncrementalSyncResult,
   type IndicatorOperand,
@@ -674,6 +675,10 @@ function isAbortError(error: unknown): boolean {
   return candidate.name === "AbortError" || candidate.code === "ABORT_ERR";
 }
 
+const RECOVER_MARKET_MIN_INTERVAL_MS = 5_000;
+const FEED_RECOVERED_RECHECK_DELAY_MS = 1_000;
+const AUTO_HEAL_DELAYS_MS = [3_000, 10_000, 25_000, 60_000] as const;
+
 export interface AppProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly initialKeepDaemonOnClose?: boolean;
@@ -1021,6 +1026,30 @@ export function App({
   const lastHiddenAtRef = useRef<number | null>(null);
   const hasWsConnectedRef = useRef(false);
   const prevWsStatusRef = useRef<WsConnectionStatus | null>(null);
+  const recoverMarketInFlightRef = useRef(false);
+  const lastRecoverMarketAtRef = useRef(0);
+  const prevFeedModeByKeyRef = useRef<Map<string, FeedConnectionMode>>(new Map());
+  const feedRecoveredTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoHealAttemptsRef = useRef<{ key: string; attempts: number }>({ key: "", attempts: 0 });
+  const focusedAnomalyRef = useRef<{
+    instrumentId: string;
+    timeframe: Timeframe;
+    barCount: number;
+    hasGap: boolean;
+    hasLag: boolean;
+  }>({
+    instrumentId: DEFAULT_MARKET.instrumentId,
+    timeframe: DEFAULT_MARKET.timeframe,
+    barCount: 0,
+    hasGap: false,
+    hasLag: false,
+  });
+  const recoverFocusedMarketRef = useRef<
+    (
+      reason: "ws_reconnect" | "online" | "visibility" | "feed_recovered" | "auto_heal",
+      options?: { readonly force?: boolean },
+    ) => Promise<void>
+  >(async () => {});
   const workspaceMountedRef = useRef<boolean>(false);
   const navigatorRef = useRef<
     | ((
@@ -1043,6 +1072,10 @@ export function App({
       if (historyTimerRef.current !== null) {
         clearTimeout(historyTimerRef.current);
         historyTimerRef.current = null;
+      }
+      if (feedRecoveredTimerRef.current !== null) {
+        clearTimeout(feedRecoveredTimerRef.current);
+        feedRecoveredTimerRef.current = null;
       }
     };
   }, []);
@@ -2064,6 +2097,8 @@ export function App({
             void gatewayClient.listSnapshots({ limit: 50 }).then(setSnapshots).catch(() => {});
           }
         } else if (event.type === "feed.status") {
+          const prevMode = prevFeedModeByKeyRef.current.get(event.status.streamKey);
+          prevFeedModeByKeyRef.current.set(event.status.streamKey, event.status.mode);
           setFeedStatuses((prev) => {
             const idx = prev.findIndex((s) => s.streamKey === event.status.streamKey);
             if (idx >= 0) {
@@ -2073,6 +2108,30 @@ export function App({
             }
             return [...prev, event.status];
           });
+          const anomalyNow = focusedAnomalyRef.current;
+          if (
+            event.status.kind === "bars" &&
+            event.status.instrumentId === anomalyNow.instrumentId &&
+            event.status.timeframe === anomalyNow.timeframe &&
+            event.status.mode === "LIVE" &&
+            (prevMode === "STALE" || prevMode === "RECONNECTING" || prevMode === "OFFLINE")
+          ) {
+            if (feedRecoveredTimerRef.current !== null) {
+              clearTimeout(feedRecoveredTimerRef.current);
+            }
+            feedRecoveredTimerRef.current = setTimeout(() => {
+              feedRecoveredTimerRef.current = null;
+              const latestAnomaly = focusedAnomalyRef.current;
+              if (
+                !focusedReplayRef.current &&
+                latestAnomaly.instrumentId === event.status.instrumentId &&
+                latestAnomaly.timeframe === event.status.timeframe &&
+                (latestAnomaly.hasGap || latestAnomaly.hasLag)
+              ) {
+                void recoverFocusedMarketRef.current("feed_recovered");
+              }
+            }, FEED_RECOVERED_RECHECK_DELAY_MS);
+          }
         } else if (event.type === "download.updated") {
           const isNewJob = !knownDownloadJobIdsRef.current.has(event.job.jobId);
           knownDownloadJobIdsRef.current.add(event.job.jobId);
@@ -2331,7 +2390,8 @@ export function App({
         setWsStatus(status);
         if (status === "connected") {
           if (hasWsConnectedRef.current && prev !== "connected") {
-            refreshMarketInBackgroundRef.current();
+            autoHealAttemptsRef.current.attempts = 0;
+            void recoverFocusedMarketRef.current("ws_reconnect", { force: true });
             void refreshSystemHealthRef.current?.();
           }
           hasWsConnectedRef.current = true;
@@ -2358,12 +2418,13 @@ export function App({
         const hiddenDurationMs = Date.now() - lastHiddenAtRef.current;
         lastHiddenAtRef.current = null;
         if (hiddenDurationMs >= 15_000) {
-          refreshMarketInBackgroundRef.current();
+          void recoverFocusedMarketRef.current("visibility");
         }
       }
     };
     const handleOnline = () => {
-      refreshMarketInBackgroundRef.current();
+      autoHealAttemptsRef.current.attempts = 0;
+      void recoverFocusedMarketRef.current("online", { force: true });
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("online", handleOnline);
@@ -4986,13 +5047,8 @@ export function App({
         ),
     [focusedBarGaps, shortLocale],
   );
-  const focusedTailLag = useMemo(() => {
-    const latestBarTs =
-      focusedEffectiveBars.length > 0
-        ? focusedEffectiveBars[focusedEffectiveBars.length - 1]!.tsEvent
-        : null;
-    const isDemoMode = feedStatuses.some((s) => s.mode === "DEMO");
-    const matchingFeedMode = (
+  const matchingFocusedFeedMode = useMemo(() => {
+    return (
       feedStatuses.find(
         (s) =>
           s.instrumentId === focusedEffectiveInstrumentId &&
@@ -5003,34 +5059,153 @@ export function App({
         (s) => s.instrumentId === focusedEffectiveInstrumentId && s.kind === "bars",
       )
     )?.mode;
+  }, [feedStatuses, focusedEffectiveInstrumentId, focusedEffectiveTimeframe]);
+  const focusedTailLag = useMemo(() => {
+    const latestBarTs =
+      focusedEffectiveBars.length > 0
+        ? focusedEffectiveBars[focusedEffectiveBars.length - 1]!.tsEvent
+        : null;
+    const isDemoMode = feedStatuses.some((s) => s.mode === "DEMO");
     return computeTailLagSummary({
       latestBarTs,
       timeframe: focusedEffectiveTimeframe,
       nowTs: statusbarNowTs,
       isDemoMode,
       isReplayActive: Boolean(focusedReplay),
-      feedMode: matchingFeedMode,
+      feedMode: matchingFocusedFeedMode,
     });
   }, [
     feedStatuses,
     focusedEffectiveBars,
-    focusedEffectiveInstrumentId,
     focusedEffectiveTimeframe,
     focusedReplay,
+    matchingFocusedFeedMode,
     statusbarNowTs,
   ]);
+  const hasFocusedTailLag = focusedTailLag !== null;
+
+  focusedAnomalyRef.current = {
+    instrumentId: focusedEffectiveInstrumentId,
+    timeframe: focusedEffectiveTimeframe,
+    barCount: focusedEffectiveBars.length,
+    hasGap: focusedBarGaps.length > 0,
+    hasLag: hasFocusedTailLag,
+  };
+
+  useEffect(() => {
+    for (const s of feedStatuses) {
+      prevFeedModeByKeyRef.current.set(s.streamKey, s.mode);
+    }
+  }, [feedStatuses]);
 
   const [refreshingDataAnomaly, setRefreshingDataAnomaly] = useState(false);
+  const [autoHealTick, setAutoHealTick] = useState(0);
   const refreshingDataAnomalyRef = useRef(false);
   const hasDataAnomaly =
     !focusedReplay &&
     (wsStatus === "disconnected" ||
       upstreamHealth.isAlert ||
       focusedBarGaps.length > 0 ||
-      focusedTailLag !== null);
+      hasFocusedTailLag);
+
+  const recoverFocusedMarket = useCallback(
+    async (
+      _reason: "ws_reconnect" | "online" | "visibility" | "feed_recovered" | "auto_heal",
+      options?: { readonly force?: boolean },
+    ) => {
+      if (!bootstrappedRef.current || focusedReplayRef.current || recoverMarketInFlightRef.current) {
+        return;
+      }
+      const now = Date.now();
+      if (!options?.force && now - lastRecoverMarketAtRef.current < RECOVER_MARKET_MIN_INTERVAL_MS) {
+        return;
+      }
+      recoverMarketInFlightRef.current = true;
+      lastRecoverMarketAtRef.current = now;
+      try {
+        const anomaly = focusedAnomalyRef.current;
+        const targetInstrumentId = anomaly.instrumentId || activeMarketRef.current.instrumentId;
+        const targetTimeframe = anomaly.timeframe || activeMarketRef.current.timeframe;
+        const limitBars = Math.max(INITIAL_CHART_BARS, anomaly.barCount, marketBarsRef.current.length);
+        if (gatewayClient.refreshMarketData) {
+          await gatewayClient
+            .refreshMarketData({
+              instrumentId: targetInstrumentId,
+              timeframe: targetTimeframe,
+              limitBars,
+            })
+            .catch(() => null);
+        }
+        if (gatewayClient.getFeedStatuses) {
+          const nextStatuses = await gatewayClient.getFeedStatuses().catch(() => null);
+          if (nextStatuses) {
+            setFeedStatuses(nextStatuses);
+          }
+        }
+        await refreshSystemHealthRef.current?.().catch(() => false);
+        setStatusbarNowTs(Date.now());
+        await refreshActiveMarket(targetInstrumentId, targetTimeframe, true).catch(() => {});
+        await chartReloaderRef.current?.();
+      } finally {
+        recoverMarketInFlightRef.current = false;
+      }
+    },
+    [gatewayClient, refreshActiveMarket],
+  );
+  recoverFocusedMarketRef.current = recoverFocusedMarket;
+
+  useEffect(() => {
+    const marketKey = `${focusedEffectiveInstrumentId}|${focusedEffectiveTimeframe}`;
+    if (autoHealAttemptsRef.current.key !== marketKey) {
+      autoHealAttemptsRef.current = { key: marketKey, attempts: 0 };
+    }
+    const hasAnomaly = focusedBarGaps.length > 0 || hasFocusedTailLag;
+    if (
+      focusedReplay ||
+      wsStatus !== "connected" ||
+      refreshingDataAnomaly ||
+      matchingFocusedFeedMode === "DEMO" ||
+      matchingFocusedFeedMode === "BACKFILLING"
+    ) {
+      return;
+    }
+    if (!hasAnomaly) {
+      autoHealAttemptsRef.current.attempts = 0;
+      return;
+    }
+    const attemptIndex = autoHealAttemptsRef.current.attempts;
+    if (attemptIndex >= AUTO_HEAL_DELAYS_MS.length) {
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      if (cancelled) return;
+      autoHealAttemptsRef.current.attempts = attemptIndex + 1;
+      void recoverFocusedMarketRef.current("auto_heal").finally(() => {
+        if (!cancelled && autoHealAttemptsRef.current.key === marketKey) {
+          setAutoHealTick((t) => t + 1);
+        }
+      });
+    }, AUTO_HEAL_DELAYS_MS[attemptIndex]!);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    autoHealTick,
+    focusedBarGaps.length,
+    focusedEffectiveInstrumentId,
+    focusedEffectiveTimeframe,
+    focusedReplay,
+    hasFocusedTailLag,
+    matchingFocusedFeedMode,
+    refreshingDataAnomaly,
+    wsStatus,
+  ]);
 
   const handleRefreshDataAnomaly = useCallback(async () => {
     if (refreshingDataAnomalyRef.current) return;
+    autoHealAttemptsRef.current.attempts = 0;
     refreshingDataAnomalyRef.current = true;
     setRefreshingDataAnomaly(true);
     try {

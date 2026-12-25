@@ -383,6 +383,46 @@ describe('CachingDataFeed', () => {
         await cf.load({ ...main, symbol: 'SOLUSDT' }); // chart symbol changes
         expect(store.get(secKey)).toBeUndefined(); // now dropped
     });
+
+    it('never caches series containing invisible whitespace gap slots so subsequent loads refetch healed bars', async () => {
+        const base = 1_700_000_000_000;
+        const step = 3_600_000;
+        const gapped = [
+            { time: base, open: 100, high: 102, low: 99, close: 101, volume: 10 },
+            { time: base + step, open: 101, high: 101, low: 101, close: 101 }, // invisible whitespace slot
+            { time: base + 2 * step, open: 101, high: 105, low: 100, close: 104, volume: 12 },
+        ];
+        const healed = [
+            { time: base, open: 100, high: 102, low: 99, close: 101, volume: 10 },
+            { time: base + step, open: 101, high: 103, low: 100, close: 102, volume: 8 },
+            { time: base + 2 * step, open: 102, high: 105, low: 101, close: 104, volume: 12 },
+        ];
+        let callCount = 0;
+        const inner = {
+            load: async () => {
+                callCount += 1;
+                return callCount === 1 ? gapped : healed;
+            },
+            loadRange: async () => {
+                callCount += 1;
+                return healed;
+            },
+            subscribe: () => () => {},
+        };
+        const store = new BarStore();
+        const cf = new CachingDataFeed(inner, store);
+        const cfg: MarketConfig = { symbol: 'binance:BTCUSDT', timeframe: '60', bars: 3 };
+        const key = seriesKey('binance', 'BTCUSDT', '60');
+
+        const first = await cf.load(cfg);
+        expect(first).toHaveLength(3);
+        expect(store.get(key)).toBeUndefined();
+
+        const second = await cf.load(cfg);
+        expect(callCount).toBe(2);
+        expect(second[1]!.volume).toBe(8);
+        expect(store.get(key)).toHaveLength(2);
+    });
 });
 
 describe('BarStore', () => {

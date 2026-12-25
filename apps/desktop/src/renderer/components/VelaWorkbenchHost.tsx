@@ -1113,6 +1113,26 @@ export function VelaWorkbenchHost({
     };
     scheduleBackfillReloadRef.current = scheduleMarketBackfillReload;
 
+    const invalidateMarketBarStore = (instrumentId: string, timeframe: Timeframe): void => {
+      sharedBarStore.invalidateSeries(instrumentId, talariaTimeframeToVela(timeframe));
+      if (!ws) return;
+      const latestInstruments = initialConfigRef.current.instruments;
+      for (const cell of ws.cells()) {
+        const chartMarket = (cell.chart as { market?: { symbol?: string; timeframe?: string } } | undefined)?.market;
+        const rawSym = chartMarket?.symbol ?? cell.symbol;
+        const rawTf = chartMarket?.timeframe ?? cell.timeframe;
+        const resolved = resolveInstrumentForSymbol(rawSym, latestInstruments);
+        const cellInstId = resolved?.instrumentId ?? rawSym;
+        const cellTf = velaTimeframeToTalaria(rawTf);
+        if (cellInstId === instrumentId && cellTf === timeframe) {
+          sharedBarStore.invalidateSeries(rawSym, rawTf);
+        }
+      }
+    };
+
+    const isCellWhitespaceGapBar = (bar: { readonly high?: number; readonly low?: number; readonly volume?: number | null }): boolean =>
+      bar.volume == null && typeof bar.high === "number" && typeof bar.low === "number" && bar.high <= bar.low;
+
     const flushMarketBackfillReload = async (marketKey: string): Promise<void> => {
       const target = queuedBackfillInfoByMarket.get(marketKey);
       queuedBackfillInfoByMarket.delete(marketKey);
@@ -1269,7 +1289,14 @@ export function VelaWorkbenchHost({
         refreshReplaySnapshot();
       },
       onBackfillNeedsReload: ({ instrumentId, timeframe }) => {
+        invalidateMarketBarStore(instrumentId, timeframe);
         scheduleMarketBackfillReload(instrumentId, timeframe);
+      },
+      onBackfillBarsApplied: ({ instrumentId, timeframe }) => {
+        invalidateMarketBarStore(instrumentId, timeframe);
+      },
+      onLiveGapDetected: ({ instrumentId, timeframe }) => {
+        invalidateMarketBarStore(instrumentId, timeframe);
       },
     });
     providersRef.current = bundle.instances;
@@ -1489,15 +1516,71 @@ export function VelaWorkbenchHost({
       if (snapshotReplayStateRef.current.active || !ws) return;
       sharedBarStore.clear();
       const targetCells = ws.cells();
+      const latestInstruments = initialConfigRef.current.instruments;
+      const snapshots = targetCells.map((cell) => {
+        const chartLike = cell.chart as {
+          bars?: () => ReadonlyArray<{ readonly time: number }>;
+          market?: { readonly symbol?: string; readonly timeframe?: string; readonly bars?: number };
+          getVisibleRange?: () => { readonly from: number; readonly to: number } | null;
+          setVisibleRange?: (range: { readonly from: number; readonly to: number }) => unknown;
+          historyComplete?: () => Promise<void>;
+          setMarket?: (next: { readonly force?: boolean; readonly bars?: number }) => Promise<void>;
+          resetPanBackfillCooldown?: () => void;
+        };
+        const bars = typeof chartLike.bars === "function" ? chartLike.bars() : [];
+        const prevDepth = Math.max(chartLike.market?.bars ?? 500, bars.length);
+        const rawSym = chartLike.market?.symbol ?? cell.symbol;
+        const rawTf = chartLike.market?.timeframe ?? cell.timeframe;
+        const resolved = resolveInstrumentForSymbol(rawSym, latestInstruments);
+        const cellTf = velaTimeframeToTalaria(rawTf);
+        const tfMs = cellTf ? timeframeToMs(cellTf) : timeframeToMs("1h");
+        const prevRange =
+          typeof chartLike.getVisibleRange === "function" ? chartLike.getVisibleRange() : null;
+        const wasViewingHistory = Boolean(
+          prevRange &&
+            bars.length > 0 &&
+            prevRange.to < bars[bars.length - 1]!.time - tfMs * 3,
+        );
+        return {
+          cell,
+          chartLike,
+          prevDepth,
+          prevRange,
+          wasViewingHistory,
+          instrumentId: resolved?.instrumentId ?? rawSym,
+        };
+      });
       await Promise.all(
-        targetCells.map(async (cell) => {
-          const chartLike = cell.chart as
-            | { setMarket?: (next: { force?: boolean }) => Promise<void>; resetPanBackfillCooldown?: () => void }
-            | undefined;
-          if (typeof chartLike?.setMarket === "function") {
-            await chartLike.setMarket({ force: true }).catch(() => {});
+        snapshots.map(async ({ chartLike, prevDepth, prevRange, wasViewingHistory }) => {
+          if (typeof chartLike.setMarket === "function") {
+            await chartLike
+              .setMarket({
+                force: true,
+                ...(prevDepth > 500 ? { bars: prevDepth } : {}),
+              })
+              .catch(() => {});
           }
-          chartLike?.resetPanBackfillCooldown?.();
+          if (disposed) return;
+          if (prevDepth > 500 && typeof chartLike.historyComplete === "function") {
+            let hcTimer: ReturnType<typeof setTimeout> | null = null;
+            await Promise.race([
+              chartLike.historyComplete().catch(() => {}),
+              new Promise<void>((resolve) => {
+                hcTimer = setTimeout(resolve, BACKFILL_HISTORY_COMPLETE_TIMEOUT_MS);
+              }),
+            ]).finally(() => {
+              if (hcTimer !== null) clearTimeout(hcTimer);
+            });
+          }
+          if (disposed) return;
+          if (
+            wasViewingHistory &&
+            prevRange &&
+            typeof chartLike.setVisibleRange === "function"
+          ) {
+            chartLike.setVisibleRange(prevRange);
+          }
+          chartLike.resetPanBackfillCooldown?.();
         }),
       );
       await bridgeRef.current?.refreshAll().catch(() => {});
@@ -1589,6 +1672,59 @@ export function VelaWorkbenchHost({
                 for (const tf of event.job.timeframes) {
                   scheduleMarketBackfillReload(event.job.instrumentId, tf, 0);
                 }
+              } else if (event.type === "market.bars_backfilled") {
+                const validBars = event.bars.filter(
+                  (b) => b.instrumentId === event.instrumentId && b.timeframe === event.timeframe,
+                );
+                if (validBars.length === 0) return;
+                invalidateMarketBarStore(event.instrumentId, event.timeframe);
+                const maxBackfilledTs = Math.max(...validBars.map((b) => b.tsEvent));
+                queueMicrotask(() => {
+                  if (
+                    disposed ||
+                    !ws ||
+                    snapshotReplayStateRef.current.active ||
+                    ws.replay.state.active
+                  ) {
+                    return;
+                  }
+                  const latestInstruments = initialConfigRef.current.instruments;
+                  const matchingCells = ws.cells().filter((cell) => {
+                    const chartMarket = (cell.chart as { market?: { symbol?: string; timeframe?: string } } | undefined)?.market;
+                    const rawSym = chartMarket?.symbol ?? cell.symbol;
+                    const resolved = resolveInstrumentForSymbol(rawSym, latestInstruments);
+                    const cellInstId = resolved?.instrumentId ?? rawSym;
+                    const rawTf = chartMarket?.timeframe ?? cell.timeframe;
+                    const cellTf = velaTimeframeToTalaria(rawTf);
+                    return cellInstId === event.instrumentId && cellTf === event.timeframe;
+                  });
+                  if (matchingCells.length === 0) return;
+                  const needsReload = matchingCells.some((cell) => {
+                    const chartLike = cell.chart as {
+                      bars?: () => ReadonlyArray<{
+                        readonly time: number;
+                        readonly high?: number;
+                        readonly low?: number;
+                        readonly volume?: number | null;
+                      }>;
+                    };
+                    if (typeof chartLike.bars !== "function") return false;
+                    const bars = chartLike.bars();
+                    if (bars.length === 0) return true;
+                    if (bars.some(isCellWhitespaceGapBar)) return true;
+                    let latestRealTime = -Infinity;
+                    for (let i = bars.length - 1; i >= 0; i -= 1) {
+                      if (!isCellWhitespaceGapBar(bars[i]!)) {
+                        latestRealTime = bars[i]!.time;
+                        break;
+                      }
+                    }
+                    return latestRealTime < maxBackfilledTs;
+                  });
+                  if (needsReload) {
+                    scheduleMarketBackfillReload(event.instrumentId, event.timeframe);
+                  }
+                });
               }
             }),
           ]

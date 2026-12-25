@@ -328,6 +328,16 @@ export interface TalariaGatewayProviderOptions {
     readonly reason: "gap_heal" | "catchup" | "warmup";
     readonly barCount: number;
   }) => void;
+  readonly onBackfillBarsApplied?: (info: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly barCount: number;
+  }) => void;
+  readonly onLiveGapDetected?: (info: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly missingSlots: number;
+  }) => void;
 }
 
 /**
@@ -342,6 +352,8 @@ export class TalariaGatewayProvider implements DataProvider {
   private readonly onLoadingChange?: (loadingCount: number) => void;
   private readonly onBarsLoaded?: TalariaGatewayProviderOptions["onBarsLoaded"];
   private readonly onBackfillNeedsReload?: TalariaGatewayProviderOptions["onBackfillNeedsReload"];
+  private readonly onBackfillBarsApplied?: TalariaGatewayProviderOptions["onBackfillBarsApplied"];
+  private readonly onLiveGapDetected?: TalariaGatewayProviderOptions["onLiveGapDetected"];
 
   private supportedTimeframes: readonly Timeframe[];
   private supportedTimeframesSet: Set<Timeframe>;
@@ -380,6 +392,8 @@ export class TalariaGatewayProvider implements DataProvider {
     this.onLoadingChange = options.onLoadingChange;
     this.onBarsLoaded = options.onBarsLoaded;
     this.onBackfillNeedsReload = options.onBackfillNeedsReload;
+    this.onBackfillBarsApplied = options.onBackfillBarsApplied;
+    this.onLiveGapDetected = options.onLiveGapDetected;
     this.supportedTimeframes =
       options.supportedTimeframes && options.supportedTimeframes.length > 0
         ? [...options.supportedTimeframes]
@@ -624,6 +638,8 @@ export class TalariaGatewayProvider implements DataProvider {
                 false,
                 undefined,
                 requestSignal,
+                undefined,
+                { awaitTailCatchup: true, includeForming: true },
               )
             : await this.gatewayClient.queryBars(
                 inst.instrumentId,
@@ -631,6 +647,10 @@ export class TalariaGatewayProvider implements DataProvider {
                 cutoffTs,
                 limitBars,
                 false,
+                undefined,
+                undefined,
+                undefined,
+                { awaitTailCatchup: true, includeForming: true },
               );
       if (requestSignal?.aborted || this.destroyed) {
         return [];
@@ -917,6 +937,11 @@ export class TalariaGatewayProvider implements DataProvider {
               }
               if (slotsInGap > 0) {
                 this.marketsWithGapSlots.add(`${tick.instrumentId}|${tick.timeframe}`);
+                this.onLiveGapDetected?.({
+                  instrumentId: tick.instrumentId,
+                  timeframe: tick.timeframe,
+                  missingSlots: slotsInGap,
+                });
               }
             }
             if (!sub.lastBar || ohlcv.time >= sub.lastBar.time) {
@@ -994,6 +1019,11 @@ export class TalariaGatewayProvider implements DataProvider {
             sub.onBar(bar);
           }
         }
+        this.onBackfillBarsApplied?.({
+          instrumentId: event.instrumentId,
+          timeframe: event.timeframe,
+          barCount: matchingBars.length,
+        });
 
         if (wasEmpty) {
           this.onBarsLoaded?.({
@@ -1033,6 +1063,18 @@ export interface CreateTalariaProvidersOptions {
     readonly timeframe: Timeframe;
     readonly reason: "gap_heal" | "catchup" | "warmup";
     readonly barCount: number;
+  }) => void;
+  readonly onBackfillBarsApplied?: (info: {
+    readonly venue: string;
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly barCount: number;
+  }) => void;
+  readonly onLiveGapDetected?: (info: {
+    readonly venue: string;
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly missingSlots: number;
   }) => void;
 }
 
@@ -1088,6 +1130,12 @@ export function createTalariaGatewayProviders(
         : undefined,
       onBackfillNeedsReload: options.onBackfillNeedsReload
         ? (info) => options.onBackfillNeedsReload?.({ venue: venueName, ...info })
+        : undefined,
+      onBackfillBarsApplied: options.onBackfillBarsApplied
+        ? (info) => options.onBackfillBarsApplied?.({ venue: venueName, ...info })
+        : undefined,
+      onLiveGapDetected: options.onLiveGapDetected
+        ? (info) => options.onLiveGapDetected?.({ venue: venueName, ...info })
         : undefined,
     });
     instances.set(venueName, provider);

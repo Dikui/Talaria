@@ -69,6 +69,7 @@ function makeBar(tsEvent: number, low: string, high: string, close: string): Bar
 
 async function setupGateway(options?: {
   maxPendingDraftsPerInstrument?: number;
+  focusHistoryWarmupTimeoutMs?: number;
   withScanner?: boolean;
   disableExecution?: boolean;
   dataFoundationOverrides?: Partial<DataFoundationPort>;
@@ -113,6 +114,7 @@ async function setupGateway(options?: {
     core,
     dbPath: path.join(dir, "gateway.sqlite"),
     maxPendingDraftsPerInstrument: options?.maxPendingDraftsPerInstrument,
+    focusHistoryWarmupTimeoutMs: options?.focusHistoryWarmupTimeoutMs,
     now,
     ...(options?.withScanner
       ? {
@@ -173,6 +175,30 @@ describe("PermissionGateway", () => {
     await earlier;
     expect(core.getManagedStreamKeys()).toContain(instrumentId + ":30m");
     expect(core.getManagedStreamKeys()).not.toContain(instrumentId + ":15m");
+  });
+
+  it("applies core focus immediately without blocking on a slow ensureRecentHistory warmup", async () => {
+    let releaseWarmup!: () => void;
+    const slowWarmup = new Promise<void>((resolve) => {
+      releaseWarmup = resolve;
+    });
+    const { gateway, core } = await setupGateway({
+      dataFoundationOverrides: {
+        async ensureRecentHistory() {
+          await slowWarmup;
+        },
+      },
+      focusHistoryWarmupTimeoutMs: 40,
+    });
+    const instrumentId = "BTC-USDT-PERP";
+    const startedAt = Date.now();
+    await gateway.setFocusedStreams(HUMAN_CTX, {
+      targets: [{ instrumentId, timeframe: "30m" }],
+    });
+    const elapsedMs = Date.now() - startedAt;
+    expect(elapsedMs).toBeLessThan(1_000);
+    expect(core.getManagedStreamKeys()).toContain(`${instrumentId}:30m`);
+    releaseWarmup();
   });
 
   it("records ALLOW and DENY audit records synchronously for every request", async () => {

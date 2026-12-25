@@ -78,6 +78,10 @@ export interface HistoricalBarsFetchResult {
   readonly degraded?: boolean;
 }
 
+export interface BarStreamCallbacks {
+  readonly onReconnected?: () => void;
+}
+
 export interface MarketFeed {
   fetchHistoricalBars(
     instrument: Instrument,
@@ -98,6 +102,7 @@ export interface MarketFeed {
     instrument: Instrument,
     timeframe: Timeframe,
     signal?: AbortSignal,
+    callbacks?: BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent>;
   /** True while a shared socket is probing/reconnecting on behalf of this stream. */
   probeBarConnection?(instrument: Instrument, timeframe: Timeframe): boolean;
@@ -634,6 +639,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     Set<(err: ExchangeAccessBlockedError) => void>
   >();
   private readonly combinedPreviewResets = new Map<string, Set<() => void>>();
+  private readonly combinedReconnectListeners = new Map<string, Set<() => void>>();
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
   private readonly activeTickerSockets = new Set<WebSocketLike>();
@@ -2799,6 +2805,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       onReconnect: ({ streamNames }) => {
         for (const name of streamNames) {
           this.combinedPreviewResets.get(`${scope}:${name}`)?.forEach(reset => reset());
+          this.combinedReconnectListeners.get(`${scope}:${name}`)?.forEach(cb => cb());
         }
       },
     });
@@ -2919,6 +2926,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     instrument: Instrument,
     timeframe: Timeframe,
     signal?: AbortSignal,
+    callbacks?: BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
     if (signal?.aborted || this.closed) {
       return;
@@ -2927,7 +2935,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       this.useCombinedStreams === true ||
       (this.useCombinedStreams !== false && this.klineWsFactory === undefined);
     if (shouldUseMux) {
-      yield* this.streamBarsViaCombinedMux(instrument, timeframe, signal);
+      yield* this.streamBarsViaCombinedMux(instrument, timeframe, signal, callbacks);
       return;
     }
 
@@ -2948,6 +2956,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     instrument: Instrument,
     timeframe: Timeframe,
     signal?: AbortSignal,
+    callbacks?: BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
     const scope = instrument.contractType === "spot" ? "spot" : "fapi";
     this.throwIfScopeAccessBlocked(scope, `streamBars:${instrument.symbol}`);
@@ -2983,6 +2992,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       klineState.currentOpenBar = null;
     };
     resets.add(resetPreview);
+    const onReconnected = callbacks?.onReconnected;
+    const reconnectListeners = onReconnected
+      ? (this.combinedReconnectListeners.get(key) ?? new Set<() => void>())
+      : null;
+    if (onReconnected && reconnectListeners) {
+      this.combinedReconnectListeners.set(key, reconnectListeners);
+      reconnectListeners.add(onReconnected);
+    }
     const unsubscribe = mux.subscribe(streamName, (data) => {
       try {
         if (this.processKlineEnvelope(data, instrument, timeframe, rawSymbol, klineState, queue)) {
@@ -3019,6 +3036,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       scopeListeners.delete(onFatalError);
       resets.delete(resetPreview);
       if (resets.size === 0) this.combinedPreviewResets.delete(key);
+      if (onReconnected && reconnectListeners) {
+        reconnectListeners.delete(onReconnected);
+        if (reconnectListeners.size === 0) this.combinedReconnectListeners.delete(key);
+      }
       signal?.removeEventListener("abort", notifyWake);
       this.closeController.signal.removeEventListener("abort", notifyWake);
     }
@@ -4313,6 +4334,7 @@ export class FixtureMarketFeed implements MarketFeed {
     instrument: Instrument,
     timeframe: Timeframe,
     signal?: AbortSignal,
+    _callbacks?: BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
     for (const tick of this.scriptedTicks) {
       if (signal?.aborted) return;

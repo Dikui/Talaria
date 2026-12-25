@@ -2117,4 +2117,299 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     expect(call.sinceTs).toBeGreaterThanOrEqual(staleTailTs - 2 * hourMs);
     expect(call.sinceTs).toBeLessThanOrEqual(staleTailTs);
   });
+
+  it("retries failed pendingGapWindows in subscribeRealtime via backoff timer without waiting for next bar close", async () => {
+    const dataDir = makeTempDir();
+    const minMs = 60_000;
+    const t0 = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const btcId = "BINANCE:BTC-USDT-PERP";
+    let fetchAttempt = 0;
+    let pushTick!: (tick: MarketTickEvent) => void;
+    let stopStream!: () => void;
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        fetchAttempt += 1;
+        if (fetchAttempt === 1) {
+          throw new Error("transient proxy failure");
+        }
+        const since = opts?.sinceTs ?? t0;
+        const until = opts?.untilTs ?? t0 + 2 * minMs;
+        const bars: BarRecord[] = [];
+        for (let ts = t0 + minMs; ts <= t0 + 2 * minMs; ts += minMs) {
+          if (ts >= since && ts <= until) {
+            bars.push(makeBar(inst.instrumentId, tf, ts, ts + minMs, "95100"));
+          }
+        }
+        return bars;
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(_inst, _tf, signal) {
+        const queue: MarketTickEvent[] = [];
+        let wake: (() => void) | null = null;
+        let ended = false;
+        pushTick = (tick) => {
+          queue.push(tick);
+          wake?.();
+          wake = null;
+        };
+        stopStream = () => {
+          ended = true;
+          wake?.();
+          wake = null;
+        };
+        signal?.addEventListener("abort", stopStream, { once: true });
+        while (!ended && !signal?.aborted) {
+          while (queue.length > 0) {
+            yield queue.shift()!;
+          }
+          if (ended || signal?.aborted) break;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+        }
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: false,
+      feedMode: "LIVE",
+      gapRetryBaseMs: 30,
+      gapRetryMaxMs: 60,
+      barStreamWatchdogIntervalMs: 0,
+      now: () => t0 + 3 * minMs + 5_000,
+    });
+    await foundation.promoteToArchivedDataset(btcId, "manual_ingest");
+    await foundation.ingestBar(makeBar(btcId, "1m", t0, t0 + minMs, "95000"));
+    const backfilled: BarRecord[] = [];
+    foundation.onBarsBackfilled((event) => backfilled.push(...event.bars));
+
+    const ac = new AbortController();
+    const pump = (async () => {
+      for await (const _tick of foundation.subscribeRealtime(btcId, "1m", {
+        signal: ac.signal,
+        persistTarget: "auto",
+        healPreSubscriptionGap: true,
+        healDerivatives: false,
+      })) {
+        // drain
+      }
+    })();
+
+    // First intra-bar tick jumps past t0+1m and t0+2m; initial REST fails and must retry via timer
+    await new Promise((r) => setTimeout(r, 20));
+    pushTick({
+      instrumentId: btcId,
+      timeframe: "1m",
+      tsEvent: t0 + 3 * minMs,
+      tsAvailable: t0 + 3 * minMs + 5_000,
+      bar: { ...makeBar(btcId, "1m", t0 + 3 * minMs, t0 + 3 * minMs + 5_000, "95200"), isClosed: false },
+      isBarClosed: false,
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+    ac.abort();
+    await pump;
+    await foundation.close();
+
+    expect(fetchAttempt).toBeGreaterThanOrEqual(2);
+    expect(backfilled.map((b) => b.tsEvent)).toEqual([t0 + minMs, t0 + 2 * minMs]);
+  });
+
+  it("appends contiguous in-memory live forming bar only on eligible live queryPit calls", async () => {
+    const dataDir = makeTempDir();
+    const hMs = 3_600_000;
+    const t0 = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const btcId = "BINANCE:BTC-USDT-PERP";
+    let pushTick!: (tick: MarketTickEvent) => void;
+    const feed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(_inst, _tf, signal) {
+        const queue: MarketTickEvent[] = [];
+        let wake: (() => void) | null = null;
+        pushTick = (tick) => {
+          queue.push(tick);
+          wake?.();
+          wake = null;
+        };
+        signal?.addEventListener("abort", () => {
+          wake?.();
+          wake = null;
+        }, { once: true });
+        while (!signal?.aborted) {
+          while (queue.length > 0) yield queue.shift()!;
+          if (signal?.aborted) break;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+        }
+      },
+    };
+    let clockTs = t0 + hMs + 10_000;
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: false,
+      feedMode: "LIVE",
+      barStreamWatchdogIntervalMs: 0,
+      now: () => clockTs,
+    });
+    await foundation.promoteToArchivedDataset(btcId, "manual_ingest");
+    await foundation.ingestBar(makeBar(btcId, "1h", t0, t0 + hMs, "94000"));
+
+    const ac = new AbortController();
+    const pump = (async () => {
+      for await (const _tick of foundation.subscribeRealtime(btcId, "1h", {
+        signal: ac.signal,
+        persistTarget: "auto",
+        healPreSubscriptionGap: false,
+        healDerivatives: false,
+      })) {
+        // drain
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 20));
+    pushTick({
+      instrumentId: btcId,
+      timeframe: "1h",
+      tsEvent: t0 + hMs,
+      tsAvailable: clockTs,
+      bar: { ...makeBar(btcId, "1h", t0 + hMs, clockTs, "94500"), isClosed: false },
+      isBarClosed: false,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Eligible live query appends contiguous forming bar
+    const withForming = await foundation.queryPit({
+      instrumentId: btcId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 10,
+      includeDerivatives: false,
+      includeLiveFormingBar: true,
+    });
+    expect(withForming.bars.map((b) => [b.tsEvent, b.isClosed])).toEqual([
+      [t0, true],
+      [t0 + hMs, false],
+    ]);
+
+    // strictCutoff, localOnly, beforeTs, and freezeEvidenceSnapshot must never include unclosed forming bar
+    const strict = await foundation.queryPit({
+      instrumentId: btcId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 10,
+      includeDerivatives: false,
+      strictCutoff: true,
+      includeLiveFormingBar: true,
+    });
+    expect(strict.bars.map((b) => b.tsEvent)).toEqual([t0]);
+    const local = await foundation.queryPit({
+      instrumentId: btcId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 10,
+      includeDerivatives: false,
+      localOnly: true,
+      includeLiveFormingBar: true,
+    });
+    expect(local.bars.map((b) => b.tsEvent)).toEqual([t0]);
+    const snapshot = await foundation.freezeEvidenceSnapshot(
+      {
+        instrumentId: btcId,
+        timeframe: "1h",
+        cutoffTs: clockTs,
+        limitBars: 10,
+        includeDerivatives: false,
+        includeLiveFormingBar: true,
+      },
+      "MANUAL_VIEW",
+    );
+    expect(snapshot.barCount).toBe(1);
+
+    // Non-contiguous forming bar (across an unhealed gap) must never be appended
+    clockTs = t0 + 3 * hMs + 10_000;
+    pushTick({
+      instrumentId: btcId,
+      timeframe: "1h",
+      tsEvent: t0 + 3 * hMs,
+      tsAvailable: clockTs,
+      bar: { ...makeBar(btcId, "1h", t0 + 3 * hMs, clockTs, "94900"), isClosed: false },
+      isBarClosed: false,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const acrossGap = await foundation.queryPit({
+      instrumentId: btcId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 10,
+      includeDerivatives: false,
+      includeLiveFormingBar: true,
+    });
+    expect(acrossGap.bars.map((b) => b.tsEvent)).toEqual([t0]);
+
+    ac.abort();
+    await pump;
+    await foundation.close();
+  });
+
+  it("retries degraded background SWR catchup and timed-out awaitTailCatchup after cooldown", async () => {
+    const dataDir = makeTempDir();
+    const hMs = 3_600_000;
+    const t0 = Date.UTC(2026, 11, 20, 8, 0, 0);
+    const nowTs = t0 + 2 * hMs + 10_000;
+    let clockTs = nowTs;
+    const btcId = "BINANCE:BTC-USDT-PERP";
+    let calls = 0;
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf) {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("temporary network outage");
+        }
+        return [makeBar(inst.instrumentId, tf, t0 + hMs, clockTs, "92000")];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars() {},
+    };
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      autoBackfillOnEmpty: true,
+      degradedFetchCooldownMs: 20,
+      awaitTailCatchupTimeoutMs: 500,
+      backgroundCatchupMaxRetries: 3,
+      now: () => clockTs,
+    });
+    await foundation.promoteToArchivedDataset(btcId, "manual_ingest");
+    await foundation.ingestBar(makeBar(btcId, "1h", t0, t0 + hMs, "91000"));
+    const backfilled: BarRecord[] = [];
+    foundation.onBarsBackfilled((event) => backfilled.push(...event.bars));
+
+    const firstView = await foundation.queryPit({
+      instrumentId: btcId,
+      timeframe: "1h",
+      cutoffTs: clockTs,
+      limitBars: 20,
+      includeDerivatives: false,
+      awaitTailCatchup: true,
+    });
+    expect(firstView.bars.map((b) => b.tsEvent)).toEqual([t0]);
+
+    clockTs += 30;
+    await new Promise((r) => setTimeout(r, 400));
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(backfilled.map((b) => b.tsEvent)).toEqual([t0 + hMs]);
+    await foundation.close();
+  });
 });

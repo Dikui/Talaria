@@ -136,7 +136,7 @@ describe("BinanceCombinedStreamMux", () => {
       await vi.advanceTimersByTimeAsync(250);
     }
     expect(socket.sent.at(-1)?.payload.id).toBe(451);
-    await vi.advanceTimersByTimeAsync(10_100);
+    await vi.advanceTimersByTimeAsync(5_100);
     emitBar(socket, "1m", Date.UTC(2026, 11, 21));
     await expect(tick).resolves.toMatchObject({ done: false, value: { timeframe: "1m" } });
   });
@@ -188,7 +188,7 @@ describe("BinanceCombinedStreamMux", () => {
     });
     await vi.advanceTimersByTimeAsync(1);
     socket.open();
-    await vi.advanceTimersByTimeAsync(10_100);
+    await vi.advanceTimersByTimeAsync(5_100);
     expect(checks.at(-1)).toBe("warn");
     socket.ack(999);
     socket.emit("message", { data: { stream: "btcusdt@kline_1m", data: {} } });
@@ -196,7 +196,7 @@ describe("BinanceCombinedStreamMux", () => {
     if (proof === "ack") socket.ack(socket.sent.at(-1)!.payload.id);
     else emitBar(socket, "1h", Date.UTC(2026, 11, 21));
     expect(checks.at(-1)).toBe("pass");
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(5_000);
     expect(socket.closed).toBe(false);
   });
 
@@ -240,7 +240,7 @@ describe("BinanceCombinedStreamMux", () => {
     first.ack(first.sent[0]!.payload.id);
     for (const tf of frames) emitBar(first, tf, t0);
     const replace = recovery === "replacement";
-    await vi.advanceTimersByTimeAsync(replace ? 96_000 : 86_000);
+    await vi.advanceTimersByTimeAsync(replace ? 81_000 : 76_000);
     expect(first.sent.map(f => f.payload.method)).toEqual(["SUBSCRIBE", "SUBSCRIBE", "SUBSCRIBE"]);
     expect(first.closed).toBe(replace);
     expect(sockets).toHaveLength(replace ? 2 : 1);
@@ -278,11 +278,11 @@ describe("BinanceCombinedStreamMux", () => {
     const remove = mux.subscribe("btc@kline_1h", () => {});
     const first = sockets[0]!;
     first.open();
-    await vi.advanceTimersByTimeAsync(10_500);
+    await vi.advanceTimersByTimeAsync(5_500);
     expect(first.closed).toBe(false); // two concurrent controls are one silent round
     remove();
     mux.subscribe("btc@kline_4h", () => {});
-    await vi.advanceTimersByTimeAsync(10_500);
+    await vi.advanceTimersByTimeAsync(5_500);
     expect(first.closed).toBe(true);
     expect(sockets).toHaveLength(2);
     const next = sockets[1]!;
@@ -1309,5 +1309,83 @@ describe("warmupViewingHistory", () => {
     expect(sockets).toHaveLength(3);
     const rotParams = rotSock.sent.flatMap((m) => m.payload.params);
     expect(rotParams).not.toContain("c@kline_1m");
+  });
+
+  it("triggers immediate gap catchup via onReconnected after replacement mux reconnect without waiting for a new tick", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const t0 = Date.UTC(2026, 11, 21, 0, 0, 0);
+    let clockTs = t0;
+    vi.setSystemTime(clockTs);
+    const sockets: FakeMuxSocket[] = [];
+    const fetchCalls: Array<{ sinceTs?: number; untilTs?: number }> = [];
+    const feed = new MultiVenueMarketFeed({
+      binanceOptions: {
+        combinedStreamWsFactory: (url) => {
+          const socket = new FakeMuxSocket(url, { autoAck: false });
+          sockets.push(socket);
+          return socket;
+        },
+        fetchFn: async (input) => {
+          const url = new URL(String(input));
+          fetchCalls.push({
+            sinceTs: Number(url.searchParams.get("startTime") ?? 0),
+            untilTs: Number(url.searchParams.get("endTime") ?? 0),
+          });
+          return Response.json([
+            [t0, "95000", "95010", "94990", "95005", "10", t0 + 59_999],
+            [t0 + 60_000, "95005", "95020", "95000", "95015", "12", t0 + 119_999],
+          ]);
+        },
+      },
+    });
+    const df = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed,
+      feedMode: "LIVE",
+      now: () => clockTs,
+    });
+    df.registerInstrument(btc);
+    const backfilled: BarRecord[] = [];
+    df.onBarsBackfilled((event) => backfilled.push(...event.bars));
+    const ac = new AbortController();
+    const pump = (async () => {
+      for await (const _tick of df.subscribeRealtime(btc.instrumentId, "1m", {
+        signal: ac.signal,
+        persistTarget: "viewing",
+        healPreSubscriptionGap: false,
+        healDerivatives: false,
+      })) {
+        // drain
+      }
+    })();
+    cleanups.push(async () => {
+      ac.abort();
+      await pump;
+      await df.close();
+    });
+
+    await vi.advanceTimersByTimeAsync(1);
+    const first = sockets[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(10);
+    first.ack(first.sent[0]!.payload.id);
+    // Deliver initial forming tick at t0 (no closed bar yet -> baseline set at t0)
+    emitBar(first, "1m", t0, false, "95001");
+    await vi.advanceTimersByTimeAsync(50);
+
+    // Advance past two 1m closes, force socket drop & replacement reconnect with NO new kline tick emitted
+    clockTs = t0 + 130_000;
+    vi.setSystemTime(clockTs);
+    first.close();
+    await vi.advanceTimersByTimeAsync(1_200);
+    const replacement = sockets[1]!;
+    replacement.open();
+    await vi.advanceTimersByTimeAsync(300);
+    replacement.ack(replacement.sent[0]!.payload.id);
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(fetchCalls.length).toBeGreaterThanOrEqual(1);
+    expect(backfilled.map((b) => b.tsEvent)).toEqual([t0, t0 + 60_000]);
   });
 });

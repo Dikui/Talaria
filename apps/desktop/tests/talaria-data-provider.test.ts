@@ -284,6 +284,8 @@ describe("TalariaGatewayProvider", () => {
       false,
       undefined,
       expect.any(AbortSignal),
+      undefined,
+      { awaitTailCatchup: true, includeForming: true },
     );
 
     await okx.getBars("BTC-USDT-PERP", "1D", { limit: 5 });
@@ -295,6 +297,8 @@ describe("TalariaGatewayProvider", () => {
       false,
       undefined,
       expect.any(AbortSignal),
+      undefined,
+      { awaitTailCatchup: true, includeForming: true },
     );
 
     // Unsupported timeframe throws DataUnavailableError
@@ -455,6 +459,8 @@ describe("TalariaGatewayProvider", () => {
       false,
       undefined,
       expect.any(AbortSignal),
+      undefined,
+      { awaitTailCatchup: true, includeForming: true },
     );
 
     // Explicit legacy ID still resolves to the legacy ID if specifically requested
@@ -467,6 +473,8 @@ describe("TalariaGatewayProvider", () => {
       false,
       undefined,
       expect.any(AbortSignal),
+      undefined,
+      { awaitTailCatchup: true, includeForming: true },
     );
   });
 
@@ -487,6 +495,8 @@ describe("TalariaGatewayProvider", () => {
       false,
       undefined,
       expect.any(AbortSignal),
+      undefined,
+      { awaitTailCatchup: true, includeForming: true },
     );
 
     const oldestTs = 1_650_000_000_000;
@@ -815,6 +825,58 @@ describe("TalariaGatewayProvider", () => {
       expect.objectContaining({ timeframe: "3m", barCount: 1 }),
     );
     expect(provider.getCachedBarRecords(BINANCE_BTC.instrumentId, "3m")).toHaveLength(1);
+    unsub();
+  });
+
+  it("emits onBackfillBarsApplied for contiguous catchup and onLiveGapDetected on live jumps", async () => {
+    const hMs = 3_600_000;
+    const t0 = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const { client, emitEvent } = makeMockGatewayClient({
+      barsByQuery: () => [makeBar(BINANCE_BTC.instrumentId, "1h", t0, "50000")],
+    });
+    const onBackfillBarsApplied = vi.fn();
+    const onLiveGapDetected = vi.fn();
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+      onBackfillBarsApplied,
+      onLiveGapDetected,
+    });
+    await provider.getBars("BTC-USDT-PERP", "60", {});
+    const unsub = provider.subscribe("BTC-USDT-PERP", "60", () => {});
+
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: t0 + hMs,
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      reason: "catchup",
+      bars: [makeBar(BINANCE_BTC.instrumentId, "1h", t0 + hMs, "50100")],
+    });
+    expect(onBackfillBarsApplied).toHaveBeenCalledWith({
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      barCount: 1,
+    });
+
+    emitEvent({
+      type: "market.tick",
+      tsUtc: t0 + 4 * hMs,
+      tick: {
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "1h",
+        tsEvent: t0 + 4 * hMs,
+        tsAvailable: t0 + 4 * hMs,
+        bar: makeBar(BINANCE_BTC.instrumentId, "1h", t0 + 4 * hMs, "50400"),
+        isBarClosed: false,
+      },
+    });
+    expect(onLiveGapDetected).toHaveBeenCalledWith({
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      missingSlots: 2,
+    });
     unsub();
   });
 });

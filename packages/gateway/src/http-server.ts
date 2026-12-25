@@ -1540,6 +1540,10 @@ export class GatewayServer {
         const beforeTs = parseOptionalInt(url.searchParams.get("beforeTs"), "beforeTs");
         const includeDerivatives = url.searchParams.get("includeDerivatives") !== "false";
         const localOnly = url.searchParams.get("localOnly") === "true";
+        const awaitTailCatchup = url.searchParams.get("awaitTailCatchup") === "true";
+        const includeLiveFormingBar =
+          url.searchParams.get("includeForming") === "true" ||
+          url.searchParams.get("includeLiveFormingBar") === "true";
         const view = await this.gateway.queryBars(ctx, {
           instrumentId,
           timeframe,
@@ -1548,6 +1552,8 @@ export class GatewayServer {
           ...(beforeTs !== undefined ? { beforeTs } : {}),
           includeDerivatives,
           ...(localOnly ? { localOnly: true } : {}),
+          ...(awaitTailCatchup ? { awaitTailCatchup: true } : {}),
+          ...(includeLiveFormingBar ? { includeLiveFormingBar: true } : {}),
         });
         sendJson(res, 200, view);
         return;

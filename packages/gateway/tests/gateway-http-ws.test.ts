@@ -11,7 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
   assertDecimalStr,
@@ -1062,6 +1062,25 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { bars: BarRecord[] };
     expect(body.bars.map((b) => b.tsEvent)).toEqual([baseTs + 60_000, baseTs + 120_000]);
+  });
+
+  it("forwards awaitTailCatchup and includeForming query params on GET /api/bars", async () => {
+    const { gateway, descriptor, baseTs } = await setupServer();
+    const querySpy = vi.spyOn(gateway, "queryBars");
+    const res = await fetch(
+      `${descriptor.baseUrl}/api/bars?instrumentId=BTC-USDT-PERP&timeframe=1m&cutoffTs=${baseTs + 600_000}&limitBars=5&awaitTailCatchup=true&includeForming=true`,
+      { headers: { authorization: `Bearer ${descriptor.tokens.HUMAN}` } },
+    );
+    expect(res.status).toBe(200);
+    expect(querySpy).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        awaitTailCatchup: true,
+        includeLiveFormingBar: true,
+      }),
+    );
   });
 
   it("P2-2: audits parameter-validation failures and invalid MCP sessions with single DENY records and isolates x-talaria-actor", async () => {

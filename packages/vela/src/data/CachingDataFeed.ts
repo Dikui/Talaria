@@ -75,13 +75,21 @@ export class CachingDataFeed implements MarketDataFeed {
         const lastCached = cached?.[cached.length - 1];
         if (cached && lastCached && cached.length >= n - 1 && this.inner.loadRange) {
             const { bars: tail } = await this.fetchRange(cfg, { from: lastCached.time });
+            if (hasWhitespaceGapBars(tail)) {
+                this.store.deleteKey(key);
+                return mergeBarsInMemory(cached, tail).slice(-n);
+            }
             const closed = this.store.merge(key, dropForming(tail));
             return attachForming(closed, tail[tail.length - 1]).slice(-n);
         }
 
         // Cold path / requested more than cached: full fetch, cache the closed bars.
         const bars = await this.inner.load(cfg);
-        this.store.merge(key, dropForming(bars));
+        if (hasWhitespaceGapBars(bars)) {
+            this.store.deleteKey(key);
+        } else {
+            this.store.merge(key, dropForming(bars));
+        }
         return bars;
     }
 
@@ -105,7 +113,11 @@ export class CachingDataFeed implements MarketDataFeed {
         this.store.retainSymbol(symbol);
         const bars = await this.inner.loadProgressive(cfg, onBatch, opts);
         if (bars == null) return null; // the resolved provider turned out incapable
-        this.store.merge(key, dropForming(bars));
+        if (hasWhitespaceGapBars(bars)) {
+            this.store.deleteKey(key);
+        } else {
+            this.store.merge(key, dropForming(bars));
+        }
         return bars;
     }
 
@@ -148,7 +160,7 @@ export class CachingDataFeed implements MarketDataFeed {
             // The `to` filter guards against providers that over-serve past the bound.
             const fetched = await this.fetchRange(cfg, range);
             const bars = fetched.bars.filter((b) => b.time <= range.to!);
-            if (bars.length > 0) {
+            if (bars.length > 0 && !hasWhitespaceGapBars(bars)) {
                 this.store.merge(key, bars);
                 this.store.markCovered(key, fetched.coveredDownTo ?? bars[0]!.time);
             }
@@ -162,7 +174,22 @@ export class CachingDataFeed implements MarketDataFeed {
             const covFrom = this.store.coveredFromOf(key);
             if (covFrom != null && covFrom > range.from) {
                 const { bars: head, coveredDownTo } = await this.fetchRange(cfg, { from: range.from, to: covFrom });
-                this.store.merge(key, head.filter((b) => b.time <= covFrom)); // capped at the covered edge → closed
+                const headClosed = head.filter((b) => b.time <= covFrom);
+                if (hasWhitespaceGapBars(headClosed)) {
+                    const tail = range.to != null && range.to < newest.time
+                        ? []
+                        : (await this.fetchRange(cfg, { from: newest.time, to: range.to, limit: range.limit })).bars;
+                    if (tail.length > 0 && !hasWhitespaceGapBars(tail)) {
+                        this.store.merge(key, dropForming(tail));
+                    } else if (tail.length > 0) {
+                        this.store.deleteKey(key);
+                    }
+                    const merged = mergeBarsInMemory(mergeBarsInMemory(headClosed, cached!), tail);
+                    let out = merged.filter((b) => b.time >= range.from!);
+                    if (range.to != null) out = out.filter((b) => b.time <= range.to!);
+                    return out;
+                }
+                this.store.merge(key, headClosed); // capped at the covered edge → closed
                 this.store.markCovered(key, coveredDownTo ?? range.from);
                 cached = this.store.get(key);
                 newest = cached?.[cached.length - 1];
@@ -179,6 +206,13 @@ export class CachingDataFeed implements MarketDataFeed {
         );
         if (covers && newest) {
             const { bars: tail } = await this.fetchRange(cfg, { from: newest.time, to: range.to, limit: range.limit });
+            if (hasWhitespaceGapBars(tail)) {
+                this.store.deleteKey(key);
+                const merged = mergeBarsInMemory(cached!, tail);
+                let out = range.from != null ? merged.filter((b) => b.time >= range.from!) : merged;
+                if (range.to != null) out = out.filter((b) => b.time <= range.to!);
+                return out;
+            }
             const closed = this.store.merge(key, dropForming(tail));
             const full = attachForming(closed, tail[tail.length - 1]);
             let out = range.from != null ? full.filter((b) => b.time >= range.from!) : full;
@@ -188,8 +222,12 @@ export class CachingDataFeed implements MarketDataFeed {
 
         // Miss: fetch the requested range, cache its closed bars, and record coverage.
         const { bars, coveredDownTo } = await this.fetchRange(cfg, range);
-        this.store.merge(key, dropForming(bars));
-        this.store.markCovered(key, coveredDownTo ?? range.from ?? bars[0]?.time ?? 0);
+        if (hasWhitespaceGapBars(bars)) {
+            this.store.deleteKey(key);
+        } else {
+            this.store.merge(key, dropForming(bars));
+            this.store.markCovered(key, coveredDownTo ?? range.from ?? bars[0]?.time ?? 0);
+        }
         return bars;
     }
 
@@ -276,4 +314,20 @@ function attachForming(closed: OHLCV[], forming: OHLCV | undefined): OHLCV[] {
     if (!forming) return closed;
     const last = closed[closed.length - 1];
     return !last || forming.time > last.time ? [...closed, forming] : closed;
+}
+
+/** True for invisible whitespace gap slots (volume unset and flat high<=low) that must never freeze in BarStore. */
+function isWhitespaceGapBar(bar: OHLCV): boolean {
+    return bar.volume == null && bar.high <= bar.low;
+}
+
+function hasWhitespaceGapBars(bars: readonly OHLCV[]): boolean {
+    return bars.some(isWhitespaceGapBar);
+}
+
+function mergeBarsInMemory(base: readonly OHLCV[], incoming: readonly OHLCV[]): OHLCV[] {
+    const byTime = new Map<number, OHLCV>();
+    for (const bar of base) byTime.set(bar.time, bar);
+    for (const bar of incoming) byTime.set(bar.time, bar);
+    return [...byTime.values()].sort((a, b) => a.time - b.time);
 }

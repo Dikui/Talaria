@@ -943,4 +943,111 @@ describe("Ticket 03: Timeframe switch AbortController, deduplication, and catchu
       expect(document.querySelector(".error-banner")).toBeNull();
     });
   });
+
+  it("handles market.bars_backfilled persistently in VelaWorkbenchHost even while provider has 0 active subscriptions, invalidating sharedBarStore and reloading the cell", async () => {
+    const min15Ms = 900_000;
+    const nowAligned = Math.floor(Date.now() / min15Ms) * min15Ms;
+    const lastClosed15mTs = nowAligned - min15Ms;
+    const stale15mBars = makeBars("15m", 6, lastClosed15mTs - 3 * min15Ms, 51_000);
+    const healed15mBars = [
+      ...stale15mBars,
+      ...[1, 2, 3].map((offset) => {
+        const tsEvent = stale15mBars[stale15mBars.length - 1]!.tsEvent + offset * min15Ms;
+        return {
+          instrumentId: BINANCE_BTC.instrumentId,
+          timeframe: "15m" as const,
+          tsEvent,
+          tsAvailable: tsEvent + min15Ms,
+          open: assertDecimalStr("51200"),
+          high: assertDecimalStr("51260"),
+          low: assertDecimalStr("51180"),
+          close: assertDecimalStr(String(51_200 + offset * 20)),
+          volume: assertDecimalStr("25.0"),
+          isClosed: true,
+        };
+      }),
+    ];
+
+    let healed = false;
+    let release15mLoad: ((view: PointInTimeView) => void) | null = null;
+    const { client, emitEvent } = makeFakeAppGatewayClient({
+      queryBars: async (_instId, tf, cutoffTs = Date.now()) => {
+        if (tf === "15m" && !healed && release15mLoad === null) {
+          return new Promise<PointInTimeView>((resolve) => {
+            release15mLoad = resolve;
+          });
+        }
+        return {
+          instrument: BINANCE_BTC,
+          timeframe: tf,
+          cutoffTs,
+          bars: tf === "15m" ? (healed ? healed15mBars : stale15mBars) : makeBars("1h", 6, Math.floor(Date.now() / 3_600_000) * 3_600_000 - 3_600_000),
+          derivatives: [],
+        };
+      },
+    });
+    const ws = createRealVelaWorkspaceHarness();
+    render(
+      <App
+        gatewayClient={client}
+        initialKeepDaemonOnClose={false}
+        initialLocale="en"
+        canMountWorkspace={() => true}
+        createWorkspace={ws.createWorkspace}
+      />,
+    );
+    await waitFor(() => {
+      expect(ws.getChart()).not.toBeNull();
+    });
+    const chart = ws.getChart()!;
+    await act(async () => {
+      await chart.ready();
+    });
+
+    sharedBarStore.merge("binance|BTC-USDT-PERP|15", [
+      { time: stale15mBars[0]!.tsEvent, open: 1, high: 2, low: 1, close: 1, volume: 1 },
+    ]);
+    expect(sharedBarStore.get("binance|BTC-USDT-PERP|15")).toBeDefined();
+
+    // Start switching to 15m so EngineOrchestrator stops live subscriptions while queryBars(15m) is in flight
+    let switching!: Promise<void>;
+    act(() => {
+      switching = chart.setMarket({ timeframe: "15" });
+    });
+    await waitFor(() => {
+      expect(release15mLoad).not.toBeNull();
+    });
+
+    healed = true;
+    act(() => {
+      emitEvent({
+        type: "market.bars_backfilled",
+        tsUtc: Date.now(),
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "15m",
+        reason: "catchup",
+        bars: healed15mBars.slice(-3),
+      });
+    });
+    // Invalidated synchronously before the reload fetches and caches the healed series
+    expect(sharedBarStore.get("binance|BTC-USDT-PERP|15")).toBeUndefined();
+
+    await act(async () => {
+      release15mLoad!({
+        instrument: BINANCE_BTC,
+        timeframe: "15m",
+        cutoffTs: Date.now(),
+        bars: stale15mBars,
+        derivatives: [],
+      });
+      await switching;
+    });
+
+    await waitFor(() => {
+      expect(ws.getRenderedBars().length).toBe(healed15mBars.length);
+      expect(sharedBarStore.get("binance|BTC-USDT-PERP|15")?.length).toBe(
+        healed15mBars.length - 1,
+      );
+    });
+  });
 });

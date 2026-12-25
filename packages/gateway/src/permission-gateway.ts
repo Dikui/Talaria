@@ -397,6 +397,7 @@ export interface PermissionGatewayOptions {
   readonly llmFetch?: typeof fetch;
   readonly researchJobManager?: ResearchJobManager;
   readonly maxPendingDraftsPerInstrument?: number;
+  readonly focusHistoryWarmupTimeoutMs?: number;
   readonly webhookFetch?: typeof fetch;
   readonly healthReporter?: HealthReporter;
   readonly healthReader?: HealthReader;
@@ -808,8 +809,10 @@ export class PermissionGateway {
   private researchJobManager: ResearchJobManager;
   private ownsResearchJobManager: boolean;
   private readonly maxPendingDraftsPerInstrument: number;
+  private readonly focusHistoryWarmupTimeoutMs: number;
   private readonly now: () => number;
   private focusRevision = 0;
+  private focusApplyChain: Promise<void> = Promise.resolve();
   private readonly inFlightDraftReviews = new Set<string>();
   private readonly lastRoundWakeupState = new Map<
     string,
@@ -928,6 +931,10 @@ export class PermissionGateway {
     }
     this.maxPendingDraftsPerInstrument =
       options.maxPendingDraftsPerInstrument ?? DEFAULT_MAX_PENDING_DRAFTS_PER_INSTRUMENT;
+    this.focusHistoryWarmupTimeoutMs = Math.max(
+      0,
+      options.focusHistoryWarmupTimeoutMs ?? 2_000,
+    );
   }
 
   get eventStream(): CoreEventStream {
@@ -5683,18 +5690,51 @@ export class PermissionGateway {
       this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, parsed.error.message);
     }
     // Warmups may finish out of order. Only the latest validated request owns chart focus.
+    // Apply WS focus immediately so slow REST warmups never block live ticks.
     const revision = ++this.focusRevision;
-    if (this.dataFoundation.ensureRecentHistory) {
-      for (const target of parsed.data.targets) {
-        await this.dataFoundation.ensureRecentHistory(target.instrumentId, target.timeframe).catch(() => {});
-        if (revision !== this.focusRevision) {
-          this.recordAudit(ctx, "catalog.write", resource, "ALLOW", "Superseded by a newer focus request");
-          return parsed.data;
-        }
+    const applyTask = this.focusApplyChain.then(async () => {
+      if (revision !== this.focusRevision) {
+        return;
       }
+      if (this.core.setFocusedStreams) {
+        await this.core.setFocusedStreams(parsed.data.targets);
+      }
+    });
+    this.focusApplyChain = applyTask.catch(() => {});
+    await applyTask;
+    if (revision !== this.focusRevision) {
+      this.recordAudit(ctx, "catalog.write", resource, "ALLOW", "Superseded by a newer focus request");
+      return parsed.data;
     }
-    if (this.core.setFocusedStreams) {
-      await this.core.setFocusedStreams(parsed.data.targets);
+    if (this.dataFoundation.ensureRecentHistory && parsed.data.targets.length > 0) {
+      const warmupTask = (async () => {
+        for (const target of parsed.data.targets) {
+          if (revision !== this.focusRevision) {
+            return;
+          }
+          await this.dataFoundation
+            .ensureRecentHistory?.(target.instrumentId, target.timeframe, 200, {
+              shouldContinue: () => revision === this.focusRevision,
+            })
+            .catch(() => {});
+        }
+      })();
+      if (this.focusHistoryWarmupTimeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          warmupTask,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, this.focusHistoryWarmupTimeoutMs);
+            timer.unref?.();
+          }),
+        ]).finally(() => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+          }
+        });
+      } else {
+        await warmupTask;
+      }
     }
     this.recordAudit(
       ctx,

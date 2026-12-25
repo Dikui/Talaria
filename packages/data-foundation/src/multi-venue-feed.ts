@@ -98,8 +98,9 @@ export class MultiVenueMarketFeed implements MarketFeed {
     instrument: Instrument,
     timeframe: Timeframe,
     signal?: AbortSignal,
+    callbacks?: import("./market-feed.js").BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
-    return this.feedForVenue(instrument.venue).streamBars(instrument, timeframe, signal);
+    return this.feedForVenue(instrument.venue).streamBars(instrument, timeframe, signal, callbacks);
   }
 
   probeBarConnection(instrument: Instrument, timeframe: Timeframe): boolean {

@@ -158,6 +158,12 @@ export class BarStore {
         return removed;
     }
 
+    /** Delete a single exact cache key (series and coveredFrom). */
+    deleteKey(key: string): void {
+        this.series.delete(key);
+        this.coveredFrom.delete(key);
+    }
+
     clear(): void {
         this.series.clear();
         this.coveredFrom.clear();
