@@ -640,6 +640,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   >();
   private readonly combinedPreviewResets = new Map<string, Set<() => void>>();
   private readonly combinedReconnectListeners = new Map<string, Set<() => void>>();
+  private readonly reconnectStaggerTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly activeKlineSockets = new Set<WebSocketLike>();
   private readonly activeMarkPriceSockets = new Set<WebSocketLike>();
   private readonly activeTickerSockets = new Set<WebSocketLike>();
@@ -2803,9 +2804,50 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       onSocketActivity: clearWarning,
       onShardRemoved: clearWarning,
       onReconnect: ({ streamNames }) => {
+        const listenersToRun: Array<{ readonly key: string; readonly cb: () => void }> = [];
         for (const name of streamNames) {
-          this.combinedPreviewResets.get(`${scope}:${name}`)?.forEach(reset => reset());
-          this.combinedReconnectListeners.get(`${scope}:${name}`)?.forEach(cb => cb());
+          const listenerKey = `${scope}:${name}`;
+          this.combinedPreviewResets.get(listenerKey)?.forEach(reset => {
+            try {
+              reset();
+            } catch {
+              // Isolate single-stream reset failure
+            }
+          });
+          this.combinedReconnectListeners.get(listenerKey)?.forEach(cb => {
+            listenersToRun.push({ key: listenerKey, cb });
+          });
+        }
+        const runSafe = (entry: { readonly key: string; readonly cb: () => void }): void => {
+          if (!this.combinedReconnectListeners.get(entry.key)?.has(entry.cb)) {
+            return;
+          }
+          try {
+            entry.cb();
+          } catch {
+            // Isolate single-stream reconnect listener failure
+          }
+        };
+        if (listenersToRun.length <= 2) {
+          for (const entry of listenersToRun) {
+            runSafe(entry);
+          }
+          return;
+        }
+        for (let i = 0; i < 2; i += 1) {
+          runSafe(listenersToRun[i]!);
+        }
+        for (let i = 2; i < listenersToRun.length; i += 1) {
+          const entry = listenersToRun[i]!;
+          const delayMs = Math.floor(i / 2) * 75;
+          const timer = setTimeout(() => {
+            this.reconnectStaggerTimers.delete(timer);
+            if (!this.closed) {
+              runSafe(entry);
+            }
+          }, delayMs);
+          timer.unref?.();
+          this.reconnectStaggerTimers.add(timer);
         }
       },
     });
@@ -4109,6 +4151,10 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   async close(): Promise<void> {
     this.closed = true;
     this.closeController.abort();
+    for (const timer of this.reconnectStaggerTimers) {
+      clearTimeout(timer);
+    }
+    this.reconnectStaggerTimers.clear();
     for (const socket of this.activeKlineSockets) {
       try {
         socket.close();

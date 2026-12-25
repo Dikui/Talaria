@@ -1203,9 +1203,12 @@ function createWorkbenchTestWorkspace(initialOhlcv?: OHLCV[]) {
 
   let cell: VelaWorkspaceCellLike | null = null;
   let chart: Vela | null = null;
+  let workspaceObj: VelaWorkspaceLike | null = null;
+  let lastOptions: VelaWorkspaceOptions | null = null;
 
   const createWorkspace = vi.fn(
     (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+      lastOptions = options;
       const root = document.createElement("div");
       root.className = "vela-workspace";
       const panelsHost = document.createElement("div");
@@ -1307,7 +1310,7 @@ function createWorkbenchTestWorkspace(initialOhlcv?: OHLCV[]) {
         disposers.push(att.mount(ctx));
       }
 
-      return {
+      workspaceObj = {
         root,
         replay: {
           state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
@@ -1348,6 +1351,7 @@ function createWorkbenchTestWorkspace(initialOhlcv?: OHLCV[]) {
           chart?.destroy();
         }),
       };
+      return workspaceObj;
     },
   );
 
@@ -1355,7 +1359,9 @@ function createWorkbenchTestWorkspace(initialOhlcv?: OHLCV[]) {
     createWorkspace,
     getCell: () => cell,
     getChart: () => chart,
+    getWorkspace: () => workspaceObj,
     getContext: () => currentCtx,
+    getLastOptions: () => lastOptions,
     getMountedModels: () => mountedModels,
     emitIntent: (intent: DrawingIntent) => intentCb?.(intent),
   };
@@ -3182,6 +3188,905 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       },
       { timeout: 4_500 },
     );
+  });
+
+  it("never blanks the chart when refreshMarketData fetches 0 bars and skips auto-heal when OFFLINE or geo-blocked", async () => {
+    const hMs = 3_600_000;
+    const latestClosedTs = Math.floor((Date.now() - hMs) / hMs) * hMs;
+    const gappedBars: BarRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: latestClosedTs - 5 * hMs,
+        tsAvailable: latestClosedTs - 4 * hMs,
+        open: assertDecimalStr("49000"),
+        high: assertDecimalStr("49200"),
+        low: assertDecimalStr("48900"),
+        close: assertDecimalStr("49100"),
+        volume: assertDecimalStr("1000"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: latestClosedTs,
+        tsAvailable: latestClosedTs + hMs,
+        open: assertDecimalStr("49100"),
+        high: assertDecimalStr("49300"),
+        low: assertDecimalStr("49000"),
+        close: assertDecimalStr("49200"),
+        volume: assertDecimalStr("1000"),
+        isClosed: true,
+      },
+    ];
+
+    // Part A: zero-progress degraded refresh on online/WS reconnect must NOT reload/blank chart
+    {
+      const statusListeners: Array<(status: "connected" | "disconnected") => void> = [];
+      const { client } = makeFakeGatewayClient();
+      const origQueryBars = client.queryBars.bind(client);
+      client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+        const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+        return { ...view, bars: gappedBars };
+      };
+      const origSubscribeEvents = client.subscribeEvents.bind(client);
+      client.subscribeEvents = (onEvent, onStatus) => {
+        if (onStatus) statusListeners.push(onStatus);
+        return origSubscribeEvents(onEvent, onStatus);
+      };
+      const refreshMarketDataSpy = vi.fn(async (input) => ({
+        instrumentId: input.instrumentId,
+        timeframe: input.timeframe,
+        barsIngested: 0,
+        gapsHealed: 0,
+        remainingGaps: 1,
+        reconnectedStream: false,
+        degraded: true,
+      }));
+      client.refreshMarketData = refreshMarketDataSpy;
+
+      const ws = createWorkbenchTestWorkspace();
+      render(
+        <App
+          gatewayClient={client}
+          initialKeepDaemonOnClose={false}
+          initialLocale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={ws.createWorkspace}
+        />,
+      );
+      expect(await screen.findByTestId("statusbar-gap-indicator")).toBeTruthy();
+      const chart = ws.getChart()!;
+      const setMarketSpy = vi.spyOn(chart, "setMarket");
+
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(() => {
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(1);
+      });
+      act(() => {
+        for (const cb of statusListeners) cb("disconnected");
+        for (const cb of statusListeners) cb("connected");
+      });
+      await waitFor(() => {
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(2);
+      });
+      expect(setMarketSpy).not.toHaveBeenCalled();
+      cleanup();
+    }
+
+    // Part B1: active OFFLINE mode alone suppresses auto-heal and visibility recovery
+    {
+      const origVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const { client } = makeFakeGatewayClient();
+        const origQueryBars = client.queryBars.bind(client);
+        client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+          const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+          return { ...view, bars: gappedBars };
+        };
+        client.getFeedStatuses = async (): Promise<FeedStreamStatus[]> => [
+          {
+            streamKey: "BINANCE:BTC-USDT-PERP:1h",
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            timeframe: "1h",
+            kind: "bars",
+            mode: "OFFLINE",
+            reconnectAttempt: 0,
+            gapCount: 0,
+            message: "Stream offline",
+            updatedTs: Date.now(),
+          },
+        ];
+        const refreshMarketDataSpy = vi.fn(async (input) => ({
+          instrumentId: input.instrumentId,
+          timeframe: input.timeframe,
+          barsIngested: 0,
+          gapsHealed: 0,
+          remainingGaps: 1,
+          reconnectedStream: false,
+          degraded: true,
+        }));
+        client.refreshMarketData = refreshMarketDataSpy;
+
+        const ws = createWorkbenchTestWorkspace();
+        render(
+          <App
+            gatewayClient={client}
+            initialKeepDaemonOnClose={false}
+            initialLocale="en"
+            canMountWorkspace={() => true}
+            createWorkspace={ws.createWorkspace}
+          />,
+        );
+        expect(await screen.findByTestId("statusbar-gap-indicator")).toBeTruthy();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_500);
+        });
+        expect(refreshMarketDataSpy).not.toHaveBeenCalled();
+
+        // visibilitychange after >15s must ALSO skip OFFLINE
+        Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+        act(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(16_000);
+        });
+        Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+        act(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        expect(refreshMarketDataSpy).not.toHaveBeenCalled();
+        cleanup();
+      } finally {
+        if (origVisibilityDescriptor) {
+          Object.defineProperty(document, "visibilityState", origVisibilityDescriptor);
+        } else {
+          delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+        }
+        vi.useRealTimers();
+      }
+    }
+
+    // Part B2: active EXCHANGE_GEO_BLOCKED anomaly alone suppresses auto-heal and visibility recovery
+    {
+      const origVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const { client } = makeFakeGatewayClient();
+        const origQueryBars = client.queryBars.bind(client);
+        client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+          const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+          return { ...view, bars: gappedBars };
+        };
+        client.getFeedStatuses = async (): Promise<FeedStreamStatus[]> => [
+          {
+            streamKey: "BINANCE:BTC-USDT-PERP:1h",
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            timeframe: "1h",
+            kind: "bars",
+            mode: "LIVE",
+            reconnectAttempt: 0,
+            gapCount: 0,
+            updatedTs: Date.now(),
+          },
+        ];
+        client.listSystemAnomalies = async () => [
+          {
+            anomalyId: "anom-geo-1",
+            fingerprint: "EXCHANGE_GEO_BLOCKED|binance||binance:fapi|",
+            code: "EXCHANGE_GEO_BLOCKED",
+            category: "network",
+            severity: "error",
+            status: "active",
+            sourceLayer: "data-foundation",
+            message: "Binance FAPI geo-blocked (HTTP 451)",
+            venue: "binance",
+            occurrenceCount: 1,
+            firstSeenTs: Date.now(),
+            lastSeenTs: Date.now(),
+          },
+        ];
+        const refreshMarketDataSpy = vi.fn(async (input) => ({
+          instrumentId: input.instrumentId,
+          timeframe: input.timeframe,
+          barsIngested: 0,
+          gapsHealed: 0,
+          remainingGaps: 1,
+          reconnectedStream: false,
+          degraded: true,
+        }));
+        client.refreshMarketData = refreshMarketDataSpy;
+
+        const ws = createWorkbenchTestWorkspace();
+        render(
+          <App
+            gatewayClient={client}
+            initialKeepDaemonOnClose={false}
+            initialLocale="en"
+            canMountWorkspace={() => true}
+            createWorkspace={ws.createWorkspace}
+          />,
+        );
+        expect(await screen.findByTestId("statusbar-gap-indicator")).toBeTruthy();
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_500);
+        });
+        expect(refreshMarketDataSpy).not.toHaveBeenCalled();
+
+        Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+        act(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(16_000);
+        });
+        Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+        act(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        expect(refreshMarketDataSpy).not.toHaveBeenCalled();
+        cleanup();
+      } finally {
+        if (origVisibilityDescriptor) {
+          Object.defineProperty(document, "visibilityState", origVisibilityDescriptor);
+        } else {
+          delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+        }
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  it("bypasses stale velaLoadedBarsRef on recovery, skips full reload on pure tail catchup / failure, protects active workspace.replay, and handles BACKFILLING -> LIVE recheck", async () => {
+    const hMs = 3_600_000;
+    const latestClosedTs = Math.floor((Date.now() - hMs) / hMs) * hMs;
+    const gappedBars: BarRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: latestClosedTs - 4 * hMs,
+        tsAvailable: latestClosedTs - 3 * hMs,
+        open: assertDecimalStr("49000"),
+        high: assertDecimalStr("49200"),
+        low: assertDecimalStr("48900"),
+        close: assertDecimalStr("49100"),
+        volume: assertDecimalStr("1000"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: latestClosedTs - 2 * hMs,
+        tsAvailable: latestClosedTs - hMs,
+        open: assertDecimalStr("49100"),
+        high: assertDecimalStr("49300"),
+        low: assertDecimalStr("49000"),
+        close: assertDecimalStr("49200"),
+        volume: assertDecimalStr("1000"),
+        isClosed: true,
+      },
+    ];
+    const healedBars: BarRecord[] = [
+      gappedBars[0]!,
+      { ...gappedBars[0]!, tsEvent: latestClosedTs - 3 * hMs, tsAvailable: latestClosedTs - 2 * hMs },
+      gappedBars[1]!,
+      { ...gappedBars[1]!, tsEvent: latestClosedTs - hMs, tsAvailable: latestClosedTs },
+      { ...gappedBars[1]!, tsEvent: latestClosedTs, tsAvailable: latestClosedTs + hMs },
+    ];
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let queryBarsCalls = 0;
+      let healed = false;
+      const eventListeners: Array<(ev: import("@talaria/types").CoreEvent) => void> = [];
+      const { client } = makeFakeGatewayClient();
+      const origQueryBars = client.queryBars.bind(client);
+      client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+        queryBarsCalls += 1;
+        const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+        return { ...view, bars: healed ? healedBars : gappedBars };
+      };
+      const origSubscribeEvents = client.subscribeEvents.bind(client);
+      client.subscribeEvents = (onEvent, onStatus) => {
+        eventListeners.push(onEvent);
+        return origSubscribeEvents(onEvent, onStatus);
+      };
+      let mode: "tail_only" | "throw" | "gap_healed" = "tail_only";
+      const refreshMarketDataSpy = vi.fn(async (input) => {
+        if (mode === "throw") {
+          throw new Error("HTTP 500");
+        }
+        healed = true;
+        return {
+          instrumentId: input.instrumentId,
+          timeframe: input.timeframe,
+          barsIngested: mode === "tail_only" ? 2 : 3,
+          gapsHealed: mode === "tail_only" ? 0 : 1,
+          remainingGaps: 0,
+          reconnectedStream: false,
+          degraded: false,
+        };
+      });
+      client.refreshMarketData = refreshMarketDataSpy;
+
+      const ws = createWorkbenchTestWorkspace();
+      render(
+        <App
+          gatewayClient={client}
+          initialKeepDaemonOnClose={false}
+          initialLocale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={ws.createWorkspace}
+        />,
+      );
+      expect(await screen.findByTestId("statusbar-gap-indicator")).toBeTruthy();
+      const chart = ws.getChart()!;
+      const setMarketSpy = vi.spyOn(chart, "setMarket");
+      // Populate velaLoadedBarsRef via the real provider factory (onBarsLoaded -> onActiveBarsLoaded)
+      const binanceProvider = (
+        ws.getLastOptions()?.providers as
+          | Record<string, () => { getBars?: (s: string, tf: string, r: Record<string, unknown>) => Promise<unknown> }>
+          | undefined
+      )?.binance?.();
+      await act(async () => {
+        await binanceProvider?.getBars?.("BTC-USDT-PERP", "60", {});
+      });
+      const callsBefore = queryBarsCalls;
+
+      // Pure tail catchup (barsIngested: 2, gapsHealed: 0) via BACKFILLING -> LIVE must bypass stale velaLoadedBarsRef WITHOUT calling setMarket({ force: true })
+      act(() => {
+        for (const cb of eventListeners) {
+          cb({
+            type: "feed.status",
+            tsUtc: Date.now(),
+            status: {
+              streamKey: "BINANCE:BTC-USDT-PERP:1h",
+              instrumentId: "BINANCE:BTC-USDT-PERP",
+              timeframe: "1h",
+              kind: "bars",
+              mode: "BACKFILLING",
+              reconnectAttempt: 0,
+              gapCount: 1,
+              updatedTs: Date.now(),
+            },
+          });
+          cb({
+            type: "feed.status",
+            tsUtc: Date.now(),
+            status: {
+              streamKey: "BINANCE:BTC-USDT-PERP:1h",
+              instrumentId: "BINANCE:BTC-USDT-PERP",
+              timeframe: "1h",
+              kind: "bars",
+              mode: "LIVE",
+              reconnectAttempt: 0,
+              gapCount: 0,
+              updatedTs: Date.now(),
+            },
+          });
+        }
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_200);
+      });
+      expect(refreshMarketDataSpy).toHaveBeenCalledTimes(1);
+      expect(queryBarsCalls).toBeGreaterThan(callsBefore);
+      expect(setMarketSpy).not.toHaveBeenCalled();
+
+      // Failed refreshMarketData on online must NOT blank the chart
+      mode = "throw";
+      healed = false;
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(refreshMarketDataSpy).toHaveBeenCalledTimes(2);
+      expect(setMarketSpy).not.toHaveBeenCalled();
+
+      // Active ws.replay.state.active blocks chartReloader even when gapsHealed > 0
+      mode = "gap_healed";
+      const wsInstance = ws.getWorkspace()!;
+      expect(wsInstance).toBeTruthy();
+      (wsInstance.replay.state as { active: boolean }).active = true;
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(() => {
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(3);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(setMarketSpy).not.toHaveBeenCalled();
+
+      // Positive control: once replay turns off, online DOES reload chart
+      (wsInstance.replay.state as { active: boolean }).active = false;
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(() => {
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(4);
+        expect(setMarketSpy).toHaveBeenCalledWith({ force: true });
+      });
+      cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not blank chart on degraded manual refresh and defers auto_heal during 5s cooldown without burning attempt 0", async () => {
+    const hMs = 3_600_000;
+    const latestClosedTs = Math.floor((Date.now() - hMs) / hMs) * hMs;
+    const gappedBars: BarRecord[] = [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: latestClosedTs - 5 * hMs,
+        tsAvailable: latestClosedTs - 4 * hMs,
+        open: assertDecimalStr("49000"),
+        high: assertDecimalStr("49200"),
+        low: assertDecimalStr("48900"),
+        close: assertDecimalStr("49100"),
+        volume: assertDecimalStr("1000"),
+        isClosed: true,
+      },
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        tsEvent: latestClosedTs,
+        tsAvailable: latestClosedTs + hMs,
+        open: assertDecimalStr("49100"),
+        high: assertDecimalStr("49300"),
+        low: assertDecimalStr("49000"),
+        close: assertDecimalStr("49200"),
+        volume: assertDecimalStr("1000"),
+        isClosed: true,
+      },
+    ];
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { client } = makeFakeGatewayClient();
+      const origQueryBars = client.queryBars.bind(client);
+      client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+        const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+        return { ...view, bars: gappedBars };
+      };
+      const refreshMarketDataSpy = vi.fn(async (input) => ({
+        instrumentId: input.instrumentId,
+        timeframe: input.timeframe,
+        barsIngested: 0,
+        gapsHealed: 0,
+        remainingGaps: 1,
+        reconnectedStream: false,
+        degraded: true,
+      }));
+      client.refreshMarketData = refreshMarketDataSpy;
+
+      const ws = createWorkbenchTestWorkspace();
+      render(
+        <App
+          gatewayClient={client}
+          initialKeepDaemonOnClose={false}
+          initialLocale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={ws.createWorkspace}
+        />,
+      );
+      expect(await screen.findByTestId("statusbar-gap-indicator")).toBeTruthy();
+      await waitFor(() => expect(ws.getChart()).not.toBeNull());
+      const refreshBtn = await screen.findByTestId("statusbar-refresh-btn");
+      const chart = ws.getChart()!;
+      const setMarketSpy = vi.spyOn(chart, "setMarket");
+
+      // M2: manual refresh returning degraded with 0 progress must NOT blank the chart
+      fireEvent.click(refreshBtn);
+      await waitFor(() => {
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(1);
+        expect(refreshBtn.hasAttribute("disabled")).toBe(false);
+      });
+      expect(setMarketSpy).not.toHaveBeenCalled();
+
+      // M3: online resets attempts=0 & sets 5s cooldown; at 3s auto_heal defers instead of burning attempt 0, then executes once cooldown expires
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(() => {
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(2);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_100);
+      });
+      // Still in 5s cooldown -> attempt 0 deferred, NOT burned
+      expect(refreshMarketDataSpy).toHaveBeenCalledTimes(2);
+      // M6: after cooldown expires (~2s), auto_heal fires immediately without an extra 3s double wait
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_400);
+      });
+      expect(refreshMarketDataSpy).toHaveBeenCalledTimes(3);
+      cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes lagging tail on visibilitychange even when backend reports 0 ingested and preserves >200 bar limit", async () => {
+    const hMs = 3_600_000;
+    const latestClosedTs = Math.floor((Date.now() - hMs) / hMs) * hMs;
+    const buildBars = (count: number, endTs: number): BarRecord[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const tsEvent = endTs - (count - 1 - idx) * hMs;
+        return {
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h" as const,
+          tsEvent,
+          tsAvailable: tsEvent + hMs,
+          open: assertDecimalStr("49000"),
+          high: assertDecimalStr("49200"),
+          low: assertDecimalStr("48900"),
+          close: assertDecimalStr("49100"),
+          volume: assertDecimalStr("1000"),
+          isClosed: true,
+        };
+      });
+    const laggingBars = buildBars(450, latestClosedTs - 3 * hMs);
+    const freshBars = buildBars(450, latestClosedTs);
+
+    const origVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const seenLimits: number[] = [];
+      let serveFresh = false;
+      const { client } = makeFakeGatewayClient();
+      const origQueryBars = client.queryBars.bind(client);
+      client.queryBars = async (instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs) => {
+        if (limitBars !== undefined) seenLimits.push(limitBars);
+        const view = await origQueryBars(instId, tf, cutoffTs, limitBars, includeDerivatives, beforeTs);
+        return { ...view, bars: serveFresh ? freshBars : laggingBars };
+      };
+      const refreshMarketDataSpy = vi.fn(async (input) => {
+        serveFresh = true;
+        return {
+          instrumentId: input.instrumentId,
+          timeframe: input.timeframe,
+          barsIngested: 0,
+          gapsHealed: 0,
+          remainingGaps: 0,
+          reconnectedStream: false,
+          degraded: false,
+        };
+      });
+      client.refreshMarketData = refreshMarketDataSpy;
+
+      const ws = createWorkbenchTestWorkspace();
+      render(
+        <App
+          gatewayClient={client}
+          initialKeepDaemonOnClose={false}
+          initialLocale="en"
+          canMountWorkspace={() => true}
+          createWorkspace={ws.createWorkspace}
+        />,
+      );
+      await waitFor(() => expect(ws.getChart()).not.toBeNull());
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      const chart = ws.getChart()!;
+      const setMarketSpy = vi.spyOn(chart, "setMarket");
+
+      Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(16_000);
+      });
+      Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await waitFor(() => {
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(1);
+        expect(setMarketSpy).toHaveBeenCalledWith({ force: true });
+      });
+      expect(seenLimits.some((n) => n === 450)).toBe(true);
+      cleanup();
+    } finally {
+      if (origVisibilityDescriptor) {
+        Object.defineProperty(document, "visibilityState", origVisibilityDescriptor);
+      } else {
+        delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+      }
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves unconditional reload (H9), waits for in-flight reload in chartReloader (H8), and keeps deferred cooldown retry timer alive across sibling reload (H7)", async () => {
+    const hMs = 3_600_000;
+    const latestClosedTs = Math.floor((Date.now() - hMs) / hMs) * hMs;
+    const gapTs = latestClosedTs - 2 * hMs;
+    const makeBarRec = (tsEvent: number): BarRecord => ({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent,
+      tsAvailable: tsEvent + hMs,
+      open: assertDecimalStr("49000"),
+      high: assertDecimalStr("49200"),
+      low: assertDecimalStr("48900"),
+      close: assertDecimalStr("49100"),
+      volume: assertDecimalStr("1000"),
+      isClosed: true,
+    });
+    const c1Bars: OHLCV[] = [
+      { time: latestClosedTs - 3 * hMs, open: 49000, high: 49200, low: 48900, close: 49100, volume: 10 },
+      { time: gapTs, open: 49100, high: 49100, low: 49100, close: 49100 }, // whitespace gap slot
+      { time: latestClosedTs, open: 49100, high: 49300, low: 49000, close: 49200, volume: 10 },
+    ];
+    const c2Bars: OHLCV[] = [
+      { time: latestClosedTs - 3 * hMs, open: 49000, high: 49200, low: 48900, close: 49100, volume: 10 },
+      { time: gapTs, open: 49100, high: 49200, low: 48950, close: 49150, volume: 10 },
+      { time: latestClosedTs - hMs, open: 49150, high: 49250, low: 49050, close: 49200, volume: 10 },
+      { time: latestClosedTs, open: 49200, high: 49300, low: 49000, close: 49250, volume: 10 },
+    ];
+    const makeTwoCellWorkspace = (c2SetMarket: ReturnType<typeof vi.fn>) => {
+      const base = createWorkbenchTestWorkspace(c1Bars);
+      const createWorkspace = (container: HTMLElement, options: VelaWorkspaceOptions): VelaWorkspaceLike => {
+        const wsObj = base.createWorkspace(container, options);
+        const origCells = wsObj.cells.bind(wsObj);
+        const c2 = {
+          id: "c2",
+          symbol: "BINANCE:BTC-USDT-PERP",
+          timeframe: "60",
+          setSymbol: vi.fn(),
+          setTimeframe: vi.fn(),
+          chart: {
+            bars: () => c2Bars,
+            market: { symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60", bars: c2Bars.length },
+            setMarket: c2SetMarket,
+            on: () => () => {},
+          },
+        };
+        wsObj.cells = () => [...origCells(), c2] as unknown as ReturnType<VelaWorkspaceLike["cells"]>;
+        return wsObj;
+      };
+      return { ...base, createWorkspace };
+    };
+    const emitDownloadCompleted = (listeners: Array<(ev: import("@talaria/types").CoreEvent) => void>) => {
+      for (const cb of listeners) {
+        cb({
+          type: "download.updated",
+          tsUtc: Date.now(),
+          job: {
+            jobId: "dl-1",
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            venue: "binance",
+            timeframes: ["1h"],
+            includeDerivatives: false,
+            rangePreset: "incremental",
+            startTs: latestClosedTs - 3 * hMs,
+            endTs: latestClosedTs + hMs,
+            state: "COMPLETED",
+            progressPct: 100,
+            barsDownloaded: 1,
+            derivativesDownloaded: 0,
+            coverage: { bytesOnDisk: 0 },
+            createdTs: Date.now(),
+            updatedTs: Date.now(),
+          },
+        });
+      }
+    };
+
+    // H9: download.updated (unconditional) merged with market.bars_backfilled (range for gapTs) still reloads covered c2
+    {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const eventListeners: Array<(ev: import("@talaria/types").CoreEvent) => void> = [];
+        const { client } = makeFakeGatewayClient();
+        const origSub = client.subscribeEvents.bind(client);
+        client.subscribeEvents = (onEvent, onStatus) => {
+          eventListeners.push(onEvent);
+          return origSub(onEvent, onStatus);
+        };
+        const c2SetMarket = vi.fn(async () => {});
+        const ws = makeTwoCellWorkspace(c2SetMarket);
+        render(
+          <App
+            gatewayClient={client}
+            initialKeepDaemonOnClose={false}
+            initialLocale="en"
+            canMountWorkspace={() => true}
+            createWorkspace={ws.createWorkspace}
+          />,
+        );
+        await waitFor(() => expect(ws.getChart()?.bars().length ?? 0).toBeGreaterThan(0));
+        const c1SetMarket = vi.spyOn(ws.getChart()!, "setMarket");
+        act(() => {
+          emitDownloadCompleted(eventListeners);
+          for (const cb of eventListeners) {
+            cb({
+              type: "market.bars_backfilled",
+              tsUtc: Date.now(),
+              instrumentId: "BINANCE:BTC-USDT-PERP",
+              timeframe: "1h",
+              reason: "gap_heal",
+              bars: [makeBarRec(gapTs)],
+            });
+          }
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(450);
+        });
+        expect(c1SetMarket).toHaveBeenCalledWith(expect.objectContaining({ force: true }));
+        expect(c2SetMarket).toHaveBeenCalledWith(expect.objectContaining({ force: true }));
+        cleanup();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    // H7: c2 reloading immediately does NOT cancel c1's deferred cooldown retry timer
+    {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const eventListeners: Array<(ev: import("@talaria/types").CoreEvent) => void> = [];
+        const { client } = makeFakeGatewayClient();
+        const origSub = client.subscribeEvents.bind(client);
+        client.subscribeEvents = (onEvent, onStatus) => {
+          eventListeners.push(onEvent);
+          return origSub(onEvent, onStatus);
+        };
+        const c2SetMarket = vi.fn(async () => {});
+        const ws = makeTwoCellWorkspace(c2SetMarket);
+        render(
+          <App
+            gatewayClient={client}
+            initialKeepDaemonOnClose={false}
+            initialLocale="en"
+            canMountWorkspace={() => true}
+            createWorkspace={ws.createWorkspace}
+          />,
+        );
+        await waitFor(() => expect(ws.getChart()?.bars().length ?? 0).toBeGreaterThan(0));
+        const c1SetMarket = vi.spyOn(ws.getChart()!, "setMarket");
+
+        // Step 1: only c1 needs gapTs -> c1 reloads and enters 1s cooldown while c2 stays un-reloaded
+        act(() => {
+          for (const cb of eventListeners) {
+            cb({
+              type: "market.bars_backfilled",
+              tsUtc: Date.now(),
+              instrumentId: "BINANCE:BTC-USDT-PERP",
+              timeframe: "1h",
+              reason: "gap_heal",
+              bars: [makeBarRec(gapTs)],
+            });
+          }
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(450);
+        });
+        expect(c1SetMarket).toHaveBeenCalledTimes(1);
+        expect(c2SetMarket).toHaveBeenCalledTimes(0);
+
+        // Step 2: download.updated while c1 is still in cooldown -> c2 reloads immediately, c1 defers
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        act(() => {
+          emitDownloadCompleted(eventListeners);
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        expect(c2SetMarket).toHaveBeenCalledTimes(1);
+        expect(c1SetMarket).toHaveBeenCalledTimes(1);
+
+        // Step 3: after c1's remaining cooldown expires, c1's deferred timer MUST still fire without ping-ponging c2
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1_200);
+        });
+        expect(c1SetMarket).toHaveBeenCalledTimes(2);
+        expect(c2SetMarket).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(2_000);
+        });
+        expect(c1SetMarket).toHaveBeenCalledTimes(2);
+        expect(c2SetMarket).toHaveBeenCalledTimes(1);
+        cleanup();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+
+    // H8: chartReloader waits for an in-flight setMarket reload and runs a 2nd reload instead of dropping it
+    {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      try {
+        const eventListeners: Array<(ev: import("@talaria/types").CoreEvent) => void> = [];
+        const { client } = makeFakeGatewayClient();
+        const origSub = client.subscribeEvents.bind(client);
+        client.subscribeEvents = (onEvent, onStatus) => {
+          eventListeners.push(onEvent);
+          return origSub(onEvent, onStatus);
+        };
+        const refreshMarketDataSpy = vi.fn(async (input) => ({
+          instrumentId: input.instrumentId,
+          timeframe: input.timeframe,
+          barsIngested: 1,
+          gapsHealed: 1,
+          remainingGaps: 0,
+          reconnectedStream: false,
+          degraded: false,
+        }));
+        client.refreshMarketData = refreshMarketDataSpy;
+        const ws = createWorkbenchTestWorkspace(c1Bars);
+        render(
+          <App
+            gatewayClient={client}
+            initialKeepDaemonOnClose={false}
+            initialLocale="en"
+            canMountWorkspace={() => true}
+            createWorkspace={ws.createWorkspace}
+          />,
+        );
+        await waitFor(() => expect(ws.getChart()?.bars().length ?? 0).toBeGreaterThan(0));
+        let releaseFirst!: () => void;
+        let setMarketCalls = 0;
+        const chart = ws.getChart()!;
+        const origSetMarket = chart.setMarket.bind(chart);
+        const setMarketSpy = vi.spyOn(chart, "setMarket").mockImplementation(async (next) => {
+          setMarketCalls += 1;
+          if (setMarketCalls === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return origSetMarket(next);
+        });
+
+        act(() => {
+          emitDownloadCompleted(eventListeners);
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        expect(setMarketSpy).toHaveBeenCalledTimes(1);
+
+        act(() => {
+          window.dispatchEvent(new Event("online"));
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(50);
+        });
+        expect(refreshMarketDataSpy).toHaveBeenCalledTimes(1);
+        expect(setMarketSpy).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+          releaseFirst();
+          await vi.advanceTimersByTimeAsync(100);
+        });
+        await waitFor(() => {
+          expect(setMarketSpy).toHaveBeenCalledTimes(2);
+        });
+        cleanup();
+      } finally {
+        vi.useRealTimers();
+      }
+    }
   });
 
   // Provenance: Ticket 05 (Unified Indicator & Alert Engine), ADR-0011 | Scale: medium | Kind: spec

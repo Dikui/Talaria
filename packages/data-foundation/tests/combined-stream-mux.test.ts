@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { assertDecimalStr, NOOP_HEALTH_REPORTER, type BarRecord } from "@talaria/types";
+import { assertDecimalStr, NOOP_HEALTH_REPORTER, type BarRecord, type Timeframe } from "@talaria/types";
 import {
   BinanceCombinedStreamMux,
   CcxtBinanceUsdmFeed,
@@ -1387,5 +1387,145 @@ describe("warmupViewingHistory", () => {
 
     expect(fetchCalls.length).toBeGreaterThanOrEqual(1);
     expect(backfilled.map((b) => b.tsEvent)).toEqual([t0, t0 + 60_000]);
+  });
+
+  it("isolates throwing onReconnected listeners and staggers >2 concurrent stream reconnect callbacks", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const sockets: FakeMuxSocket[] = [];
+    const feed = new MultiVenueMarketFeed({
+      binanceOptions: {
+        combinedStreamWsFactory: (url) => {
+          const socket = new FakeMuxSocket(url, { autoAck: false });
+          sockets.push(socket);
+          return socket;
+        },
+        fetchFn: async () => Response.json([]),
+      },
+    });
+    const events: string[] = [];
+    const ac = new AbortController();
+    const timeframes: Timeframe[] = ["1m", "3m", "5m", "15m"];
+    const pumps = timeframes.map((tf, idx) =>
+      (async () => {
+        for await (const _tick of feed.streamBars(btc, tf, ac.signal, {
+          onReconnected: () => {
+            events.push(tf);
+            if (idx === 0) {
+              throw new Error("boom in listener 0");
+            }
+          },
+        })) {
+          // drain
+        }
+      })(),
+    );
+    cleanups.push(async () => {
+      ac.abort();
+      await Promise.allSettled(pumps);
+      await feed.close?.();
+    });
+
+    await vi.advanceTimersByTimeAsync(1);
+    const first = sockets[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(500);
+    for (const s of first.sent) {
+      first.ack(s.payload.id);
+    }
+
+    // Trigger socket drop + reconnect; unsubscribe 5m during stagger window and confirm it never fires
+    first.close();
+    await vi.advanceTimersByTimeAsync(1_200);
+    const replacement = sockets[1]!;
+    replacement.open();
+    // Immediately after open: only first 2 fire (and throwing listener 0 does NOT break listener 1)
+    expect(events).toEqual(["1m", "3m"]);
+    // After stagger delay (75ms): remaining 2 fire
+    await vi.advanceTimersByTimeAsync(100);
+    expect(events).toEqual(["1m", "3m", "5m", "15m"]);
+
+    // Unsubscribe 5m during stagger window -> ghost callback must NOT fire
+    events.length = 0;
+    const ac5m = new AbortController();
+    const acKeep = [new AbortController(), new AbortController(), new AbortController()];
+    const extraPumps = [
+      { tf: "30m" as Timeframe, signal: acKeep[0]!.signal },
+      { tf: "1h" as Timeframe, signal: acKeep[1]!.signal },
+      { tf: "2h" as Timeframe, signal: ac5m.signal },
+      { tf: "4h" as Timeframe, signal: acKeep[2]!.signal },
+    ].map(({ tf, signal }) =>
+      (async () => {
+        for await (const _tick of feed.streamBars(btc, tf, signal, {
+          onReconnected: () => {
+            events.push(`extra:${tf}`);
+          },
+        })) {
+          // drain
+        }
+      })(),
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    for (const s of replacement.sent) {
+      replacement.ack(s.payload.id);
+    }
+    replacement.close();
+    await vi.advanceTimersByTimeAsync(1_200);
+    const replacement2 = sockets[2]!;
+    replacement2.open();
+    ac5m.abort();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(300);
+    expect(events).not.toContain("extra:2h");
+    expect(events).toContain("extra:4h");
+    acKeep.forEach((c) => c.abort());
+    await Promise.allSettled(extraPumps);
+  });
+
+  it("clears pending stagger timers on feed.close() without firing callbacks", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const sockets: FakeMuxSocket[] = [];
+    const feed = new MultiVenueMarketFeed({
+      binanceOptions: {
+        combinedStreamWsFactory: (url) => {
+          const socket = new FakeMuxSocket(url, { autoAck: false });
+          sockets.push(socket);
+          return socket;
+        },
+        fetchFn: async () => Response.json([]),
+      },
+    });
+    const events: string[] = [];
+    const ac = new AbortController();
+    const timeframes: Timeframe[] = ["1m", "3m", "5m", "15m"];
+    const pumps = timeframes.map((tf) =>
+      (async () => {
+        for await (const _tick of feed.streamBars(btc, tf, ac.signal, {
+          onReconnected: () => {
+            events.push(tf);
+          },
+        })) {
+          // drain
+        }
+      })(),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    const first = sockets[0]!;
+    first.open();
+    await vi.advanceTimersByTimeAsync(500);
+    for (const s of first.sent) {
+      first.ack(s.payload.id);
+    }
+    first.close();
+    await vi.advanceTimersByTimeAsync(1_200);
+    const replacement = sockets[1]!;
+    replacement.open();
+    expect(events).toEqual(["1m", "3m"]);
+    await feed.close?.();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(events).toEqual(["1m", "3m"]);
+    ac.abort();
+    await Promise.allSettled(pumps);
   });
 });

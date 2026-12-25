@@ -30,3 +30,8 @@ export function isNewerBar(bar: OHLCV, last: OHLCV): boolean {
     if (bar.time === last.time && bar.seq !== undefined && last.seq !== undefined) return bar.seq > last.seq;
     return false;
 }
+
+/** True for invisible whitespace gap slots inserted to preserve missing horizontal time spans. */
+export function isWhitespaceGapBar(bar: { readonly high: number; readonly low: number; readonly volume?: number | null }): boolean {
+    return bar.high <= bar.low && bar.volume == null;
+}

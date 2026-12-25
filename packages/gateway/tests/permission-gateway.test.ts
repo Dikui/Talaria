@@ -201,6 +201,78 @@ describe("PermissionGateway", () => {
     releaseWarmup();
   });
 
+  it("aborts superseded focus warmup immediately without overwriting newer audit, and drains warmup on dispose and close()+dispose()", async () => {
+    const signals: AbortSignal[] = [];
+    let releaseFirst!: () => void;
+    let firstEntered!: () => void;
+    const firstEnteredPromise = new Promise<void>((r) => { firstEntered = r; });
+    let thirdEntered!: () => void;
+    const thirdEnteredPromise = new Promise<void>((r) => { thirdEntered = r; });
+    let disposedDuringWarmup = false;
+    let warmupCleanupDone = false;
+    const { gateway, core } = await setupGateway({
+      dataFoundationOverrides: {
+        async ensureRecentHistory(_id, tf, _limit, options) {
+          if (options?.signal) {
+            signals.push(options.signal as AbortSignal);
+          }
+          if (tf === "15m") {
+            firstEntered();
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+              options?.signal?.addEventListener?.("abort", () => resolve(), { once: true });
+            });
+          } else if (tf === "1h") {
+            thirdEntered();
+            await new Promise<void>((resolve) => {
+              options?.signal?.addEventListener?.(
+                "abort",
+                () => {
+                  disposedDuringWarmup = true;
+                  setTimeout(() => {
+                    warmupCleanupDone = true;
+                    resolve();
+                  }, 20);
+                },
+                { once: true },
+              );
+            });
+          }
+        },
+      },
+      focusHistoryWarmupTimeoutMs: 5_000,
+    });
+    const instrumentId = "BTC-USDT-PERP";
+    const first = gateway.setFocusedStreams(HUMAN_CTX, {
+      targets: [{ instrumentId, timeframe: "15m" }],
+    });
+    await firstEnteredPromise;
+    const startedSecond = Date.now();
+    await gateway.setFocusedStreams(HUMAN_CTX, {
+      targets: [{ instrumentId, timeframe: "30m" }],
+    });
+    await first;
+    releaseFirst?.();
+    expect(Date.now() - startedSecond).toBeLessThan(1_000);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(core.getManagedStreamKeys()).toContain(`${instrumentId}:30m`);
+    const audits = await gateway.listAuditRecords(HUMAN_CTX, { limit: 10 });
+    const focusAudits = audits.filter((a) => a.resource === "streams:focus");
+    expect(focusAudits.some((a) => a.reason?.includes("Superseded by a newer focus request"))).toBe(true);
+    expect(focusAudits.some((a) => a.reason?.includes("15m"))).toBe(false);
+
+    // close() followed by await dispose() aborts and drains 20ms async warmup cleanup before returning
+    const pendingThird = gateway.setFocusedStreams(HUMAN_CTX, {
+      targets: [{ instrumentId, timeframe: "1h" }],
+    });
+    await thirdEnteredPromise;
+    gateway.close();
+    await gateway.dispose();
+    await pendingThird;
+    expect(disposedDuringWarmup).toBe(true);
+    expect(warmupCleanupDone).toBe(true);
+  });
+
   it("records ALLOW and DENY audit records synchronously for every request", async () => {
     const { gateway } = await setupGateway();
 

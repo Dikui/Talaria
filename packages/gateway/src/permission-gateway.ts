@@ -813,6 +813,10 @@ export class PermissionGateway {
   private readonly now: () => number;
   private focusRevision = 0;
   private focusApplyChain: Promise<void> = Promise.resolve();
+  private closed = false;
+  private disposePromise: Promise<void> | null = null;
+  private focusWarmupController: AbortController | null = null;
+  private readonly focusWarmupInFlight = new Set<Promise<void>>();
   private readonly inFlightDraftReviews = new Set<string>();
   private readonly lastRoundWakeupState = new Map<
     string,
@@ -986,26 +990,31 @@ export class PermissionGateway {
   }
 
   async dispose(): Promise<void> {
-    this.wakeupHub.dispose();
-    this.notificationHub.dispose();
-    this.gatewayEventStream.dispose();
-    if (this.ownsResearchJobManager) {
-      await this.researchJobManager.dispose();
+    if (this.disposePromise) {
+      return this.disposePromise;
     }
-    if (this.ownsAgentReplayManager) {
-      await this.agentReplayManager.dispose();
-    }
-    this.store.close();
+    this.closed = true;
+    this.focusRevision += 1;
+    this.focusWarmupController?.abort();
+    this.focusWarmupController = null;
+    this.disposePromise = (async () => {
+      this.wakeupHub.dispose();
+      this.notificationHub.dispose();
+      this.gatewayEventStream.dispose();
+      if (this.ownsResearchJobManager) {
+        await this.researchJobManager.dispose();
+      }
+      if (this.ownsAgentReplayManager) {
+        await this.agentReplayManager.dispose();
+      }
+      await Promise.allSettled([this.focusApplyChain, ...this.focusWarmupInFlight]);
+      this.store.close();
+    })();
+    return this.disposePromise;
   }
 
   close(): void {
-    this.wakeupHub.dispose();
-    this.notificationHub.dispose();
-    this.gatewayEventStream.dispose();
-    if (this.ownsResearchJobManager) {
-      void this.researchJobManager.dispose();
-    }
-    this.store.close();
+    void this.dispose().catch(() => {});
   }
 
   private recordAudit(
@@ -5692,8 +5701,10 @@ export class PermissionGateway {
     // Warmups may finish out of order. Only the latest validated request owns chart focus.
     // Apply WS focus immediately so slow REST warmups never block live ticks.
     const revision = ++this.focusRevision;
+    this.focusWarmupController?.abort();
+    this.focusWarmupController = null;
     const applyTask = this.focusApplyChain.then(async () => {
-      if (revision !== this.focusRevision) {
+      if (this.closed || revision !== this.focusRevision) {
         return;
       }
       if (this.core.setFocusedStreams) {
@@ -5702,27 +5713,49 @@ export class PermissionGateway {
     });
     this.focusApplyChain = applyTask.catch(() => {});
     await applyTask;
+    if (this.closed) {
+      return parsed.data;
+    }
     if (revision !== this.focusRevision) {
       this.recordAudit(ctx, "catalog.write", resource, "ALLOW", "Superseded by a newer focus request");
       return parsed.data;
     }
     if (this.dataFoundation.ensureRecentHistory && parsed.data.targets.length > 0) {
+      const warmupController = new AbortController();
+      this.focusWarmupController = warmupController;
       const warmupTask = (async () => {
         for (const target of parsed.data.targets) {
-          if (revision !== this.focusRevision) {
+          if (this.closed || revision !== this.focusRevision || warmupController.signal.aborted) {
             return;
           }
           await this.dataFoundation
             .ensureRecentHistory?.(target.instrumentId, target.timeframe, 200, {
-              shouldContinue: () => revision === this.focusRevision,
+              signal: warmupController.signal,
+              shouldContinue: () => !this.closed && revision === this.focusRevision,
             })
             .catch(() => {});
         }
-      })();
+      })().finally(() => {
+        this.focusWarmupInFlight.delete(warmupTask);
+        if (this.focusWarmupController === warmupController) {
+          this.focusWarmupController = null;
+        }
+      });
+      this.focusWarmupInFlight.add(warmupTask);
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<void>((resolve) => {
+        if (warmupController.signal.aborted) {
+          resolve();
+          return;
+        }
+        onAbort = () => resolve();
+        warmupController.signal.addEventListener("abort", onAbort, { once: true });
+      });
       if (this.focusHistoryWarmupTimeoutMs > 0) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         await Promise.race([
           warmupTask,
+          abortPromise,
           new Promise<void>((resolve) => {
             timer = setTimeout(resolve, this.focusHistoryWarmupTimeoutMs);
             timer.unref?.();
@@ -5731,10 +5764,24 @@ export class PermissionGateway {
           if (timer !== undefined) {
             clearTimeout(timer);
           }
+          if (onAbort !== undefined) {
+            warmupController.signal.removeEventListener("abort", onAbort);
+          }
         });
       } else {
-        await warmupTask;
+        await Promise.race([warmupTask, abortPromise]).finally(() => {
+          if (onAbort !== undefined) {
+            warmupController.signal.removeEventListener("abort", onAbort);
+          }
+        });
       }
+    }
+    if (this.closed) {
+      return parsed.data;
+    }
+    if (revision !== this.focusRevision) {
+      this.recordAudit(ctx, "catalog.write", resource, "ALLOW", "Superseded by a newer focus request");
+      return parsed.data;
     }
     this.recordAudit(
       ctx,

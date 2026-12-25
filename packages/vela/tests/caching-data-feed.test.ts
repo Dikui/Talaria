@@ -384,9 +384,9 @@ describe('CachingDataFeed', () => {
         expect(store.get(secKey)).toBeUndefined(); // now dropped
     });
 
-    it('never caches series containing invisible whitespace gap slots so subsequent loads refetch healed bars', async () => {
-        const base = 1_700_000_000_000;
+    it('caches series with whitespace gap slots for a 30s TTL and refetches after TTL expiry or explicit invalidation', async () => {
         const step = 3_600_000;
+        const base = Math.floor(Date.now() / step) * step - 10 * step;
         const gapped = [
             { time: base, open: 100, high: 102, low: 99, close: 101, volume: 10 },
             { time: base + step, open: 101, high: 101, low: 101, close: 101 }, // invisible whitespace slot
@@ -397,31 +397,124 @@ describe('CachingDataFeed', () => {
             { time: base + step, open: 101, high: 103, low: 100, close: 102, volume: 8 },
             { time: base + 2 * step, open: 102, high: 105, low: 101, close: 104, volume: 12 },
         ];
-        let callCount = 0;
+        let clockTs = base + 10 * step;
+        let loadCalls = 0;
+        let rangeCalls = 0;
+        let serveHealed = false;
         const inner = {
             load: async () => {
-                callCount += 1;
-                return callCount === 1 ? gapped : healed;
+                loadCalls += 1;
+                return serveHealed ? healed : gapped;
             },
             loadRange: async () => {
-                callCount += 1;
-                return healed;
+                rangeCalls += 1;
+                return serveHealed ? healed.slice(-1) : gapped.slice(-1);
             },
             subscribe: () => () => {},
         };
         const store = new BarStore();
-        const cf = new CachingDataFeed(inner, store);
+        const cf = new CachingDataFeed(inner, store, { gappedTtlMs: 30_000, now: () => clockTs });
         const cfg: MarketConfig = { symbol: 'binance:BTCUSDT', timeframe: '60', bars: 3 };
         const key = seriesKey('binance', 'BTCUSDT', '60');
 
         const first = await cf.load(cfg);
         expect(first).toHaveLength(3);
+        expect(store.get(key)).toHaveLength(2); // closed bars cached under 30s TTL
+        expect(loadCalls).toBe(1);
+        expect(rangeCalls).toBe(0);
+
+        // Within 30s TTL: uses tail path and must NOT extend the original 30s expiry
+        clockTs += 10_000;
+        const withinTtl = await cf.load(cfg);
+        expect(withinTtl).toHaveLength(3);
+        expect(loadCalls).toBe(1);
+        expect(rangeCalls).toBe(1);
+
+        // At t=30_001ms (only 20_001ms after tail hit, 30_001ms after original gapped insert): must expire and cold-refetch!
+        serveHealed = true;
+        clockTs += 20_001;
+        const afterOriginalExpiry = await cf.load(cfg);
+        expect(loadCalls).toBe(2);
+        expect(afterOriginalExpiry[1]!.volume).toBe(8);
+
+        // Explicit invalidation forces refetch of healed bars immediately
+        serveHealed = false;
+        store.invalidateSeries('binance:BTCUSDT', '60');
+        await cf.load(cfg);
+        expect(loadCalls).toBe(3);
+        serveHealed = true;
+        store.invalidateSeries('binance:BTCUSDT', '60');
+        const invalidated = await cf.load(cfg);
+        expect(loadCalls).toBe(4);
+        expect(invalidated[1]!.volume).toBe(8);
+        expect(store.get(key)).toHaveLength(2);
+    });
+
+    it('never creates an unrecorded middle hole in BarStore when a historical loadRange chunk contains a gap or omits tail bars', async () => {
+        const step = 3_600_000;
+        const make = (n: number, gapped = false) =>
+            gapped
+                ? { time: n * step, open: 100, high: 100, low: 100, close: 100 }
+                : { time: n * step, open: 100, high: 102, low: 99, close: 101, volume: 5 };
+        const inner = {
+            load: async () => [make(5), make(6), make(7)],
+            loadRange: async (_cfg: MarketConfig, range: { from?: number; to?: number; limit?: number }) => {
+                if (range.to === 4 * step && range.limit === 2) return [make(3), make(4, true)]; // gapped chunk 1 (contiguous)
+                if (range.to === 4 * step && range.limit === 4) return [make(1), make(2)]; // omits tail [3, 4]!
+                if (range.to === 2 * step) return [make(1), make(2)]; // clean older chunk 2 (non-contiguous!)
+                return [make(5), make(6), make(7)];
+            },
+            subscribe: () => () => {},
+        };
+        const store = new BarStore();
+        const cf = new CachingDataFeed(inner, store, { gappedTtlMs: 0 });
+        const cfg: MarketConfig = { symbol: 'binance:BTCUSDT', timeframe: '60', bars: 3 };
+        const key = seriesKey('binance', 'BTCUSDT', '60');
+
+        await cf.load(cfg);
+        expect(times(store.get(key)!)).toEqual([5 * step, 6 * step]);
+
+        // Gapped contiguous chunk clears key rather than leaving a partial hole
+        await cf.loadRange(cfg, { to: 4 * step, limit: 2 });
         expect(store.get(key)).toBeUndefined();
 
-        const second = await cf.load(cfg);
-        expect(callCount).toBe(2);
-        expect(second[1]!.volume).toBe(8);
-        expect(store.get(key)).toHaveLength(2);
+        // Re-seed [5, 6] and simulate backend omitting tail [3, 4] for { to: 4 * step }
+        store.merge(key, [make(5), make(6)]);
+        store.markCovered(key, 5 * step);
+        const omittedTail = await cf.loadRange(cfg, { to: 4 * step, limit: 4 });
+        expect(times(omittedTail)).toEqual([1 * step, 2 * step]);
+        expect(times(store.get(key)!)).toEqual([5 * step, 6 * step]);
+        expect(store.coveredFromOf(key)).toBe(5 * step);
+
+        // Non-contiguous older clean chunk [1, 2]
+        const out = await cf.loadRange(cfg, { to: 2 * step, limit: 2 });
+        expect(times(out)).toEqual([1 * step, 2 * step]);
+        // Must NOT merge [1, 2] into [5, 6] leaving unrecorded hole (2..5)
+        expect(times(store.get(key)!)).toEqual([5 * step, 6 * step]);
+        expect(store.coveredFromOf(key)).toBe(5 * step);
+    });
+
+    it('caches 31-day 1M monthly historical chunks contiguously', async () => {
+        const jul1 = Date.UTC(2026, 6, 1);
+        const aug1 = Date.UTC(2026, 7, 1);
+        const sep1 = Date.UTC(2026, 8, 1);
+        const makeMonth = (time: number) => ({ time, open: 100, high: 110, low: 95, close: 105, volume: 100 });
+        const inner = {
+            load: async () => [makeMonth(aug1), makeMonth(sep1)],
+            loadRange: async () => [makeMonth(jul1)],
+            subscribe: () => () => {},
+        };
+        const store = new BarStore();
+        const cf = new CachingDataFeed(inner, store);
+        const cfg: MarketConfig = { symbol: 'binance:BTCUSDT', timeframe: '1M', bars: 2 };
+        const key = seriesKey('binance', 'BTCUSDT', '1M');
+
+        await cf.load(cfg);
+        expect(times(store.get(key)!)).toEqual([aug1]);
+
+        await cf.loadRange(cfg, { to: jul1, limit: 1 });
+        expect(times(store.get(key)!)).toEqual([jul1, aug1]);
+        expect(store.coveredFromOf(key)).toBe(jul1);
     });
 });
 

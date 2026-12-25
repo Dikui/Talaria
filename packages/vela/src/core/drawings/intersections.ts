@@ -75,10 +75,8 @@ export function sanitizeIntersectionConfig(config: IntersectionRangeConfig): Int
     return { unit, value };
 }
 
-/** True for invisible whitespace gap slots inserted to preserve missing horizontal time spans. */
-export function isWhitespaceGapBar(bar: IntersectionBar): boolean {
-    return bar.high <= bar.low && bar.volume === undefined;
-}
+import { isWhitespaceGapBar } from '../model/ohlcv';
+export { isWhitespaceGapBar };
 
 /** Merge archived older bars and chart-loaded bars ascending by `time`, excluding whitespace gap slots. */
 export function mergeIntersectionBars(

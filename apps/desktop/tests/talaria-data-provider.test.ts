@@ -879,4 +879,125 @@ describe("TalariaGatewayProvider", () => {
     });
     unsub();
   });
+
+  it("smoothly appends right-side catchup even when an older historical gap exists, and reloads only when backfill hits a known gap slot", async () => {
+    const hMs = 3_600_000;
+    const t0 = Date.UTC(2026, 11, 20, 10, 0, 0);
+    // Bars at t0 and t0+2h -> gap slot at t0+1h
+    const { client, emitEvent } = makeMockGatewayClient({
+      barsByQuery: () => [
+        makeBar(BINANCE_BTC.instrumentId, "1h", t0, "50000"),
+        makeBar(BINANCE_BTC.instrumentId, "1h", t0 + 2 * hMs, "50200"),
+      ],
+    });
+    const onBackfillNeedsReload = vi.fn();
+    const onBackfillBarsApplied = vi.fn();
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+      onBackfillNeedsReload,
+      onBackfillBarsApplied,
+    });
+    await provider.getBars("BTC-USDT-PERP", "60", {});
+    const unsub = provider.subscribe("BTC-USDT-PERP", "60", () => {});
+
+    // Right-side contiguous catchup at t0+3h must NOT trigger full reload despite historical gap at t0+1h
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: t0 + 3 * hMs,
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      reason: "catchup",
+      bars: [makeBar(BINANCE_BTC.instrumentId, "1h", t0 + 3 * hMs, "50300")],
+    });
+    expect(onBackfillBarsApplied).toHaveBeenCalledTimes(1);
+    expect(onBackfillNeedsReload).not.toHaveBeenCalled();
+
+    // Non-contiguous backfill [t0+3h, t0+5h] that skips known gap slot t0+4h must NOT falsely trigger gap reload
+    const internalProvider = provider as unknown as {
+      gapSlotTimesByMarket: Map<string, Set<number>>;
+      lastRealBarByMarket: Map<string, unknown>;
+    };
+    const marketKey = `${BINANCE_BTC.instrumentId}|1h`;
+    const slots = internalProvider.gapSlotTimesByMarket.get(marketKey) ?? new Set<number>();
+    slots.add(t0 + 4 * hMs);
+    internalProvider.gapSlotTimesByMarket.set(marketKey, slots);
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: t0 + 5 * hMs,
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      reason: "catchup",
+      bars: [
+        makeBar(BINANCE_BTC.instrumentId, "1h", t0 + 3 * hMs, "50300"),
+        makeBar(BINANCE_BTC.instrumentId, "1h", t0 + 5 * hMs, "50500"),
+      ],
+    });
+    expect(onBackfillNeedsReload).not.toHaveBeenCalled();
+
+    // Backfill hitting the historical gap slot at t0+1h MUST trigger reload
+    emitEvent({
+      type: "market.bars_backfilled",
+      tsUtc: t0 + 3 * hMs,
+      instrumentId: BINANCE_BTC.instrumentId,
+      timeframe: "1h",
+      reason: "gap_heal",
+      bars: [makeBar(BINANCE_BTC.instrumentId, "1h", t0 + hMs, "50100")],
+    });
+    expect(onBackfillNeedsReload).toHaveBeenCalledTimes(1);
+    unsub();
+    provider.destroy();
+    expect(internalProvider.gapSlotTimesByMarket.size).toBe(0);
+    expect(internalProvider.lastRealBarByMarket.size).toBe(0);
+  });
+
+  it("does not abort sibling panes with externalSignal on the same instrument and emits onLiveGapDetected once per market", async () => {
+    const hMs = 3_600_000;
+    const t0 = Date.UTC(2026, 11, 20, 10, 0, 0);
+    const signals: AbortSignal[] = [];
+    const { client, emitEvent } = makeMockGatewayClient({
+      barsByQuery: () => [makeBar(BINANCE_BTC.instrumentId, "1h", t0, "50000")],
+    });
+    const origQueryBars = client.queryBars.bind(client);
+    client.queryBars = async (instId, tf, cutoff, limit, inc, before, signal) => {
+      if (signal) signals.push(signal);
+      await new Promise((r) => setTimeout(r, 20));
+      return origQueryBars(instId, tf, cutoff, limit, inc, before);
+    };
+    const onLiveGapDetected = vi.fn();
+    const provider = new TalariaGatewayProvider({
+      venue: "binance",
+      gatewayClient: client,
+      instruments: [BINANCE_BTC],
+      onLiveGapDetected,
+    });
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    await Promise.all([
+      provider.getBarsProgressive("BTC-USDT-PERP", "60", {}, () => {}, { signal: ac1.signal }),
+      provider.getBarsProgressive("BTC-USDT-PERP", "15", {}, () => {}, { signal: ac2.signal }),
+    ]);
+    expect(signals).toHaveLength(2);
+    expect(signals[0]?.aborted).toBe(false);
+    expect(signals[1]?.aborted).toBe(false);
+
+    const unsub1 = provider.subscribe("BTC-USDT-PERP", "60", () => {});
+    const unsub2 = provider.subscribe("BTC-USDT-PERP", "60", () => {});
+    emitEvent({
+      type: "market.tick",
+      tsUtc: t0 + 4 * hMs,
+      tick: {
+        instrumentId: BINANCE_BTC.instrumentId,
+        timeframe: "1h",
+        tsEvent: t0 + 4 * hMs,
+        tsAvailable: t0 + 4 * hMs,
+        bar: makeBar(BINANCE_BTC.instrumentId, "1h", t0 + 4 * hMs, "50400"),
+        isBarClosed: false,
+      },
+    });
+    expect(onLiveGapDetected).toHaveBeenCalledTimes(1);
+    unsub1();
+    unsub2();
+  });
 });

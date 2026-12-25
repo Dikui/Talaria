@@ -1,5 +1,6 @@
 import {
   DataUnavailableError,
+  isWhitespaceGapBar,
   type BarRange,
   type DataProvider,
   type OHLCV,
@@ -372,10 +373,50 @@ export class TalariaGatewayProvider implements DataProvider {
   private readonly barRecordsByMarket = new Map<string, BarRecord[]>();
   private readonly liveAbortByInstrument = new Map<string, AbortController>();
   private readonly activeAbortControllers = new Set<AbortController>();
-  private readonly marketsWithGapSlots = new Set<string>();
+  private readonly gapSlotTimesByMarket = new Map<string, Set<number>>();
   private gatewayEventUnsub: (() => void) | null = null;
   private destroyed = false;
   private locale: "zh-CN" | "en" = "en";
+
+  private recordGapSlots(marketKey: string, times: readonly number[], replace: boolean): void {
+    if (replace) {
+      if (times.length === 0) {
+        this.gapSlotTimesByMarket.delete(marketKey);
+        return;
+      }
+      const next = new Set(times.slice(-2_000));
+      this.gapSlotTimesByMarket.set(marketKey, next);
+      return;
+    }
+    if (times.length === 0) {
+      return;
+    }
+    const existing = this.gapSlotTimesByMarket.get(marketKey) ?? new Set<number>();
+    for (const ts of times) {
+      existing.add(ts);
+    }
+    if (existing.size > 2_000) {
+      const trimmed = Array.from(existing).sort((a, b) => a - b).slice(-2_000);
+      this.gapSlotTimesByMarket.set(marketKey, new Set(trimmed));
+      return;
+    }
+    this.gapSlotTimesByMarket.set(marketKey, existing);
+  }
+
+  private clearGapSlotsInRange(marketKey: string, minTs: number, maxTs: number): void {
+    const existing = this.gapSlotTimesByMarket.get(marketKey);
+    if (!existing) {
+      return;
+    }
+    for (const ts of Array.from(existing)) {
+      if (ts >= minTs && ts <= maxTs) {
+        existing.delete(ts);
+      }
+    }
+    if (existing.size === 0) {
+      this.gapSlotTimesByMarket.delete(marketKey);
+    }
+  }
 
   setLocale(locale: "zh-CN" | "en"): void {
     this.locale = locale;
@@ -563,12 +604,17 @@ export class TalariaGatewayProvider implements DataProvider {
 
     let controller: AbortController | null = null;
     let detachExternalAbort: (() => void) | null = null;
-    if (!hasToBound) {
+    const isSingleChartOpenEnded = !hasToBound && range.from === undefined && !externalSignal;
+    if (isSingleChartOpenEnded) {
       const prevController = this.liveAbortByInstrument.get(inst.instrumentId);
       if (prevController) {
         prevController.abort();
         this.liveAbortByInstrument.delete(inst.instrumentId);
       }
+      controller = new AbortController();
+      this.activeAbortControllers.add(controller);
+      this.liveAbortByInstrument.set(inst.instrumentId, controller);
+    } else if (!hasToBound || externalSignal) {
       controller = new AbortController();
       this.activeAbortControllers.add(controller);
       if (externalSignal) {
@@ -579,18 +625,6 @@ export class TalariaGatewayProvider implements DataProvider {
           externalSignal.addEventListener("abort", onExternalAbort, { once: true });
           detachExternalAbort = () => externalSignal.removeEventListener("abort", onExternalAbort);
         }
-      } else {
-        this.liveAbortByInstrument.set(inst.instrumentId, controller);
-      }
-    } else if (externalSignal) {
-      controller = new AbortController();
-      this.activeAbortControllers.add(controller);
-      if (externalSignal.aborted) {
-        controller.abort();
-      } else {
-        const onExternalAbort = () => controller?.abort();
-        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-        detachExternalAbort = () => externalSignal.removeEventListener("abort", onExternalAbort);
       }
     }
 
@@ -698,10 +732,17 @@ export class TalariaGatewayProvider implements DataProvider {
         isPartialRange: range.from !== undefined || range.to !== undefined,
       });
       const expanded = expandOhlcvGapSlots(result, talariaTf);
-      if (expanded.length > result.length) {
-        this.marketsWithGapSlots.add(marketKey);
-      } else if (range.to === undefined) {
-        this.marketsWithGapSlots.delete(marketKey);
+      const isFullOpenEnded = !hasToBound && range.from === undefined;
+      const gapTimes = expanded
+        .filter((bar) => isWhitespaceGapBar(bar))
+        .map((bar) => bar.time);
+      if (isFullOpenEnded) {
+        this.recordGapSlots(marketKey, gapTimes, true);
+      } else {
+        if (result.length > 0) {
+          this.clearGapSlotsInRange(marketKey, result[0]!.time, result[result.length - 1]!.time);
+        }
+        this.recordGapSlots(marketKey, gapTimes, false);
       }
       return expanded;
     } catch (error) {
@@ -785,6 +826,8 @@ export class TalariaGatewayProvider implements DataProvider {
     this.activeAbortControllers.clear();
     this.liveAbortByInstrument.clear();
     this.barRecordsByMarket.clear();
+    this.gapSlotTimesByMarket.clear();
+    this.lastRealBarByMarket.clear();
     for (const sub of this.subscriptions.values()) {
       sub.disposed = true;
     }
@@ -921,6 +964,9 @@ export class TalariaGatewayProvider implements DataProvider {
         }
         const ohlcv = barRecordToOhlcv(tick.bar);
         if (!ohlcv) return;
+        const tickMarketKey = `${tick.instrumentId}|${tick.timeframe}`;
+        let maxSlotsInGap = 0;
+        const insertedGapTimes: number[] = [];
         for (const sub of this.subscriptions.values()) {
           if (
             !sub.disposed &&
@@ -932,24 +978,28 @@ export class TalariaGatewayProvider implements DataProvider {
               let slotsInGap = 0;
               while (cursor < ohlcv.time && slotsInGap < DEFAULT_MAX_GAP_SLOTS_PER_GAP) {
                 sub.onBar(makeInvisibleGapSlot(cursor, sub.lastBar.close));
+                insertedGapTimes.push(cursor);
                 slotsInGap += 1;
                 cursor = expectedBarCloseTs(cursor, sub.talariaTimeframe);
               }
-              if (slotsInGap > 0) {
-                this.marketsWithGapSlots.add(`${tick.instrumentId}|${tick.timeframe}`);
-                this.onLiveGapDetected?.({
-                  instrumentId: tick.instrumentId,
-                  timeframe: tick.timeframe,
-                  missingSlots: slotsInGap,
-                });
+              if (slotsInGap > maxSlotsInGap) {
+                maxSlotsInGap = slotsInGap;
               }
             }
             if (!sub.lastBar || ohlcv.time >= sub.lastBar.time) {
               sub.lastBar = { time: ohlcv.time, close: ohlcv.close };
-              this.lastRealBarByMarket.set(`${tick.instrumentId}|${tick.timeframe}`, sub.lastBar);
+              this.lastRealBarByMarket.set(tickMarketKey, sub.lastBar);
             }
             sub.onBar(ohlcv);
           }
+        }
+        if (maxSlotsInGap > 0) {
+          this.recordGapSlots(tickMarketKey, insertedGapTimes, false);
+          this.onLiveGapDetected?.({
+            instrumentId: tick.instrumentId,
+            timeframe: tick.timeframe,
+            missingSlots: maxSlotsInGap,
+          });
         }
       } else if (event.type === "market.bars_backfilled") {
         const validRawBars = event.bars.filter(
@@ -981,8 +1031,12 @@ export class TalariaGatewayProvider implements DataProvider {
         const fallbackLastBar = this.lastRealBarByMarket.get(marketKey) ?? null;
         const wasEmpty =
           fallbackLastBar === null && matchingSubs.every((sub) => sub.lastBar === null);
+        const knownGapSlots = this.gapSlotTimesByMarket.get(marketKey);
+        const fillsKnownGapSlot =
+          knownGapSlots !== undefined &&
+          matchingBars.some((bar) => knownGapSlots.has(bar.time));
         const needsReload =
-          this.marketsWithGapSlots.has(marketKey) ||
+          fillsKnownGapSlot ||
           matchingSubs.some((sub) => {
             const refLastBar = sub.lastBar ?? fallbackLastBar;
             return (

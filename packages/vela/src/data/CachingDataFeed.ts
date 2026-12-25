@@ -1,10 +1,18 @@
 import type { MarketDataFeed, BarRange, SymbolInfo } from '../core/ports/MarketDataFeed';
 import type { MarketConfig } from '../core/options';
-import type { OHLCV } from '../core/model/ohlcv';
+import { isWhitespaceGapBar, type OHLCV } from '../core/model/ohlcv';
 import type { Unsubscribe } from '../core/util/types';
 import { BarStore, seriesKey, sharedBarStore } from './BarStore';
 import { parseSymbol } from './ProviderRegistry';
 import { isVariableDurationTimeframe, timeframeToMs } from './timeframe';
+
+const DEFAULT_GAPPED_CACHE_TTL_MS = 30_000;
+
+export interface CachingDataFeedOptions {
+    /** TTL for cached series containing invisible whitespace gap slots. Default: 30_000ms. Set <= 0 to never cache gapped series. */
+    readonly gappedTtlMs?: number;
+    readonly now?: () => number;
+}
 
 /** Series cache key — the symbol's own grammar carries the venue: a `provider:` prefix
  *  keys per venue (the multi-provider feed hands canonical prefixed symbols down); a
@@ -39,11 +47,63 @@ export class CachingDataFeed implements MarketDataFeed {
     /** Loads in flight, keyed by series + depth: charts loading the same series at once (a
      *  workspace's first boot, symbol- or timeframe-synced cells) share one request. */
     private readonly loadInflight = new Map<string, Promise<OHLCV[]>>();
+    private readonly gappedExpiresAt = new Map<string, number>();
+    private readonly gappedTtlMs: number;
+    private readonly now: () => number;
 
     constructor(
         private readonly inner: MarketDataFeed,
         private readonly store: BarStore = sharedBarStore,
-    ) {}
+        options?: CachingDataFeedOptions,
+    ) {
+        this.gappedTtlMs = options?.gappedTtlMs ?? DEFAULT_GAPPED_CACHE_TTL_MS;
+        this.now = options?.now ?? (() => Date.now());
+    }
+
+    private pruneExpiredGappedKey(key: string): void {
+        for (const cachedKey of Array.from(this.gappedExpiresAt.keys())) {
+            if (!this.store.get(cachedKey)) {
+                this.gappedExpiresAt.delete(cachedKey);
+            }
+        }
+        const expiresAt = this.gappedExpiresAt.get(key);
+        if (expiresAt !== undefined && this.now() >= expiresAt) {
+            this.store.deleteKey(key);
+            this.gappedExpiresAt.delete(key);
+        }
+    }
+
+    private cacheSeries(
+        key: string,
+        closedBars: OHLCV[],
+        opts?: { readonly markCoveredFrom?: number },
+    ): OHLCV[] {
+        const hadKey = this.store.get(key) !== undefined;
+        if (!hadKey) {
+            this.gappedExpiresAt.delete(key);
+        }
+        const incomingHasGap = hasWhitespaceGapBars(closedBars);
+        if (incomingHasGap && this.gappedTtlMs <= 0) {
+            this.store.deleteKey(key);
+            this.gappedExpiresAt.delete(key);
+            return closedBars;
+        }
+        const merged = this.store.merge(key, closedBars);
+        if (opts?.markCoveredFrom !== undefined) {
+            this.store.markCovered(key, opts.markCoveredFrom);
+        }
+        if (incomingHasGap || hasWhitespaceGapBars(merged)) {
+            const nextExpiry = this.now() + this.gappedTtlMs;
+            const existingExpiry = this.gappedExpiresAt.get(key);
+            this.gappedExpiresAt.set(
+                key,
+                existingExpiry !== undefined ? Math.min(existingExpiry, nextExpiry) : nextExpiry,
+            );
+        } else {
+            this.gappedExpiresAt.delete(key);
+        }
+        return merged;
+    }
 
     async load(cfg: MarketConfig): Promise<OHLCV[]> {
         // Offline data is already in memory — nothing to cache. Variable-duration series
@@ -67,6 +127,7 @@ export class CachingDataFeed implements MarketDataFeed {
 
     private async loadSeries(cfg: MarketConfig, symbol: string, key: string, n: number): Promise<OHLCV[]> {
         this.store.retainSymbol(symbol); // current-symbol-only purge
+        this.pruneExpiredGappedKey(key);
         const cached = this.store.get(key);
 
         // Tail-only path: enough closed history is cached to cover the requested
@@ -75,21 +136,18 @@ export class CachingDataFeed implements MarketDataFeed {
         const lastCached = cached?.[cached.length - 1];
         if (cached && lastCached && cached.length >= n - 1 && this.inner.loadRange) {
             const { bars: tail } = await this.fetchRange(cfg, { from: lastCached.time });
-            if (hasWhitespaceGapBars(tail)) {
+            if (hasWhitespaceGapBars(tail) && this.gappedTtlMs <= 0) {
                 this.store.deleteKey(key);
+                this.gappedExpiresAt.delete(key);
                 return mergeBarsInMemory(cached, tail).slice(-n);
             }
-            const closed = this.store.merge(key, dropForming(tail));
+            const closed = this.cacheSeries(key, dropForming(tail));
             return attachForming(closed, tail[tail.length - 1]).slice(-n);
         }
 
         // Cold path / requested more than cached: full fetch, cache the closed bars.
         const bars = await this.inner.load(cfg);
-        if (hasWhitespaceGapBars(bars)) {
-            this.store.deleteKey(key);
-        } else {
-            this.store.merge(key, dropForming(bars));
-        }
+        this.cacheSeries(key, dropForming(bars));
         return bars;
     }
 
@@ -106,6 +164,7 @@ export class CachingDataFeed implements MarketDataFeed {
         if (isVariableDurationTimeframe(cfg.timeframe ?? '')) return this.inner.loadProgressive(cfg, onBatch, opts);
         const symbol = cfg.symbol ?? 'TEST';
         const key = cacheKey(symbol, cfg.timeframe ?? '60', cfg.session);
+        this.pruneExpiredGappedKey(key);
         const cached = this.store.get(key);
         const n = cfg.bars ?? 500;
         const lastCached = cached?.[cached.length - 1];
@@ -113,11 +172,7 @@ export class CachingDataFeed implements MarketDataFeed {
         this.store.retainSymbol(symbol);
         const bars = await this.inner.loadProgressive(cfg, onBatch, opts);
         if (bars == null) return null; // the resolved provider turned out incapable
-        if (hasWhitespaceGapBars(bars)) {
-            this.store.deleteKey(key);
-        } else {
-            this.store.merge(key, dropForming(bars));
-        }
+        this.cacheSeries(key, dropForming(bars));
         return bars;
     }
 
@@ -138,6 +193,7 @@ export class CachingDataFeed implements MarketDataFeed {
         if (!this.inner.loadRange) return this.inner.load(cfg);
         if (isVariableDurationTimeframe(cfg.timeframe ?? '')) return this.inner.loadRange(cfg, range);
         const key = cacheKey(cfg.symbol ?? 'TEST', cfg.timeframe ?? '60', cfg.session);
+        this.pruneExpiredGappedKey(key);
         let cached = this.store.get(key);
         let newest = cached?.[cached.length - 1];
 
@@ -156,13 +212,28 @@ export class CachingDataFeed implements MarketDataFeed {
                 if (range.limit != null && out.length > range.limit) out = out.slice(-range.limit);
                 return out;
             }
-            // Every bar at/before `to` predates the cached tip → closed → cache whole.
-            // The `to` filter guards against providers that over-serve past the bound.
+            // Every bar at/before `to` predates the cached tip → closed → cache only when contiguous
+            // with existing coverage so BarStore never holds an unrecorded middle hole.
             const fetched = await this.fetchRange(cfg, range);
             const bars = fetched.bars.filter((b) => b.time <= range.to!);
-            if (bars.length > 0 && !hasWhitespaceGapBars(bars)) {
-                this.store.merge(key, bars);
-                this.store.markCovered(key, fetched.coveredDownTo ?? bars[0]!.time);
+            if (bars.length > 0) {
+                const liveCached = this.store.get(key);
+                if (!liveCached || liveCached.length === 0) {
+                    return bars;
+                }
+                const stepMs = maxBarStepMs(cfg.timeframe ?? '60');
+                const isContiguous = bars[bars.length - 1]!.time + stepMs >= liveCached[0]!.time;
+                if (!isContiguous) {
+                    return bars;
+                }
+                if (hasWhitespaceGapBars(bars) && this.gappedTtlMs <= 0) {
+                    this.store.deleteKey(key);
+                    this.gappedExpiresAt.delete(key);
+                    return bars;
+                }
+                this.cacheSeries(key, bars, {
+                    markCoveredFrom: fetched.coveredDownTo ?? bars[0]!.time,
+                });
             }
             return bars;
         }
@@ -175,22 +246,23 @@ export class CachingDataFeed implements MarketDataFeed {
             if (covFrom != null && covFrom > range.from) {
                 const { bars: head, coveredDownTo } = await this.fetchRange(cfg, { from: range.from, to: covFrom });
                 const headClosed = head.filter((b) => b.time <= covFrom);
-                if (hasWhitespaceGapBars(headClosed)) {
-                    const tail = range.to != null && range.to < newest.time
-                        ? []
-                        : (await this.fetchRange(cfg, { from: newest.time, to: range.to, limit: range.limit })).bars;
+                if (hasWhitespaceGapBars(headClosed) && this.gappedTtlMs <= 0) {
+                    const tail = (await this.fetchRange(cfg, { from: newest.time, to: range.to, limit: range.limit })).bars;
                     if (tail.length > 0 && !hasWhitespaceGapBars(tail)) {
                         this.store.merge(key, dropForming(tail));
+                        this.gappedExpiresAt.delete(key);
                     } else if (tail.length > 0) {
                         this.store.deleteKey(key);
+                        this.gappedExpiresAt.delete(key);
                     }
                     const merged = mergeBarsInMemory(mergeBarsInMemory(headClosed, cached!), tail);
                     let out = merged.filter((b) => b.time >= range.from!);
                     if (range.to != null) out = out.filter((b) => b.time <= range.to!);
                     return out;
                 }
-                this.store.merge(key, headClosed); // capped at the covered edge → closed
-                this.store.markCovered(key, coveredDownTo ?? range.from);
+                this.cacheSeries(key, headClosed, {
+                    markCoveredFrom: coveredDownTo ?? range.from,
+                });
                 cached = this.store.get(key);
                 newest = cached?.[cached.length - 1];
             }
@@ -206,14 +278,15 @@ export class CachingDataFeed implements MarketDataFeed {
         );
         if (covers && newest) {
             const { bars: tail } = await this.fetchRange(cfg, { from: newest.time, to: range.to, limit: range.limit });
-            if (hasWhitespaceGapBars(tail)) {
+            if (hasWhitespaceGapBars(tail) && this.gappedTtlMs <= 0) {
                 this.store.deleteKey(key);
+                this.gappedExpiresAt.delete(key);
                 const merged = mergeBarsInMemory(cached!, tail);
                 let out = range.from != null ? merged.filter((b) => b.time >= range.from!) : merged;
                 if (range.to != null) out = out.filter((b) => b.time <= range.to!);
                 return out;
             }
-            const closed = this.store.merge(key, dropForming(tail));
+            const closed = this.cacheSeries(key, dropForming(tail));
             const full = attachForming(closed, tail[tail.length - 1]);
             let out = range.from != null ? full.filter((b) => b.time >= range.from!) : full;
             if (range.to != null) out = out.filter((b) => b.time <= range.to!);
@@ -222,12 +295,9 @@ export class CachingDataFeed implements MarketDataFeed {
 
         // Miss: fetch the requested range, cache its closed bars, and record coverage.
         const { bars, coveredDownTo } = await this.fetchRange(cfg, range);
-        if (hasWhitespaceGapBars(bars)) {
-            this.store.deleteKey(key);
-        } else {
-            this.store.merge(key, dropForming(bars));
-            this.store.markCovered(key, coveredDownTo ?? range.from ?? bars[0]?.time ?? 0);
-        }
+        this.cacheSeries(key, dropForming(bars), {
+            markCoveredFrom: coveredDownTo ?? range.from ?? bars[0]?.time ?? 0,
+        });
         return bars;
     }
 
@@ -316,13 +386,17 @@ function attachForming(closed: OHLCV[], forming: OHLCV | undefined): OHLCV[] {
     return !last || forming.time > last.time ? [...closed, forming] : closed;
 }
 
-/** True for invisible whitespace gap slots (volume unset and flat high<=low) that must never freeze in BarStore. */
-function isWhitespaceGapBar(bar: OHLCV): boolean {
-    return bar.volume == null && bar.high <= bar.low;
-}
-
 function hasWhitespaceGapBars(bars: readonly OHLCV[]): boolean {
     return bars.some(isWhitespaceGapBar);
+}
+
+/** Upper-bound step between adjacent bars; accounts for 31-day calendar months on `M` resolutions. */
+function maxBarStepMs(timeframe: string): number {
+    const tf = timeframe.trim();
+    if (tf === 'M') return 31 * 86_400_000;
+    const m = /^(\d+)\s*M$/.exec(tf);
+    if (m) return Math.max(1, parseInt(m[1]!, 10)) * 31 * 86_400_000;
+    return timeframeToMs(tf);
 }
 
 function mergeBarsInMemory(base: readonly OHLCV[], incoming: readonly OHLCV[]): OHLCV[] {
