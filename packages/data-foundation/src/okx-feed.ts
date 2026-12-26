@@ -1898,9 +1898,16 @@ export class CcxtOkxFeed implements MarketFeed {
     _callbacks?: import("./market-feed.js").BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
     const ws = this.getWs();
-    const barState: { currentOpenBar: BarRecord | null; lastClosedTsEvent: number } = {
+    const barState: {
+      currentOpenBar: BarRecord | null;
+      nativeOpenBar: BarRecord | null;
+      lastClosedTsEvent: number;
+      dirtyByTrade: boolean;
+    } = {
       currentOpenBar: null,
+      nativeOpenBar: null,
       lastClosedTsEvent: -1,
+      dirtyByTrade: false,
     };
 
     if (!this.enableTradeFormingBars || typeof ws.watchTrades !== "function") {
@@ -2088,20 +2095,53 @@ export class CcxtOkxFeed implements MarketFeed {
             ) {
               cancelPendingTradePreview();
               const finalizedPrev = sorted.find((row) => row[0] === barState.currentOpenBar?.tsEvent);
-              const closedPrev = finalizedPrev
-                ? normalizeOkxOhlcvRow(instrument, timeframe, finalizedPrev, tsAvailable, true, "ccxt")
-                : { ...barState.currentOpenBar, isClosed: true, tsAvailable };
-              barState.lastClosedTsEvent = closedPrev.tsEvent;
-              barState.currentOpenBar = null;
-              queue.push({
-                instrumentId: instrument.instrumentId,
-                timeframe,
-                tsEvent: closedPrev.tsEvent,
-                tsAvailable,
-                bar: closedPrev,
-                isBarClosed: true,
-              });
-              notifyWake();
+              if (finalizedPrev) {
+                const closedPrev = normalizeOkxOhlcvRow(
+                  instrument,
+                  timeframe,
+                  finalizedPrev,
+                  tsAvailable,
+                  true,
+                  "ccxt",
+                );
+                barState.lastClosedTsEvent = closedPrev.tsEvent;
+                barState.currentOpenBar = null;
+                barState.nativeOpenBar = null;
+                barState.dirtyByTrade = false;
+                queue.push({
+                  instrumentId: instrument.instrumentId,
+                  timeframe,
+                  tsEvent: closedPrev.tsEvent,
+                  tsAvailable,
+                  bar: closedPrev,
+                  isBarClosed: true,
+                });
+                notifyWake();
+              } else if (!barState.dirtyByTrade && barState.nativeOpenBar) {
+                const closedPrev: BarRecord = {
+                  ...barState.nativeOpenBar,
+                  isClosed: true,
+                  tsAvailable,
+                };
+                barState.lastClosedTsEvent = closedPrev.tsEvent;
+                barState.currentOpenBar = null;
+                barState.nativeOpenBar = null;
+                barState.dirtyByTrade = false;
+                queue.push({
+                  instrumentId: instrument.instrumentId,
+                  timeframe,
+                  tsEvent: closedPrev.tsEvent,
+                  tsAvailable,
+                  bar: closedPrev,
+                  isBarClosed: true,
+                });
+                notifyWake();
+              } else {
+                // Trade-mutated preview missed its finalized OHLCV row: drop preview so gap heal fetches authoritative closed bar.
+                barState.currentOpenBar = null;
+                barState.nativeOpenBar = null;
+                barState.dirtyByTrade = false;
+              }
             }
 
             if (!isLastInBatch) {
@@ -2117,6 +2157,8 @@ export class CcxtOkxFeed implements MarketFeed {
                 );
                 barState.lastClosedTsEvent = closedBar.tsEvent;
                 barState.currentOpenBar = null;
+                barState.nativeOpenBar = null;
+                barState.dirtyByTrade = false;
                 queue.push({
                   instrumentId: instrument.instrumentId,
                   timeframe,
@@ -2141,6 +2183,9 @@ export class CcxtOkxFeed implements MarketFeed {
               false,
               "ccxt",
             );
+            const wasDirtyByTrade = barState.dirtyByTrade;
+            barState.nativeOpenBar = candidate;
+            barState.dirtyByTrade = false;
             if (!barState.currentOpenBar || !sameOhlcvBar(barState.currentOpenBar, candidate)) {
               cancelPendingTradePreview();
               barState.currentOpenBar = candidate;
@@ -2153,6 +2198,9 @@ export class CcxtOkxFeed implements MarketFeed {
                 isBarClosed: false,
               });
               notifyWake();
+            } else if (wasDirtyByTrade) {
+              cancelPendingTradePreview();
+              barState.currentOpenBar = candidate;
             }
           }
         }
@@ -2219,6 +2267,7 @@ export class CcxtOkxFeed implements MarketFeed {
               tsAvailable,
               isClosed: false,
             };
+            barState.dirtyByTrade = true;
             if (throttleMs <= 0 || tsAvailable - lastTradePreviewEmitTs >= throttleMs) {
               flushTradePreview();
             } else {

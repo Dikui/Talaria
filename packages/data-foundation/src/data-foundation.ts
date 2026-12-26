@@ -92,9 +92,12 @@ import {
   sleepWithAbort,
 } from "./feed-microstructure-helpers.js";
 import {
+  ExchangeAccessBlockedError,
   extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
   isExchangeAccessBlockedError,
+  parseExchangeAccessBlockedStatus,
+  type ExchangeAccessErrorCode,
 } from "./health-probes.js";
 import { HotStore, type HotBarRow, type HotDerivativeRow, type HotStoreStats } from "./hot-store.js";
 import { ManifestStore, type ColdPartitionEntry } from "./manifest-store.js";
@@ -5123,10 +5126,10 @@ export class TalariaDataFoundation implements DataFoundation {
             let rateLimitRetryCount = 0;
             let gapFlushInFlight: Promise<void> | null = null;
             let gapFlushRequested = false;
-            let accessBlockedInPump = false;
+            let gapBackfillAccessBlocked = false;
+            let gapBackfillAccessBlockedMessage: string | undefined;
+            let deferredPersistAnomalyActive = false;
             let inBackoff = false;
-            let abortBackoff: (() => void) | null = null;
-            let currentAttemptController: AbortController | null = null;
             let receivedTickInAttempt = false;
             let markedStaleInAttempt = false;
             let awaitingSharedRecovery = false;
@@ -5136,11 +5139,56 @@ export class TalariaDataFoundation implements DataFoundation {
 
             const isWsStreamHealthy = (): boolean =>
               !inBackoff &&
-              !accessBlockedInPump &&
+              !gapBackfillAccessBlocked &&
               !markedStaleInAttempt &&
               !awaitingSharedRecovery &&
               !stalledByWatchdog &&
               (receivedTickInAttempt || reconnectAttempt === 0);
+
+            const reportDeferredPersistError = (error: unknown, barTsEvent?: number): void => {
+              const message = error instanceof Error ? error.message : String(error);
+              const venue =
+                self.tryResolveInstrument(instrumentId)?.venue ??
+                extractVenueFromInstrumentId(instrumentId);
+              deferredPersistAnomalyActive = true;
+              self.health.reportAnomaly({
+                code: "STORAGE_PERSIST_FAILED",
+                category: "storage",
+                severity: "error",
+                transient: false,
+                sourceLayer: "data-foundation",
+                ...(venue !== undefined ? { venue } : {}),
+                instrumentId,
+                streamKey: key,
+                ts: self.now(),
+                message:
+                  barTsEvent !== undefined
+                    ? `Failed to persist deferred closed bar for ${key} at ${barTsEvent}: ${message}`
+                    : `Deferred gap flush failed for ${key}: ${message}`,
+                metadata: {
+                  componentId: `storage:${key}`,
+                  ...(barTsEvent !== undefined ? { barTsEvent } : {}),
+                },
+              });
+            };
+
+            const resolveDeferredPersistAnomalyIfActive = (): void => {
+              if (!deferredPersistAnomalyActive) {
+                return;
+              }
+              deferredPersistAnomalyActive = false;
+              const venue =
+                self.tryResolveInstrument(instrumentId)?.venue ??
+                extractVenueFromInstrumentId(instrumentId);
+              self.health.resolveAnomaly({
+                code: "STORAGE_PERSIST_FAILED",
+                ...(venue !== undefined ? { venue } : {}),
+                instrumentId,
+                streamKey: key,
+                ts: self.now(),
+                reason: "deferred_persist_succeeded",
+              });
+            };
 
             const clearGapRetryTimer = (): void => {
               if (gapRetryTimer !== null) {
@@ -5277,9 +5325,9 @@ export class TalariaDataFoundation implements DataFoundation {
 
             const scheduleGapRetry = (retryUntilTs?: number): void => {
               if (
-                accessBlockedInPump ||
+                gapBackfillAccessBlocked ||
                 !isChannelActive() ||
-                pendingGapWindows.length === 0 ||
+                (pendingGapWindows.length === 0 && deferredClosedBars.size === 0) ||
                 gapRetryTimer !== null
               ) {
                 return;
@@ -5304,7 +5352,7 @@ export class TalariaDataFoundation implements DataFoundation {
               }
               gapRetryTimer = setTimeout(() => {
                 gapRetryTimer = null;
-                void flushPendingGaps().catch(() => {});
+                void flushPendingGaps().catch(reportDeferredPersistError);
               }, delayMs);
               gapRetryTimer.unref?.();
             };
@@ -5321,13 +5369,21 @@ export class TalariaDataFoundation implements DataFoundation {
               }
             };
 
-            const drainDeferredClosedBars = async (maxCompletedUntilTs: number): Promise<boolean> => {
+            const drainDeferredClosedBars = async (
+              maxCompletedUntilTs: number,
+            ): Promise<{
+              readonly enqueuedNewGap: boolean;
+              readonly persistFailed: boolean;
+              readonly errorMessage?: string;
+            }> => {
               let enqueuedNewGap = false;
+              let persistFailed = false;
+              let errorMessage: string | undefined;
               while (
                 deferredClosedBars.size > 0 &&
                 pendingGapWindows.length === 0 &&
                 isChannelActive() &&
-                !accessBlockedInPump
+                !gapBackfillAccessBlocked
               ) {
                 const nextTs = Array.from(deferredClosedBars.keys()).sort((a, b) => a - b)[0]!;
                 const bar = deferredClosedBars.get(nextTs)!;
@@ -5375,20 +5431,34 @@ export class TalariaDataFoundation implements DataFoundation {
                     break;
                   }
                 }
+                try {
+                  await self.persistClosedBarForTier(bar, shouldWriteArchive() ? "hot" : "viewing");
+                } catch (error) {
+                  persistFailed = true;
+                  errorMessage = error instanceof Error ? error.message : String(error);
+                  reportDeferredPersistError(error, nextTs);
+                  break;
+                }
                 deferredClosedBars.delete(nextTs);
-                await self.persistClosedBarForTier(bar, shouldWriteArchive() ? "hot" : "viewing");
-                if (!isChannelActive() || accessBlockedInPump) {
-                  return false;
+                if (!isChannelActive() || gapBackfillAccessBlocked) {
+                  return { enqueuedNewGap: false, persistFailed: false };
                 }
                 if (nextTs > lastClosedTsEvent) {
                   lastClosedTsEvent = nextTs;
                 }
               }
-              return enqueuedNewGap;
+              if (!persistFailed && deferredClosedBars.size === 0) {
+                resolveDeferredPersistAnomalyIfActive();
+              }
+              return {
+                enqueuedNewGap,
+                persistFailed,
+                ...(errorMessage !== undefined ? { errorMessage } : {}),
+              };
             };
 
             const flushPendingGaps = async (): Promise<void> => {
-              if (accessBlockedInPump) {
+              if (gapBackfillAccessBlocked) {
                 return;
               }
               if (gapFlushInFlight !== null) {
@@ -5403,12 +5473,18 @@ export class TalariaDataFoundation implements DataFoundation {
                 let rateLimitRetryUntilTs: number | undefined;
                 let maxCompletedUntilTs = -1;
                 let drainedEnqueuedGap = false;
+                let drainPersistFailed = false;
                 do {
                   gapFlushRequested = false;
                   drainedEnqueuedGap = false;
+                  drainPersistFailed = false;
                   failed = false;
                   rateLimitRetryUntilTs = undefined;
-                  while (pendingGapWindows.length > 0 && isChannelActive() && !accessBlockedInPump) {
+                  while (
+                    pendingGapWindows.length > 0 &&
+                    isChannelActive() &&
+                    !gapBackfillAccessBlocked
+                  ) {
                     const win = pendingGapWindows[0]!;
                     const fetchedSince = win.sinceTs;
                     const fetchedUntil = win.untilTs;
@@ -5447,12 +5523,12 @@ export class TalariaDataFoundation implements DataFoundation {
                           signal: channel.abortController.signal,
                           shouldContinue: () =>
                             isChannelActive() &&
-                            !accessBlockedInPump &&
+                            !gapBackfillAccessBlocked &&
                             (!writeArchive || shouldWriteArchive()),
                         },
                         writeArchive ? "hot" : "viewing",
                       );
-                      if (!isChannelActive() || accessBlockedInPump) {
+                      if (!isChannelActive() || gapBackfillAccessBlocked) {
                         return;
                       }
                       if (!res.degraded) {
@@ -5481,24 +5557,58 @@ export class TalariaDataFoundation implements DataFoundation {
                       }
                     } catch (error) {
                       if (isExchangeAccessBlockedError(error)) {
+                        // Decision A1: keep live WS streaming when REST gap backfill hits 451/403,
+                        // halt gap retries, report access-block anomaly, and block post-gap closed-bar
+                        // persistence so no sandwich gaps enter hot/viewing/cold stores.
                         blockedError = error;
-                        accessBlockedInPump = true;
-                        channel.endedByAccessBlock = true;
+                        gapBackfillAccessBlocked = true;
+                        gapBackfillAccessBlockedMessage =
+                          error instanceof Error ? error.message : String(error);
                         pendingGapWindows.length = 0;
                         deferredClosedBars.clear();
                         clearGapRetryTimer();
+                        const blockedStatus = parseExchangeAccessBlockedStatus(error);
+                        const blockedCode: ExchangeAccessErrorCode =
+                          error instanceof ExchangeAccessBlockedError
+                            ? error.code
+                            : blockedStatus === 403
+                              ? "EXCHANGE_ACCESS_FORBIDDEN"
+                              : "EXCHANGE_GEO_BLOCKED";
+                        const blockedVenue =
+                          (error instanceof ExchangeAccessBlockedError ? error.venue : undefined) ??
+                          self.tryResolveInstrument(instrumentId)?.venue ??
+                          extractVenueFromInstrumentId(instrumentId);
+                        self.health.reportAnomaly({
+                          code: blockedCode,
+                          category: "network",
+                          severity: "error",
+                          transient: false,
+                          sourceLayer: "data-foundation",
+                          ...(blockedVenue !== undefined ? { venue: blockedVenue } : {}),
+                          instrumentId,
+                          streamKey: key,
+                          ts: self.now(),
+                          message: gapBackfillAccessBlockedMessage,
+                          metadata: {
+                            componentId: `stream:${key}`,
+                            kind: "bars",
+                            ...(blockedStatus !== null ? { status: blockedStatus } : {}),
+                            ...(error instanceof ExchangeAccessBlockedError
+                              ? { scope: error.scope }
+                              : {}),
+                            phase: "gap_backfill",
+                          },
+                        });
                         self.updateFeedStatus(key, {
                           instrumentId,
                           timeframe,
                           kind: "bars",
-                          mode: "OFFLINE",
+                          mode: "STALE",
                           lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
                           reconnectAttempt,
                           gapCount,
-                          message: error instanceof Error ? error.message : String(error),
+                          message: gapBackfillAccessBlockedMessage,
                         });
-                        currentAttemptController?.abort(error);
-                        abortBackoff?.();
                         break;
                       }
                       const retryUntil = extractRetryUntilTsFromError(error, self.now());
@@ -5512,25 +5622,32 @@ export class TalariaDataFoundation implements DataFoundation {
                   }
                   if (
                     blockedError === null &&
-                    !accessBlockedInPump &&
+                    !gapBackfillAccessBlocked &&
                     !failed &&
                     pendingGapWindows.length === 0 &&
                     deferredClosedBars.size > 0
                   ) {
-                    drainedEnqueuedGap = await drainDeferredClosedBars(maxCompletedUntilTs);
+                    const drainResult = await drainDeferredClosedBars(maxCompletedUntilTs);
+                    drainedEnqueuedGap = drainResult.enqueuedNewGap;
+                    drainPersistFailed = drainResult.persistFailed;
+                    if (drainPersistFailed) {
+                      failed = true;
+                      lastErrorMessage =
+                        drainResult.errorMessage ?? "Failed to persist deferred closed bar";
+                    }
                   }
                 } while (
                   blockedError === null &&
-                  !accessBlockedInPump &&
+                  !gapBackfillAccessBlocked &&
                   (gapFlushRequested || drainedEnqueuedGap) &&
                   isChannelActive() &&
                   pendingGapWindows.length > 0 &&
                   !failed
                 );
-                if (blockedError !== null || accessBlockedInPump) {
+                if (blockedError !== null || gapBackfillAccessBlocked) {
                   return;
                 }
-                if (pendingGapWindows.length === 0) {
+                if (pendingGapWindows.length === 0 && !drainPersistFailed) {
                   gapRetryAttempt = 0;
                   rateLimitRetryCount = 0;
                   clearGapRetryTimer();
@@ -5571,7 +5688,7 @@ export class TalariaDataFoundation implements DataFoundation {
             };
 
             const enqueueGapAndFlush = (tickTsEvent: number): Promise<void> => {
-              if (!isChannelActive() || accessBlockedInPump) {
+              if (!isChannelActive() || gapBackfillAccessBlocked) {
                 return Promise.resolve();
               }
               const rawStart = barCloseTs(lastClosedTsEvent, timeframe);
@@ -5595,7 +5712,7 @@ export class TalariaDataFoundation implements DataFoundation {
                 const flushPromise = flushPendingGaps();
                 if (bridgeJobRange) {
                   return flushPromise.then(async () => {
-                    if (!isChannelActive() || accessBlockedInPump || !shouldWriteArchive()) {
+                    if (!isChannelActive() || gapBackfillAccessBlocked || !shouldWriteArchive()) {
                       return;
                     }
                     await self.enqueueGapBridgeJob(
@@ -5642,24 +5759,24 @@ export class TalariaDataFoundation implements DataFoundation {
                   woken = true;
                   wakeController.abort();
                 };
-                abortBackoff = () => {
-                  wakeController.abort();
-                };
                 inBackoff = true;
                 try {
                   await sleepWithAbort(ms, wakeController.signal);
                 } finally {
                   inBackoff = false;
-                  abortBackoff = null;
                   channel.wakeBackoff = undefined;
                   channel.abortController.signal.removeEventListener("abort", forwardParentAbort);
                 }
                 return woken;
               };
 
-              while (isChannelActive() && !accessBlockedInPump) {
+              while (isChannelActive()) {
                 const mode: FeedConnectionMode =
-                  reconnectAttempt > 0 ? "RECONNECTING" : self.feedMode;
+                  reconnectAttempt > 0
+                    ? "RECONNECTING"
+                    : gapBackfillAccessBlocked
+                      ? "STALE"
+                      : self.feedMode;
                 self.updateFeedStatus(key, {
                   instrumentId,
                   timeframe,
@@ -5668,10 +5785,12 @@ export class TalariaDataFoundation implements DataFoundation {
                   lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
                   reconnectAttempt,
                   gapCount,
+                  ...(gapBackfillAccessBlocked && gapBackfillAccessBlockedMessage !== undefined
+                    ? { message: gapBackfillAccessBlockedMessage }
+                    : {}),
                 });
 
                 const attemptController = new AbortController();
-                currentAttemptController = attemptController;
                 let manualReconnectRequested = false;
                 channel.abortAttempt = () => {
                   manualReconnectRequested = true;
@@ -5850,7 +5969,7 @@ export class TalariaDataFoundation implements DataFoundation {
                     attemptController.signal,
                     {
                       onReconnected: () => {
-                        if (accessBlockedInPump || !isChannelActive() || attemptController.signal.aborted) {
+                        if (gapBackfillAccessBlocked || !isChannelActive() || attemptController.signal.aborted) {
                           return;
                         }
                         awaitingSharedRecovery = false;
@@ -5862,12 +5981,12 @@ export class TalariaDataFoundation implements DataFoundation {
                         ) {
                           const closedEndTs = latestClosedBarEndTs(self.now(), timeframe);
                           if (closedEndTs > barCloseTs(lastClosedTsEvent, timeframe)) {
-                            void enqueueGapAndFlush(closedEndTs).catch(() => {});
+                            void enqueueGapAndFlush(closedEndTs).catch(reportDeferredPersistError);
                             return;
                           }
                         }
                         if (pendingGapWindows.length > 0) {
-                          void flushPendingGaps().catch(() => {});
+                          void flushPendingGaps().catch(reportDeferredPersistError);
                         }
                       },
                     },
@@ -5914,21 +6033,24 @@ export class TalariaDataFoundation implements DataFoundation {
                         !skipGapCheckForInitialTick &&
                         lastClosedTsEvent >= 0 &&
                         tick.tsEvent > barCloseTs(lastClosedTsEvent, timeframe);
-                      if (hasGapAhead) {
+                      if (gapBackfillAccessBlocked) {
+                        // Decision A1: do not persist post-gap closed bars while REST backfill is blocked
+                        // so no sandwich gaps enter hot/viewing/cold stores; live ticks continue flowing.
+                      } else if (hasGapAhead) {
                         const parsedClosedBar = BarRecordSchema.parse(tick.bar);
                         queueDeferredClosedBar(parsedClosedBar);
-                        void enqueueGapAndFlush(tick.tsEvent).catch(() => {});
+                        void enqueueGapAndFlush(tick.tsEvent).catch(reportDeferredPersistError);
                       } else if (pendingGapWindows.length > 0) {
                         const parsedClosedBar = BarRecordSchema.parse(tick.bar);
                         queueDeferredClosedBar(parsedClosedBar);
-                        void flushPendingGaps().catch(() => {});
+                        void flushPendingGaps().catch(reportDeferredPersistError);
                       } else {
                         const parsedClosedBar = BarRecordSchema.parse(tick.bar);
                         await self.persistClosedBarForTier(
                           parsedClosedBar,
                           shouldWriteArchive() ? "hot" : "viewing",
                         );
-                        if (accessBlockedInPump || !isChannelActive() || attemptController.signal.aborted) {
+                        if (!isChannelActive() || attemptController.signal.aborted) {
                           break;
                         }
                         if (tick.tsEvent > lastClosedTsEvent) {
@@ -5936,26 +6058,27 @@ export class TalariaDataFoundation implements DataFoundation {
                         }
                       }
                     } else if (
+                      !gapBackfillAccessBlocked &&
                       !skipGapCheckForInitialTick &&
                       lastClosedTsEvent >= 0 &&
                       tick.tsEvent > barCloseTs(lastClosedTsEvent, timeframe) &&
                       tick.tsEvent > lastIntraBarGapCheckTsEvent
                     ) {
                       lastIntraBarGapCheckTsEvent = tick.tsEvent;
-                      void enqueueGapAndFlush(tick.tsEvent).catch(() => {});
+                      void enqueueGapAndFlush(tick.tsEvent).catch(reportDeferredPersistError);
                     } else if (
                       recoveredFromReconnect &&
                       pendingGapWindows.length > 0 &&
                       !gapFlushInFlight &&
-                      !accessBlockedInPump
+                      !gapBackfillAccessBlocked
                     ) {
-                      void flushPendingGaps().catch(() => {});
+                      void flushPendingGaps().catch(reportDeferredPersistError);
                     }
 
-                    if (accessBlockedInPump || !isChannelActive() || attemptController.signal.aborted) {
+                    if (!isChannelActive() || attemptController.signal.aborted) {
                       break;
                     }
-                    if (!accessBlockedInPump && pendingGapWindows.length === 0) {
+                    if (!gapBackfillAccessBlocked && pendingGapWindows.length === 0) {
                       self.updateFeedStatus(key, {
                         instrumentId,
                         timeframe,
@@ -5973,7 +6096,6 @@ export class TalariaDataFoundation implements DataFoundation {
                 } catch (error) {
                   attemptError = error;
                 } finally {
-                  currentAttemptController = null;
                   channel.abortAttempt = undefined;
                   if (watchdogTimer !== null) {
                     clearInterval(watchdogTimer);
@@ -5982,7 +6104,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   channel.abortController.signal.removeEventListener("abort", forwardAbort);
                 }
 
-                if (!isChannelActive() || accessBlockedInPump) {
+                if (!isChannelActive()) {
                   break;
                 }
 
@@ -5993,7 +6115,7 @@ export class TalariaDataFoundation implements DataFoundation {
                 }
 
                 if (stalledByWatchdog) {
-                  if (shouldHealPreSubGap()) {
+                  if (!gapBackfillAccessBlocked && shouldHealPreSubGap()) {
                     const writeArchive = shouldWriteArchive();
                     await self
                       .ensureRecentHistory(instrumentId, timeframe, 200, {
@@ -6002,6 +6124,7 @@ export class TalariaDataFoundation implements DataFoundation {
                         signal: channel.abortController.signal,
                         shouldContinue: () =>
                           isChannelActive() &&
+                          !gapBackfillAccessBlocked &&
                           shouldHealPreSubGap() &&
                           (!writeArchive || shouldWriteArchive()),
                       })
@@ -6010,11 +6133,11 @@ export class TalariaDataFoundation implements DataFoundation {
                       break;
                     }
                     syncLastClosedAndPruneGaps();
-                  } else if (sessionLiveInitialized && lastClosedTsEvent >= 0) {
+                  } else if (!gapBackfillAccessBlocked && sessionLiveInitialized && lastClosedTsEvent >= 0) {
                     const closedEndTs = latestClosedBarEndTs(self.now(), timeframe);
                     if (closedEndTs > barCloseTs(lastClosedTsEvent, timeframe)) {
-                      await enqueueGapAndFlush(closedEndTs).catch(() => {});
-                      if (!isChannelActive() || accessBlockedInPump) {
+                      await enqueueGapAndFlush(closedEndTs).catch(reportDeferredPersistError);
+                      if (!isChannelActive()) {
                         break;
                       }
                     }
@@ -6026,7 +6149,7 @@ export class TalariaDataFoundation implements DataFoundation {
                     self.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
                   );
                   const woken = await sleepBackoff(backoff);
-                  if (!isChannelActive() || accessBlockedInPump) {
+                  if (!isChannelActive()) {
                     break;
                   }
                   if (woken) {
@@ -6075,7 +6198,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   self.initialBackoffMs * (1 << Math.min(reconnectAttempt - 1, 6)),
                 );
                 const woken = await sleepBackoff(backoff);
-                if (!isChannelActive() || accessBlockedInPump) {
+                if (!isChannelActive()) {
                   break;
                 }
                 if (woken) {

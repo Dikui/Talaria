@@ -1369,6 +1369,14 @@ export class DeterministicCore implements DeterministicCorePort {
       alert: saved,
     });
     await this.refreshManagedStreams();
+    if (
+      resolveAlertStatus(saved) === "active" &&
+      saved.enabled &&
+      isConsolidatableTimeframe(saved.timeframe) &&
+      this.conditionNeedsHistoricalWarmup(saved.condition)
+    ) {
+      void this.requestLazyWarmup(saved.instrumentId, saved.timeframe, 250).catch(() => {});
+    }
     return saved;
   }
 
@@ -1516,7 +1524,7 @@ export class DeterministicCore implements DeterministicCorePort {
     return wl.instrumentIds;
   }
 
-  private conditionNeedsHistoricalWarmup(condition: WatchlistAlertCondition): boolean {
+  private conditionNeedsHistoricalWarmup(condition: AlertCondition | WatchlistAlertCondition): boolean {
     return condition.kind === "indicator_condition" || condition.kind === "plugin_signal";
   }
 
@@ -3070,16 +3078,12 @@ export class DeterministicCore implements DeterministicCorePort {
   ): Promise<readonly AlertTriggerEvent[]> {
     const isSynthesized = options.synthesized === true;
     const isWatchlistOnly = this.isWatchlistOnlyStream(tick.instrumentId, tick.timeframe);
-    const localOnlyEval = isSynthesized || isWatchlistOnly;
+    const localOnlyEval = isWatchlistOnly;
     if (isSynthesized) {
       if (tick.isBarClosed) {
         this.dataFoundation.ingestSynthesizedClosedBar?.(tick.bar);
       } else {
-        (
-          this.dataFoundation as {
-            recordSynthesizedFormingTick?: (t: MarketTickEvent) => void;
-          }
-        ).recordSynthesizedFormingTick?.(tick);
+        this.dataFoundation.recordSynthesizedFormingTick?.(tick);
       }
     }
 

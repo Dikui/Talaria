@@ -2000,4 +2000,138 @@ describe("warmupViewingHistory", () => {
     acBook.abort();
     await bookPump;
   });
+
+  it("never promotes a trade- or quote-mutated forming preview to isClosed=true when the close frame is skipped", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const t0 = Date.UTC(2026, 11, 20, 11, 0, 0);
+    let nowTs = t0 + 1_000;
+    const sockets: FakeMuxSocket[] = [];
+
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => nowTs,
+      combinedStreamControlPaceMs: 5,
+      tradeFormingThrottleMs: 0,
+      combinedStreamWsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      fetchFn: async () => Response.json([]),
+    });
+    cleanups.push(() => feed.close());
+
+    const ticks: MarketTickEvent[] = [];
+    const ac = new AbortController();
+    const pump = (async () => {
+      for await (const tick of feed.streamBars(btc, "1m", ac.signal)) {
+        ticks.push(tick);
+      }
+    })();
+
+    await vi.advanceTimersByTimeAsync(1);
+    sockets[0]!.open();
+    await vi.advanceTimersByTimeAsync(20);
+
+    // Bar t0 opens natively
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@kline_1m",
+        data: {
+          k: {
+            t: t0, T: t0 + 59_999, s: "BTCUSDT", i: "1m",
+            o: "95000", h: "95010", l: "94990", c: "95005",
+            v: "10", x: false,
+          },
+        },
+      }),
+    });
+    // Trade mutates forming preview of t0
+    nowTs = t0 + 2_000;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@aggTrade",
+        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "95300.5", q: "1" },
+      }),
+    });
+    // Close frame (k.x=true) for t0 is skipped; contiguous next bar t0+60s arrives
+    nowTs = t0 + 60_500;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@kline_1m",
+        data: {
+          k: {
+            t: t0 + 60_000, T: t0 + 119_999, s: "BTCUSDT", i: "1m",
+            o: "95100", h: "95120", l: "95090", c: "95110",
+            v: "3", x: false,
+          },
+        },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    // t0 MUST NOT be fabricated as closed from the trade-mutated preview
+    expect(ticks.filter((t) => t.tsEvent === t0 && t.isBarClosed)).toHaveLength(0);
+    expect(ticks.some((t) => t.tsEvent === t0 && !t.isBarClosed && t.bar.close === "95300.5")).toBe(true);
+    expect(ticks.some((t) => t.tsEvent === t0 + 60_000 && !t.isBarClosed)).toBe(true);
+
+    // Unmodified bar t0+60s (never trade-mutated) keeps existing behavior when t0+120s arrives
+    nowTs = t0 + 120_500;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@kline_1m",
+        data: {
+          k: {
+            t: t0 + 120_000, T: t0 + 179_999, s: "BTCUSDT", i: "1m",
+            o: "95110", h: "95130", l: "95100", c: "95120",
+            v: "4", x: false,
+          },
+        },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(ticks.filter((t) => t.tsEvent === t0 + 60_000 && t.isBarClosed)).toHaveLength(1);
+
+    // Authoritative kline frame clears dirtyByTrade so a subsequent unmodified skip closes cleanly
+    nowTs = t0 + 121_000;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@aggTrade",
+        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "95500", q: "1" },
+      }),
+    });
+    nowTs = t0 + 122_000;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@kline_1m",
+        data: {
+          k: {
+            t: t0 + 120_000, T: t0 + 179_999, s: "BTCUSDT", i: "1m",
+            o: "95110", h: "95500", l: "95100", c: "95500",
+            v: "6", x: false,
+          },
+        },
+      }),
+    });
+    nowTs = t0 + 180_500;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@kline_1m",
+        data: {
+          k: {
+            t: t0 + 180_000, T: t0 + 239_999, s: "BTCUSDT", i: "1m",
+            o: "95500", h: "95510", l: "95490", c: "95505",
+            v: "1", x: false,
+          },
+        },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    const closedAfterAuth = ticks.filter((t) => t.tsEvent === t0 + 120_000 && t.isBarClosed);
+    expect(closedAfterAuth).toHaveLength(1);
+    expect(closedAfterAuth[0]!.bar.volume).toBe("6");
+
+    ac.abort();
+    await pump;
+  });
 });
