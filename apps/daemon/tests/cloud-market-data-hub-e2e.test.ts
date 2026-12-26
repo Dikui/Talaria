@@ -1,0 +1,785 @@
+/**
+ * End-to-end resilience & accuracy verification connecting a real in-process
+ * `MarketHubServer` (loaded from `apps/market-hub/dist/index.js`) to local
+ * `TalariaDataFoundation` + `DeterministicCore` + `SystemHealthMonitor` via
+ * `RemoteHubMarketFeed`.
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  assertDecimalStr,
+  isInstrumentAlertsPaused,
+  type BarRecord,
+  type DerivativeKind,
+  type Instrument,
+  type MarketTickEvent,
+  type Timeframe,
+} from "@talaria/types";
+import {
+  DEFAULT_INSTRUMENTS,
+  RemoteHubMarketFeed,
+  TalariaDataFoundation,
+  addExchangeDecimal,
+  barCloseTs,
+  formatBarChannel,
+  type HistoricalBarsFetchResult,
+  type HistoricalQueryOptions,
+  type MarketFeed,
+  type RemoteHubResumeResetEvent,
+  type WebSocketLike,
+} from "@talaria/data-foundation";
+import { ExchangeAccessBlockedError } from "@talaria/data-foundation/feeds";
+import { DeterministicCore, PluginRegistry } from "@talaria/core";
+import { SystemHealthMonitor } from "@talaria/health";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORKSPACE_ROOT = path.resolve(__dirname, "../../..");
+const WORKSPACE_PLUGINS_DIR = path.join(WORKSPACE_ROOT, "plugins");
+
+const TOKEN = "e2e-cloud-hub-secret-2026";
+const BINANCE_ID = "BINANCE:BTC-USDT-PERP";
+const OKX_ID = "OKX:BTC-USDT-PERP";
+const BINANCE_BTC: Instrument = DEFAULT_INSTRUMENTS.find((i) => i.instrumentId === BINANCE_ID)!;
+const OKX_BTC: Instrument = DEFAULT_INSTRUMENTS.find((i) => i.instrumentId === OKX_ID)!;
+
+// Aligned 15-minute UTC boundary (2023-11-14T22:15:00.000Z)
+const BASE_15M_TS = 1_700_000_100_000;
+const ONE_MIN_MS = 60_000;
+
+interface TestWsLike extends WebSocketLike {
+  terminate(): void;
+  once(event: "unexpected-response", listener: (req: unknown, res: { readonly statusCode?: number }) => void): void;
+  once(event: "open" | "error", listener: (arg?: unknown) => void): void;
+}
+
+type TestWsCtor = new (
+  url: string,
+  opts?: { readonly headers?: Readonly<Record<string, string>> },
+) => TestWsLike;
+
+interface StartedHubLike {
+  readonly baseUrl: string;
+  readonly wsUrl: string;
+  readonly hubBootId: string;
+  readonly store: {
+    append(event: {
+      readonly channel: string;
+      readonly venue: string;
+      readonly kind: "bar" | "derivative" | "ticker";
+      readonly tsEvent: number;
+      readonly tsAvailable: number;
+      readonly payload: unknown;
+    }): { readonly seq: number };
+  };
+  readonly collector: {
+    recordUpstreamHttpFailure(venue: string, scope: string, err: unknown): void;
+  };
+  close(): Promise<void>;
+}
+
+interface HubModuleLike {
+  startMarketHubServer(options: {
+    readonly port: number;
+    readonly authToken: string;
+    readonly dataDir: string;
+    readonly maxReplayChunkSize?: number;
+    readonly barsCacheTtlMs?: number;
+    readonly derivativesCacheTtlMs?: number;
+    readonly now?: () => number;
+    readonly venueFeeds: Readonly<Record<string, MarketFeed>>;
+  }): Promise<StartedHubLike>;
+}
+
+async function loadHubModule(): Promise<HubModuleLike> {
+  const url = pathToFileURL(path.join(WORKSPACE_ROOT, "apps/market-hub/dist/index.js")).href;
+  return (await import(url)) as HubModuleLike;
+}
+
+function loadWsCtor(): TestWsCtor {
+  const hubPkgPath = path.join(WORKSPACE_ROOT, "apps/market-hub/package.json");
+  const hubReq = createRequire(hubPkgPath);
+  const wsMod = hubReq("ws") as { readonly WebSocket: TestWsCtor };
+  return wsMod.WebSocket;
+}
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-hub-e2e-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+class PushQueue<T> {
+  private readonly items: T[] = [];
+  private readonly waiters: Array<(result: IteratorResult<T>) => void> = [];
+  private ended = false;
+
+  push(item: T): void {
+    if (this.ended) return;
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter({ value: item, done: false });
+      return;
+    }
+    this.items.push(item);
+  }
+
+  close(): void {
+    this.ended = true;
+    while (this.waiters.length > 0) {
+      this.waiters.shift()!({ value: undefined as unknown as T, done: true });
+    }
+  }
+
+  async *iterate(signal?: AbortSignal): AsyncGenerator<T> {
+    const onAbort = (): void => {
+      while (this.waiters.length > 0) {
+        this.waiters.shift()!({ value: undefined as unknown as T, done: true });
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      while (!signal?.aborted && !this.ended) {
+        if (this.items.length > 0) {
+          yield this.items.shift()!;
+          continue;
+        }
+        const next = await new Promise<IteratorResult<T>>((resolve) => {
+          this.waiters.push(resolve);
+        });
+        if (next.done || signal?.aborted) {
+          return;
+        }
+        yield next.value;
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+class MockUpstreamFeed implements MarketFeed {
+  readonly barQueues = new Map<string, PushQueue<MarketTickEvent>>();
+  readonly barStreamSubscriptions: string[] = [];
+  readonly barFetchCalls: string[] = [];
+  historicalBars: BarRecord[] = [];
+
+  constructor(private readonly instruments: readonly Instrument[]) {}
+
+  barQueue(instrumentId: string, timeframe: Timeframe): PushQueue<MarketTickEvent> {
+    const key = `${instrumentId}:${timeframe}`;
+    let q = this.barQueues.get(key);
+    if (!q) {
+      q = new PushQueue();
+      this.barQueues.set(key, q);
+    }
+    return q;
+  }
+
+  async fetchHistoricalBars(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options?: HistoricalQueryOptions,
+  ): Promise<readonly BarRecord[]> {
+    return (await this.fetchHistoricalBarsWithMeta(instrument, timeframe, options)).bars;
+  }
+
+  async fetchHistoricalBarsWithMeta(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options?: HistoricalQueryOptions,
+  ): Promise<HistoricalBarsFetchResult> {
+    this.barFetchCalls.push(`${instrument.instrumentId}:${timeframe}`);
+    const sinceTs = options?.sinceTs ?? 0;
+    const untilTs = options?.untilTs ?? Number.MAX_SAFE_INTEGER;
+    return {
+      bars: this.historicalBars.filter(
+        (b) =>
+          b.instrumentId === instrument.instrumentId &&
+          b.timeframe === timeframe &&
+          b.tsEvent >= sinceTs &&
+          b.tsEvent <= untilTs,
+      ),
+    };
+  }
+
+  async fetchHistoricalDerivatives(_inst: Instrument, _kinds: readonly DerivativeKind[]) {
+    return [];
+  }
+
+  streamBars(instrument: Instrument, timeframe: Timeframe, signal?: AbortSignal) {
+    this.barStreamSubscriptions.push(`${instrument.instrumentId}:${timeframe}`);
+    return this.barQueue(instrument.instrumentId, timeframe).iterate(signal);
+  }
+
+  async discoverInstruments(): Promise<readonly Instrument[]> {
+    return this.instruments;
+  }
+
+  async close(): Promise<void> {
+    for (const q of this.barQueues.values()) q.close();
+  }
+}
+
+function make1mBar(params: {
+  readonly instrumentId?: string;
+  readonly tsEvent: number;
+  readonly tsAvailable?: number;
+  readonly open: string;
+  readonly high: string;
+  readonly low: string;
+  readonly close: string;
+  readonly volume?: string;
+  readonly quoteVolume?: string;
+  readonly takerBuyVolume?: string;
+  readonly isClosed?: boolean;
+}): BarRecord {
+  const tsAvailable = params.tsAvailable ?? params.tsEvent + ONE_MIN_MS;
+  return {
+    instrumentId: params.instrumentId ?? BINANCE_ID,
+    timeframe: "1m",
+    tsEvent: params.tsEvent,
+    tsAvailable,
+    open: assertDecimalStr(params.open),
+    high: assertDecimalStr(params.high),
+    low: assertDecimalStr(params.low),
+    close: assertDecimalStr(params.close),
+    volume: assertDecimalStr(params.volume ?? "1.25"),
+    quoteVolume: assertDecimalStr(params.quoteVolume ?? "120000.5"),
+    takerBuyVolume: assertDecimalStr(params.takerBuyVolume ?? "0.75"),
+    isClosed: params.isClosed ?? true,
+  };
+}
+
+function makeTick(bar: BarRecord): MarketTickEvent {
+  return {
+    instrumentId: bar.instrumentId,
+    timeframe: bar.timeframe,
+    tsEvent: bar.tsEvent,
+    tsAvailable: bar.tsAvailable,
+    bar,
+    isBarClosed: bar.isClosed,
+  };
+}
+
+async function waitForCondition(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+async function createLocalStack(options: {
+  readonly hubUrl: string;
+  readonly authToken: string;
+  readonly now: () => number;
+  readonly wsFactory?: (url: string, headers: Readonly<Record<string, string>>) => WebSocketLike;
+  readonly onResumeReset?: (event: RemoteHubResumeResetEvent) => void;
+}) {
+  const dataDir = makeTempDir();
+  const healthMonitor = new SystemHealthMonitor({ dbPath: ":memory:", now: options.now });
+  const feed = new RemoteHubMarketFeed({
+    hubUrl: options.hubUrl,
+    authToken: options.authToken,
+    health: healthMonitor,
+    now: options.now,
+    reconnectBaseMs: 30,
+    reconnectMaxMs: 60,
+    ...(options.wsFactory ? { wsFactory: options.wsFactory } : {}),
+    ...(options.onResumeReset ? { onResumeReset: options.onResumeReset } : {}),
+  });
+  const dataFoundation = new TalariaDataFoundation({
+    dataDir,
+    feed,
+    health: healthMonitor,
+    autoBackfillOnEmpty: false,
+    now: options.now,
+  });
+  const registry = new PluginRegistry({
+    pluginsDir: WORKSPACE_PLUGINS_DIR,
+    userPluginsDir: path.join(dataDir, "user-plugins"),
+  });
+  const core = new DeterministicCore({
+    dataFoundation,
+    registry,
+    dbPath: path.join(dataDir, "core_state.sqlite"),
+    healthReporter: healthMonitor,
+    healthReader: healthMonitor,
+    enableMarketScanner: false,
+    now: options.now,
+  });
+  await core.initialize();
+  cleanups.push(async () => {
+    core.close();
+    await dataFoundation.close();
+    await healthMonitor.close();
+  });
+  return { dataDir, healthMonitor, feed, dataFoundation, core };
+}
+
+function queryPitBars(
+  df: TalariaDataFoundation,
+  instrumentId: string,
+  timeframe: Timeframe,
+  cutoffTs: number,
+) {
+  return df.queryPit({
+    instrumentId,
+    timeframe,
+    cutoffTs,
+    limitBars: 200,
+    includeDerivatives: false,
+  });
+}
+
+describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
+  it("recovers from forced WSS disconnect and simulated 10-minute laptop sleep via seq replay with zero duplicates, gaps, or HTTP bar fetches", async () => {
+    const hubMod = await loadHubModule();
+    const WsCtor = loadWsCtor();
+    const binance = new MockUpstreamFeed([BINANCE_BTC]);
+    const okx = new MockUpstreamFeed([OKX_BTC]);
+    const nowTs = BASE_15M_TS + 20 * ONE_MIN_MS;
+
+    const hub = await hubMod.startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      maxReplayChunkSize: 2,
+      venueFeeds: { binance, okx },
+      now: () => nowTs,
+    });
+    cleanups.push(() => hub.close());
+
+    const sockets: TestWsLike[] = [];
+    const stack = await createLocalStack({
+      hubUrl: hub.baseUrl,
+      authToken: TOKEN,
+      now: () => nowTs,
+      wsFactory: (url, headers) => {
+        const ws = new WsCtor(url, { headers });
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    await stack.dataFoundation.promoteToArchivedDataset(BINANCE_ID, "pinned_collector");
+    await stack.core.setFocusedStreams([{ instrumentId: BINANCE_ID, timeframe: "1m" }]);
+    await waitForCondition(() => stack.feed.isConnected && sockets.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Seed initial closed bar 0 live (canonical BINANCE:BTC-USDT-PERP priceScale = 1, tick = 0.1).
+    const bar0 = make1mBar({
+      tsEvent: BASE_15M_TS,
+      open: "95000.0",
+      high: "95010.0",
+      low: "94990.0",
+      close: "95005.2",
+    });
+    binance.barQueue(BINANCE_ID, "1m").push(makeTick(bar0));
+    await waitForCondition(async () => {
+      const snap = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", nowTs);
+      return snap.bars.length === 1 && stack.feed.lastSeq === 1;
+    });
+
+    // (a) Forced WSS disconnect -> 2 missed closed bars replayed cleanly with 0 HTTP fetches.
+    const ch = formatBarChannel(BINANCE_ID, "1m");
+    sockets[0]!.terminate();
+    await waitForCondition(() => !stack.feed.isConnected);
+    for (let i = 1; i <= 2; i += 1) {
+      const b = make1mBar({
+        tsEvent: BASE_15M_TS + i * ONE_MIN_MS,
+        open: "95005.2",
+        high: `9501${i}.5`,
+        low: "94995.0",
+        close: `9501${i}.1`,
+      });
+      hub.store.append({
+        channel: ch,
+        venue: "binance",
+        kind: "bar",
+        tsEvent: b.tsEvent,
+        tsAvailable: b.tsAvailable,
+        payload: makeTick(b),
+      });
+    }
+    await waitForCondition(async () => {
+      const snap = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", nowTs);
+      return snap.bars.length === 3 && stack.feed.lastSeq === 3;
+    });
+
+    // (b) Simulated 10-minute laptop sleep/wake -> 10 closed 1m bars buffered & caught up <2s.
+    const socketBeforeSleep = sockets[sockets.length - 1]!;
+    socketBeforeSleep.terminate();
+    await waitForCondition(() => !stack.feed.isConnected);
+    const wakeStart = Date.now();
+    for (let i = 3; i < 13; i += 1) {
+      const b = make1mBar({
+        tsEvent: BASE_15M_TS + i * ONE_MIN_MS,
+        open: "95010.0",
+        high: `${95020 + i}.0`,
+        low: "95000.0",
+        close: `${95015 + i}.4`,
+      });
+      hub.store.append({
+        channel: ch,
+        venue: "binance",
+        kind: "bar",
+        tsEvent: b.tsEvent,
+        tsAvailable: b.tsAvailable,
+        payload: makeTick(b),
+      });
+    }
+
+    await waitForCondition(async () => {
+      const snap = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", nowTs);
+      return snap.bars.length === 13 && stack.feed.lastSeq === 13;
+    });
+    const catchupMs = Date.now() - wakeStart;
+    expect(catchupMs).toBeLessThan(2_000);
+
+    const finalSnap = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", nowTs);
+    expect(finalSnap.bars.map((b) => b.tsEvent)).toEqual(
+      Array.from({ length: 13 }, (_, idx) => BASE_15M_TS + idx * ONE_MIN_MS),
+    );
+    expect(finalSnap.bars[12]!.close).toBe("95027.4");
+    expect(binance.barFetchCalls).toHaveLength(0);
+    expect(
+      stack.healthMonitor
+        .listAnomalies({ status: "active" })
+        .some((a) => a.code === "HUB_CONNECTION_LOST"),
+    ).toBe(false);
+  });
+
+  it("recovers from Hub DB wipe (hubBootId rotation) via resume_reset + HTTP backfill while preserving exact DecimalStr and append-only bitemporal revisions", async () => {
+    const hubMod = await loadHubModule();
+    const binance = new MockUpstreamFeed([BINANCE_BTC]);
+    const okx = new MockUpstreamFeed([OKX_BTC]);
+    const bar0Ts = BASE_15M_TS;
+    const bar1Ts = BASE_15M_TS + ONE_MIN_MS;
+    const bar1InitialAvail = bar1Ts + ONE_MIN_MS;
+    const bar1RevisionAvail = bar1Ts + 3 * ONE_MIN_MS;
+    const clockTs = BASE_15M_TS + 10 * ONE_MIN_MS;
+
+    const hub1 = await hubMod.startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      barsCacheTtlMs: 0,
+      venueFeeds: { binance, okx },
+      now: () => clockTs,
+    });
+    const hubPort = Number.parseInt(new URL(hub1.baseUrl).port, 10);
+
+    const resets: RemoteHubResumeResetEvent[] = [];
+    const stack = await createLocalStack({
+      hubUrl: hub1.baseUrl,
+      authToken: TOKEN,
+      now: () => clockTs,
+      onResumeReset: (ev) => resets.push(ev),
+    });
+
+    await stack.dataFoundation.promoteToArchivedDataset(BINANCE_ID, "pinned_collector");
+    await stack.core.setFocusedStreams([{ instrumentId: BINANCE_ID, timeframe: "1m" }]);
+    await waitForCondition(() => stack.feed.isConnected);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const bar0 = make1mBar({
+      tsEvent: bar0Ts,
+      tsAvailable: bar0Ts + ONE_MIN_MS,
+      open: "97000.0",
+      high: "97010.0",
+      low: "96990.0",
+      close: "97001.1",
+    });
+    const bar1Initial = make1mBar({
+      tsEvent: bar1Ts,
+      tsAvailable: bar1InitialAvail,
+      open: "97001.1",
+      high: "97020.0",
+      low: "96995.0",
+      close: "97010.2",
+    });
+    binance.barQueue(BINANCE_ID, "1m").push(makeTick(bar0));
+    binance.barQueue(BINANCE_ID, "1m").push(makeTick(bar1Initial));
+
+    await waitForCondition(async () => {
+      const snap = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", bar1InitialAvail);
+      return snap.bars.length === 2;
+    });
+
+    // Wipe Hub DB by closing hub1 and starting hub2 with a fresh empty dataDir on the same port.
+    const oldBootId = hub1.hubBootId;
+    await hub1.close();
+
+    const bar1Revision = make1mBar({
+      tsEvent: bar1Ts,
+      tsAvailable: bar1RevisionAvail,
+      open: "97001.1",
+      high: "97130.0",
+      low: "96995.0",
+      close: "97123.5",
+    });
+    const bar2 = make1mBar({
+      tsEvent: BASE_15M_TS + 2 * ONE_MIN_MS,
+      tsAvailable: BASE_15M_TS + 3 * ONE_MIN_MS + 10_000,
+      open: "97123.5",
+      high: "97200.0",
+      low: "97100.0",
+      close: "97150.9",
+    });
+    binance.historicalBars = [bar0, bar1Revision, bar2];
+
+    const hub2 = await hubMod.startMarketHubServer({
+      port: hubPort,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      barsCacheTtlMs: 0,
+      venueFeeds: { binance, okx },
+      now: () => clockTs,
+    });
+    cleanups.push(() => hub2.close());
+    expect(hub2.hubBootId).not.toBe(oldBootId);
+
+    await waitForCondition(async () => {
+      if (!resets.some((r) => r.reason === "boot_mismatch")) return false;
+      const snap = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", clockTs);
+      return snap.bars.length === 3 && snap.bars[1]?.close === "97123.5";
+    });
+
+    expect(stack.feed.hubBootId).toBe(hub2.hubBootId);
+    expect(binance.barFetchCalls.length).toBeGreaterThanOrEqual(1);
+
+    // Earlier Point-in-Time Snapshot MUST still return the original revision of bar1!
+    const earlierPit = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", bar1InitialAvail);
+    expect(earlierPit.bars).toHaveLength(2);
+    expect(earlierPit.bars[1]!.close).toBe("97010.2");
+
+    const latestPit = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", clockTs);
+    expect(latestPit.bars).toHaveLength(3);
+    expect(latestPit.bars[1]!.close).toBe("97123.5");
+    expect(latestPit.bars[2]!.close).toBe("97150.9");
+  });
+
+  it("isolates single-venue upstream stalls in SystemHealthMonitor and rejects invalid Bearer tokens with 401", async () => {
+    const hubMod = await loadHubModule();
+    const binance = new MockUpstreamFeed([BINANCE_BTC]);
+    const okx = new MockUpstreamFeed([OKX_BTC]);
+    const nowTs = BASE_15M_TS + 5 * ONE_MIN_MS;
+
+    const hub = await hubMod.startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      venueFeeds: { binance, okx },
+      now: () => nowTs,
+    });
+    cleanups.push(() => hub.close());
+
+    // (e) Invalid Bearer token rejected with 401 on HTTP and WSS upgrade.
+    const badHttp = await fetch(`${hub.baseUrl}/api/v1/health`, {
+      headers: { Authorization: "Bearer invalid-token" },
+    });
+    expect(badHttp.status).toBe(401);
+
+    const WsCtor = loadWsCtor();
+    const badWsStatus = await new Promise<number>((resolve, reject) => {
+      const ws = new WsCtor(hub.wsUrl, {
+        headers: { Authorization: "Bearer invalid-token" },
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        resolve(res.statusCode ?? 0);
+        ws.terminate();
+      });
+      ws.once("open", () => reject(new Error("Should reject invalid token")));
+      ws.once("error", () => {});
+    });
+    expect(badWsStatus).toBe(401);
+
+    const badStack = await createLocalStack({
+      hubUrl: hub.baseUrl,
+      authToken: "invalid-token",
+      now: () => nowTs,
+    });
+    await expect(badStack.feed.fetchHubHealth()).rejects.toThrow(/401/);
+    expect(
+      badStack.healthMonitor
+        .listAnomalies({ status: "active" })
+        .some((a) => a.code === "HUB_AUTH_FAILED" && a.severity === "critical"),
+    ).toBe(true);
+
+    // (d) Single-venue OKX 451 stall leaves Hub link and Binance stream healthy.
+    const okStack = await createLocalStack({
+      hubUrl: hub.baseUrl,
+      authToken: TOKEN,
+      now: () => nowTs,
+    });
+    await okStack.dataFoundation.promoteToArchivedDataset(BINANCE_ID, "pinned_collector");
+    await okStack.core.setFocusedStreams([{ instrumentId: BINANCE_ID, timeframe: "1m" }]);
+    await waitForCondition(() => okStack.feed.isConnected);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    hub.collector.recordUpstreamHttpFailure(
+      "okx",
+      "http:bars:OKX:BTC-USDT-PERP",
+      new ExchangeAccessBlockedError({
+        venue: "okx",
+        scope: "rest:bars",
+        status: 451,
+        code: "EXCHANGE_GEO_BLOCKED",
+        message: "HTTP 451 restricted location",
+      }),
+    );
+
+    await waitForCondition(() =>
+      okStack.healthMonitor
+        .listAnomalies({ status: "active" })
+        .some((a) => a.code === "HUB_VENUE_DEGRADED" && a.venue === "okx"),
+    );
+
+    const active = okStack.healthMonitor.listAnomalies({ status: "active" });
+    expect(active.some((a) => a.code === "HUB_CONNECTION_LOST")).toBe(false);
+    expect(isInstrumentAlertsPaused(OKX_ID, active)).toBe(true);
+    expect(isInstrumentAlertsPaused(BINANCE_ID, active)).toBe(false);
+
+    // Binance keeps streaming live closed bars unaffected by OKX outage.
+    const b = make1mBar({
+      tsEvent: BASE_15M_TS,
+      open: "95100.0",
+      high: "95120.0",
+      low: "95090.0",
+      close: "95111.5",
+    });
+    binance.barQueue(BINANCE_ID, "1m").push(makeTick(b));
+    await waitForCondition(async () => {
+      const snap = await queryPitBars(okStack.dataFoundation, BINANCE_ID, "1m", nowTs);
+      return snap.bars.length === 1 && snap.bars[0]!.close === "95111.5";
+    });
+  });
+
+  it("consolidates intraday 5m and 15m streams from 1m over RemoteHubMarketFeed deterministically and satisfies Point-in-Time invariants", async () => {
+    const hubMod = await loadHubModule();
+    const binance = new MockUpstreamFeed([BINANCE_BTC]);
+    const okx = new MockUpstreamFeed([OKX_BTC]);
+    const nowTs = BASE_15M_TS + 20 * ONE_MIN_MS;
+
+    const hub = await hubMod.startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      venueFeeds: { binance, okx },
+      now: () => nowTs,
+    });
+    cleanups.push(() => hub.close());
+
+    const stack = await createLocalStack({
+      hubUrl: hub.baseUrl,
+      authToken: TOKEN,
+      now: () => nowTs,
+    });
+    await stack.dataFoundation.promoteToArchivedDataset(BINANCE_ID, "pinned_collector");
+    await stack.core.setFocusedStreams([
+      { instrumentId: BINANCE_ID, timeframe: "5m" },
+      { instrumentId: BINANCE_ID, timeframe: "15m" },
+    ]);
+    await waitForCondition(() => stack.feed.isConnected);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Only the 1m base stream should be subscribed upstream — no duplicate native 5m or 15m streams.
+    expect(binance.barStreamSubscriptions).toEqual([`${BINANCE_ID}:1m`]);
+
+    // Emit 15 deterministic 1m closed bars covering [BASE_15M_TS, BASE_15M_TS + 15m).
+    const oneMinBars: BarRecord[] = [];
+    for (let i = 0; i < 15; i += 1) {
+      const openPx = `${95000 + i * 10}.0`;
+      const highPx = `${95020 + i * 10}.5`;
+      const lowPx = `${94990 + i * 10}.2`;
+      const closePx = `${95008 + i * 10}.7`;
+      const bar = make1mBar({
+        tsEvent: BASE_15M_TS + i * ONE_MIN_MS,
+        tsAvailable: barCloseTs(BASE_15M_TS + i * ONE_MIN_MS, "1m"),
+        open: openPx,
+        high: highPx,
+        low: lowPx,
+        close: closePx,
+        volume: "2.0",
+        quoteVolume: "190000.25",
+        takerBuyVolume: "1.25",
+      });
+      oneMinBars.push(bar);
+      binance.barQueue(BINANCE_ID, "1m").push(makeTick(bar));
+    }
+
+    await waitForCondition(async () => {
+      const snap5m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "5m", nowTs);
+      const snap15m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "15m", nowTs);
+      return snap5m.bars.length === 3 && snap15m.bars.length === 1;
+    });
+
+    const full5m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "5m", nowTs);
+    const full15m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "15m", nowTs);
+
+    // Verify exact deterministic DecimalStr aggregation for first 5m bucket [0..4].
+    const expected5mVol = addExchangeDecimal(
+      addExchangeDecimal(assertDecimalStr("2.0"), assertDecimalStr("2.0")),
+      addExchangeDecimal(
+        assertDecimalStr("2.0"),
+        addExchangeDecimal(assertDecimalStr("2.0"), assertDecimalStr("2.0")),
+      ),
+    );
+    expect(full5m.bars[0]).toMatchObject({
+      tsEvent: BASE_15M_TS,
+      open: "95000",
+      high: "95060.5",
+      low: "94990.2",
+      close: "95048.7",
+      volume: expected5mVol,
+      isClosed: true,
+    });
+
+    // Verify exact deterministic DecimalStr aggregation for 15m bucket [0..14].
+    expect(full15m.bars[0]).toMatchObject({
+      tsEvent: BASE_15M_TS,
+      open: "95000",
+      high: "95160.5",
+      low: "94990.2",
+      close: "95148.7",
+      volume: "30",
+      isClosed: true,
+    });
+
+    // Point-in-Time Snapshot invariance: cutoff right after first 5m bar excludes later 5m and 15m bars.
+    const first5mCutoff = barCloseTs(BASE_15M_TS + 4 * ONE_MIN_MS, "1m");
+    const pit5m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "5m", first5mCutoff);
+    const pit15m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "15m", first5mCutoff);
+    expect(pit5m.bars).toHaveLength(1);
+    expect(pit5m.bars[0]!.tsEvent).toBe(BASE_15M_TS);
+    expect(pit5m.bars[0]!.close).toBe("95048.7");
+    expect(pit15m.bars).toHaveLength(0);
+  });
+});

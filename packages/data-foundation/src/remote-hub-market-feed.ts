@@ -1252,9 +1252,6 @@ export class RemoteHubMarketFeed implements MarketFeed {
             entry.dispatch(synthFrame);
           }
         }
-        for (const entry of [...entries]) {
-          entry.onReconnected?.();
-        }
       } else if (parsed.kind === "derivatives") {
         let inst = this.knownInstruments.get(parsed.instrumentId);
         if (!inst) {
