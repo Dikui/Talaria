@@ -13,6 +13,7 @@ import {
   RateLimitCooldownError,
   deriveCoverageFromBars,
   extractRetryUntilTsFromError,
+  extractVenueFromInstrumentId,
   parseExchangeAccessBlockedStatus,
   parseHubChannel,
   parseRateLimitErrorInfo,
@@ -278,6 +279,7 @@ export class MarketHubServer {
   private readonly instrumentsCacheTtlMs: number;
 
   private readonly store: RingBufferStore;
+  private readonly ownsHealthMonitor: boolean;
   private readonly healthMonitor: SystemHealthMonitor;
   private readonly collector: MarketHubCollector;
   private readonly cache: ShortTtlCache;
@@ -301,11 +303,8 @@ export class MarketHubServer {
     this.maxReplayChunkSize = Math.max(1, options.maxReplayChunkSize ?? 256);
     this.maxPendingQueueSize = Math.max(64, options.maxPendingQueueSize ?? 10_000);
     this.pingIntervalMs = Math.max(50, options.pingIntervalMs ?? HUB_PING_INTERVAL_MS);
-    const totalPongDeadlineMs = Math.max(50, options.pongTimeoutMs ?? HUB_PONG_TIMEOUT_MS);
-    this.pongWaitMs =
-      totalPongDeadlineMs > this.pingIntervalMs
-        ? totalPongDeadlineMs - this.pingIntervalMs
-        : totalPongDeadlineMs;
+    // pongTimeoutMs is the wait duration after sending a Ping frame.
+    this.pongWaitMs = Math.max(50, options.pongTimeoutMs ?? HUB_PONG_TIMEOUT_MS);
     this.pruneIntervalMs = Math.max(1_000, options.pruneIntervalMs ?? 60_000);
     this.barsCacheTtlMs = Math.max(0, options.barsCacheTtlMs ?? 2_000);
     this.derivativesCacheTtlMs = Math.max(0, options.derivativesCacheTtlMs ?? 3_000);
@@ -321,6 +320,7 @@ export class MarketHubServer {
       maxMemoryEvents: options.maxMemoryEvents ?? 50_000,
       now: this.now,
     });
+    this.ownsHealthMonitor = !options.healthMonitor;
     this.healthMonitor =
       options.healthMonitor ?? new SystemHealthMonitor({ dbPath: ":memory:", now: this.now });
     this.cache = new ShortTtlCache({ now: this.now });
@@ -335,6 +335,7 @@ export class MarketHubServer {
       ...(options.venues ? { venues: options.venues } : {}),
       ...(options.instruments ? { instruments: options.instruments } : {}),
       ...(options.collectorConfig ? { collectorConfig: options.collectorConfig } : {}),
+      instrumentsCacheTtlMs: this.instrumentsCacheTtlMs,
       healthMonitor: this.healthMonitor,
       now: this.now,
       ...(options.reconnectBaseMs !== undefined ? { reconnectBaseMs: options.reconnectBaseMs } : {}),
@@ -424,16 +425,37 @@ export class MarketHubServer {
       });
     });
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        reject(err);
-      };
-      server.once("error", onError);
-      server.listen(this.port, this.host, () => {
-        server.off("error", onError);
-        resolve();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          reject(err);
+        };
+        server.once("error", onError);
+        server.listen(this.port, this.host, () => {
+          server.off("error", onError);
+          resolve();
+        });
       });
-    });
+    } catch (err) {
+      this.httpServer = null;
+      this.wss = null;
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+      throw err;
+    }
+
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      this.httpServer = null;
+      this.wss = null;
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+      throw new Error("MarketHubServer failed to resolve bound TCP port");
+    }
 
     this.collector.startPinnedStreams();
 
@@ -443,11 +465,6 @@ export class MarketHubServer {
       }
     }, this.pruneIntervalMs);
     this.pruneTimer.unref?.();
-
-    const address = server.address();
-    if (!address || typeof address === "string") {
-      throw new Error("MarketHubServer failed to resolve bound TCP port");
-    }
     const boundHost = address.address === "::" || address.address === "0.0.0.0" ? "127.0.0.1" : address.address;
     const baseUrl = `http://${boundHost}:${address.port}`;
     const wsUrl = `ws://${boundHost}:${address.port}${HUB_WS_PATH}`;
@@ -545,6 +562,10 @@ export class MarketHubServer {
       type: "welcome",
       hubBootId: this.store.hubBootId,
       headSeq: this.store.headSeq,
+    });
+    this.sendFrame(session, {
+      type: "health",
+      venues: this.collector.getVenueHealthMap(),
     });
     startPingLoop();
   }
@@ -672,6 +693,17 @@ export class MarketHubServer {
       }
 
       if (cursor <= targetSeq && replayChannels.size > 0) {
+        if (this.store.evictedThroughSeq >= cursor) {
+          session.pendingLiveQueue.length = 0;
+          session.replaying = false;
+          this.sendFrame(session, {
+            type: "resume_reset",
+            reason: "seq_evicted",
+            hubBootId: this.store.hubBootId,
+            headSeq: this.store.headSeq,
+          });
+          return;
+        }
         const chunkEnd = Math.min(targetSeq, cursor + this.maxReplayChunkSize - 1);
         const events = this.store.queryRange(cursor, chunkEnd, replayChannels);
         for (const ev of events) {
@@ -974,6 +1006,21 @@ export class MarketHubServer {
     });
   }
 
+  private async resolveInstrumentOrThrow(instrumentId: string): Promise<Instrument> {
+    let inst: Instrument | null;
+    try {
+      inst = await this.collector.resolveInstrument(instrumentId);
+    } catch (err) {
+      const venue = extractVenueFromInstrumentId(instrumentId) ?? "unknown";
+      this.collector.recordUpstreamHttpFailure(venue, "http:instruments", err);
+      throw mapUpstreamErrorToHttp(err, this.now());
+    }
+    if (!inst) {
+      throw new HttpError(404, "INSTRUMENT_NOT_FOUND", `Unknown instrument: ${instrumentId}`);
+    }
+    return inst;
+  }
+
   private async handleBarsRequest(url: URL): Promise<HubBarsResponse> {
     const instrumentId = parseRequiredParam(url, "instrumentId");
     const rawTf = parseRequiredParam(url, "timeframe");
@@ -990,14 +1037,11 @@ export class MarketHubServer {
       throw new HttpError(400, "BAD_REQUEST", "untilTs must be >= sinceTs");
     }
 
-    const inst = await this.collector.resolveInstrument(instrumentId);
-    if (!inst) {
-      throw new HttpError(404, "INSTRUMENT_NOT_FOUND", `Unknown instrument: ${instrumentId}`);
-    }
-    const venue = inst.venue.toLowerCase();
     const cacheKey = `bars|${instrumentId}|${timeframe}|${sinceTs ?? ""}|${untilTs ?? ""}|${limit ?? ""}`;
 
     return await this.cache.getOrLoad(cacheKey, this.barsCacheTtlMs, async () => {
+      const inst = await this.resolveInstrumentOrThrow(instrumentId);
+      const venue = inst.venue.toLowerCase();
       const feed = this.collector.getFeedForVenue(venue);
       const queryOpts = {
         ...(sinceTs !== undefined ? { sinceTs } : {}),
@@ -1060,15 +1104,12 @@ export class MarketHubServer {
       throw new HttpError(400, "BAD_REQUEST", "untilTs must be >= sinceTs");
     }
 
-    const inst = await this.collector.resolveInstrument(instrumentId);
-    if (!inst) {
-      throw new HttpError(404, "INSTRUMENT_NOT_FOUND", `Unknown instrument: ${instrumentId}`);
-    }
-    const venue = inst.venue.toLowerCase();
     const sortedKinds = [...kinds].sort();
     const cacheKey = `deriv|${instrumentId}|${sortedKinds.join(",")}|${sinceTs ?? ""}|${untilTs ?? ""}|${limit ?? ""}|${granularity ?? ""}`;
 
     return await this.cache.getOrLoad(cacheKey, this.derivativesCacheTtlMs, async () => {
+      const inst = await this.resolveInstrumentOrThrow(instrumentId);
+      const venue = inst.venue.toLowerCase();
       const feed = this.collector.getFeedForVenue(venue);
       try {
         const rows = await feed.fetchHistoricalDerivatives(inst, sortedKinds, {
@@ -1207,7 +1248,9 @@ export class MarketHubServer {
     }
 
     await this.collector.stop();
-    await this.healthMonitor.close();
+    if (this.ownsHealthMonitor) {
+      await this.healthMonitor.close();
+    }
     this.store.close();
   }
 }

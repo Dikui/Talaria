@@ -52,6 +52,7 @@ export interface HubCollectorOptions {
   readonly instruments?: readonly Instrument[];
   readonly collectorConfig?: HubCollectorConfig;
   readonly healthMonitor?: SystemHealthMonitor;
+  readonly instrumentsCacheTtlMs?: number;
   readonly now?: () => number;
   readonly reconnectBaseMs?: number;
   readonly reconnectMaxMs?: number;
@@ -115,12 +116,16 @@ export class MarketHubCollector {
   private readonly defaultFeed: MarketFeed | null;
   private readonly venueFeeds = new Map<string, MarketFeed>();
   private readonly ownsDefaultFeed: boolean;
+  private readonly ownsHealthMonitor: boolean;
+  private readonly instrumentsCacheTtlMs: number;
   private readonly now: () => number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly callbacks: HubCollectorCallbacks;
 
   private readonly instruments = new Map<string, Instrument>();
+  private readonly venueDiscoveryInFlight = new Map<string, Promise<void>>();
+  private readonly venueDiscoveryExpiresAt = new Map<string, number>();
   private readonly streams = new Map<string, ActiveStreamEntry>();
   private readonly venueStates = new Map<string, VenueRuntimeState>();
   private readonly collectorConfig: HubCollectorConfig;
@@ -136,6 +141,8 @@ export class MarketHubCollector {
       derivatives: [],
       tickerVenues: [],
     };
+    this.instrumentsCacheTtlMs = Math.max(0, options.instrumentsCacheTtlMs ?? 60_000);
+    this.ownsHealthMonitor = !options.healthMonitor;
     this.healthMonitor = options.healthMonitor ?? new SystemHealthMonitor({ dbPath: ":memory:", now: this.now });
 
     const venueSet = new Set<string>(
@@ -234,14 +241,31 @@ export class MarketHubCollector {
     if (!venue || !this.hasVenue(venue)) {
       return null;
     }
-    const feed = this.getFeedForVenue(venue);
+    const key = normalizeVenue(venue);
+    const cachedUntil = this.venueDiscoveryExpiresAt.get(key) ?? 0;
+    if (cachedUntil > this.now()) {
+      return this.instruments.get(instrumentId) ?? null;
+    }
+    const feed = this.getFeedForVenue(key);
     if (!feed.discoverInstruments) {
       return null;
     }
-    const discovered = await feed.discoverInstruments(venue);
-    for (const inst of discovered) {
-      this.registerInstrument(inst);
+    let pending = this.venueDiscoveryInFlight.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const discovered = await feed.discoverInstruments!(key);
+        for (const inst of discovered) {
+          this.registerInstrument(inst);
+        }
+        if (this.instrumentsCacheTtlMs > 0) {
+          this.venueDiscoveryExpiresAt.set(key, this.now() + this.instrumentsCacheTtlMs);
+        }
+      })().finally(() => {
+        this.venueDiscoveryInFlight.delete(key);
+      });
+      this.venueDiscoveryInFlight.set(key, pending);
     }
+    await pending;
     return this.instruments.get(instrumentId) ?? null;
   }
 
@@ -324,6 +348,7 @@ export class MarketHubCollector {
     let attempt = 0;
 
     while (!this.stopped && !abort.signal.aborted) {
+      let receivedFirstEvent = false;
       try {
         const feed = this.getFeedForVenue(venue);
         if (parsed.kind === "bars") {
@@ -332,13 +357,16 @@ export class MarketHubCollector {
             throw new Error(`Instrument not found for stream: ${parsed.instrumentId}`);
           }
           if (abort.signal.aborted || this.stopped) return;
-          entry.connected = true;
-          this.markVenueRecovered(venue, parsed.channel);
-          attempt = 0;
           for await (const tick of feed.streamBars(inst, parsed.timeframe, abort.signal)) {
             if (abort.signal.aborted || this.stopped) break;
             if (tick.instrumentId !== inst.instrumentId || tick.bar.instrumentId !== inst.instrumentId) {
               continue;
+            }
+            if (!receivedFirstEvent) {
+              receivedFirstEvent = true;
+              entry.connected = true;
+              attempt = 0;
+              this.markVenueRecovered(venue, parsed.channel);
             }
             const state = this.getVenueState(venue);
             state.lastEventTs = tick.tsAvailable;
@@ -368,9 +396,6 @@ export class MarketHubCollector {
             return;
           }
           if (abort.signal.aborted || this.stopped) return;
-          entry.connected = true;
-          this.markVenueRecovered(venue, parsed.channel);
-          attempt = 0;
           for await (const record of feed.streamDerivatives(
             inst,
             [parsed.derivativeKind],
@@ -379,6 +404,12 @@ export class MarketHubCollector {
             if (abort.signal.aborted || this.stopped) break;
             if (record.instrumentId !== inst.instrumentId) {
               continue;
+            }
+            if (!receivedFirstEvent) {
+              receivedFirstEvent = true;
+              entry.connected = true;
+              attempt = 0;
+              this.markVenueRecovered(venue, parsed.channel);
             }
             const state = this.getVenueState(venue);
             state.lastEventTs = record.tsAvailable;
@@ -395,14 +426,17 @@ export class MarketHubCollector {
           if (!feed.streamMarketTickers) {
             return;
           }
-          entry.connected = true;
-          this.markVenueRecovered(venue, parsed.channel);
-          attempt = 0;
           for await (const snapshots of feed.streamMarketTickers(venue, abort.signal)) {
             if (abort.signal.aborted || this.stopped) break;
             const filtered = snapshots.filter((snap) => normalizeVenue(snap.venue) === venue);
             if (filtered.length === 0) {
               continue;
+            }
+            if (!receivedFirstEvent) {
+              receivedFirstEvent = true;
+              entry.connected = true;
+              attempt = 0;
+              this.markVenueRecovered(venue, parsed.channel);
             }
             let maxEventTs = 0;
             let maxAvailTs = 0;
@@ -688,10 +722,8 @@ export class MarketHubCollector {
     if (this.ownsDefaultFeed && this.defaultFeed?.close) {
       closes.push(this.defaultFeed.close());
     }
-    for (const feed of this.venueFeeds.values()) {
-      if (feed.close) {
-        closes.push(feed.close());
-      }
+    if (this.ownsHealthMonitor) {
+      closes.push(this.healthMonitor.close());
     }
     await Promise.allSettled(closes);
   }

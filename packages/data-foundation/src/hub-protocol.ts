@@ -17,7 +17,8 @@ export const HUB_PROTOCOL_VERSION = 1 as const;
 export const HUB_WS_PATH = "/ws/stream" as const;
 export const HUB_DEFAULT_PORT = 8787 as const;
 export const HUB_PING_INTERVAL_MS = 10_000 as const;
-export const HUB_PONG_TIMEOUT_MS = 18_000 as const;
+/** Wait duration after sending a Ping frame before terminating the socket (10s + 8s = 18s < 20s). */
+export const HUB_PONG_TIMEOUT_MS = 8_000 as const;
 export const HUB_RETENTION_MS = 48 * 60 * 60 * 1_000;
 
 export const HUB_API_PATHS = {

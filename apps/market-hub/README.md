@@ -32,7 +32,7 @@ printf 'TALARIA_HUB_TOKEN=%s\n' "$TOKEN" | sudo tee /etc/talaria-hub/hub.env >/d
 sudo chmod 600 /etc/talaria-hub/hub.env
 ```
 
-`config.example.json` 默认监听 `127.0.0.1:8787`（推荐仅经由 Tailscale 或 Caddy 反代暴露），保留窗口 `48` 小时，主动 Ping/Pong 为 `10s` 探测 / `18s` 超时切断，已配置 `BINANCE:BTC-USDT-PERP`、`OKX:BTC-USDT-PERP`（预留 `bybit` 扩展槽位）。
+`config.example.json` 默认监听 `127.0.0.1:8787`（推荐仅经由 Tailscale 或 Caddy 反代暴露），保留窗口 `48` 小时，主动 Ping/Pong 为 `10s` 探测 / Ping 发出后 `8s` 等待超时切断（合计 `18s < 20s`），已配置 `BINANCE:BTC-USDT-PERP`、`OKX:BTC-USDT-PERP`（预留 `bybit` 扩展槽位）。
 
 ## 4. 部署方式
 
@@ -41,8 +41,8 @@ sudo chmod 600 /etc/talaria-hub/hub.env
 前提：Node.js `>=24`（内置 `node:sqlite` WAL）。
 
 ```bash
-# 在构建机或 VPS 安装依赖并构建（跳过 @duckdb/node-bindings 原生编译）
-pnpm install --frozen-lockfile --ignore-scripts --filter @talaria/market-hub...
+# 在构建机或 VPS 安装依赖并构建（包含根级 typescript/@types/node，并跳过 @duckdb/node-bindings 原生编译）
+pnpm install --frozen-lockfile --ignore-scripts --filter . --filter @talaria/market-hub...
 pnpm --filter @talaria/market-hub... build
 
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin talaria || true
@@ -137,5 +137,5 @@ sqlite3 ~/.talaria/v2-data/data_manifest.sqlite \
 - [ ] OKX `ccxt.pro.okx` `keepAlive: 5000, maxPingPongMisses: 2` 持续收发文本 `ping`/`pong`，静默丢包时 `15–20s` 重连且无限频告警。
 - [ ] 模拟单场所异常（如仅阻断 OKX）：本机 `System Health Monitor` 仅上报 `HUB_VENUE_DEGRADED`（`venue: "okx"`），不误报 `HUB_CONNECTION_LOST`，Binance 正常更新。
 - [ ] 模拟实网 `451` / REST 超时期间，实时流盘中未收盘柱更新不被阻塞。
-- [ ] 已知非阻塞运维备注：`runChunkedReplay` 默认假定单次毫秒级回放期间不会撞上 `48h` 边界淘汰，且 `prune()` 假定 `ts_available` 与 `seq` 整体单调；如启用 `24h+` 超大回放或异常回拨时钟，应关注 `resume_reset` 统计。
+- [ ] 已知非阻塞运维备注：`runChunkedReplay` 已内置回放中途淘汰保护（若 `evictedThroughSeq >= cursor` 则中止回放并下发 `resume_reset` `seq_evicted`）；因 `prune()` 假定 `ts_available` 与 `seq` 整体单调，如启用 `24h+` 超大回放或异常回拨时钟，应关注 `resume_reset` 统计。
 - [ ] 验证 Linux 容器内 `apps/market-hub/deploy/Dockerfile` 构建与 `HEALTHCHECK` 通过。
