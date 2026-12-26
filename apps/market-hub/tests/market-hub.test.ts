@@ -1,0 +1,932 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import {
+  DEFAULT_INSTRUMENTS,
+  ExchangeAccessBlockedError,
+  formatBarChannel,
+  formatDerivativeChannel,
+  formatTickersChannel,
+  type BarStreamCallbacks,
+  type HistoricalBarsFetchResult,
+  type HistoricalQueryOptions,
+  type HubBarsResponse,
+  type HubDerivativesResponse,
+  type HubHealthResponse,
+  type HubInstrumentsResponse,
+  type HubServerFrame,
+  type HubTickersResponse,
+  type MarketFeed,
+} from "@talaria/data-foundation/feeds";
+import {
+  assertDecimalStr,
+  type BarRecord,
+  type DerivativeKind,
+  type DerivativeRecord,
+  type Instrument,
+  type MarketTickEvent,
+  type MarketTickerSnapshot,
+  type Timeframe,
+} from "@talaria/types";
+import { startMarketHubServer, type StartedMarketHubServer } from "../src/index.js";
+
+const TOKEN = "test-hub-bearer-token-9f8e7d";
+
+const BINANCE_ID = "BINANCE:BTC-USDT-PERP";
+const OKX_ID = "OKX:BTC-USDT-PERP";
+const BYBIT_ID = "BYBIT:BTC-USDT-PERP";
+
+const BINANCE_BTC: Instrument = DEFAULT_INSTRUMENTS.find(
+  (inst) => inst.instrumentId === BINANCE_ID,
+)!;
+const OKX_BTC: Instrument = DEFAULT_INSTRUMENTS.find(
+  (inst) => inst.instrumentId === OKX_ID,
+)!;
+const BYBIT_BTC: Instrument = {
+  ...BINANCE_BTC,
+  instrumentId: BYBIT_ID,
+  venue: "bybit",
+  symbol: "BTC/USDT:USDT",
+};
+
+const tempDirs: string[] = [];
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-market-hub-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+class PushQueue<T> {
+  private readonly items: T[] = [];
+  private readonly waiters: Array<(result: IteratorResult<T>) => void> = [];
+  private ended = false;
+  private failure: Error | null = null;
+
+  push(item: T): void {
+    if (this.ended) return;
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter({ value: item, done: false });
+      return;
+    }
+    this.items.push(item);
+  }
+
+  close(): void {
+    this.ended = true;
+    while (this.waiters.length > 0) {
+      this.waiters.shift()!({ value: undefined as unknown as T, done: true });
+    }
+  }
+
+  fail(err: Error): void {
+    this.failure = err;
+    this.ended = true;
+    while (this.waiters.length > 0) {
+      this.waiters.shift()!({ value: undefined as unknown as T, done: true });
+    }
+  }
+
+  async *iterate(signal?: AbortSignal): AsyncGenerator<T> {
+    const onAbort = (): void => {
+      while (this.waiters.length > 0) {
+        this.waiters.shift()!({ value: undefined as unknown as T, done: true });
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      while (!signal?.aborted) {
+        if (this.items.length > 0) {
+          yield this.items.shift()!;
+          continue;
+        }
+        if (this.ended) {
+          if (this.failure) {
+            throw this.failure;
+          }
+          return;
+        }
+        const next = await new Promise<IteratorResult<T>>((resolve) => {
+          this.waiters.push(resolve);
+        });
+        if (signal?.aborted || next.done) {
+          if (this.failure && !signal?.aborted) {
+            throw this.failure;
+          }
+          return;
+        }
+        yield next.value;
+      }
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+class FakeVenueFeed implements MarketFeed {
+  readonly barQueues = new Map<string, PushQueue<MarketTickEvent>>();
+  readonly derivQueues = new Map<string, PushQueue<DerivativeRecord>>();
+  readonly tickerQueue = new PushQueue<readonly MarketTickerSnapshot[]>();
+  readonly barFetchCalls: string[] = [];
+  readonly derivFetchCalls: string[] = [];
+  readonly tickerFetchCalls: string[] = [];
+
+  historicalBarsHandler: (
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options?: HistoricalQueryOptions,
+  ) => Promise<HistoricalBarsFetchResult> = async (instrument, timeframe) => ({
+    bars: [makeBar(instrument.instrumentId, timeframe, 1_700_000_000_000, "95123.45678901", true)],
+  });
+
+  historicalDerivsHandler: (
+    instrument: Instrument,
+    kinds: readonly DerivativeKind[],
+    options?: HistoricalQueryOptions,
+  ) => Promise<readonly DerivativeRecord[]> = async (instrument, kinds) =>
+    kinds.map((kind) => makeDerivative(instrument.instrumentId, kind, 1_700_000_000_000, "0.00012345"));
+
+  tickerSnapshotsHandler: (venue: string) => Promise<readonly MarketTickerSnapshot[]> = async (
+    venue,
+  ) => [makeTicker(venue, venue === "binance" ? BINANCE_ID : OKX_ID, "95000.1234", 1_700_000_000_000)];
+
+  constructor(private readonly venue: string, private readonly instruments: readonly Instrument[]) {}
+
+  getBarQueue(instrumentId: string, timeframe: Timeframe): PushQueue<MarketTickEvent> {
+    const key = `${instrumentId}:${timeframe}`;
+    let q = this.barQueues.get(key);
+    if (!q) {
+      q = new PushQueue();
+      this.barQueues.set(key, q);
+    }
+    return q;
+  }
+
+  getDerivQueue(instrumentId: string, kind: DerivativeKind): PushQueue<DerivativeRecord> {
+    const key = `${instrumentId}:${kind}`;
+    let q = this.derivQueues.get(key);
+    if (!q) {
+      q = new PushQueue();
+      this.derivQueues.set(key, q);
+    }
+    return q;
+  }
+
+  async fetchHistoricalBars(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options?: HistoricalQueryOptions,
+  ): Promise<readonly BarRecord[]> {
+    const res = await this.fetchHistoricalBarsWithMeta(instrument, timeframe, options);
+    return res.bars;
+  }
+
+  async fetchHistoricalBarsWithMeta(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    options?: HistoricalQueryOptions,
+  ): Promise<HistoricalBarsFetchResult> {
+    this.barFetchCalls.push(`${instrument.instrumentId}:${timeframe}`);
+    return await this.historicalBarsHandler(instrument, timeframe, options);
+  }
+
+  async fetchHistoricalDerivatives(
+    instrument: Instrument,
+    kinds: readonly DerivativeKind[],
+    options?: HistoricalQueryOptions,
+  ): Promise<readonly DerivativeRecord[]> {
+    this.derivFetchCalls.push(`${instrument.instrumentId}:${kinds.join(",")}`);
+    return await this.historicalDerivsHandler(instrument, kinds, options);
+  }
+
+  streamBars(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    signal?: AbortSignal,
+    _callbacks?: BarStreamCallbacks,
+  ): AsyncIterable<MarketTickEvent> {
+    return this.getBarQueue(instrument.instrumentId, timeframe).iterate(signal);
+  }
+
+  streamDerivatives(
+    instrument: Instrument,
+    kinds: readonly DerivativeKind[],
+    signal?: AbortSignal,
+  ): AsyncIterable<DerivativeRecord> {
+    return this.getDerivQueue(instrument.instrumentId, kinds[0]!).iterate(signal);
+  }
+
+  async fetchMarketTickerSnapshots(venue: string): Promise<readonly MarketTickerSnapshot[]> {
+    this.tickerFetchCalls.push(venue);
+    return await this.tickerSnapshotsHandler(venue);
+  }
+
+  streamMarketTickers(
+    _venue: string,
+    signal?: AbortSignal,
+  ): AsyncIterable<readonly MarketTickerSnapshot[]> {
+    return this.tickerQueue.iterate(signal);
+  }
+
+  async discoverInstruments(): Promise<readonly Instrument[]> {
+    return this.instruments;
+  }
+
+  async close(): Promise<void> {
+    for (const q of this.barQueues.values()) q.close();
+    for (const q of this.derivQueues.values()) q.close();
+    this.tickerQueue.close();
+  }
+}
+
+function makeBar(
+  instrumentId: string,
+  timeframe: Timeframe,
+  tsEvent: number,
+  close: string,
+  isClosed: boolean,
+  tsAvailable = tsEvent + 1_000,
+): BarRecord {
+  return {
+    instrumentId,
+    timeframe,
+    tsEvent,
+    tsAvailable,
+    open: assertDecimalStr(close),
+    high: assertDecimalStr(close),
+    low: assertDecimalStr(close),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("123.456789"),
+    quoteVolume: assertDecimalStr("11743567.890123"),
+    isClosed,
+  };
+}
+
+function makeTick(
+  instrumentId: string,
+  timeframe: Timeframe,
+  tsEvent: number,
+  close: string,
+  isClosed: boolean,
+  tsAvailable = tsEvent + 1_000,
+): MarketTickEvent {
+  return {
+    instrumentId,
+    timeframe,
+    tsEvent,
+    tsAvailable,
+    bar: makeBar(instrumentId, timeframe, tsEvent, close, isClosed, tsAvailable),
+    isBarClosed: isClosed,
+  };
+}
+
+function makeDerivative(
+  instrumentId: string,
+  kind: DerivativeKind,
+  tsEvent: number,
+  value: string,
+  tsAvailable = tsEvent + 500,
+): DerivativeRecord {
+  return {
+    instrumentId,
+    kind,
+    tsEvent,
+    tsAvailable,
+    value: assertDecimalStr(value),
+  };
+}
+
+function makeTicker(
+  venue: string,
+  instrumentId: string,
+  lastPrice: string,
+  tsEvent: number,
+  tsAvailable = tsEvent + 500,
+): MarketTickerSnapshot {
+  const symbol = instrumentId.slice(instrumentId.indexOf(":") + 1);
+  return {
+    instrumentId,
+    venue,
+    symbol,
+    contractType: "perpetual",
+    lastPrice: assertDecimalStr(lastPrice),
+    priceChangePct24h: assertDecimalStr("2.345"),
+    quoteVolume24h: assertDecimalStr("987654321.12345"),
+    tsEvent,
+    tsAvailable,
+  };
+}
+
+interface TestWsClient {
+  readonly ws: WebSocket;
+  readonly frames: HubServerFrame[];
+  send(frame: unknown): void;
+  waitFor(predicate: (frame: HubServerFrame) => boolean, timeoutMs?: number): Promise<HubServerFrame>;
+  waitForCount(count: number, timeoutMs?: number): Promise<HubServerFrame[]>;
+  close(): Promise<void>;
+}
+
+async function connectWs(
+  url: string,
+  options?: { readonly token?: string; readonly autoPong?: boolean },
+): Promise<TestWsClient> {
+  const headers: Record<string, string> = {};
+  if (options?.token !== undefined) {
+    headers.Authorization = `Bearer ${options.token}`;
+  }
+  const ws = new WebSocket(url, {
+    headers,
+    autoPong: options?.autoPong ?? true,
+  });
+  const frames: HubServerFrame[] = [];
+  const listeners = new Set<() => void>();
+
+  ws.on("message", (data) => {
+    const parsed = JSON.parse(data.toString()) as HubServerFrame;
+    frames.push(parsed);
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", (err) => reject(err));
+  });
+
+  const client: TestWsClient = {
+    ws,
+    frames,
+    send(frame: unknown) {
+      ws.send(JSON.stringify(frame));
+    },
+    async waitFor(predicate, timeoutMs = 5_000) {
+      const existing = frames.find(predicate);
+      if (existing) return existing;
+      return await new Promise<HubServerFrame>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          listeners.delete(check);
+          reject(new Error(`Timed out waiting for WS frame. Seen: ${JSON.stringify(frames)}`));
+        }, timeoutMs);
+        const check = (): void => {
+          const hit = frames.find(predicate);
+          if (hit) {
+            clearTimeout(timer);
+            listeners.delete(check);
+            resolve(hit);
+          }
+        };
+        listeners.add(check);
+      });
+    },
+    async waitForCount(count, timeoutMs = 5_000) {
+      if (frames.length >= count) return frames;
+      return await new Promise<HubServerFrame[]>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          listeners.delete(check);
+          reject(
+            new Error(`Timed out waiting for ${count} WS frames (got ${frames.length}).`),
+          );
+        }, timeoutMs);
+        const check = (): void => {
+          if (frames.length >= count) {
+            clearTimeout(timer);
+            listeners.delete(check);
+            resolve(frames);
+          }
+        };
+        listeners.add(check);
+      });
+    },
+    async close() {
+      if (ws.readyState === WebSocket.CLOSED) return;
+      await new Promise<void>((resolve) => {
+        ws.once("close", () => resolve());
+        ws.close();
+      });
+    },
+  };
+  cleanups.push(() => client.close());
+  return client;
+}
+
+describe("MarketHubServer", () => {
+  it("rejects missing or invalid Bearer tokens with 401 on HTTP endpoints and WSS upgrade", async () => {
+    const dir = makeTempDir();
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+    });
+    cleanups.push(() => hub.close());
+
+    const paths = [
+      "/api/v1/health",
+      "/api/v1/instruments",
+      `/api/v1/bars?instrumentId=${BINANCE_ID}&timeframe=1m`,
+      `/api/v1/derivatives?instrumentId=${BINANCE_ID}`,
+      "/api/v1/tickers?venue=binance",
+    ];
+    for (const p of paths) {
+      const missing = await fetch(`${hub.baseUrl}${p}`);
+      expect(missing.status, `missing auth for ${p}`).toBe(401);
+
+      const wrong = await fetch(`${hub.baseUrl}${p}`, {
+        headers: { Authorization: "Bearer wrong-token" },
+      });
+      expect(wrong.status, `wrong auth for ${p}`).toBe(401);
+
+      const queryBypass = await fetch(`${hub.baseUrl}${p}${p.includes("?") ? "&" : "?"}token=${TOKEN}`);
+      expect(queryBypass.status, `query token must not bypass auth for ${p}`).toBe(401);
+    }
+
+    const wsStatusNoAuth = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(hub.wsUrl);
+      ws.once("unexpected-response", (_req, res) => {
+        resolve(res.statusCode ?? 0);
+        ws.terminate();
+      });
+      ws.once("open", () => reject(new Error("Should not open without auth")));
+      ws.once("error", () => {});
+    });
+    expect(wsStatusNoAuth).toBe(401);
+
+    const wsStatusBadAuth = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${hub.wsUrl}?token=${TOKEN}`, {
+        headers: { Authorization: "Bearer bad" },
+      });
+      ws.once("unexpected-response", (_req, res) => {
+        resolve(res.statusCode ?? 0);
+        ws.terminate();
+      });
+      ws.once("open", () => reject(new Error("Should not open with bad auth")));
+      ws.once("error", () => {});
+    });
+    expect(wsStatusBadAuth).toBe(401);
+  });
+
+  it("multiplexes Binance, OKX, and Bybit slots with strict venue isolation and skips persisting unclosed bars", async () => {
+    const dir = makeTempDir();
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    const bybitFeed = new FakeVenueFeed("bybit", [BYBIT_BTC]);
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed, bybit: bybitFeed },
+      instruments: [BYBIT_BTC],
+    });
+    cleanups.push(() => hub.close());
+
+    const client = await connectWs(hub.wsUrl, { token: TOKEN });
+    const welcome = await client.waitFor((f) => f.type === "welcome");
+    expect(welcome).toEqual({
+      type: "welcome",
+      hubBootId: hub.hubBootId,
+      headSeq: 0,
+    });
+
+    const binanceBarCh = formatBarChannel(BINANCE_ID, "1m");
+    const okxDerivCh = formatDerivativeChannel(OKX_ID, "funding_rate");
+    const bybitTickerCh = formatTickersChannel("bybit");
+
+    client.send({
+      type: "subscribe",
+      channels: [binanceBarCh, okxDerivCh, bybitTickerCh],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Unclosed forming bar arrives live as non-replayable seq:0 and must NOT enter SQLite buffer.
+    binanceFeed.getBarQueue(BINANCE_ID, "1m").push(
+      makeTick(BINANCE_ID, "1m", 1_700_000_000_000, "95001.25", false),
+    );
+    // Cross-venue spoofed tick injected on Binance stream must be dropped.
+    binanceFeed.getBarQueue(BINANCE_ID, "1m").push(
+      makeTick(OKX_ID, "1m", 1_700_000_000_000, "99999.99", true),
+    );
+    // Real closed Binance bar gets seq 1.
+    binanceFeed.getBarQueue(BINANCE_ID, "1m").push(
+      makeTick(BINANCE_ID, "1m", 1_700_000_000_000, "95002.50000001", true),
+    );
+    // OKX derivative gets seq 2.
+    okxFeed.getDerivQueue(OKX_ID, "funding_rate").push(
+      makeDerivative(OKX_ID, "funding_rate", 1_700_000_001_000, "0.000125"),
+    );
+    // Bybit ticker batch (with spoofed binance item stripped out) gets seq 3.
+    bybitFeed.tickerQueue.push([
+      makeTicker("binance", BINANCE_ID, "111.11", 1_700_000_002_000),
+      makeTicker("bybit", BYBIT_ID, "95003.75", 1_700_000_002_000),
+    ]);
+
+    await client.waitFor((f) => f.type === "event" && f.seq === 3);
+
+    const events = client.frames.filter(
+      (f): f is Extract<HubServerFrame, { type: "event" }> => f.type === "event",
+    );
+    expect(events).toHaveLength(4);
+    const ephemeralEvents = events.filter((e) => e.replayable === false);
+    expect(ephemeralEvents).toHaveLength(1);
+    expect(ephemeralEvents[0]).toMatchObject({
+      type: "event",
+      seq: 0,
+      channel: binanceBarCh,
+      replayable: false,
+    });
+
+    const persistedEvents = events.filter((e) => e.replayable !== false);
+    expect(persistedEvents.map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect(new Set(persistedEvents.map((e) => e.channel))).toEqual(
+      new Set([binanceBarCh, okxDerivCh, bybitTickerCh]),
+    );
+    const bybitEvent = persistedEvents.find((e) => e.channel === bybitTickerCh)!;
+    expect(bybitEvent.payload as MarketTickerSnapshot[]).toHaveLength(1);
+    expect((bybitEvent.payload as MarketTickerSnapshot[])[0]!.venue).toBe("bybit");
+
+    // Verify SQLite buffer persisted only the 3 replayable events (zero unclosed bars).
+    const stats = hub.store.getStats();
+    expect(stats.bufferedEvents).toBe(3);
+    expect(stats.headSeq).toBe(3);
+
+    // Unsubscribe stops further updates for that channel.
+    client.send({ type: "unsubscribe", channels: [binanceBarCh] });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    binanceFeed.getBarQueue(BINANCE_ID, "1m").push(
+      makeTick(BINANCE_ID, "1m", 1_700_000_060_000, "95100", true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 35));
+    expect(
+      client.frames.filter((f) => f.type === "event" && f.channel === binanceBarCh && f.seq > 3),
+    ).toHaveLength(0);
+  });
+
+  it("replays missed events in strict order with zero duplicates or gaps across concurrent live arrivals", async () => {
+    const dir = makeTempDir();
+    const nowTs = Date.now();
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      maxReplayChunkSize: 1,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+      now: () => nowTs,
+    });
+    cleanups.push(() => hub.close());
+
+    const ch = formatBarChannel(BINANCE_ID, "1m");
+    for (let i = 1; i <= 5; i += 1) {
+      hub.store.append({
+        channel: ch,
+        venue: "binance",
+        kind: "bar",
+        tsEvent: nowTs - (10 - i) * 60_000,
+        tsAvailable: nowTs - (10 - i) * 60_000 + 1_000,
+        payload: makeTick(BINANCE_ID, "1m", nowTs - (10 - i) * 60_000, `9500${i}.1234`, true),
+      });
+    }
+
+    const client = await connectWs(hub.wsUrl, { token: TOKEN });
+    await client.waitFor((f) => f.type === "welcome");
+
+    // Trigger replay from lastSeq=1 (should replay seq 2,3,4,5) and inject live seq 6,7 mid-replay.
+    let liveInjected = false;
+    client.ws.on("message", (data) => {
+      const frame = JSON.parse(data.toString()) as HubServerFrame;
+      if (!liveInjected && frame.type === "replay_start") {
+        liveInjected = true;
+        for (const liveSeq of [6, 7]) {
+          const ts = nowTs + liveSeq * 1_000;
+          binanceFeed
+            .getBarQueue(BINANCE_ID, "1m")
+            .push(makeTick(BINANCE_ID, "1m", ts, `9500${liveSeq}.5678`, true, ts + 100));
+        }
+      }
+    });
+
+    client.send({
+      type: "resume",
+      hubBootId: hub.hubBootId,
+      lastSeq: 1,
+      channels: [ch],
+    });
+
+    await client.waitFor((f) => f.type === "replay_complete");
+    await client.waitFor((f) => f.type === "event" && f.seq >= 7);
+
+    // Wait briefly to confirm no duplicate frames follow.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const replayStartIdx = client.frames.findIndex((f) => f.type === "replay_start");
+    const replayCompleteIdx = client.frames.findIndex((f) => f.type === "replay_complete");
+    expect(replayStartIdx).toBeGreaterThan(-1);
+    expect(replayCompleteIdx).toBeGreaterThan(replayStartIdx);
+
+    const replayedSeqs = client.frames
+      .slice(replayStartIdx + 1, replayCompleteIdx)
+      .filter((f): f is Extract<HubServerFrame, { type: "event" }> => f.type === "event")
+      .map((f) => f.seq);
+    expect(replayedSeqs).toEqual([2, 3, 4, 5]);
+
+    const allSeqs = client.frames
+      .filter((f): f is Extract<HubServerFrame, { type: "event" }> => f.type === "event")
+      .map((f) => f.seq);
+    expect(allSeqs).toEqual([2, 3, 4, 5, 6, 7]);
+  });
+
+  it("preserves hubBootId and monotonic seq across clean restarts, rotates on wiped DB, and emits resume_reset on mismatch or >48h eviction", async () => {
+    const dir = makeTempDir();
+    let clockTs = 1_700_000_000_000;
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    const ch = formatBarChannel(BINANCE_ID, "1m");
+
+    const hub1 = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+      now: () => clockTs,
+    });
+    const initialBootId = hub1.hubBootId;
+    hub1.store.append({
+      channel: ch,
+      venue: "binance",
+      kind: "bar",
+      tsEvent: clockTs,
+      tsAvailable: clockTs,
+      payload: makeTick(BINANCE_ID, "1m", clockTs, "95010.0001", true, clockTs),
+    });
+    hub1.store.append({
+      channel: ch,
+      venue: "binance",
+      kind: "bar",
+      tsEvent: clockTs + 60_000,
+      tsAvailable: clockTs + 60_000,
+      payload: makeTick(BINANCE_ID, "1m", clockTs + 60_000, "95011.0002", true, clockTs + 60_000),
+    });
+    await hub1.close();
+
+    // Clean restart preserves hubBootId and continues seq monotonically at 3.
+    const hub2 = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+      now: () => clockTs + 120_000,
+    });
+    cleanups.push(() => hub2.close());
+    expect(hub2.hubBootId).toBe(initialBootId);
+    const seq3 = hub2.store.append({
+      channel: ch,
+      venue: "binance",
+      kind: "bar",
+      tsEvent: clockTs + 120_000,
+      tsAvailable: clockTs + 120_000,
+      payload: makeTick(BINANCE_ID, "1m", clockTs + 120_000, "95012.0003", true, clockTs + 120_000),
+    });
+    expect(seq3.seq).toBe(3);
+
+    // Advance past 48h window so seq 1 and 2 expire, while seq 3 (at +49h) remains retained.
+    const retentionMs = 48 * 60 * 60 * 1_000;
+    clockTs += retentionMs + 90_000;
+    const seq4 = hub2.store.append({
+      channel: ch,
+      venue: "binance",
+      kind: "bar",
+      tsEvent: clockTs,
+      tsAvailable: clockTs,
+      payload: makeTick(BINANCE_ID, "1m", clockTs, "95013.0004", true, clockTs),
+    });
+    expect(seq4.seq).toBe(4);
+    const pruned = hub2.store.prune(clockTs);
+    expect(pruned).toBe(2);
+
+    const client = await connectWs(hub2.wsUrl, { token: TOKEN });
+    await client.waitFor((f) => f.type === "welcome");
+
+    // Stale bootId -> boot_mismatch.
+    client.send({
+      type: "resume",
+      hubBootId: "wrong-boot-id",
+      lastSeq: 3,
+      channels: [ch],
+    });
+    const bootReset = await client.waitFor(
+      (f) => f.type === "resume_reset" && f.reason === "boot_mismatch",
+    );
+    expect(bootReset).toEqual({
+      type: "resume_reset",
+      reason: "boot_mismatch",
+      hubBootId: initialBootId,
+      headSeq: 4,
+    });
+
+    // Evicted lastSeq (1 < evictedThroughSeq 2) -> seq_evicted.
+    client.send({
+      type: "resume",
+      hubBootId: initialBootId,
+      lastSeq: 1,
+      channels: [ch],
+    });
+    const evictedReset = await client.waitFor(
+      (f) => f.type === "resume_reset" && f.reason === "seq_evicted",
+    );
+    expect(evictedReset).toEqual({
+      type: "resume_reset",
+      reason: "seq_evicted",
+      hubBootId: initialBootId,
+      headSeq: 4,
+    });
+
+    // Exact boundary lastSeq === evictedThroughSeq (2) succeeds and replays seq 3, 4.
+    client.send({
+      type: "resume",
+      hubBootId: initialBootId,
+      lastSeq: 2,
+      channels: [ch],
+    });
+    await client.waitFor((f) => f.type === "replay_complete");
+    const replayed = client.frames
+      .filter((f): f is Extract<HubServerFrame, { type: "event" }> => f.type === "event")
+      .map((f) => f.seq);
+    expect(replayed).toEqual([3, 4]);
+
+    // Fresh/wiped DB rotates hubBootId and resets seq to 0.
+    const freshDir = makeTempDir();
+    const hubFresh = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: freshDir,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+    });
+    cleanups.push(() => hubFresh.close());
+    expect(hubFresh.hubBootId).not.toBe(initialBootId);
+    expect(hubFresh.store.headSeq).toBe(0);
+  });
+
+  it("serves cached exact DecimalStr HTTP endpoints with single-flight coalescing, venue health isolation, and buffered fallback", async () => {
+    const dir = makeTempDir();
+    const nowTs = 1_700_000_000_000;
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    let resolveBars!: (res: HistoricalBarsFetchResult) => void;
+    let markBarsStarted!: () => void;
+    const barsStarted = new Promise<void>((resolve) => {
+      markBarsStarted = resolve;
+    });
+    binanceFeed.historicalBarsHandler = async () => {
+      markBarsStarted();
+      return await new Promise<HistoricalBarsFetchResult>((resolve) => {
+        resolveBars = resolve;
+      });
+    };
+    okxFeed.historicalBarsHandler = async () => {
+      throw new ExchangeAccessBlockedError({
+        venue: "okx",
+        scope: "rest:bars",
+        status: 451,
+        code: "EXCHANGE_GEO_BLOCKED",
+        message: "HTTP 451 restricted location",
+      });
+    };
+
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      barsCacheTtlMs: 5_000,
+      derivativesCacheTtlMs: 5_000,
+      tickersCacheTtlMs: 5_000,
+      instrumentsCacheTtlMs: 5_000,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+      now: () => nowTs,
+    });
+    cleanups.push(() => hub.close());
+
+    const headers = { Authorization: `Bearer ${TOKEN}` };
+
+    // Seed buffered closed bar for OKX so upstream 451 falls back to buffered bar marked degraded.
+    hub.store.append({
+      channel: formatBarChannel(OKX_ID, "1m"),
+      venue: "okx",
+      kind: "bar",
+      tsEvent: nowTs - 60_000,
+      tsAvailable: nowTs - 59_000,
+      payload: makeTick(OKX_ID, "1m", nowTs - 60_000, "94111.00001000", true, nowTs - 59_000),
+    });
+
+    // Two concurrent requests coalesce into a single upstream call and hit TTL cache afterwards.
+    const barsUrl = `${hub.baseUrl}/api/v1/bars?instrumentId=${BINANCE_ID}&timeframe=1m`;
+    const p1 = fetch(barsUrl, { headers });
+    const p2 = fetch(barsUrl, { headers });
+    await barsStarted;
+    resolveBars({
+      bars: [makeBar(BINANCE_ID, "1m", nowTs - 60_000, "95123.45678901", true, nowTs)],
+    });
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const body1 = (await r1.json()) as HubBarsResponse;
+    expect(body1.bars[0]!.close).toBe("95123.45678901");
+    expect(body1.degraded).toBe(false);
+    expect(body1.coveredRanges).toEqual([{ startTs: nowTs - 60_000, endTs: nowTs }]);
+
+    const r3 = await fetch(barsUrl, { headers });
+    expect(r3.status).toBe(200);
+    expect(binanceFeed.barFetchCalls).toHaveLength(1);
+
+    // Instruments endpoint isolates by venue.
+    const instRes = await fetch(`${hub.baseUrl}/api/v1/instruments?venue=okx`, { headers });
+    expect(instRes.status).toBe(200);
+    const instBody = (await instRes.json()) as HubInstrumentsResponse;
+    expect(instBody.venue).toBe("okx");
+    expect(instBody.instruments.every((i) => i.venue === "okx")).toBe(true);
+
+    // Derivatives endpoint preserves exact DecimalStr.
+    const derivRes = await fetch(
+      `${hub.baseUrl}/api/v1/derivatives?instrumentId=${BINANCE_ID}&kinds=funding_rate,mark_price`,
+      { headers },
+    );
+    expect(derivRes.status).toBe(200);
+    const derivBody = (await derivRes.json()) as HubDerivativesResponse;
+    expect(derivBody.derivatives[0]!.value).toBe("0.00012345");
+
+    // Tickers endpoint preserves exact DecimalStr and venue isolation.
+    const tickerRes = await fetch(`${hub.baseUrl}/api/v1/tickers?venue=binance`, { headers });
+    expect(tickerRes.status).toBe(200);
+    const tickerBody = (await tickerRes.json()) as HubTickersResponse;
+    expect(tickerBody.venue).toBe("binance");
+    expect(tickerBody.tickers[0]!.lastPrice).toBe("95000.1234");
+
+    // OKX 451 falls back to buffered closed bar with degraded:true and marks only OKX unhealthy.
+    const okxRes = await fetch(
+      `${hub.baseUrl}/api/v1/bars?instrumentId=${OKX_ID}&timeframe=1m`,
+      { headers },
+    );
+    expect(okxRes.status).toBe(200);
+    const okxBody = (await okxRes.json()) as HubBarsResponse;
+    expect(okxBody.degraded).toBe(true);
+    expect(okxBody.bars[0]!.close).toBe("94111.00001000");
+
+    const healthRes = await fetch(`${hub.baseUrl}/api/v1/health`, { headers });
+    expect(healthRes.status).toBe(200);
+    const healthBody = (await healthRes.json()) as HubHealthResponse;
+    expect(healthBody.status).toBe("degraded");
+    expect(healthBody.venues.binance?.status).toBe("healthy");
+    expect(healthBody.venues.okx?.status).toBe("unhealthy");
+    expect(healthBody.hubBootId).toBe(hub.hubBootId);
+    expect(healthBody.headSeq).toBe(1);
+  });
+
+  it("terminates silent half-open WebSocket clients via active Ping/Pong while keeping responsive clients open", async () => {
+    const dir = makeTempDir();
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      pingIntervalMs: 60,
+      pongTimeoutMs: 160,
+      venueFeeds: {
+        binance: new FakeVenueFeed("binance", [BINANCE_BTC]),
+        okx: new FakeVenueFeed("okx", [OKX_BTC]),
+      },
+    });
+    cleanups.push(() => hub.close());
+
+    const alive = await connectWs(hub.wsUrl, { token: TOKEN, autoPong: true });
+    const silent = await connectWs(hub.wsUrl, { token: TOKEN, autoPong: false });
+
+    const silentClosed = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 1_000);
+      silent.ws.once("close", () => {
+        clearTimeout(timer);
+        resolve(true);
+      });
+    });
+    expect(silentClosed).toBe(true);
+    expect(alive.ws.readyState).toBe(WebSocket.OPEN);
+  });
+});
