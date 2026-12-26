@@ -352,6 +352,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly downloadManager: DownloadManager;
 
   private readonly channels = new Map<string, ChannelState>();
+  private readonly latestSynthesizedFormingTicks = new Map<string, MarketTickEvent>();
   private readonly autoBackfilledKeys = new Set<string>();
   private readonly autoBackfillInFlight = new Map<string, InFlightBackfillEntry>();
   private readonly cancelGuardedBackfillsInFlight = new Set<Promise<unknown>>();
@@ -3177,11 +3178,32 @@ export class TalariaDataFoundation implements DataFoundation {
     }
   }
 
+  recordSynthesizedFormingTick(tick: MarketTickEvent): void {
+    if (this.closed || tick.isBarClosed || tick.bar.isClosed) {
+      return;
+    }
+    const parsedBar = BarRecordSchema.parse(tick.bar);
+    const key = `${tick.instrumentId}:${tick.timeframe}`;
+    this.latestSynthesizedFormingTicks.set(key, {
+      instrumentId: tick.instrumentId,
+      timeframe: tick.timeframe,
+      tsEvent: tick.tsEvent,
+      tsAvailable: tick.tsAvailable,
+      bar: { ...parsedBar, isClosed: false },
+      isBarClosed: false,
+    });
+  }
+
   ingestSynthesizedClosedBar(bar: BarRecord): void {
     if (this.closed || !bar.isClosed) {
       return;
     }
     const parsed = BarRecordSchema.parse(bar);
+    const synthKey = `${parsed.instrumentId}:${parsed.timeframe}`;
+    const prevPreview = this.latestSynthesizedFormingTicks.get(synthKey);
+    if (prevPreview && parsed.tsEvent >= prevPreview.tsEvent) {
+      this.latestSynthesizedFormingTicks.delete(synthKey);
+    }
     // Synthesized bars from watchlist/monitoring ALWAYS stay strictly in Viewing Cache.
     this.viewingCache.appendBar(parsed);
     this.viewingCache.recordBarCoverage(
@@ -6808,7 +6830,14 @@ export class TalariaDataFoundation implements DataFoundation {
       return view;
     }
     const channelKey = `${parsed.instrumentId}:${parsed.timeframe}`;
-    const latestTick = this.channels.get(channelKey)?.latestTick;
+    const channelTick = this.channels.get(channelKey)?.latestTick;
+    const synthTick = this.latestSynthesizedFormingTicks.get(channelKey);
+    const latestTick =
+      channelTick && synthTick
+        ? synthTick.tsAvailable >= channelTick.tsAvailable
+          ? synthTick
+          : channelTick
+        : (channelTick ?? synthTick);
     if (
       !latestTick ||
       latestTick.isBarClosed ||
@@ -8301,6 +8330,7 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     }
     this.channels.clear();
+    this.latestSynthesizedFormingTicks.clear();
     this.feedStatuses.clear();
     this.streamHealthStates.clear();
     for (const sup of this.marketTickerSupervisors.values()) {

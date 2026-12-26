@@ -1424,4 +1424,83 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     expect(typeof client?.ping).toBe("function");
     await feed.close();
   });
+
+  it("refreshes unclosed forming bars in DecimalStr from OKX watchTrades without failing on transient trade errors", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const t0 = 1_760_000_040_000;
+    let nowTs = t0 + 1_000;
+    let ohlcvCalls = 0;
+    let tradeCalls = 0;
+    let releaseSecondOhlcv!: () => void;
+    const secondOhlcvGate = new Promise<void>((r) => {
+      releaseSecondOhlcv = r;
+    });
+
+    const feed = new CcxtOkxFeed({
+      now: () => nowTs,
+      tradeFormingThrottleMs: 0,
+      wsClient: {
+        async watchOHLCV() {
+          ohlcvCalls += 1;
+          if (ohlcvCalls === 1) {
+            return [[t0, "90000", "90010", "89990", "90005", "2"]];
+          }
+          await secondOhlcvGate;
+          return [
+            [t0, "90000", "90250", "89850", "90100", "8"],
+            [t0 + 60_000, "90100", "90100", "90100", "90100", "1"],
+          ];
+        },
+        async watchTrades() {
+          tradeCalls += 1;
+          if (tradeCalls === 1) {
+            await new Promise((r) => setTimeout(r, 15));
+            nowTs = t0 + 2_000;
+            return [
+              { price: "90250.5", timestamp: t0 + 1_500 },
+              { price: "89850.25", timestamp: t0 + 1_800 },
+            ];
+          }
+          if (tradeCalls === 2) {
+            throw new Error("transient trades reset");
+          }
+          await new Promise((r) => setTimeout(r, 500));
+          return [];
+        },
+      },
+    });
+
+    const ticks: MarketTickEvent[] = [];
+    const ac = new AbortController();
+    for await (const tick of feed.streamBars(okxBtc, "1m", ac.signal)) {
+      ticks.push(tick);
+      if (ticks.length === 2) {
+        expect(tick.isBarClosed).toBe(false);
+        expect(tick.bar).toMatchObject({
+          open: "90000",
+          high: "90250.5",
+          low: "89850.25",
+          close: "89850.25",
+          volume: "2",
+          isClosed: false,
+        });
+        nowTs = t0 + 60_500;
+        releaseSecondOhlcv();
+      }
+      if (ticks.some((t) => t.isBarClosed)) {
+        ac.abort();
+        break;
+      }
+    }
+    const closed = ticks.find((t) => t.isBarClosed);
+    expect(closed?.bar).toMatchObject({
+      tsEvent: t0,
+      close: "90100",
+      volume: "8",
+      isClosed: true,
+    });
+    await feed.close();
+  });
 });
