@@ -934,7 +934,14 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       bars: readonly BarRecord[];
       reason: "gap_heal" | "catchup" | "warmup";
     }> = [];
-    const unsubscribe = foundation.onBarsBackfilled((ev) => backfilledEvents.push(ev));
+    let resolveBackfilled!: () => void;
+    const backfilledDone = new Promise<void>((resolve) => {
+      resolveBackfilled = resolve;
+    });
+    const unsubscribe = foundation.onBarsBackfilled((ev) => {
+      backfilledEvents.push(ev);
+      resolveBackfilled();
+    });
 
     const iter1 = foundation.subscribeRealtime(targetId, "1m")[Symbol.asyncIterator]();
     const firstNext = iter1.next();
@@ -987,6 +994,7 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     expect((await next1FromSub1).value).toEqual(tick13);
     expect((await next1FromSub2).value).toEqual(tick13);
 
+    await backfilledDone;
     expect(backfilledEvents).toHaveLength(1);
     expect(backfilledEvents[0]!.instrumentId).toBe(targetId);
     expect(backfilledEvents[0]!.timeframe).toBe("1m");
@@ -996,6 +1004,9 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     unsubscribe();
     closeLiveStream();
     const barStatus = () => foundation.getFeedStatuses().find((s) => s.streamKey === targetId + ":1m");
+    for (let i = 0; i < 20 && barStatus()?.mode === "BACKFILLING"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
     await iter1.return?.();
     expect(barStatus()?.mode).toBe("LIVE");
     await iter2.return?.();
@@ -2170,5 +2181,77 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     expect(fetchCalls).toHaveLength(0);
 
     await foundation.close();
+  });
+
+  it("serves in-memory synthesized forming ticks on queryPit({ includeLiveFormingBar: true }) without persisting unclosed bars", async () => {
+    const m15Ms = timeframeToMs("15m");
+    const t0 = 1_760_000_400_000 - (1_760_000_400_000 % m15Ms);
+    const t1 = t0 + m15Ms;
+    const nowTs = t1 + 5_000;
+    const targetId = "BINANCE:BTC-USDT-PERP";
+    const df = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed: {
+        async fetchHistoricalBars() { return []; },
+        async fetchHistoricalDerivatives() { return []; },
+        async *streamBars() {},
+      },
+      autoBackfillOnEmpty: false,
+      now: () => nowTs,
+    });
+    df.ingestSynthesizedClosedBar(makeClosedBar(targetId, "15m", t0, t0 + m15Ms, "95000"));
+    df.recordSynthesizedFormingTick({
+      instrumentId: targetId,
+      timeframe: "15m",
+      tsEvent: t1,
+      tsAvailable: nowTs,
+      bar: { ...makeClosedBar(targetId, "15m", t1, nowTs, "95125.5"), isClosed: false },
+      isBarClosed: false,
+    });
+
+    const strictView = await df.queryPit({
+      instrumentId: targetId,
+      timeframe: "15m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      strictCutoff: true,
+      includeLiveFormingBar: true,
+      includeDerivatives: false,
+    });
+    expect(strictView.bars).toHaveLength(1);
+    expect(strictView.bars[0]?.tsEvent).toBe(t0);
+
+    const liveView = await df.queryPit({
+      instrumentId: targetId,
+      timeframe: "15m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeLiveFormingBar: true,
+      includeDerivatives: false,
+    });
+    expect(liveView.bars.map((b) => [b.tsEvent, b.close, b.isClosed])).toEqual([
+      [t0, "95000", true],
+      [t1, "95125.5", false],
+    ]);
+
+    expect(df.getViewingCacheStats().barCount).toBe(1);
+    expect(df.getHotStats().hotBarCount).toBe(0);
+
+    // Authoritative synthesized closed bar replaces the forming preview
+    df.ingestSynthesizedClosedBar(makeClosedBar(targetId, "15m", t1, t1 + m15Ms, "95200"));
+    const settledView = await df.queryPit({
+      instrumentId: targetId,
+      timeframe: "15m",
+      cutoffTs: t1 + m15Ms,
+      limitBars: 10,
+      includeLiveFormingBar: true,
+      includeDerivatives: false,
+    });
+    expect(settledView.bars.map((b) => [b.tsEvent, b.close, b.isClosed])).toEqual([
+      [t0, "95000", true],
+      [t1, "95200", true],
+    ]);
+
+    await df.close();
   });
 });

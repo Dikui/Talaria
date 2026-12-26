@@ -1,0 +1,32 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "dataDir": "/var/lib/talaria-hub",
+  "retentionHours": 48,
+  "maxMemoryEvents": 50000,
+  "pingIntervalMs": 10000,
+  "pongTimeoutMs": 8000,
+  "barsCacheTtlMs": 2000,
+  "derivativesCacheTtlMs": 3000,
+  "tickersCacheTtlMs": 3000,
+  "instrumentsCacheTtlMs": 60000,
+  "maxHttpRequestsPerMinute": 600,
+  "venues": ["binance", "okx"],
+  "collector": {
+    "bars": [
+      { "instrumentId": "BINANCE:BTC-USDT-PERP", "timeframes": ["1m"] },
+      { "instrumentId": "OKX:BTC-USDT-PERP", "timeframes": ["1m"] }
+    ],
+    "derivatives": [
+      {
+        "instrumentId": "BINANCE:BTC-USDT-PERP",
+        "kinds": ["funding_rate", "mark_price", "index_price"]
+      },
+      {
+        "instrumentId": "OKX:BTC-USDT-PERP",
+        "kinds": ["funding_rate", "mark_price", "index_price"]
+      }
+    ],
+    "tickerVenues": ["binance", "okx"]
+  }
+}

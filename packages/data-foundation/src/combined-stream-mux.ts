@@ -1,4 +1,10 @@
-import { createProxiedWebSocket } from "./proxy-support.js";
+import {
+  attachWebSocketKeepalive,
+  createProxiedWebSocket,
+  DEFAULT_WS_PING_INTERVAL_MS,
+  DEFAULT_WS_PONG_TIMEOUT_MS,
+  type WebSocketKeepaliveHandle,
+} from "./proxy-support.js";
 import type { WebSocketLike } from "./market-feed.js";
 
 export const DEFAULT_COMBINED_STREAM_MAX_STREAMS = 1_024;
@@ -21,6 +27,8 @@ export interface BinanceCombinedStreamMuxOptions {
   readonly controlAckTimeoutMs?: number;
   readonly reconnectBaseMs?: number;
   readonly reconnectMaxMs?: number;
+  readonly wsPingIntervalMs?: number;
+  readonly wsPongTimeoutMs?: number;
   readonly now?: () => number;
   readonly explicitProxyUrl?: string | null;
   readonly onSocketError?: (info: { readonly shardId: number; readonly error: unknown }) => void;
@@ -57,6 +65,8 @@ interface MuxShard {
   >;
   socket: WebSocketLike | null;
   rotatingSocket: WebSocketLike | null;
+  socketKeepalive: WebSocketKeepaliveHandle | null;
+  rotatingKeepalive: WebSocketKeepaliveHandle | null;
   rotationPending: boolean;
   socketOpen: boolean;
   openTimer: ReturnType<typeof setTimeout> | null;
@@ -136,6 +146,8 @@ export class BinanceCombinedStreamMux {
   private readonly controlAckTimeoutMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly wsPingIntervalMs: number;
+  private readonly wsPongTimeoutMs: number;
   private readonly now: () => number;
   private readonly onSocketError?: (info: { readonly shardId: number; readonly error: unknown }) => void;
   private readonly onSocketActivity?: (shardId: number) => void;
@@ -179,6 +191,8 @@ export class BinanceCombinedStreamMux {
     );
     this.reconnectBaseMs = Math.max(1, options.reconnectBaseMs ?? 200);
     this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 15_000);
+    this.wsPingIntervalMs = Math.max(0, options.wsPingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS);
+    this.wsPongTimeoutMs = Math.max(0, options.wsPongTimeoutMs ?? DEFAULT_WS_PONG_TIMEOUT_MS);
     this.now = options.now ?? (() => Date.now());
     this.onSocketError = options.onSocketError;
     this.onSocketActivity = options.onSocketActivity;
@@ -311,6 +325,8 @@ export class BinanceCombinedStreamMux {
       pendingControlReqs: new Map(),
       socket: null,
       rotatingSocket: null,
+      socketKeepalive: null,
+      rotatingKeepalive: null,
       rotationPending: false,
       socketOpen: false,
       openTimer: null,
@@ -357,6 +373,10 @@ export class BinanceCombinedStreamMux {
     this.onShardRemoved?.(shard.id);
     this.clearShardTimers(shard);
     const sockets = [shard.socket, shard.rotatingSocket];
+    shard.socketKeepalive?.dispose();
+    shard.rotatingKeepalive?.dispose();
+    shard.socketKeepalive = null;
+    shard.rotatingKeepalive = null;
     shard.socket = null;
     shard.rotatingSocket = null;
     shard.socketOpen = false;
@@ -400,6 +420,8 @@ export class BinanceCombinedStreamMux {
 
   private dropPrimary(shard: MuxShard, socket: WebSocketLike): void {
     if (shard.socket !== socket) return;
+    shard.socketKeepalive?.dispose();
+    shard.socketKeepalive = null;
     shard.socket = null;
     shard.socketOpen = false;
     this.clearPendingReqsForSocket(shard, socket);
@@ -409,7 +431,11 @@ export class BinanceCombinedStreamMux {
     shard.controlTimer = null;
     shard.lifetimeTimer = null;
     try {
-      socket.close();
+      if (typeof socket.terminate === "function") {
+        socket.terminate();
+      } else {
+        socket.close();
+      }
     } catch {
       // The socket may already have closed.
     }
@@ -427,11 +453,17 @@ export class BinanceCombinedStreamMux {
     shard.rotatingInFlightSub.clear();
     shard.rotatingAckedSub.clear();
     if (shard.rotatingSocket === socket) {
+      shard.rotatingKeepalive?.dispose();
+      shard.rotatingKeepalive = null;
       shard.rotatingSocket = null;
     }
     shard.rotationPending = true;
     try {
-      socket.close();
+      if (typeof socket.terminate === "function") {
+        socket.terminate();
+      } else {
+        socket.close();
+      }
     } catch {
       // Ignore close error on rejected/failed rotation socket
     }
@@ -453,10 +485,29 @@ export class BinanceCombinedStreamMux {
       this.scheduleReconnect(shard);
       return;
     }
+    const keepalive = attachWebSocketKeepalive(socket, {
+      pingIntervalMs: this.wsPingIntervalMs,
+      pongTimeoutMs: this.wsPongTimeoutMs,
+      onTimeout: (err) => {
+        if (shard.disposed || this.closed) return;
+        if (shard.rotatingSocket === socket) {
+          this.abortRotation(shard, socket);
+          this.onSocketError?.({ shardId: shard.id, error: err });
+          return;
+        }
+        if (shard.socket !== socket) return;
+        this.dropPrimary(shard, socket);
+        this.onSocketError?.({ shardId: shard.id, error: err });
+      },
+    });
     if (isRotation) {
+      shard.rotatingKeepalive?.dispose();
       shard.rotatingSocket = socket;
+      shard.rotatingKeepalive = keepalive;
     } else {
+      shard.socketKeepalive?.dispose();
       shard.socket = socket;
+      shard.socketKeepalive = keepalive;
       shard.socketOpen = false;
       shard.rotationPending = false;
     }
@@ -469,6 +520,7 @@ export class BinanceCombinedStreamMux {
     const handleOpen = (): void => {
       finishHandshake();
       if (shard.disposed || this.closed || (socket !== shard.socket && socket !== shard.rotatingSocket)) {
+        keepalive.dispose();
         try {
           socket.close();
         } catch {
@@ -476,6 +528,7 @@ export class BinanceCombinedStreamMux {
         }
         return;
       }
+      keepalive.start();
 
       if (isRotation && shard.rotatingSocket === socket) {
         shard.rotatingPendingSub.clear();
@@ -751,8 +804,12 @@ export class BinanceCombinedStreamMux {
 
     // All active streams (including mid-rotation additions) have been ACKed on rotatingSocket.
     const oldSocket = shard.socket;
+    const oldKeepalive = shard.socketKeepalive;
     shard.socket = socket;
+    shard.socketKeepalive = shard.rotatingKeepalive;
     shard.rotatingSocket = null;
+    shard.rotatingKeepalive = null;
+    oldKeepalive?.dispose();
     shard.rotationPending = false;
     shard.socketOpen = true;
     this.noteActivity(shard);

@@ -1,0 +1,1092 @@
+/**
+ * Self-contained tests for RemoteHubMarketFeed backed by an in-file RFC 6455 HTTP/WS stub Hub.
+ * Zero dependency on apps/market-hub or its build artifacts.
+ */
+import { createHash } from "node:crypto";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  assertDecimalStr,
+  isInstrumentAlertsPaused,
+  type BarRecord,
+  type DerivativeRecord,
+  type Instrument,
+  type MarketTickEvent,
+  type MarketTickerSnapshot,
+  type SystemAnomalyRecord,
+} from "@talaria/types";
+import {
+  DEFAULT_INSTRUMENTS,
+  HUB_API_PATHS,
+  HUB_WS_PATH,
+  RemoteHubMarketFeed,
+  formatBarChannel,
+  formatDerivativeChannel,
+  formatTickersChannel,
+  normalizeHubEndpoints,
+  type HubClientFrame,
+  type HubHealthResponse,
+  type HubServerFrame,
+  type HubVenueHealth,
+  type RemoteHubResumeResetEvent,
+  type WebSocketLike,
+} from "../src/feeds-entry.js";
+
+const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const TOKEN = "remote-hub-test-token-4242";
+const BINANCE_ID = "BINANCE:BTC-USDT-PERP";
+const OKX_ID = "OKX:BTC-USDT-PERP";
+const BINANCE_BTC: Instrument = DEFAULT_INSTRUMENTS.find((i) => i.instrumentId === BINANCE_ID)!;
+const OKX_BTC: Instrument = DEFAULT_INSTRUMENTS.find((i) => i.instrumentId === OKX_ID)!;
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop();
+    if (fn) await fn();
+  }
+});
+
+interface StubWsConnection {
+  readonly sendFrame: (frame: HubServerFrame) => void;
+  readonly sendPing: () => void;
+  readonly close: (code?: number) => void;
+  readonly destroy: () => void;
+  readonly subscriptions: Set<string>;
+}
+
+function encodeWsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | opcode;
+    header[1] = len;
+  } else if (len < 65_536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function createRfc6455StubHub(options: {
+  readonly authToken: string;
+  readonly hubBootId?: string;
+  readonly onHttp?: (
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    defaultHandle: () => void,
+  ) => void | Promise<void>;
+  readonly onClientFrame?: (conn: StubWsConnection, frame: HubClientFrame) => void;
+  readonly onUpgradeAuthorized?: (conn: StubWsConnection) => void;
+}) {
+  let hubBootId = options.hubBootId ?? "stub-boot-1";
+  let headSeq = 0;
+  let evictedThroughSeq = 0;
+  const eventLog: Array<Extract<HubServerFrame, { type: "event" }>> = [];
+  const connections = new Set<StubWsConnection>();
+  const sockets = new Set<Duplex>();
+  const httpRequests: string[] = [];
+  const receivedFrames: HubClientFrame[] = [];
+  let wsUpgradesAttempted = 0;
+
+  const venueHealth: Record<string, HubVenueHealth> = {
+    binance: {
+      venue: "binance",
+      status: "healthy",
+      connected: true,
+      activeStreams: 1,
+      activeAnomalyCount: 0,
+      degradedNotice: null,
+    },
+    okx: {
+      venue: "okx",
+      status: "healthy",
+      connected: true,
+      activeStreams: 1,
+      activeAnomalyCount: 0,
+      degradedNotice: null,
+    },
+  };
+
+  let historicalBars: BarRecord[] = [];
+  let historicalDerivatives: DerivativeRecord[] = [];
+  let tickerSnapshots: MarketTickerSnapshot[] = [
+    {
+      instrumentId: BINANCE_ID,
+      venue: "binance",
+      symbol: "BTC/USDT:USDT",
+      contractType: "perpetual",
+      lastPrice: assertDecimalStr("95500.12345"),
+      priceChangePct24h: assertDecimalStr("1.5"),
+      quoteVolume24h: assertDecimalStr("123456789.01"),
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_000_000_500,
+    },
+  ];
+
+  const isAuthorized = (req: IncomingMessage): boolean =>
+    req.headers.authorization === `Bearer ${options.authToken}`;
+
+  const sendJson = (res: ServerResponse, status: number, body: unknown): void => {
+    const raw = JSON.stringify(body);
+    res.statusCode = status;
+    res.setHeader("content-type", "application/json; charset=utf-8");
+    res.end(raw);
+  };
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    httpRequests.push(`${url.pathname}${url.search}`);
+
+    const defaultHandle = (): void => {
+      if (!isAuthorized(req)) {
+        sendJson(res, 401, {
+          error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" },
+        });
+        return;
+      }
+      if (url.pathname === HUB_API_PATHS.health) {
+        const statuses = Object.values(venueHealth).map((v) => v.status);
+        const overall = statuses.every((s) => s === "unhealthy")
+          ? "unhealthy"
+          : statuses.some((s) => s !== "healthy")
+            ? "degraded"
+            : "healthy";
+        const body: HubHealthResponse = {
+          ok: overall !== "unhealthy",
+          status: overall,
+          hubBootId,
+          minSeq: eventLog.length > 0 ? eventLog[0]!.seq : 0,
+          headSeq,
+          retentionMs: 48 * 60 * 60 * 1_000,
+          bufferedEvents: eventLog.length,
+          uptimeMs: 1_000,
+          wsClients: connections.size,
+          venues: { ...venueHealth },
+          updatedTs: Date.now(),
+        };
+        sendJson(res, 200, body);
+        return;
+      }
+      if (url.pathname === HUB_API_PATHS.instruments) {
+        const venue = url.searchParams.get("venue")?.toLowerCase();
+        const instruments = DEFAULT_INSTRUMENTS.filter(
+          (i) => !venue || i.venue.toLowerCase() === venue,
+        );
+        sendJson(res, 200, {
+          ...(venue ? { venue } : {}),
+          instruments,
+          updatedTs: Date.now(),
+        });
+        return;
+      }
+      if (url.pathname === HUB_API_PATHS.bars) {
+        const instrumentId = url.searchParams.get("instrumentId") ?? "";
+        const timeframe = url.searchParams.get("timeframe") ?? "1m";
+        const sinceTsRaw = url.searchParams.get("sinceTs");
+        const sinceTs = sinceTsRaw ? Number.parseInt(sinceTsRaw, 10) : 0;
+        const bars = historicalBars.filter(
+          (b) => b.instrumentId === instrumentId && b.timeframe === timeframe && b.tsEvent >= sinceTs,
+        );
+        sendJson(res, 200, {
+          instrumentId,
+          timeframe,
+          bars,
+          coveredRanges: [],
+          degraded: false,
+          updatedTs: Date.now(),
+        });
+        return;
+      }
+      if (url.pathname === HUB_API_PATHS.derivatives) {
+        const instrumentId = url.searchParams.get("instrumentId") ?? "";
+        const kindsParam = url.searchParams.get("kinds") ?? "";
+        const kinds = kindsParam ? kindsParam.split(",") : ["funding_rate", "mark_price", "index_price"];
+        const sinceTsRaw = url.searchParams.get("sinceTs");
+        const sinceTs = sinceTsRaw ? Number.parseInt(sinceTsRaw, 10) : 0;
+        const derivatives = historicalDerivatives.filter(
+          (d) =>
+            d.instrumentId === instrumentId &&
+            kinds.includes(d.kind) &&
+            d.tsEvent >= sinceTs,
+        );
+        sendJson(res, 200, {
+          instrumentId,
+          kinds,
+          derivatives,
+          degraded: false,
+          updatedTs: Date.now(),
+        });
+        return;
+      }
+      if (url.pathname === HUB_API_PATHS.tickers) {
+        const venue = (url.searchParams.get("venue") ?? "").toLowerCase();
+        sendJson(res, 200, {
+          venue,
+          tickers: tickerSnapshots.filter((t) => t.venue.toLowerCase() === venue),
+          updatedTs: Date.now(),
+        });
+        return;
+      }
+      sendJson(res, 404, { error: { code: "NOT_FOUND", message: "Not found" } });
+    };
+
+    if (options.onHttp) {
+      void options.onHttp(req, res, url, defaultHandle);
+      return;
+    }
+    defaultHandle();
+  });
+
+  server.on("upgrade", (req, socket) => {
+    wsUpgradesAttempted += 1;
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (url.pathname !== HUB_WS_PATH) {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    if (!isAuthorized(req)) {
+      const body = JSON.stringify({
+        error: { code: "UNAUTHORIZED", message: "Missing or invalid Bearer token" },
+      });
+      socket.write(
+        `HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+      );
+      socket.destroy();
+      return;
+    }
+    const key = req.headers["sec-websocket-key"];
+    if (typeof key !== "string") {
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1").update(key + WS_MAGIC_GUID).digest("base64");
+    socket.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    sockets.add(socket);
+    const conn: StubWsConnection = {
+      subscriptions: new Set(),
+      sendFrame(frame) {
+        if (!socket.destroyed) {
+          socket.write(encodeWsFrame(0x1, Buffer.from(JSON.stringify(frame), "utf8")));
+        }
+      },
+      sendPing() {
+        if (!socket.destroyed) {
+          socket.write(encodeWsFrame(0x9, Buffer.from("srv-ping")));
+        }
+      },
+      close(code = 1000) {
+        if (!socket.destroyed) {
+          const payload = Buffer.allocUnsafe(2);
+          payload.writeUInt16BE(code, 0);
+          socket.write(encodeWsFrame(0x8, payload));
+          socket.end();
+        }
+      },
+      destroy() {
+        socket.destroy();
+      },
+    };
+    connections.add(conn);
+
+    let buffer = Buffer.alloc(0);
+    const handleDecodedFrame = (opcode: number, payload: Buffer): void => {
+      if (opcode === 0x8) {
+        conn.close(1000);
+        return;
+      }
+      if (opcode === 0x9) {
+        if (!socket.destroyed) {
+          socket.write(encodeWsFrame(0xa, payload));
+        }
+        return;
+      }
+      if (opcode !== 0x1) {
+        return;
+      }
+      const parsed = JSON.parse(payload.toString("utf8")) as HubClientFrame;
+      receivedFrames.push(parsed);
+      if (options.onClientFrame) {
+        options.onClientFrame(conn, parsed);
+        return;
+      }
+      if (parsed.type === "subscribe") {
+        for (const ch of parsed.channels) conn.subscriptions.add(ch);
+      } else if (parsed.type === "unsubscribe") {
+        for (const ch of parsed.channels) conn.subscriptions.delete(ch);
+      } else if (parsed.type === "resume") {
+        if (parsed.hubBootId !== hubBootId || parsed.lastSeq > headSeq) {
+          conn.sendFrame({
+            type: "resume_reset",
+            reason: "boot_mismatch",
+            hubBootId,
+            headSeq,
+          });
+          return;
+        }
+        if (parsed.lastSeq < evictedThroughSeq) {
+          conn.sendFrame({
+            type: "resume_reset",
+            reason: "seq_evicted",
+            hubBootId,
+            headSeq,
+          });
+          return;
+        }
+        for (const ch of parsed.channels) conn.subscriptions.add(ch);
+        const chSet = new Set(parsed.channels);
+        conn.sendFrame({
+          type: "replay_start",
+          hubBootId,
+          fromSeq: parsed.lastSeq + 1,
+          toSeq: headSeq,
+        });
+        for (const ev of eventLog) {
+          if (ev.seq > parsed.lastSeq && ev.seq <= headSeq && chSet.has(ev.channel)) {
+            conn.sendFrame(ev);
+          }
+        }
+        conn.sendFrame({ type: "replay_complete", hubBootId, headSeq });
+      }
+    };
+
+    socket.on("data", (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 2) {
+        const b0 = buffer[0]!;
+        const b1 = buffer[1]!;
+        const opcode = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let payloadLen = b1 & 0x7f;
+        let offset = 2;
+        if (payloadLen === 126) {
+          if (buffer.length < 4) return;
+          payloadLen = buffer.readUInt16BE(2);
+          offset = 4;
+        } else if (payloadLen === 127) {
+          if (buffer.length < 10) return;
+          payloadLen = Number(buffer.readBigUInt64BE(2));
+          offset = 10;
+        }
+        const maskOffset = offset;
+        if (masked) offset += 4;
+        if (buffer.length < offset + payloadLen) return;
+        const payload = Buffer.from(buffer.subarray(offset, offset + payloadLen));
+        if (masked) {
+          for (let i = 0; i < payload.length; i += 1) {
+            payload[i] = payload[i]! ^ buffer[maskOffset + (i & 3)]!;
+          }
+        }
+        buffer = buffer.subarray(offset + payloadLen);
+        handleDecodedFrame(opcode, payload);
+      }
+    });
+
+    const onEnd = (): void => {
+      connections.delete(conn);
+      sockets.delete(socket);
+    };
+    socket.once("close", onEnd);
+    socket.once("error", onEnd);
+
+    if (options.onUpgradeAuthorized) {
+      options.onUpgradeAuthorized(conn);
+    } else {
+      conn.sendFrame({ type: "welcome", hubBootId, headSeq });
+      conn.sendFrame({ type: "health", venues: { ...venueHealth } });
+    }
+  });
+
+  return {
+    get wsUpgradesAttempted() {
+      return wsUpgradesAttempted;
+    },
+    get httpRequests() {
+      return httpRequests;
+    },
+    get receivedFrames() {
+      return receivedFrames;
+    },
+    get connections() {
+      return [...connections];
+    },
+    get hubBootId() {
+      return hubBootId;
+    },
+    get headSeq() {
+      return headSeq;
+    },
+    setHubBootId(next: string) {
+      hubBootId = next;
+    },
+    setEvictedThroughSeq(next: number) {
+      evictedThroughSeq = next;
+    },
+    setHistoricalBars(bars: BarRecord[]) {
+      historicalBars = bars;
+    },
+    setHistoricalDerivatives(rows: DerivativeRecord[]) {
+      historicalDerivatives = rows;
+    },
+    setVenueHealth(venue: string, state: HubVenueHealth) {
+      venueHealth[venue] = state;
+    },
+    emitEvent(channel: string, tsAvailable: number, payload: unknown, replayable = true) {
+      const seq = replayable ? (headSeq += 1) : 0;
+      const frame: Extract<HubServerFrame, { type: "event" }> = {
+        type: "event",
+        seq,
+        channel,
+        tsAvailable,
+        payload,
+        ...(replayable ? {} : { replayable: false }),
+      };
+      if (replayable) {
+        eventLog.push(frame);
+      }
+      for (const conn of connections) {
+        if (conn.subscriptions.has(channel)) {
+          conn.sendFrame(frame);
+        }
+      }
+      return frame;
+    },
+    async listen(): Promise<{ baseUrl: string; wsUrl: string }> {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        throw new Error("Stub hub failed to bind");
+      }
+      return {
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        wsUrl: `ws://127.0.0.1:${addr.port}${HUB_WS_PATH}`,
+      };
+    },
+    async close(): Promise<void> {
+      for (const s of [...sockets]) {
+        s.destroy();
+      }
+      sockets.clear();
+      connections.clear();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function createRecordingHealthReporter() {
+  const active = new Map<string, SystemAnomalyRecord>();
+  const history: Array<{ action: "report" | "resolve"; code: string; venue?: string; streamKey?: string }> = [];
+  let seq = 0;
+
+  return {
+    active,
+    history,
+    listActive: () => [...active.values()],
+    reporter: {
+      reportAnomaly(input: Parameters<import("@talaria/types").HealthReporter["reportAnomaly"]>[0]) {
+        const key = `${input.code}|${input.venue ?? ""}|${input.streamKey ?? ""}`;
+        seq += 1;
+        const record: SystemAnomalyRecord = {
+          anomalyId: `a-${seq}`,
+          fingerprint: key,
+          code: input.code,
+          category: input.category,
+          severity: input.severity,
+          status: "active",
+          sourceLayer: input.sourceLayer,
+          message: input.message,
+          ...(input.venue ? { venue: input.venue } : {}),
+          ...(input.instrumentId ? { instrumentId: input.instrumentId } : {}),
+          ...(input.streamKey ? { streamKey: input.streamKey } : {}),
+          occurrenceCount: 1,
+          firstSeenTs: input.ts ?? 0,
+          lastSeenTs: input.ts ?? 0,
+        };
+        active.set(key, record);
+        history.push({ action: "report", code: input.code, venue: input.venue, streamKey: input.streamKey });
+        return record;
+      },
+      resolveAnomaly(input: Parameters<import("@talaria/types").HealthReporter["resolveAnomaly"]>[0]) {
+        for (const [key, rec] of [...active.entries()]) {
+          if (
+            (!input.code || rec.code === input.code) &&
+            (!input.venue || rec.venue === input.venue) &&
+            (!input.streamKey || rec.streamKey === input.streamKey)
+          ) {
+            active.delete(key);
+            history.push({ action: "resolve", code: rec.code, venue: rec.venue, streamKey: rec.streamKey });
+          }
+        }
+      },
+      recordComponentCheck() {},
+    },
+  };
+}
+
+function makeBar(
+  instrumentId: string,
+  tsEvent: number,
+  close: string,
+  isClosed = true,
+  tsAvailable = tsEvent + 500,
+): BarRecord {
+  return {
+    instrumentId,
+    timeframe: "1m",
+    tsEvent,
+    tsAvailable,
+    open: assertDecimalStr(close),
+    high: assertDecimalStr(close),
+    low: assertDecimalStr(close),
+    close: assertDecimalStr(close),
+    volume: assertDecimalStr("42.5"),
+    quoteVolume: assertDecimalStr("4037500.12"),
+    isClosed,
+  };
+}
+
+function makeTick(
+  instrumentId: string,
+  tsEvent: number,
+  close: string,
+  isClosed = true,
+  tsAvailable = tsEvent + 500,
+): MarketTickEvent {
+  return {
+    instrumentId,
+    timeframe: "1m",
+    tsEvent,
+    tsAvailable,
+    bar: makeBar(instrumentId, tsEvent, close, isClosed, tsAvailable),
+    isBarClosed: isClosed,
+  };
+}
+
+async function waitForCondition(predicate: () => boolean | Promise<boolean>, timeoutMs = 4_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+class ControlledSocket implements WebSocketLike {
+  readyState = 0;
+  pings = 0;
+  terminated = false;
+  closed = false;
+  readonly sent: string[] = [];
+  private readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+
+  addEventListener(type: "open" | "message" | "error" | "close" | "pong", listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: "open" | "message" | "error" | "close" | "pong", listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  ping(): void {
+    this.pings += 1;
+  }
+
+  terminate(): void {
+    if (this.terminated) return;
+    this.terminated = true;
+    this.readyState = 3;
+    this.emit("close", { code: 1006, reason: "terminated" });
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.readyState = 3;
+    this.emit("close", { code: 1000 });
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.emit("open", {});
+  }
+
+  emit(type: string, event: unknown): void {
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener(event);
+    }
+  }
+}
+
+describe("RemoteHubMarketFeed", () => {
+  it("normalizes Hub URLs and rejects invalid protocols or embedded credentials", () => {
+    expect(normalizeHubEndpoints("https://hub.example.com")).toEqual({
+      httpBaseUrl: "https://hub.example.com",
+      wsUrl: "wss://hub.example.com/ws/stream",
+    });
+    expect(normalizeHubEndpoints("wss://hub.example.com:8787/ws/stream")).toEqual({
+      httpBaseUrl: "https://hub.example.com:8787",
+      wsUrl: "wss://hub.example.com:8787/ws/stream",
+    });
+    expect(normalizeHubEndpoints("http://127.0.0.1:9000/")).toEqual({
+      httpBaseUrl: "http://127.0.0.1:9000",
+      wsUrl: "ws://127.0.0.1:9000/ws/stream",
+    });
+    expect(() => normalizeHubEndpoints("ftp://hub.example.com")).toThrow(/protocol/i);
+    expect(() => normalizeHubEndpoints("https://user:pass@hub.example.com")).toThrow(/credentials/i);
+  });
+
+  it("multiplexes concurrent subscriptions over one authenticated WSS connection and preserves DecimalStr across HTTP & live", async () => {
+    const baseTs = 1_700_000_000_000;
+    const stub = createRfc6455StubHub({ authToken: TOKEN });
+    stub.setHistoricalBars([makeBar(BINANCE_ID, baseTs, "95123.45678901", true, baseTs + 1_000)]);
+    stub.setHistoricalDerivatives([
+      {
+        instrumentId: BINANCE_ID,
+        kind: "funding_rate",
+        tsEvent: baseTs,
+        tsAvailable: baseTs + 1_000,
+        value: assertDecimalStr("0.00012345"),
+      },
+    ]);
+    const { baseUrl } = await stub.listen();
+    cleanups.push(() => stub.close());
+
+    const health = createRecordingHealthReporter();
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: baseUrl,
+      authToken: TOKEN,
+      health: health.reporter,
+    });
+    cleanups.push(() => feed.close());
+
+    const discovered = await feed.discoverInstruments("binance");
+    expect(discovered.some((i) => i.instrumentId === BINANCE_ID)).toBe(true);
+
+    const barsMeta = await feed.fetchHistoricalBarsWithMeta(BINANCE_BTC, "1m");
+    expect(barsMeta.bars[0]?.close).toBe("95123.45678901");
+
+    const derivs = await feed.fetchHistoricalDerivatives(BINANCE_BTC, ["funding_rate"]);
+    expect(derivs[0]?.value).toBe("0.00012345");
+
+    const tickers = await feed.fetchMarketTickerSnapshots("binance");
+    expect(tickers[0]?.lastPrice).toBe("95500.12345");
+
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const gotBars: MarketTickEvent[] = [];
+    const gotDerivs: DerivativeRecord[] = [];
+    const gotTickers: MarketTickerSnapshot[] = [];
+
+    const barLoop = (async () => {
+      for await (const tick of feed.streamBars(BINANCE_BTC, "1m", ac.signal)) {
+        gotBars.push(tick);
+      }
+    })();
+    const derivLoop = (async () => {
+      for await (const rec of feed.streamDerivatives(OKX_BTC, ["funding_rate"], ac.signal)) {
+        gotDerivs.push(rec);
+      }
+    })();
+    const tickerLoop = (async () => {
+      for await (const batch of feed.streamMarketTickers("binance", ac.signal)) {
+        gotTickers.push(...batch);
+      }
+    })();
+
+    await waitForCondition(() => feed.isConnected && stub.connections.length === 1);
+    await waitForCondition(() => stub.connections[0]!.subscriptions.size === 3);
+    expect((await feed.fetchHubHealth()).wsClients).toBe(1);
+
+    stub.emitEvent(
+      formatBarChannel(BINANCE_ID, "1m"),
+      baseTs + 60_500,
+      makeTick(BINANCE_ID, baseTs + 60_000, "95200.0001", true),
+    );
+    stub.emitEvent(formatDerivativeChannel(OKX_ID, "funding_rate"), baseTs + 60_200, {
+      instrumentId: OKX_ID,
+      kind: "funding_rate",
+      tsEvent: baseTs + 60_000,
+      tsAvailable: baseTs + 60_200,
+      value: assertDecimalStr("-0.00025"),
+    });
+    stub.emitEvent(formatTickersChannel("binance"), baseTs + 60_300, [
+      {
+        instrumentId: BINANCE_ID,
+        venue: "binance",
+        symbol: "BTC/USDT:USDT",
+        contractType: "perpetual",
+        lastPrice: assertDecimalStr("95201.5"),
+        priceChangePct24h: assertDecimalStr("2.1"),
+        quoteVolume24h: assertDecimalStr("999999.99"),
+        tsEvent: baseTs + 60_000,
+        tsAvailable: baseTs + 60_300,
+      },
+    ]);
+
+    await waitForCondition(
+      () => gotBars.length === 1 && gotDerivs.length === 1 && gotTickers.length === 1,
+    );
+    expect(gotBars[0]!.bar.close).toBe("95200.0001");
+    expect(gotDerivs[0]!.value).toBe("-0.00025");
+    expect(gotTickers[0]!.lastPrice).toBe("95201.5");
+    expect(feed.lastSeq).toBe(3);
+
+    ac.abort();
+    await Promise.allSettled([barLoop, derivLoop, tickerLoop]);
+  });
+
+  it("resumes (hubBootId, lastSeq) after disconnect with zero duplicates/gaps and zero redundant HTTP bar fetches", async () => {
+    const nowTs = 1_700_000_000_000;
+    const ch = formatBarChannel(BINANCE_ID, "1m");
+    const stub = createRfc6455StubHub({ authToken: TOKEN });
+    const { baseUrl } = await stub.listen();
+    cleanups.push(() => stub.close());
+
+    const health = createRecordingHealthReporter();
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: baseUrl,
+      authToken: TOKEN,
+      health: health.reporter,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    cleanups.push(() => feed.close());
+
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const received: MarketTickEvent[] = [];
+    const loop = (async () => {
+      for await (const tick of feed.streamBars(BINANCE_BTC, "1m", ac.signal)) {
+        received.push(tick);
+      }
+    })();
+
+    await waitForCondition(() => feed.isConnected && stub.connections.length === 1);
+    await waitForCondition(() => stub.connections[0]!.subscriptions.has(ch));
+
+    stub.emitEvent(ch, nowTs + 100, makeTick(BINANCE_ID, nowTs, "95001.1", true, nowTs + 100));
+    await waitForCondition(() => received.length === 1 && feed.lastSeq === 1);
+
+    // Force-drop TCP connection from server side.
+    stub.connections[0]!.destroy();
+    await waitForCondition(() => !feed.isConnected);
+
+    for (const seqOffset of [2, 3, 4]) {
+      const ts = nowTs + seqOffset * 60_000;
+      stub.emitEvent(ch, ts + 100, makeTick(BINANCE_ID, ts, `9500${seqOffset}.2`, true, ts + 100));
+    }
+
+    await waitForCondition(() => received.length === 4 && feed.lastSeq === 4);
+    expect(received.map((r) => r.bar.close)).toEqual(["95001.1", "95002.2", "95003.2", "95004.2"]);
+    expect(stub.httpRequests.filter((p) => p.startsWith(HUB_API_PATHS.bars))).toHaveLength(0);
+    expect(health.listActive().some((a) => a.code === "HUB_CONNECTION_LOST")).toBe(false);
+
+    ac.abort();
+    await Promise.allSettled([loop]);
+  });
+
+  it("buffers live frames arriving during resume_reset HTTP backfill and drains in order with zero duplicates", async () => {
+    const baseTs = 1_700_000_000_000;
+    const ch = formatBarChannel(BINANCE_ID, "1m");
+    let resolveBackfill!: () => void;
+    let backfillStarted!: () => void;
+    const backfillStartedPromise = new Promise<void>((resolve) => {
+      backfillStarted = resolve;
+    });
+    let backfillBars: BarRecord[] = [];
+
+    const stub = createRfc6455StubHub({
+      authToken: TOKEN,
+      onHttp: (req, res, url, defaultHandle) => {
+        if (url.pathname === HUB_API_PATHS.bars) {
+          backfillStarted();
+          void new Promise<void>((resolve) => {
+            resolveBackfill = resolve;
+          }).then(() => {
+            res.statusCode = 200;
+            res.setHeader("content-type", "application/json");
+            res.end(
+              JSON.stringify({
+                instrumentId: BINANCE_ID,
+                timeframe: "1m",
+                bars: backfillBars,
+                coveredRanges: [],
+                degraded: false,
+                updatedTs: baseTs + 10 * 60_000,
+              }),
+            );
+          });
+          return;
+        }
+        defaultHandle();
+      },
+    });
+    const { baseUrl } = await stub.listen();
+    cleanups.push(() => stub.close());
+
+    const resets: RemoteHubResumeResetEvent[] = [];
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: baseUrl,
+      authToken: TOKEN,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+      onResumeReset: (ev) => resets.push(ev),
+    });
+    cleanups.push(() => feed.close());
+
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const received: MarketTickEvent[] = [];
+    const loop = (async () => {
+      for await (const tick of feed.streamBars(BINANCE_BTC, "1m", ac.signal)) {
+        received.push(tick);
+      }
+    })();
+
+    await waitForCondition(() => feed.isConnected && stub.connections.length === 1);
+    await waitForCondition(() => stub.connections[0]!.subscriptions.has(ch));
+
+    // Initial bar T=0 arrives live.
+    stub.emitEvent(ch, baseTs + 500, makeTick(BINANCE_ID, baseTs, "95000.0", true, baseTs + 500));
+    await waitForCondition(() => received.length === 1 && feed.lastSeq === 1);
+
+    // Prepare HTTP backfill bars T+1..T+9 (plus duplicate T+0) AND trigger seq_evicted reset.
+    backfillBars = Array.from({ length: 10 }, (_, idx) =>
+      makeBar(
+        BINANCE_ID,
+        baseTs + idx * 60_000,
+        `9500${idx}.1`,
+        true,
+        baseTs + idx * 60_000 + 500,
+      ),
+    );
+    // Include T+10 as well to verify duplicate suppression against latest watermark.
+    const t10 = baseTs + 10 * 60_000;
+    const t10Bar = makeBar(BINANCE_ID, t10, "95010.25", true, t10 + 500);
+    backfillBars.push(t10Bar);
+
+    const firstConn = stub.connections[0]!;
+    stub.setEvictedThroughSeq(2);
+    firstConn.destroy();
+
+    await backfillStartedPromise;
+    await waitForCondition(
+      () =>
+        resets.some((r) => r.reason === "seq_evicted") &&
+        stub.connections.length === 1 &&
+        stub.connections[0] !== firstConn,
+    );
+    const secondConn = stub.connections[0]!;
+    await waitForCondition(() => secondConn.subscriptions.has(ch));
+
+    // Live closed bar T+10 (duplicate of HTTP tail) AND T+11 arrive while HTTP backfill is still in-flight.
+    stub.emitEvent(ch, t10 + 500, makeTick(BINANCE_ID, t10, "95010.25", true, t10 + 500));
+    const t11 = baseTs + 11 * 60_000;
+    stub.emitEvent(ch, t11 + 500, makeTick(BINANCE_ID, t11, "95011.5", true, t11 + 500));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Neither T+10 nor T+11 should have been dispatched out-of-order yet.
+    expect(received.map((r) => r.tsEvent)).toEqual([baseTs]);
+
+    // Release HTTP backfill (returns T+0..T+10).
+    resolveBackfill();
+
+    await waitForCondition(() => received.length === 12);
+    expect(received.map((r) => r.tsEvent)).toEqual(
+      Array.from({ length: 12 }, (_, idx) => baseTs + idx * 60_000),
+    );
+    expect(received[10]!.bar.close).toBe("95010.25");
+    expect(received[11]!.bar.close).toBe("95011.5");
+
+    ac.abort();
+    await Promise.allSettled([loop]);
+  });
+
+  it("isolates single-venue HTTP errors (502 UPSTREAM_ERROR / 451 / 403 / 429) without reporting HUB_CONNECTION_LOST and recovers HTTP link anomalies", async () => {
+    let barsMode: "502_upstream" | "451" | "403" | "429" | "500" | "ok" = "502_upstream";
+    const stub = createRfc6455StubHub({
+      authToken: TOKEN,
+      onHttp: (_req, res, url, defaultHandle) => {
+        if (url.pathname === HUB_API_PATHS.bars && barsMode !== "ok") {
+          res.setHeader("content-type", "application/json");
+          if (barsMode === "502_upstream") {
+            res.statusCode = 502;
+            res.end(JSON.stringify({ error: { code: "UPSTREAM_ERROR", message: "Binance timeout" } }));
+            return;
+          }
+          if (barsMode === "451") {
+            res.statusCode = 451;
+            res.end(JSON.stringify({ error: { code: "EXCHANGE_GEO_BLOCKED", message: "HTTP 451" } }));
+            return;
+          }
+          if (barsMode === "403") {
+            res.statusCode = 403;
+            res.end(JSON.stringify({ error: { code: "EXCHANGE_ACCESS_FORBIDDEN", message: "HTTP 403" } }));
+            return;
+          }
+          if (barsMode === "429") {
+            res.statusCode = 429;
+            res.end(JSON.stringify({ error: { code: "RATE_LIMIT_EXCEEDED", message: "HTTP 429" } }));
+            return;
+          }
+          res.statusCode = 500;
+          res.end(JSON.stringify({ error: { code: "INTERNAL_ERROR", message: "Hub boom" } }));
+          return;
+        }
+        defaultHandle();
+      },
+    });
+    stub.setVenueHealth("okx", {
+      venue: "okx",
+      status: "unhealthy",
+      connected: false,
+      activeStreams: 1,
+      activeAnomalyCount: 1,
+      degradedNotice: "[CRITICAL] EXCHANGE_GEO_BLOCKED: HTTP 451",
+    });
+    const { baseUrl } = await stub.listen();
+    cleanups.push(() => stub.close());
+
+    const health = createRecordingHealthReporter();
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: baseUrl,
+      authToken: TOKEN,
+      health: health.reporter,
+    });
+    cleanups.push(() => feed.close());
+
+    for (const mode of ["502_upstream", "451", "403", "429"] as const) {
+      barsMode = mode;
+      await expect(feed.fetchHistoricalBars(BINANCE_BTC, "1m")).rejects.toThrow(/Hub HTTP/);
+    }
+    await waitForCondition(() =>
+      health.listActive().some((a) => a.code === "HUB_VENUE_DEGRADED" && a.venue === "okx"),
+    );
+    expect(health.listActive().some((a) => a.code === "HUB_CONNECTION_LOST")).toBe(false);
+    expect(isInstrumentAlertsPaused(OKX_ID, health.listActive())).toBe(true);
+    expect(isInstrumentAlertsPaused(BINANCE_ID, health.listActive())).toBe(false);
+
+    // True Hub 500 reports HUB_CONNECTION_LOST, and subsequent successful HTTP clears it.
+    barsMode = "500";
+    await expect(feed.fetchHistoricalBars(BINANCE_BTC, "1m")).rejects.toThrow(/Hub HTTP 500/);
+    expect(health.listActive().some((a) => a.code === "HUB_CONNECTION_LOST")).toBe(true);
+
+    barsMode = "ok";
+    await feed.fetchHistoricalBars(BINANCE_BTC, "1m");
+    expect(health.listActive().some((a) => a.code === "HUB_CONNECTION_LOST")).toBe(false);
+  });
+
+  it("detects real undici WSS 401 via health probe, halts reconnect retries, guards stale socket errors, and drops silent sockets via Ping/Pong", async () => {
+    const stub = createRfc6455StubHub({ authToken: TOKEN });
+    const { baseUrl } = await stub.listen();
+    cleanups.push(() => stub.close());
+
+    const badHealth = createRecordingHealthReporter();
+    const badFeed = new RemoteHubMarketFeed({
+      hubUrl: baseUrl,
+      authToken: "wrong-token",
+      health: badHealth.reporter,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    cleanups.push(() => badFeed.close());
+
+    const authAc = new AbortController();
+    cleanups.push(() => authAc.abort());
+    const authLoop = (async () => {
+      for await (const _ of badFeed.streamBars(BINANCE_BTC, "1m", authAc.signal)) {
+        // noop
+      }
+    })();
+
+    await waitForCondition(() =>
+      badHealth.listActive().some((a) => a.code === "HUB_AUTH_FAILED" && a.severity === "critical"),
+    );
+    const upgradesAfterAuthFail = stub.wsUpgradesAttempted;
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    expect(stub.wsUpgradesAttempted).toBe(upgradesAfterAuthFail);
+    expect(badHealth.listActive().some((a) => a.code === "HUB_CONNECTION_LOST")).toBe(false);
+    authAc.abort();
+    await Promise.allSettled([authLoop]);
+
+    // Stale socket error ignored + silent half-open socket without pong terminates and reconnects.
+    const controlledSockets: ControlledSocket[] = [];
+    const kaHealth = createRecordingHealthReporter();
+    const kaFeed = new RemoteHubMarketFeed({
+      hubUrl: baseUrl,
+      authToken: TOKEN,
+      health: kaHealth.reporter,
+      pingIntervalMs: 40,
+      pongTimeoutMs: 60,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+      wsFactory: () => {
+        const s = new ControlledSocket();
+        controlledSockets.push(s);
+        queueMicrotask(() => {
+          s.open();
+          s.emit("message", {
+            data: JSON.stringify({ type: "welcome", hubBootId: "b1", headSeq: 0 }),
+          });
+        });
+        return s;
+      },
+    });
+    cleanups.push(() => kaFeed.close());
+
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const loop = (async () => {
+      for await (const _ of kaFeed.streamBars(BINANCE_BTC, "1m", ac.signal)) {
+        // noop
+      }
+    })();
+
+    await waitForCondition(() => controlledSockets.length >= 2 && controlledSockets[0]!.terminated);
+    const reportsBeforeStale = kaHealth.history.filter(
+      (h) => h.action === "report" && h.code === "HUB_CONNECTION_LOST",
+    ).length;
+    controlledSockets[0]!.emit("error", { message: "stale socket late error" });
+    const reportsAfterStale = kaHealth.history.filter(
+      (h) => h.action === "report" && h.code === "HUB_CONNECTION_LOST",
+    ).length;
+    expect(reportsAfterStale).toBe(reportsBeforeStale);
+    expect(controlledSockets[0]!.pings).toBeGreaterThanOrEqual(1);
+
+    ac.abort();
+    await Promise.allSettled([loop]);
+  });
+});

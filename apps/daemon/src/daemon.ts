@@ -5,6 +5,7 @@ import type { DataFoundationPort, InstrumentCatalog, Timeframe } from "@talaria/
 import {
   FixtureMarketFeed,
   MultiVenueMarketFeed,
+  RemoteHubMarketFeed,
   TalariaDataFoundation,
   type FixtureFeedPayload,
   type MarketFeed,
@@ -30,6 +31,7 @@ import {
   type DemoHealthFaultController,
   type DemoHealthFaultScenario,
 } from "./demo-fixtures.js";
+import { readMarketDataHubConfig } from "./market-data-hub.js";
 import { readMarketDataProxy } from "./market-data-proxy.js";
 
 export interface StreamTarget {
@@ -144,6 +146,7 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
     warmupViewingHistory: () => forbidWrite("warmupViewingHistory"),
     ingestSynthesizedClosedBar: () => forbidWrite("ingestSynthesizedClosedBar"),
+    recordSynthesizedFormingTick: () => forbidWrite("recordSynthesizedFormingTick"),
     refreshMarketData: () => forbidWrite("refreshMarketData"),
     queryPit: (opts) => shadow.queryPit(opts),
     queryHistoricalRange: (opts) =>
@@ -219,8 +222,12 @@ export async function startTalariaDaemon(
   const now = options.now ?? (() => Date.now());
   assertAndRecordDataDirMode(dataDir, mode, now());
 
+  const marketHubConfig =
+    mode === "live" && !options.marketFeed ? readMarketDataHubConfig(dataDir) : undefined;
   const marketProxy =
-    mode === "live" && !options.marketFeed ? readMarketDataProxy(dataDir) : undefined;
+    mode === "live" && !options.marketFeed && !marketHubConfig
+      ? readMarketDataProxy(dataDir)
+      : undefined;
   const ownsHealthMonitor = !options.healthMonitor;
   const { dbPath: configuredHealthDbPath, ...restHealthOptions } = options.healthOptions ?? {};
   const resolvedHealthDbPath =
@@ -251,6 +258,22 @@ export async function startTalariaDaemon(
       fixtureFeed = new FixtureMarketFeed(demoBundle!.payload);
     }
     feed = fixtureFeed;
+  } else if (marketHubConfig) {
+    feed = new RemoteHubMarketFeed({
+      hubUrl: marketHubConfig.url,
+      authToken: marketHubConfig.token,
+      health: healthMonitor,
+      now,
+      ...(marketHubConfig.pingIntervalMs !== undefined
+        ? { pingIntervalMs: marketHubConfig.pingIntervalMs }
+        : {}),
+      ...(marketHubConfig.pongTimeoutMs !== undefined
+        ? { pongTimeoutMs: marketHubConfig.pongTimeoutMs }
+        : {}),
+      ...(marketHubConfig.restTimeoutMs !== undefined
+        ? { restTimeoutMs: marketHubConfig.restTimeoutMs }
+        : {}),
+    });
   } else {
     feed = new MultiVenueMarketFeed({
       now,

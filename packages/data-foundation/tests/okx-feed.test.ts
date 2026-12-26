@@ -1410,4 +1410,177 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     ]);
     await feed.close();
   });
+
+  it("configures ccxt.pro.okx WebSocket text ping/pong keepalive under 20s detection window", async () => {
+    const feed = new CcxtOkxFeed({
+      fetchFn: async () => jsonResponse({ code: "0", data: [] }),
+    });
+    const ws = (feed as unknown as { getWs: () => { streaming?: { keepAlive?: number; maxPingPongMisses?: number }; client?: (url: string) => { keepAlive?: number; maxPingPongMisses?: number; ping?: unknown } } }).getWs();
+    expect(ws.streaming?.keepAlive).toBe(5_000);
+    expect(ws.streaming?.maxPingPongMisses).toBe(2);
+    const client = ws.client?.("wss://ws.okx.com:8443/ws/v5/public");
+    expect(client?.keepAlive).toBe(5_000);
+    expect(client?.maxPingPongMisses).toBe(2);
+    expect(typeof client?.ping).toBe("function");
+    await feed.close();
+  });
+
+  it("refreshes unclosed forming bars in DecimalStr from OKX watchTrades without failing on transient trade errors", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const t0 = 1_760_000_040_000;
+    let nowTs = t0 + 1_000;
+    let ohlcvCalls = 0;
+    let tradeCalls = 0;
+    let releaseSecondOhlcv!: () => void;
+    const secondOhlcvGate = new Promise<void>((r) => {
+      releaseSecondOhlcv = r;
+    });
+
+    const feed = new CcxtOkxFeed({
+      now: () => nowTs,
+      tradeFormingThrottleMs: 0,
+      wsClient: {
+        async watchOHLCV() {
+          ohlcvCalls += 1;
+          if (ohlcvCalls === 1) {
+            return [[t0, "90000", "90010", "89990", "90005", "2"]];
+          }
+          await secondOhlcvGate;
+          return [
+            [t0, "90000", "90250", "89850", "90100", "8"],
+            [t0 + 60_000, "90100", "90100", "90100", "90100", "1"],
+          ];
+        },
+        async watchTrades() {
+          tradeCalls += 1;
+          if (tradeCalls === 1) {
+            await new Promise((r) => setTimeout(r, 15));
+            nowTs = t0 + 2_000;
+            return [
+              { price: "90250.5", timestamp: t0 + 1_500 },
+              { price: "89850.25", timestamp: t0 + 1_800 },
+            ];
+          }
+          if (tradeCalls === 2) {
+            throw new Error("transient trades reset");
+          }
+          await new Promise((r) => setTimeout(r, 500));
+          return [];
+        },
+      },
+    });
+
+    const ticks: MarketTickEvent[] = [];
+    const ac = new AbortController();
+    for await (const tick of feed.streamBars(okxBtc, "1m", ac.signal)) {
+      ticks.push(tick);
+      if (ticks.length === 2) {
+        expect(tick.isBarClosed).toBe(false);
+        expect(tick.bar).toMatchObject({
+          open: "90000",
+          high: "90250.5",
+          low: "89850.25",
+          close: "89850.25",
+          volume: "2",
+          isClosed: false,
+        });
+        nowTs = t0 + 60_500;
+        releaseSecondOhlcv();
+      }
+      if (ticks.some((t) => t.isBarClosed)) {
+        ac.abort();
+        break;
+      }
+    }
+    const closed = ticks.find((t) => t.isBarClosed);
+    expect(closed?.bar).toMatchObject({
+      tsEvent: t0,
+      close: "90100",
+      volume: "8",
+      isClosed: true,
+    });
+    await feed.close();
+  });
+
+  it("never promotes a watchTrades-mutated preview to isClosed=true when finalizedPrev is missing, while unmodified native bar still closes", async () => {
+    const dataDir = makeTempDir();
+    const catalog = new FileInstrumentCatalog(dataDir);
+    const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
+    const t0 = 1_760_000_100_000;
+    let nowTs = t0 + 1_000;
+    let ohlcvCalls = 0;
+    let tradeCalls = 0;
+    let releaseSecond!: () => void;
+    let releaseThird!: () => void;
+    const secondGate = new Promise<void>((r) => {
+      releaseSecond = r;
+    });
+    const thirdGate = new Promise<void>((r) => {
+      releaseThird = r;
+    });
+
+    const feed = new CcxtOkxFeed({
+      now: () => nowTs,
+      tradeFormingThrottleMs: 0,
+      wsClient: {
+        async watchOHLCV() {
+          ohlcvCalls += 1;
+          if (ohlcvCalls === 1) {
+            return [[t0, "90000", "90010", "89990", "90005", "2"]];
+          }
+          if (ohlcvCalls === 2) {
+            await secondGate;
+            // Finalized row for t0 is intentionally omitted!
+            return [[t0 + 60_000, "90100", "90120", "90090", "90110", "3"]];
+          }
+          if (ohlcvCalls === 3) {
+            await thirdGate;
+            // Finalized row for unmodified t0+60s is omitted too
+            return [[t0 + 120_000, "90110", "90130", "90100", "90120", "4"]];
+          }
+          await new Promise((r) => setTimeout(r, 500));
+          return [];
+        },
+        async watchTrades() {
+          tradeCalls += 1;
+          if (tradeCalls === 1) {
+            await new Promise((r) => setTimeout(r, 15));
+            nowTs = t0 + 2_000;
+            return [{ price: "90444.5", timestamp: t0 + 1_500 }];
+          }
+          await new Promise((r) => setTimeout(r, 500));
+          return [];
+        },
+      },
+    });
+
+    const ticks: MarketTickEvent[] = [];
+    const ac = new AbortController();
+    for await (const tick of feed.streamBars(okxBtc, "1m", ac.signal)) {
+      ticks.push(tick);
+      if (ticks.length === 2) {
+        expect(tick.tsEvent).toBe(t0);
+        expect(tick.isBarClosed).toBe(false);
+        expect(tick.bar.close).toBe("90444.5");
+        nowTs = t0 + 60_500;
+        releaseSecond();
+      } else if (tick.tsEvent === t0 + 60_000 && !tick.isBarClosed) {
+        nowTs = t0 + 120_500;
+        releaseThird();
+      } else if (tick.tsEvent === t0 + 120_000 && !tick.isBarClosed) {
+        ac.abort();
+        break;
+      }
+    }
+
+    // Trade-mutated t0 MUST NEVER be emitted as closed when finalizedPrev is missing
+    expect(ticks.filter((t) => t.tsEvent === t0 && t.isBarClosed)).toHaveLength(0);
+    // Unmodified native t0+60s keeps closing behavior when finalizedPrev is missing
+    const closedNative = ticks.filter((t) => t.tsEvent === t0 + 60_000 && t.isBarClosed);
+    expect(closedNative).toHaveLength(1);
+    expect(closedNative[0]!.bar.close).toBe("90110");
+    await feed.close();
+  });
 });

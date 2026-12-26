@@ -143,6 +143,25 @@ const MODULE_RULES = [
     noRawFloat: false,
   },
   {
+    id: "market-hub",
+    pkgName: "@talaria/market-hub",
+    relPrefix: "apps/market-hub",
+    allowedInternal: new Set([
+      "@talaria/types",
+      "@talaria/health",
+      "@talaria/data-foundation",
+    ]),
+    forbiddenInternalSpecifiers: new Set([
+      "@talaria/data-foundation",
+    ]),
+    forbiddenExternal: new Set([
+      "@duckdb/node-api",
+      "@duckdb/node-bindings",
+    ]),
+    zeroIo: false,
+    noRawFloat: true,
+  },
+  {
     id: "vela-ui",
     pkgName: "@talaria/vela-ui",
     relPrefix: "packages/vela-ui",
@@ -502,6 +521,15 @@ function checkSpecifierAgainstRule({
         });
       }
     }
+  }
+
+  if (fileAbs && rule.forbiddenInternalSpecifiers?.has(specifier)) {
+    violations.push({
+      rule: "DAG_VIOLATION",
+      file: relFile,
+      line,
+      message: `Module '${rule.id}' must not import root specifier '${specifier}' (use an allowed subpath export)`,
+    });
   }
 
   const internalPkg = normalizeInternalPackage(specifier);

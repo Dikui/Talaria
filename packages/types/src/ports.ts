@@ -151,6 +151,11 @@ export interface DataFoundationPort {
    * Must NEVER write to hot store or promote an instrument into `Archived Dataset`.
    */
   ingestSynthesizedClosedBar?(bar: BarRecord): void;
+  /**
+   * Records a locally synthesized unclosed forming preview tick in memory only.
+   * Must NEVER write to persistent stores or promote an instrument into `Archived Dataset`.
+   */
+  recordSynthesizedFormingTick?(tick: MarketTickEvent): void;
   getLatestDerivatives?(
     instrumentId: string,
   ): Readonly<Partial<Record<DerivativeKind, DerivativeRecord>>>;

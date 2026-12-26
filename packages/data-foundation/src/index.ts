@@ -81,6 +81,34 @@ export {
   type PartitionDataKind,
 } from "./manifest-store.js";
 export {
+  HUB_API_PATHS,
+  HUB_DEFAULT_PORT,
+  HUB_PING_INTERVAL_MS,
+  HUB_PONG_TIMEOUT_MS,
+  HUB_PROTOCOL_VERSION,
+  HUB_RETENTION_MS,
+  HUB_WS_PATH,
+  HubClientFrameSchema,
+  HubResumeResetReasonSchema,
+  HubServerFrameSchema,
+  HubVenueHealthSchema,
+  formatBarChannel,
+  formatDerivativeChannel,
+  formatTickersChannel,
+  parseHubChannel,
+  type HubBarsResponse,
+  type HubClientFrame,
+  type HubDerivativesResponse,
+  type HubHealthResponse,
+  type HubInstrumentsResponse,
+  type HubReplayPayload,
+  type HubResumeResetReason,
+  type HubServerFrame,
+  type HubTickersResponse,
+  type HubVenueHealth,
+  type ParsedHubChannel,
+} from "./hub-protocol.js";
+export {
   CcxtBinanceUsdmFeed,
   DEFAULT_VISION_ARCHIVE_TIMEOUT_MS,
   FixtureMarketFeed,
@@ -175,4 +203,13 @@ export {
   type PlannedDerivativeGranularityDownload,
   type VenueDerivativeRangeBound,
 } from "./venue-capabilities.js";
+export {
+  RemoteHubMarketFeed,
+  normalizeHubEndpoints,
+  type HubFetchLike,
+  type HubWebSocketFactory,
+  type RemoteHubEndpoints,
+  type RemoteHubMarketFeedOptions,
+  type RemoteHubResumeResetEvent,
+} from "./remote-hub-market-feed.js";
 export { extractZipTextEntries, parseCsvRows, type ZipEntryText } from "./zip-csv.js";

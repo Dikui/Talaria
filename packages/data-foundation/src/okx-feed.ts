@@ -5,6 +5,8 @@ import {
   TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
+  maxDec,
+  minDec,
   NOOP_HEALTH_REPORTER,
   type BarRecord,
   type DecimalStr,
@@ -160,6 +162,10 @@ export interface CcxtOkxFeedOptions {
   readonly restTimeoutMs?: number;
   readonly batchRestTimeoutMs?: number;
   readonly archiveTimeoutMs?: number;
+  readonly wsKeepAliveMs?: number;
+  readonly wsMaxPingPongMisses?: number;
+  readonly enableTradeFormingBars?: boolean;
+  readonly tradeFormingThrottleMs?: number;
   readonly health?: HealthReporter;
   readonly okxOverloadThreshold?: number;
   readonly okxRateLimitBackoffMs?: number;
@@ -410,6 +416,10 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly restTimeoutMs: number;
   private readonly batchRestTimeoutMs: number;
   private readonly archiveTimeoutMs: number;
+  private readonly wsKeepAliveMs: number;
+  private readonly wsMaxPingPongMisses: number;
+  private readonly enableTradeFormingBars: boolean;
+  private readonly tradeFormingThrottleMs: number;
   private readonly closeController = new AbortController();
   private readonly health: HealthReporter;
   private readonly okxOverloadThreshold: number;
@@ -434,6 +444,10 @@ export class CcxtOkxFeed implements MarketFeed {
     this.batchRestTimeoutMs =
       options.batchRestTimeoutMs ?? options.restTimeoutMs ?? DEFAULT_BATCH_REST_TIMEOUT_MS;
     this.archiveTimeoutMs = options.archiveTimeoutMs ?? DEFAULT_OKX_ARCHIVE_TIMEOUT_MS;
+    this.wsKeepAliveMs = Math.max(1_000, options.wsKeepAliveMs ?? 5_000);
+    this.wsMaxPingPongMisses = Math.max(1, options.wsMaxPingPongMisses ?? 2);
+    this.enableTradeFormingBars = options.enableTradeFormingBars ?? true;
+    this.tradeFormingThrottleMs = Math.max(0, options.tradeFormingThrottleMs ?? 50);
     this.health = options.health ?? NOOP_HEALTH_REPORTER;
     this.okxOverloadThreshold = Math.max(1, options.okxOverloadThreshold ?? 2);
     this.okxRateLimitBackoffMs = Math.max(
@@ -487,6 +501,10 @@ export class CcxtOkxFeed implements MarketFeed {
       this.wsClient = new ccxt.pro.okx({
         enableRateLimit: true,
         timeout: this.restTimeoutMs,
+        streaming: {
+          keepAlive: this.wsKeepAliveMs,
+          maxPingPongMisses: this.wsMaxPingPongMisses,
+        },
         ...this.resolveCcxtProxyOptions(wsOptions ? OKX_API_BASE : targetUrl),
         ...(wsOptions ? { options: { ws: { options: { agent: wsOptions.agent } } } } : {}),
       }) as unknown as CcxtWsLike;
@@ -1880,100 +1898,425 @@ export class CcxtOkxFeed implements MarketFeed {
     _callbacks?: import("./market-feed.js").BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
     const ws = this.getWs();
-    let currentOpenBar: BarRecord | null = null;
-    let lastClosedTsEvent = -1;
+    const barState: {
+      currentOpenBar: BarRecord | null;
+      nativeOpenBar: BarRecord | null;
+      lastClosedTsEvent: number;
+      dirtyByTrade: boolean;
+    } = {
+      currentOpenBar: null,
+      nativeOpenBar: null,
+      lastClosedTsEvent: -1,
+      dirtyByTrade: false,
+    };
 
-    while (!signal?.aborted) {
-      const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), signal);
-      if (raced.aborted) {
-        if (isStaleStreamAbort(signal)) {
-          await this.resetWsClient(ws);
+    if (!this.enableTradeFormingBars || typeof ws.watchTrades !== "function") {
+      while (!signal?.aborted) {
+        const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), signal);
+        if (raced.aborted) {
+          if (isStaleStreamAbort(signal)) {
+            await this.resetWsClient(ws);
+          }
+          break;
         }
-        break;
-      }
-      const batch = raced.value;
-      if (signal?.aborted || batch.length === 0) {
-        break;
-      }
-      const tsAvailable = this.now();
-      const sorted = [...batch]
-        .filter((row) => typeof row[0] === "number" && Number.isSafeInteger(row[0]))
-        .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
+        const batch = raced.value;
+        if (signal?.aborted || batch.length === 0) {
+          break;
+        }
+        const tsAvailable = this.now();
+        const sorted = [...batch]
+          .filter((row) => typeof row[0] === "number" && Number.isSafeInteger(row[0]))
+          .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
 
-      for (let i = 0; i < sorted.length; i += 1) {
-        const tuple = sorted[i];
-        if (!tuple) continue;
-        const tsOpen = tuple[0]!;
-        const isLastInBatch = i === sorted.length - 1;
+        for (let i = 0; i < sorted.length; i += 1) {
+          const tuple = sorted[i];
+          if (!tuple) continue;
+          const tsOpen = tuple[0]!;
+          const isLastInBatch = i === sorted.length - 1;
 
-        if (
-          currentOpenBar &&
-          tsOpen > currentOpenBar.tsEvent &&
-          currentOpenBar.tsEvent > lastClosedTsEvent
-        ) {
-          const finalizedPrev = sorted.find((row) => row[0] === currentOpenBar?.tsEvent);
-          const closedPrev = finalizedPrev
-            ? normalizeOkxOhlcvRow(instrument, timeframe, finalizedPrev, tsAvailable, true, "ccxt")
-            : { ...currentOpenBar, isClosed: true, tsAvailable };
-          lastClosedTsEvent = closedPrev.tsEvent;
-          currentOpenBar = null;
-          yield {
-            instrumentId: instrument.instrumentId,
+          if (
+            barState.currentOpenBar &&
+            tsOpen > barState.currentOpenBar.tsEvent &&
+            barState.currentOpenBar.tsEvent > barState.lastClosedTsEvent
+          ) {
+            const finalizedPrev = sorted.find((row) => row[0] === barState.currentOpenBar?.tsEvent);
+            const closedPrev = finalizedPrev
+              ? normalizeOkxOhlcvRow(instrument, timeframe, finalizedPrev, tsAvailable, true, "ccxt")
+              : { ...barState.currentOpenBar, isClosed: true, tsAvailable };
+            barState.lastClosedTsEvent = closedPrev.tsEvent;
+            barState.currentOpenBar = null;
+            yield {
+              instrumentId: instrument.instrumentId,
+              timeframe,
+              tsEvent: closedPrev.tsEvent,
+              tsAvailable,
+              bar: closedPrev,
+              isBarClosed: true,
+            };
+          }
+
+          if (!isLastInBatch) {
+            if (tsOpen > barState.lastClosedTsEvent) {
+              const closedBar = normalizeOkxOhlcvRow(
+                instrument,
+                timeframe,
+                tuple,
+                tsAvailable,
+                true,
+                "ccxt",
+              );
+              barState.lastClosedTsEvent = closedBar.tsEvent;
+              barState.currentOpenBar = null;
+              yield {
+                instrumentId: instrument.instrumentId,
+                timeframe,
+                tsEvent: closedBar.tsEvent,
+                tsAvailable,
+                bar: closedBar,
+                isBarClosed: true,
+              };
+            }
+            continue;
+          }
+
+          if (tsOpen <= barState.lastClosedTsEvent) {
+            continue;
+          }
+          const candidate = normalizeOkxOhlcvRow(
+            instrument,
             timeframe,
-            tsEvent: closedPrev.tsEvent,
+            tuple,
             tsAvailable,
-            bar: closedPrev,
-            isBarClosed: true,
-          };
+            false,
+            "ccxt",
+          );
+          if (!barState.currentOpenBar || !sameOhlcvBar(barState.currentOpenBar, candidate)) {
+            barState.currentOpenBar = candidate;
+            yield {
+              instrumentId: instrument.instrumentId,
+              timeframe,
+              tsEvent: candidate.tsEvent,
+              tsAvailable,
+              bar: candidate,
+              isBarClosed: false,
+            };
+          }
         }
+      }
+      return;
+    }
 
-        if (!isLastInBatch) {
-          if (tsOpen > lastClosedTsEvent) {
-            const closedBar = normalizeOkxOhlcvRow(
+    const streamController = new AbortController();
+    const streamSignal = streamController.signal;
+    const forwardAbort = (): void => {
+      streamController.abort(signal?.reason);
+    };
+    if (signal?.aborted) {
+      return;
+    }
+    signal?.addEventListener("abort", forwardAbort, { once: true });
+
+    const queue: MarketTickEvent[] = [];
+    let wake: (() => void) | null = null;
+    let streamError: unknown = null;
+    let ohlcvDone = false;
+    let lastTradePreviewEmitTs = 0;
+    let pendingTradeTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingTradePreview = false;
+    const zeroDec = assertDecimalStr("0");
+    const throttleMs = this.tradeFormingThrottleMs;
+
+    const notifyWake = (): void => {
+      const fn = wake;
+      wake = null;
+      fn?.();
+    };
+    const cancelPendingTradePreview = (): void => {
+      pendingTradePreview = false;
+      if (pendingTradeTimer !== null) {
+        clearTimeout(pendingTradeTimer);
+        pendingTradeTimer = null;
+      }
+    };
+    const flushTradePreview = (): void => {
+      if (pendingTradeTimer !== null) {
+        clearTimeout(pendingTradeTimer);
+        pendingTradeTimer = null;
+      }
+      pendingTradePreview = false;
+      if (
+        !barState.currentOpenBar ||
+        barState.currentOpenBar.isClosed ||
+        barState.currentOpenBar.tsEvent <= barState.lastClosedTsEvent
+      ) {
+        return;
+      }
+      lastTradePreviewEmitTs = this.now();
+      queue.push({
+        instrumentId: instrument.instrumentId,
+        timeframe,
+        tsEvent: barState.currentOpenBar.tsEvent,
+        tsAvailable: barState.currentOpenBar.tsAvailable,
+        bar: barState.currentOpenBar,
+        isBarClosed: false,
+      });
+      notifyWake();
+    };
+
+    const ohlcvTask = (async () => {
+      try {
+        while (!streamSignal.aborted) {
+          const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), streamSignal);
+          if (raced.aborted) {
+            if (isStaleStreamAbort(signal)) {
+              await this.resetWsClient(ws);
+            }
+            break;
+          }
+          const batch = raced.value;
+          if (streamSignal.aborted || batch.length === 0) {
+            break;
+          }
+          const tsAvailable = this.now();
+          const sorted = [...batch]
+            .filter((row) => typeof row[0] === "number" && Number.isSafeInteger(row[0]))
+            .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
+
+          for (let i = 0; i < sorted.length; i += 1) {
+            const tuple = sorted[i];
+            if (!tuple) continue;
+            const tsOpen = tuple[0]!;
+            const isLastInBatch = i === sorted.length - 1;
+
+            if (
+              barState.currentOpenBar &&
+              tsOpen > barState.currentOpenBar.tsEvent &&
+              barState.currentOpenBar.tsEvent > barState.lastClosedTsEvent
+            ) {
+              cancelPendingTradePreview();
+              const finalizedPrev = sorted.find((row) => row[0] === barState.currentOpenBar?.tsEvent);
+              if (finalizedPrev) {
+                const closedPrev = normalizeOkxOhlcvRow(
+                  instrument,
+                  timeframe,
+                  finalizedPrev,
+                  tsAvailable,
+                  true,
+                  "ccxt",
+                );
+                barState.lastClosedTsEvent = closedPrev.tsEvent;
+                barState.currentOpenBar = null;
+                barState.nativeOpenBar = null;
+                barState.dirtyByTrade = false;
+                queue.push({
+                  instrumentId: instrument.instrumentId,
+                  timeframe,
+                  tsEvent: closedPrev.tsEvent,
+                  tsAvailable,
+                  bar: closedPrev,
+                  isBarClosed: true,
+                });
+                notifyWake();
+              } else if (!barState.dirtyByTrade && barState.nativeOpenBar) {
+                const closedPrev: BarRecord = {
+                  ...barState.nativeOpenBar,
+                  isClosed: true,
+                  tsAvailable,
+                };
+                barState.lastClosedTsEvent = closedPrev.tsEvent;
+                barState.currentOpenBar = null;
+                barState.nativeOpenBar = null;
+                barState.dirtyByTrade = false;
+                queue.push({
+                  instrumentId: instrument.instrumentId,
+                  timeframe,
+                  tsEvent: closedPrev.tsEvent,
+                  tsAvailable,
+                  bar: closedPrev,
+                  isBarClosed: true,
+                });
+                notifyWake();
+              } else {
+                // Trade-mutated preview missed its finalized OHLCV row: drop preview so gap heal fetches authoritative closed bar.
+                barState.currentOpenBar = null;
+                barState.nativeOpenBar = null;
+                barState.dirtyByTrade = false;
+              }
+            }
+
+            if (!isLastInBatch) {
+              if (tsOpen > barState.lastClosedTsEvent) {
+                cancelPendingTradePreview();
+                const closedBar = normalizeOkxOhlcvRow(
+                  instrument,
+                  timeframe,
+                  tuple,
+                  tsAvailable,
+                  true,
+                  "ccxt",
+                );
+                barState.lastClosedTsEvent = closedBar.tsEvent;
+                barState.currentOpenBar = null;
+                barState.nativeOpenBar = null;
+                barState.dirtyByTrade = false;
+                queue.push({
+                  instrumentId: instrument.instrumentId,
+                  timeframe,
+                  tsEvent: closedBar.tsEvent,
+                  tsAvailable,
+                  bar: closedBar,
+                  isBarClosed: true,
+                });
+                notifyWake();
+              }
+              continue;
+            }
+
+            if (tsOpen <= barState.lastClosedTsEvent) {
+              continue;
+            }
+            const candidate = normalizeOkxOhlcvRow(
               instrument,
               timeframe,
               tuple,
               tsAvailable,
-              true,
+              false,
               "ccxt",
             );
-            lastClosedTsEvent = closedBar.tsEvent;
-            currentOpenBar = null;
-            yield {
-              instrumentId: instrument.instrumentId,
-              timeframe,
-              tsEvent: closedBar.tsEvent,
-              tsAvailable,
-              bar: closedBar,
-              isBarClosed: true,
-            };
+            const wasDirtyByTrade = barState.dirtyByTrade;
+            barState.nativeOpenBar = candidate;
+            barState.dirtyByTrade = false;
+            if (!barState.currentOpenBar || !sameOhlcvBar(barState.currentOpenBar, candidate)) {
+              cancelPendingTradePreview();
+              barState.currentOpenBar = candidate;
+              queue.push({
+                instrumentId: instrument.instrumentId,
+                timeframe,
+                tsEvent: candidate.tsEvent,
+                tsAvailable,
+                bar: candidate,
+                isBarClosed: false,
+              });
+              notifyWake();
+            } else if (wasDirtyByTrade) {
+              cancelPendingTradePreview();
+              barState.currentOpenBar = candidate;
+            }
           }
-          continue;
         }
+      } catch (err) {
+        if (!streamSignal.aborted) {
+          streamError = err;
+        }
+      } finally {
+        ohlcvDone = true;
+        cancelPendingTradePreview();
+        streamController.abort();
+        notifyWake();
+      }
+    })();
 
-        if (tsOpen <= lastClosedTsEvent) {
-          continue;
-        }
-        const candidate = normalizeOkxOhlcvRow(
-          instrument,
-          timeframe,
-          tuple,
-          tsAvailable,
-          false,
-          "ccxt",
-        );
-        if (!currentOpenBar || !sameOhlcvBar(currentOpenBar, candidate)) {
-          currentOpenBar = candidate;
-          yield {
-            instrumentId: instrument.instrumentId,
-            timeframe,
-            tsEvent: candidate.tsEvent,
-            tsAvailable,
-            bar: candidate,
-            isBarClosed: false,
-          };
+    const watchTradesFn = ws.watchTrades.bind(ws);
+    const tradesTask = (async () => {
+      while (!streamSignal.aborted) {
+        try {
+          const raced = await raceWithAbort(watchTradesFn(instrument.symbol), streamSignal);
+          if (raced.aborted) {
+            break;
+          }
+          const trades = raced.value;
+          if (!Array.isArray(trades) || trades.length === 0) {
+            continue;
+          }
+          const openBar = barState.currentOpenBar;
+          if (!openBar || openBar.isClosed || openBar.tsEvent <= barState.lastClosedTsEvent) {
+            continue;
+          }
+          const closeTs = barCloseTs(openBar.tsEvent, timeframe);
+          const tsAvailable = this.now();
+          let nextHigh: DecimalStr = openBar.high;
+          let nextLow: DecimalStr = openBar.low;
+          let nextClose: DecimalStr = openBar.close;
+          let changed = false;
+          for (const trade of trades) {
+            if (!trade || trade.price === undefined || trade.price === null) continue;
+            if (typeof trade.price === "string" && trade.price.trim().length === 0) continue;
+            const tradeTs = typeof trade.timestamp === "number" ? trade.timestamp : tsAvailable;
+            if (tradeTs < openBar.tsEvent || tradeTs >= closeTs) continue;
+            let priceDec: DecimalStr;
+            try {
+              priceDec = normalizeExchangeDecimal(trade.price);
+            } catch {
+              continue;
+            }
+            if (cmpDec(priceDec, zeroDec) <= 0) continue;
+            nextHigh = maxDec(nextHigh, priceDec);
+            nextLow = minDec(nextLow, priceDec);
+            nextClose = priceDec;
+            changed = true;
+          }
+          if (
+            changed &&
+            (nextHigh !== openBar.high || nextLow !== openBar.low || nextClose !== openBar.close)
+          ) {
+            barState.currentOpenBar = {
+              ...openBar,
+              high: nextHigh,
+              low: nextLow,
+              close: nextClose,
+              tsAvailable,
+              isClosed: false,
+            };
+            barState.dirtyByTrade = true;
+            if (throttleMs <= 0 || tsAvailable - lastTradePreviewEmitTs >= throttleMs) {
+              flushTradePreview();
+            } else {
+              pendingTradePreview = true;
+              if (pendingTradeTimer === null) {
+                pendingTradeTimer = setTimeout(() => {
+                  pendingTradeTimer = null;
+                  if (pendingTradePreview && !streamSignal.aborted) {
+                    flushTradePreview();
+                  }
+                }, throttleMs - (tsAvailable - lastTradePreviewEmitTs));
+                pendingTradeTimer.unref?.();
+              }
+            }
+          }
+        } catch {
+          if (streamSignal.aborted) {
+            break;
+          }
+          await sleepWithAbort(1_000, streamSignal);
         }
       }
+    })();
+
+    try {
+      while (!streamSignal.aborted || queue.length > 0) {
+        while (queue.length > 0) {
+          const next = queue.shift()!;
+          yield next;
+          if (signal?.aborted) return;
+        }
+        if (streamError !== null) {
+          throw streamError;
+        }
+        if (ohlcvDone || streamSignal.aborted) {
+          break;
+        }
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+      if (streamError !== null) {
+        throw streamError;
+      }
+    } finally {
+      cancelPendingTradePreview();
+      streamController.abort();
+      signal?.removeEventListener("abort", forwardAbort);
+      await Promise.allSettled([ohlcvTask, tradesTask]);
     }
   }
 
