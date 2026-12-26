@@ -118,11 +118,18 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
 
     const statuses: FeedStreamStatus["mode"][] = [];
     foundation.onFeedStatus((st) => statuses.push(st.mode));
+    let resolveBackfilled!: () => void;
+    const backfilledDone = new Promise<void>((resolve) => {
+      resolveBackfilled = resolve;
+    });
+    foundation.onBarsBackfilled(() => resolveBackfilled());
 
     const ticks: MarketTickEvent[] = [];
     for await (const tick of foundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1m")) {
       ticks.push(tick);
       if (ticks.length >= 2) {
+        await backfilledDone;
+        await new Promise((r) => setTimeout(r, 20));
         break;
       }
     }
@@ -1269,14 +1276,20 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
     });
 
     const backfilled: Array<{ reason: string; tsList: number[] }> = [];
+    let resolveBackfill!: () => void;
+    const backfillDone = new Promise<void>((resolve) => {
+      resolveBackfill = resolve;
+    });
     const unsubBackfill = foundation.onBarsBackfilled((ev) => {
       backfilled.push({ reason: ev.reason, tsList: ev.bars.map((b) => b.tsEvent) });
+      resolveBackfill();
     });
 
     const ticks: MarketTickEvent[] = [];
     for await (const tick of foundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1m")) {
       ticks.push(tick);
       if (ticks.length >= 3) {
+        await backfillDone;
         break;
       }
     }
@@ -1668,5 +1681,210 @@ describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
     overlapDm.close();
     overlapManifest.close();
     overlapHot.close();
+  });
+
+  it("uses tightened default watchdog thresholds (15s mid-bar stale, 30s max silence, 30s deriv stale)", async () => {
+    const dataDir = makeTempDir();
+    const t0 = 1_760_000_400_000;
+    let currentNow = t0 + 10_000;
+    let barStreamCalls = 0;
+    let derivStreamCalls = 0;
+    const barStatuses: FeedStreamStatus[] = [];
+    const derivStatuses: FeedStreamStatus[] = [];
+
+    const mockFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(inst, tf, signal) {
+        barStreamCalls += 1;
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t0,
+          tsAvailable: currentNow,
+          bar: {
+            ...makeClosedBar(inst.instrumentId, t0, currentNow, "90000"),
+            timeframe: tf,
+            isClosed: false,
+          },
+          isBarClosed: false,
+        };
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      async *streamDerivatives(inst, _kinds, signal) {
+        derivStreamCalls += 1;
+        yield {
+          instrumentId: inst.instrumentId,
+          kind: "mark_price",
+          tsEvent: currentNow,
+          tsAvailable: currentNow,
+          value: assertDecimalStr("90000"),
+        };
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    };
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      feed: mockFeed,
+      feedMode: "LIVE",
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+      barStreamWatchdogIntervalMs: 15,
+      auxStreamWatchdogIntervalMs: 15,
+      now: () => currentNow,
+    });
+    const unsub = foundation.onFeedStatus((s) => {
+      if (s.kind === "bars") barStatuses.push(s);
+      if (s.kind === "derivatives") derivStatuses.push(s);
+    });
+
+    const ac = new AbortController();
+    const barPump = (async () => {
+      for await (const _t of foundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1h", {
+        signal: ac.signal,
+      })) {
+        // drain
+      }
+    })();
+    const derivPump = (async () => {
+      for await (const _d of foundation.subscribeDerivatives(
+        "OKX:BTC-USDT-PERP",
+        ["mark_price"],
+        ac.signal,
+      )) {
+        // drain
+      }
+    })();
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(barStreamCalls).toBe(1);
+    expect(derivStreamCalls).toBe(1);
+
+    // 29s silence must NOT trigger default 30s maxSilenceMs or 30s derivStaleTimeoutMs
+    currentNow += 29_000;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(barStreamCalls).toBe(1);
+    expect(derivStreamCalls).toBe(1);
+
+    // 30s silence MUST trigger both default 30s watchdogs
+    currentNow += 1_000;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(barStreamCalls).toBeGreaterThanOrEqual(2);
+    expect(derivStreamCalls).toBeGreaterThanOrEqual(2);
+    expect(barStatuses.some((s) => s.mode === "STALE" && s.message?.includes("prolonged period"))).toBe(true);
+    expect(derivStatuses.some((s) => s.mode === "STALE")).toBe(true);
+
+    ac.abort();
+    await Promise.all([barPump, derivPump]);
+    unsub();
+    await foundation.close();
+
+    // Verify 15s default mid-bar stale when mark_price moves
+    const midDir = makeTempDir();
+    let midNow = t0 + 10_000;
+    let midBarCalls = 0;
+    let midDerivEmitCount = 0;
+    const midBarStatuses: FeedStreamStatus[] = [];
+    const midFeed: MarketFeed = {
+      async fetchHistoricalBars() {
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      async *streamBars(inst, tf, signal) {
+        midBarCalls += 1;
+        yield {
+          instrumentId: inst.instrumentId,
+          timeframe: tf,
+          tsEvent: t0,
+          tsAvailable: midNow,
+          bar: {
+            ...makeClosedBar(inst.instrumentId, t0, midNow, "90000"),
+            timeframe: tf,
+            isClosed: false,
+          },
+          isBarClosed: false,
+        };
+        await new Promise<void>((resolve) => {
+          if (signal?.aborted) {
+            resolve();
+            return;
+          }
+          signal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      async *streamDerivatives(inst, _kinds, signal) {
+        while (!signal?.aborted) {
+          midDerivEmitCount += 1;
+          yield {
+            instrumentId: inst.instrumentId,
+            kind: "mark_price",
+            tsEvent: midNow,
+            tsAvailable: midNow,
+            value: assertDecimalStr(midDerivEmitCount === 1 ? "90000" : "90123"),
+          };
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      },
+    };
+    const midFoundation = new TalariaDataFoundation({
+      dataDir: midDir,
+      feed: midFeed,
+      feedMode: "LIVE",
+      initialBackoffMs: 5,
+      maxBackoffMs: 10,
+      barStreamWatchdogIntervalMs: 15,
+      auxStreamWatchdogIntervalMs: 0,
+      now: () => midNow,
+    });
+    midFoundation.onFeedStatus((s) => {
+      if (s.kind === "bars") midBarStatuses.push(s);
+    });
+    const ac2 = new AbortController();
+    const midBarPump = (async () => {
+      for await (const _t of midFoundation.subscribeRealtime("OKX:BTC-USDT-PERP", "1h", {
+        signal: ac2.signal,
+      })) {
+        // drain
+      }
+    })();
+    const midDerivPump = (async () => {
+      for await (const _d of midFoundation.subscribeDerivatives(
+        "OKX:BTC-USDT-PERP",
+        ["mark_price"],
+        ac2.signal,
+      )) {
+        // drain
+      }
+    })();
+    await new Promise((r) => setTimeout(r, 30));
+    midNow += 14_000;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(midBarCalls).toBe(1);
+    midNow += 1_000;
+    await new Promise((r) => setTimeout(r, 80));
+    expect(midBarCalls).toBeGreaterThanOrEqual(2);
+    expect(midBarStatuses.some((s) => s.mode === "STALE" && s.message?.includes("mark price is updating"))).toBe(true);
+    ac2.abort();
+    await Promise.all([midBarPump, midDerivPump]);
+    await midFoundation.close();
   });
 });

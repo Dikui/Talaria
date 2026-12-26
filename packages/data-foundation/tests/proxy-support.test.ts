@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ConnectProxyAgent,
   ConnectSocks5ProxyAgent,
+  attachWebSocketKeepalive,
   buildCcxtProxyOptions,
   buildDaemonProxyEnv,
   createProxiedFetch,
@@ -688,6 +689,81 @@ describe("proxy-support", () => {
       pooledHttpAgent.destroy();
       pooledSocksAgent.destroy();
       destroyCachedProxyAgentsForTests();
+    }
+  });
+
+  it("attachWebSocketKeepalive sends real RFC 6455 Ping over loopback createProxiedWebSocket and detects silent server", async () => {
+    let pingCount = 0;
+    let replyPong = true;
+    const openSockets = new Set<net.Socket>();
+    const wsTargetServer = http.createServer();
+    wsTargetServer.on("upgrade", (req, socket) => {
+      openSockets.add(socket as net.Socket);
+      socket.once("close", () => openSockets.delete(socket as net.Socket));
+      const key = req.headers["sec-websocket-key"] ?? "";
+      const accept = crypto
+        .createHash("sha1")
+        .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+        .digest("base64");
+      socket.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+      );
+      socket.on("data", (buf: Buffer) => {
+        if (buf.length < 2) return;
+        const opcode = buf[0]! & 0x0f;
+        if (opcode !== 0x09) return;
+        pingCount += 1;
+        if (!replyPong) return;
+        const masked = (buf[1]! & 0x80) !== 0;
+        const len = buf[1]! & 0x7f;
+        const offset = masked ? 6 : 2;
+        const payload = Buffer.alloc(len);
+        for (let i = 0; i < len; i += 1) {
+          payload[i] = masked ? buf[offset + i]! ^ buf[2 + (i % 4)]! : buf[offset + i]!;
+        }
+        socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload]));
+      });
+    });
+    await new Promise<void>((resolve) => wsTargetServer.listen(0, "127.0.0.1", () => resolve()));
+    const wsPort = (wsTargetServer.address() as AddressInfo).port;
+    const ws = createProxiedWebSocket(`ws://127.0.0.1:${wsPort}/ws`);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener("open", () => resolve());
+        ws.addEventListener("error", (err) => reject(err));
+      });
+      let pongCount = 0;
+      let timeoutErr: Error | null = null;
+      const keepalive = attachWebSocketKeepalive(ws, {
+        pingIntervalMs: 30,
+        pongTimeoutMs: 60,
+        onPong: () => {
+          pongCount += 1;
+        },
+        onTimeout: (err) => {
+          timeoutErr = err;
+        },
+      });
+      keepalive.start();
+      await new Promise((r) => setTimeout(r, 90));
+      expect(pingCount).toBeGreaterThanOrEqual(1);
+      expect(pongCount).toBeGreaterThanOrEqual(1);
+      expect(timeoutErr).toBeNull();
+
+      replyPong = false;
+      for (let i = 0; i < 40 && timeoutErr === null; i += 1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(timeoutErr).toBeInstanceOf(Error);
+      expect((timeoutErr as Error | null)?.message).toMatch(/pong timeout/i);
+      keepalive.dispose();
+    } finally {
+      ws.close();
+      for (const sock of openSockets) {
+        sock.destroy();
+      }
+      wsTargetServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => wsTargetServer.close(() => resolve()));
     }
   });
 });

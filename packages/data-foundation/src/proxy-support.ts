@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import diagnosticsChannel from "node:diagnostics_channel";
 import http from "node:http";
 import https from "node:https";
 import { createRequire } from "node:module";
@@ -981,6 +982,37 @@ export function buildCcxtProxyOptions(
 interface UndiciModuleLike {
   readonly ProxyAgent: new (url: string) => unknown;
   readonly Agent: new () => unknown;
+  readonly WebSocket?: new (url: string, opts?: unknown) => WebSocket;
+  readonly ping?: (ws: unknown, payload?: Buffer) => void;
+}
+
+const undiciManagedSockets = new WeakSet<object>();
+const undiciPongHandlers = new Map<object, () => void>();
+let undiciPongSubscribed = false;
+
+function handleUndiciPongMessage(message: unknown): void {
+  if (!message || typeof message !== "object") {
+    return;
+  }
+  const ws = (message as { websocket?: unknown }).websocket;
+  if (ws && typeof ws === "object") {
+    undiciPongHandlers.get(ws)?.();
+  }
+}
+
+function registerUndiciPongHandler(ws: object, handler: () => void): () => void {
+  undiciPongHandlers.set(ws, handler);
+  if (!undiciPongSubscribed) {
+    diagnosticsChannel.subscribe("undici:websocket:pong", handleUndiciPongMessage);
+    undiciPongSubscribed = true;
+  }
+  return () => {
+    undiciPongHandlers.delete(ws);
+    if (undiciPongHandlers.size === 0 && undiciPongSubscribed) {
+      diagnosticsChannel.unsubscribe("undici:websocket:pong", handleUndiciPongMessage);
+      undiciPongSubscribed = false;
+    }
+  };
 }
 
 let cachedUndiciModule: UndiciModuleLike | null | undefined;
@@ -1324,6 +1356,183 @@ export interface ProxiedWebSocketOptions {
   readonly noProxy?: string;
 }
 
+export const DEFAULT_WS_PING_INTERVAL_MS = 10_000;
+export const DEFAULT_WS_PONG_TIMEOUT_MS = 5_000;
+
+export interface KeepaliveWebSocketTarget {
+  readonly readyState?: number;
+  addEventListener?(
+    type: "open" | "message" | "error" | "close",
+    listener: (event: unknown) => void,
+  ): void;
+  removeEventListener?(
+    type: "open" | "message" | "error" | "close",
+    listener: (event: unknown) => void,
+  ): void;
+  on?(event: "pong", listener: (data?: unknown) => void): void;
+  off?(event: "pong", listener: (data?: unknown) => void): void;
+  removeListener?(event: "pong", listener: (data?: unknown) => void): void;
+  ping?(data?: unknown): void;
+  terminate?(): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface WebSocketKeepaliveOptions {
+  readonly pingIntervalMs?: number;
+  readonly pongTimeoutMs?: number;
+  readonly onPong?: () => void;
+  readonly onTimeout: (error: Error) => void;
+}
+
+export interface WebSocketKeepaliveHandle {
+  readonly start: () => void;
+  readonly dispose: () => void;
+}
+
+/**
+ * Attaches active RFC 6455 Ping/Pong keepalive probing to either a `ws`-compatible socket
+ * (`.ping()` + `.on("pong")` / `addEventListener("pong")`) or an `undici.WebSocket`
+ * created by `createProxiedWebSocket` (`undici.ping` + `diagnostics_channel("undici:websocket:pong")`).
+ */
+export function attachWebSocketKeepalive(
+  socket: KeepaliveWebSocketTarget,
+  options: WebSocketKeepaliveOptions,
+): WebSocketKeepaliveHandle {
+  const pingIntervalMs = options.pingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS;
+  const pongTimeoutMs = options.pongTimeoutMs ?? DEFAULT_WS_PONG_TIMEOUT_MS;
+  if (pingIntervalMs <= 0 || pongTimeoutMs <= 0) {
+    return { start: () => {}, dispose: () => {} };
+  }
+
+  const hasNativePing = typeof socket.ping === "function";
+  const undiciMod = hasNativePing ? null : loadCcxtUndiciModule();
+  const isUndiciPingable =
+    !hasNativePing &&
+    undiciManagedSockets.has(socket) &&
+    typeof undiciMod?.ping === "function";
+
+  if (!hasNativePing && !isUndiciPingable) {
+    return { start: () => {}, dispose: () => {} };
+  }
+
+  let started = false;
+  let disposed = false;
+  let awaitingPong = false;
+  let pingSeq = 0;
+  let pingTimer: ReturnType<typeof setInterval> | null = null;
+  let pongTimer: ReturnType<typeof setTimeout> | null = null;
+  let detachPong: (() => void) | null = null;
+
+  const clearTimers = (): void => {
+    if (pingTimer !== null) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    if (pongTimer !== null) {
+      clearTimeout(pongTimer);
+      pongTimer = null;
+    }
+  };
+
+  const dispose = (): void => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    awaitingPong = false;
+    clearTimers();
+    const cleanup = detachPong;
+    detachPong = null;
+    cleanup?.();
+  };
+
+  const handlePong = (): void => {
+    if (disposed) {
+      return;
+    }
+    if (pongTimer !== null) {
+      clearTimeout(pongTimer);
+      pongTimer = null;
+    }
+    awaitingPong = false;
+    options.onPong?.();
+  };
+
+  const sendPing = (payload: Buffer): void => {
+    if (hasNativePing) {
+      socket.ping!(payload);
+      return;
+    }
+    undiciMod!.ping!(socket, payload);
+  };
+
+  const start = (): void => {
+    if (started || disposed) {
+      return;
+    }
+    started = true;
+
+    if (hasNativePing) {
+      if (typeof socket.on === "function") {
+        socket.on("pong", handlePong);
+        detachPong = () => {
+          if (typeof socket.off === "function") {
+            socket.off("pong", handlePong);
+          } else {
+            socket.removeListener?.("pong", handlePong);
+          }
+        };
+      } else if (typeof socket.addEventListener === "function") {
+        const add = socket.addEventListener.bind(socket) as unknown as (
+          type: string,
+          listener: (event: unknown) => void,
+        ) => void;
+        add("pong", handlePong);
+        detachPong = () => {
+          const remove = socket.removeEventListener?.bind(socket) as
+            | ((type: string, listener: (event: unknown) => void) => void)
+            | undefined;
+          remove?.("pong", handlePong);
+        };
+      }
+    } else {
+      detachPong = registerUndiciPongHandler(socket, handlePong);
+    }
+
+    pingTimer = setInterval(() => {
+      if (disposed || awaitingPong) {
+        return;
+      }
+      if (socket.readyState !== undefined && socket.readyState !== 1) {
+        return;
+      }
+      pingSeq += 1;
+      const payload = Buffer.from(`hb-${pingSeq}`);
+      awaitingPong = true;
+      pongTimer = setTimeout(() => {
+        if (disposed || !awaitingPong) {
+          return;
+        }
+        awaitingPong = false;
+        const err = new Error(`WebSocket pong timeout after ${pongTimeoutMs}ms`);
+        dispose();
+        options.onTimeout(err);
+      }, pongTimeoutMs);
+      pongTimer.unref?.();
+      try {
+        sendPing(payload);
+      } catch (error) {
+        const err = error instanceof Error ? error : new Error(String(error));
+        dispose();
+        options.onTimeout(err);
+      }
+    }, pingIntervalMs);
+    pingTimer.unref?.();
+  };
+
+  return { start, dispose };
+}
+
 /**
  * Creates a standard WebSocket connection that obeys explicit/env/system proxy configuration
  * and bypasses loopback and `NO_PROXY` hosts.
@@ -1338,26 +1547,38 @@ export function createProxiedWebSocket(
     explicitProxy: options.explicitProxy,
     env,
   });
+  const undiciMod = loadCcxtUndiciModule();
+  const WsCtor = undiciMod?.WebSocket ?? WebSocket;
+  const trackSocket = (sock: WebSocket): WebSocket => {
+    if (undiciMod?.WebSocket && WsCtor === undiciMod.WebSocket) {
+      undiciManagedSockets.add(sock);
+    }
+    return sock;
+  };
 
   if (!proxyUrl || shouldBypassProxy(wsUrl, noProxy)) {
     if (options.explicitProxy === null || shouldBypassProxy(wsUrl, noProxy)) {
       const directDispatcher = getDirectUndiciDispatcher();
       if (directDispatcher) {
-        return new (WebSocket as unknown as new (url: string, opts: unknown) => WebSocket)(wsUrl, {
-          dispatcher: directDispatcher,
-        });
+        return trackSocket(
+          new (WsCtor as unknown as new (url: string, opts: unknown) => WebSocket)(wsUrl, {
+            dispatcher: directDispatcher,
+          }),
+        );
       }
     }
-    return new WebSocket(wsUrl);
+    return trackSocket(new WsCtor(wsUrl));
   }
 
   const dispatcher = getCachedUndiciProxyDispatcher(proxyUrl);
   if (dispatcher) {
-    return new (WebSocket as unknown as new (url: string, opts: unknown) => WebSocket)(wsUrl, {
-      dispatcher,
-    });
+    return trackSocket(
+      new (WsCtor as unknown as new (url: string, opts: unknown) => WebSocket)(wsUrl, {
+        dispatcher,
+      }),
+    );
   }
-  return new WebSocket(wsUrl);
+  return trackSocket(new WsCtor(wsUrl));
 }
 
 export function isRestResetOrTimeout(error: unknown): boolean {

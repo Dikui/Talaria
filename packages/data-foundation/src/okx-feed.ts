@@ -160,6 +160,8 @@ export interface CcxtOkxFeedOptions {
   readonly restTimeoutMs?: number;
   readonly batchRestTimeoutMs?: number;
   readonly archiveTimeoutMs?: number;
+  readonly wsKeepAliveMs?: number;
+  readonly wsMaxPingPongMisses?: number;
   readonly health?: HealthReporter;
   readonly okxOverloadThreshold?: number;
   readonly okxRateLimitBackoffMs?: number;
@@ -410,6 +412,8 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly restTimeoutMs: number;
   private readonly batchRestTimeoutMs: number;
   private readonly archiveTimeoutMs: number;
+  private readonly wsKeepAliveMs: number;
+  private readonly wsMaxPingPongMisses: number;
   private readonly closeController = new AbortController();
   private readonly health: HealthReporter;
   private readonly okxOverloadThreshold: number;
@@ -434,6 +438,8 @@ export class CcxtOkxFeed implements MarketFeed {
     this.batchRestTimeoutMs =
       options.batchRestTimeoutMs ?? options.restTimeoutMs ?? DEFAULT_BATCH_REST_TIMEOUT_MS;
     this.archiveTimeoutMs = options.archiveTimeoutMs ?? DEFAULT_OKX_ARCHIVE_TIMEOUT_MS;
+    this.wsKeepAliveMs = Math.max(1_000, options.wsKeepAliveMs ?? 5_000);
+    this.wsMaxPingPongMisses = Math.max(1, options.wsMaxPingPongMisses ?? 2);
     this.health = options.health ?? NOOP_HEALTH_REPORTER;
     this.okxOverloadThreshold = Math.max(1, options.okxOverloadThreshold ?? 2);
     this.okxRateLimitBackoffMs = Math.max(
@@ -487,6 +493,10 @@ export class CcxtOkxFeed implements MarketFeed {
       this.wsClient = new ccxt.pro.okx({
         enableRateLimit: true,
         timeout: this.restTimeoutMs,
+        streaming: {
+          keepAlive: this.wsKeepAliveMs,
+          maxPingPongMisses: this.wsMaxPingPongMisses,
+        },
         ...this.resolveCcxtProxyOptions(wsOptions ? OKX_API_BASE : targetUrl),
         ...(wsOptions ? { options: { ws: { options: { agent: wsOptions.agent } } } } : {}),
       }) as unknown as CcxtWsLike;

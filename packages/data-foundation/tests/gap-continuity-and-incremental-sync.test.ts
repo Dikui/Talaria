@@ -363,6 +363,9 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     for await (const tick of foundation.subscribeRealtime(instrumentId, "1m")) {
       received.push(tick);
       if (received.length >= 2) {
+        for (let i = 0; i < 40 && foundation.listDownloadJobs().length === 0; i += 1) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
         break;
       }
     }
@@ -3352,5 +3355,139 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
       await pump;
       await df.close();
     }
+  });
+
+  it("delivers live forming and closed ticks immediately while gap backfill hangs, without persisting a sandwich gap", async () => {
+    const minMs = 60_000;
+    const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const btcId = "BINANCE:BTC-USDT-PERP";
+    const clockTs = t0 + 5 * minMs;
+    const manual = createManualTickStream();
+    let releaseBackfill!: () => void;
+    let backfillStartedResolve!: () => void;
+    const backfillStarted = new Promise<void>((r) => {
+      backfillStartedResolve = r;
+    });
+    const backfillGate = new Promise<void>((r) => {
+      releaseBackfill = r;
+    });
+    let fetchCalls = 0;
+
+    const df = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed: {
+        async fetchHistoricalBars(inst, tf, opts) {
+          fetchCalls += 1;
+          backfillStartedResolve();
+          await backfillGate;
+          const out: BarRecord[] = [];
+          for (let ts = opts?.sinceTs ?? 0; ts <= (opts?.untilTs ?? 0); ts += minMs) {
+            out.push(makeBar(inst.instrumentId, tf, ts, clockTs, "95100"));
+          }
+          return out;
+        },
+        async fetchHistoricalDerivatives() {
+          return [];
+        },
+        streamBars: manual.streamBars,
+      },
+      autoBackfillOnEmpty: false,
+      feedMode: "LIVE",
+      barStreamWatchdogIntervalMs: 0,
+      now: () => clockTs,
+    });
+    await df.promoteToArchivedDataset(btcId, "manual_ingest");
+    await df.ingestBar(makeBar(btcId, "1m", t0, t0 + minMs, "95000"));
+
+    const received: Array<{ tsEvent: number; close: string; closed: boolean }> = [];
+    const ac = new AbortController();
+    let resolveBackfilled!: () => void;
+    const backfilledDone = new Promise<void>((r) => {
+      resolveBackfilled = r;
+    });
+    df.onBarsBackfilled(() => resolveBackfilled());
+
+    const pump = (async () => {
+      for await (const tick of df.subscribeRealtime(btcId, "1m", {
+        signal: ac.signal,
+        persistTarget: "auto",
+        healPreSubscriptionGap: true,
+        healDerivatives: false,
+      })) {
+        received.push({ tsEvent: tick.tsEvent, close: tick.bar.close, closed: tick.isBarClosed });
+      }
+    })();
+
+    await manual.ready;
+    // Trigger gap [t0+1m, t0+2m] while REST backfill hangs on backfillGate
+    manual.push({
+      instrumentId: btcId,
+      timeframe: "1m",
+      tsEvent: t0 + 3 * minMs,
+      tsAvailable: t0 + 3 * minMs + 1_000,
+      bar: { ...makeBar(btcId, "1m", t0 + 3 * minMs, t0 + 3 * minMs + 1_000, "95200"), isClosed: false },
+      isBarClosed: false,
+    });
+    manual.push({
+      instrumentId: btcId,
+      timeframe: "1m",
+      tsEvent: t0 + 3 * minMs,
+      tsAvailable: t0 + 3 * minMs + 2_000,
+      bar: { ...makeBar(btcId, "1m", t0 + 3 * minMs, t0 + 3 * minMs + 2_000, "95210"), isClosed: false },
+      isBarClosed: false,
+    });
+    manual.push({
+      instrumentId: btcId,
+      timeframe: "1m",
+      tsEvent: t0 + 3 * minMs,
+      tsAvailable: t0 + 4 * minMs,
+      bar: makeBar(btcId, "1m", t0 + 3 * minMs, t0 + 4 * minMs, "95230"),
+      isBarClosed: true,
+    });
+
+    await backfillStarted;
+    for (let i = 0; i < 40 && received.length < 3; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(fetchCalls).toBe(1);
+    expect(received).toEqual([
+      { tsEvent: t0 + 3 * minMs, close: "95200", closed: false },
+      { tsEvent: t0 + 3 * minMs, close: "95210", closed: false },
+      { tsEvent: t0 + 3 * minMs, close: "95230", closed: true },
+    ]);
+
+    // While backfill is still pending, closed t0+3m must NOT be persisted (no sandwich gap)
+    const duringGap = await df.queryPit({
+      instrumentId: btcId,
+      timeframe: "1m",
+      cutoffTs: clockTs,
+      limitBars: 10,
+      strictCutoff: true,
+      includeDerivatives: false,
+    });
+    expect(duringGap.bars.map((b) => b.tsEvent)).toEqual([t0]);
+
+    // Release backfill -> missing bars AND deferred closed t0+3m are persisted contiguously
+    releaseBackfill();
+    await backfilledDone;
+    await new Promise((r) => setTimeout(r, 40));
+    const afterHeal = await df.queryPit({
+      instrumentId: btcId,
+      timeframe: "1m",
+      cutoffTs: clockTs,
+      limitBars: 10,
+      strictCutoff: true,
+      includeDerivatives: false,
+    });
+    expect(afterHeal.bars.map((b) => b.tsEvent)).toEqual([
+      t0,
+      t0 + minMs,
+      t0 + 2 * minMs,
+      t0 + 3 * minMs,
+    ]);
+
+    ac.abort();
+    await pump;
+    await df.close();
   });
 });
