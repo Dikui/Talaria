@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { assertDecimalStr, NOOP_HEALTH_REPORTER, type BarRecord, type Timeframe } from "@talaria/types";
+import { assertDecimalStr, NOOP_HEALTH_REPORTER, type BarRecord, type MarketTickEvent, type Timeframe } from "@talaria/types";
 import {
   BinanceCombinedStreamMux,
   CcxtBinanceUsdmFeed,
@@ -253,7 +253,14 @@ describe("BinanceCombinedStreamMux", () => {
     if (replace) {
       next.open();
       await vi.advanceTimersByTimeAsync(300);
-      expect(next.sent[0]?.payload.params).toEqual(frames.map(tf => `btcusdt@kline_${tf}`));
+      expect(next.sent[0]?.payload.params).toEqual([
+        "btcusdt@kline_1m",
+        "btcusdt@aggTrade",
+        "btcusdt@kline_15m",
+        "btcusdt@kline_1h",
+        "btcusdt@kline_4h",
+        "btcusdt@kline_1d",
+      ]);
     }
     received.length = 0;
     next.ack(next.sent.at(-1)!.payload.id);
@@ -1661,8 +1668,10 @@ describe("warmupViewingHistory", () => {
     await vi.advanceTimersByTimeAsync(20);
     const subscribed = sockets[0]!.sent.flatMap((f) => f.payload.params ?? []);
     expect(subscribed.sort()).toEqual([
+      "btcusdt@aggTrade",
       "btcusdt@kline_1m",
       "btcusdt@markPrice@1s",
+      "ethusdt@aggTrade",
       "ethusdt@kline_1m",
       "ethusdt@markPrice@1s",
     ]);
@@ -1779,5 +1788,216 @@ describe("warmupViewingHistory", () => {
     expect(tickerSock.state.terminated).toBe(true);
     expect(String(klineErr)).toMatch(/pong timeout/i);
     expect(String(tickerErr)).toMatch(/pong timeout/i);
+  });
+
+  it("refreshes unclosed forming bars in DecimalStr from @aggTrade and @bookTicker without polluting closed storage", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const t0 = 1_700_000_040_000;
+    let nowTs = t0 + 1_000;
+    const sockets: FakeMuxSocket[] = [];
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => nowTs,
+      combinedStreamControlPaceMs: 5,
+      tradeFormingThrottleMs: 0,
+      combinedStreamWsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      fetchFn: async () => Response.json([]),
+    });
+    const df = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed,
+      feedMode: "LIVE",
+      autoBackfillOnEmpty: false,
+      barStreamWatchdogIntervalMs: 0,
+      now: () => nowTs,
+    });
+    cleanups.push(async () => {
+      await df.close();
+      await feed.close();
+    });
+
+    const received: MarketTickEvent[] = [];
+    const ac = new AbortController();
+    const pump = (async () => {
+      for await (const tick of df.subscribeRealtime(btc.instrumentId, "1m", {
+        signal: ac.signal,
+        persistTarget: "viewing",
+        healPreSubscriptionGap: false,
+        healDerivatives: false,
+      })) {
+        received.push(tick);
+      }
+    })();
+
+    await vi.advanceTimersByTimeAsync(1);
+    sockets[0]!.open();
+    await vi.advanceTimersByTimeAsync(20);
+
+    // Native open 1m kline establishes open/vol/quoteVol
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@kline_1m",
+        data: {
+          k: {
+            t: t0, T: t0 + 59_999, s: "BTCUSDT", i: "1m",
+            o: "95000", h: "95010", l: "94990", c: "95005",
+            v: "10", q: "950050", V: "4", Q: "380020", x: false,
+          },
+        },
+      }),
+    });
+    // Real-time @aggTrade frames refresh close/high/low strictly in memory
+    nowTs = t0 + 1_100;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@aggTrade",
+        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "95200.5", q: "0.25" },
+      }),
+    });
+    nowTs = t0 + 1_200;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@aggTrade",
+        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "94800.2", q: "0.5" },
+      }),
+    });
+    // Out-of-window trade (>= barCloseTs) must NOT mutate the expired bar
+    nowTs = t0 + 60_500;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@aggTrade",
+        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "99999.9", q: "1" },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(received).toHaveLength(3);
+    expect(received[2]!.isBarClosed).toBe(false);
+    expect(received[2]!.bar).toMatchObject({
+      open: "95000",
+      high: "95200.5",
+      low: "94800.2",
+      close: "94800.2",
+      volume: "10",
+      quoteVolume: "950050",
+      takerBuyVolume: "4",
+      isClosed: false,
+    });
+
+    // Unclosed trade preview is NEVER persisted to closed storage (hot, cold, or Viewing Cache)
+    expect(df.getHotStats().hotBarCount).toBe(0);
+    expect(df.getViewingCacheStats().barCount).toBe(0);
+    const strictDuring = await df.queryPit({
+      instrumentId: btc.instrumentId,
+      timeframe: "1m",
+      cutoffTs: t0 + 5_000,
+      limitBars: 10,
+      strictCutoff: true,
+      includeDerivatives: false,
+    });
+    expect(strictDuring.bars).toEqual([]);
+
+    // Live query with includeLiveFormingBar sees the refreshed preview
+    nowTs = t0 + 5_000;
+    const liveDuring = await df.queryPit({
+      instrumentId: btc.instrumentId,
+      timeframe: "1m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeLiveFormingBar: true,
+      includeDerivatives: false,
+    });
+    expect(liveDuring.bars).toHaveLength(1);
+    expect(liveDuring.bars[0]).toMatchObject({
+      close: "94800.2",
+      high: "95200.5",
+      low: "94800.2",
+      isClosed: false,
+    });
+
+    // Authoritative closed kline supersedes preview with exact quoteVolume & takerBuyVolume
+    nowTs = t0 + 60_000;
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@kline_1m",
+        data: {
+          k: {
+            t: t0, T: t0 + 59_999, s: "BTCUSDT", i: "1m",
+            o: "95000", h: "95200.5", l: "94800.2", c: "95050",
+            v: "25", q: "2376250.75", V: "12.5", Q: "1188125.5", x: true,
+          },
+        },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(df.getViewingCacheStats().barCount).toBe(1);
+    const settled = await df.queryPit({
+      instrumentId: btc.instrumentId,
+      timeframe: "1m",
+      cutoffTs: t0 + 65_000,
+      limitBars: 10,
+      strictCutoff: true,
+      includeDerivatives: false,
+    });
+    expect(settled.bars).toHaveLength(1);
+    expect(settled.bars[0]).toMatchObject({
+      close: "95050",
+      quoteVolume: "2376250.75",
+      takerBuyVolume: "12.5",
+      isClosed: true,
+    });
+
+    ac.abort();
+    await pump;
+
+    // Also verify @bookTicker midpoint in exact DecimalStr
+    const bookSockets: FakeMuxSocket[] = [];
+    let bookNow = t0 + 1_000;
+    const bookFeed = new CcxtBinanceUsdmFeed({
+      now: () => bookNow,
+      combinedStreamControlPaceMs: 5,
+      realtimeQuoteStream: "bookTicker",
+      tradeFormingThrottleMs: 0,
+      combinedStreamWsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        bookSockets.push(ws);
+        return ws;
+      },
+      fetchFn: async () => Response.json([]),
+    });
+    cleanups.push(() => bookFeed.close());
+    const bookTicks: MarketTickEvent[] = [];
+    const acBook = new AbortController();
+    const bookPump = (async () => {
+      for await (const tick of bookFeed.streamBars(btc, "1m", acBook.signal)) {
+        bookTicks.push(tick);
+      }
+    })();
+    await vi.advanceTimersByTimeAsync(1);
+    bookSockets[0]!.open();
+    await vi.advanceTimersByTimeAsync(20);
+    bookSockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@kline_1m",
+        data: {
+          k: { t: t0, T: t0 + 59_999, s: "BTCUSDT", i: "1m", o: "95000", h: "95000", l: "95000", c: "95000", v: "1", x: false },
+        },
+      }),
+    });
+    bookSockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@bookTicker",
+        data: { s: "BTCUSDT", b: "95000.1", a: "95000.3", T: bookNow },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(bookTicks.at(-1)?.bar.close).toBe("95000.2");
+    expect(bookTicks.at(-1)?.isBarClosed).toBe(false);
+    acBook.abort();
+    await bookPump;
   });
 });

@@ -2182,4 +2182,76 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
 
     await foundation.close();
   });
+
+  it("serves in-memory synthesized forming ticks on queryPit({ includeLiveFormingBar: true }) without persisting unclosed bars", async () => {
+    const m15Ms = timeframeToMs("15m");
+    const t0 = 1_760_000_400_000 - (1_760_000_400_000 % m15Ms);
+    const t1 = t0 + m15Ms;
+    const nowTs = t1 + 5_000;
+    const targetId = "BINANCE:BTC-USDT-PERP";
+    const df = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed: {
+        async fetchHistoricalBars() { return []; },
+        async fetchHistoricalDerivatives() { return []; },
+        async *streamBars() {},
+      },
+      autoBackfillOnEmpty: false,
+      now: () => nowTs,
+    });
+    df.ingestSynthesizedClosedBar(makeClosedBar(targetId, "15m", t0, t0 + m15Ms, "95000"));
+    df.recordSynthesizedFormingTick({
+      instrumentId: targetId,
+      timeframe: "15m",
+      tsEvent: t1,
+      tsAvailable: nowTs,
+      bar: { ...makeClosedBar(targetId, "15m", t1, nowTs, "95125.5"), isClosed: false },
+      isBarClosed: false,
+    });
+
+    const strictView = await df.queryPit({
+      instrumentId: targetId,
+      timeframe: "15m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      strictCutoff: true,
+      includeLiveFormingBar: true,
+      includeDerivatives: false,
+    });
+    expect(strictView.bars).toHaveLength(1);
+    expect(strictView.bars[0]?.tsEvent).toBe(t0);
+
+    const liveView = await df.queryPit({
+      instrumentId: targetId,
+      timeframe: "15m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeLiveFormingBar: true,
+      includeDerivatives: false,
+    });
+    expect(liveView.bars.map((b) => [b.tsEvent, b.close, b.isClosed])).toEqual([
+      [t0, "95000", true],
+      [t1, "95125.5", false],
+    ]);
+
+    expect(df.getViewingCacheStats().barCount).toBe(1);
+    expect(df.getHotStats().hotBarCount).toBe(0);
+
+    // Authoritative synthesized closed bar replaces the forming preview
+    df.ingestSynthesizedClosedBar(makeClosedBar(targetId, "15m", t1, t1 + m15Ms, "95200"));
+    const settledView = await df.queryPit({
+      instrumentId: targetId,
+      timeframe: "15m",
+      cutoffTs: t1 + m15Ms,
+      limitBars: 10,
+      includeLiveFormingBar: true,
+      includeDerivatives: false,
+    });
+    expect(settledView.bars.map((b) => [b.tsEvent, b.close, b.isClosed])).toEqual([
+      [t0, "95000", true],
+      [t1, "95200", true],
+    ]);
+
+    await df.close();
+  });
 });

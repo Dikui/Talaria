@@ -730,7 +730,9 @@ describe("Generic indicator_condition Alert Engine (DeterministicCore)", () => {
       createdTs: bar0.tsAvailable,
       updatedTs: bar0.tsAvailable,
     });
-    expect(core.getManagedStreamKeys()).toContain(`${inst.instrumentId}:15m`);
+    expect(core.getManagedStreamKeys()).toContain(`${inst.instrumentId}:1m`);
+    expect(core.getManagedStreamKeys()).not.toContain(`${inst.instrumentId}:15m`);
+    expect(core.getBarConsolidator().getTargetTimeframes(inst.instrumentId)).toContain("15m");
 
     df.bars.push(bar1);
     const triggers = await core.processMarketTick({
@@ -742,7 +744,8 @@ describe("Generic indicator_condition Alert Engine (DeterministicCore)", () => {
       isBarClosed: true,
     });
     expect(triggers.map((t) => t.alertId)).toEqual(["alert-15m-once"]);
-    expect(core.getManagedStreamKeys()).not.toContain(`${inst.instrumentId}:15m`);
+    expect(core.getManagedStreamKeys()).not.toContain(`${inst.instrumentId}:1m`);
+    expect(core.getBarConsolidator().getTargetTimeframes(inst.instrumentId)).toEqual([]);
 
     core.close();
   });

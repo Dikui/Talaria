@@ -1684,16 +1684,33 @@ export class DeterministicCore implements DeterministicCorePort {
   }
 
   private async applyCombinedSynthesizedTargets(): Promise<void> {
+    this.syncSynthesizedTargetsFromOwners();
+    await this.refreshManagedStreams();
+  }
+
+  private syncSynthesizedTargetsFromOwners(): void {
     const combined = new Map<string, Set<ConsolidatableTimeframe>>();
-    for (const [instrumentId, tfs] of this.explicitSynthesizedTargets.entries()) {
+    const addTarget = (instrumentId: string, tf: Timeframe): void => {
+      if (!isConsolidatableTimeframe(tf) || !this.dataFoundation.instruments.get(instrumentId)) {
+        return;
+      }
       const set = combined.get(instrumentId) ?? new Set<ConsolidatableTimeframe>();
-      for (const tf of tfs) set.add(tf);
-      if (set.size > 0) combined.set(instrumentId, set);
+      set.add(tf);
+      combined.set(instrumentId, set);
+    };
+    for (const [instrumentId, tfs] of this.explicitSynthesizedTargets.entries()) {
+      for (const tf of tfs) addTarget(instrumentId, tf);
     }
     for (const [instrumentId, tfs] of this.watchlistSynthesizedTargets.entries()) {
-      const set = combined.get(instrumentId) ?? new Set<ConsolidatableTimeframe>();
-      for (const tf of tfs) set.add(tf);
-      if (set.size > 0) combined.set(instrumentId, set);
+      for (const tf of tfs) addTarget(instrumentId, tf);
+    }
+    for (const t of this.focusedStreamTargets) {
+      addTarget(t.instrumentId, t.timeframe);
+    }
+    for (const rule of this.store.listAlertRules()) {
+      if (resolveAlertStatus(rule) === "active" && rule.enabled) {
+        addTarget(rule.instrumentId, rule.timeframe);
+      }
     }
 
     const nextBases = new Set<string>();
@@ -1710,7 +1727,6 @@ export class DeterministicCore implements DeterministicCorePort {
       }
     }
     this.synthesizedBaseInstruments = nextBases;
-    await this.refreshManagedStreams();
   }
 
   getManagedStreamKeys(): readonly string[] {
@@ -1873,7 +1889,10 @@ export class DeterministicCore implements DeterministicCorePort {
       { readonly instrumentId: string; readonly timeframe: Timeframe }
     >();
     for (const t of this.focusedStreamTargets) {
-      if (this.dataFoundation.instruments.get(t.instrumentId)) {
+      if (
+        this.dataFoundation.instruments.get(t.instrumentId) &&
+        !isConsolidatableTimeframe(t.timeframe)
+      ) {
         desiredBars.set(`${t.instrumentId}:${t.timeframe}`, t);
       }
     }
@@ -1881,7 +1900,8 @@ export class DeterministicCore implements DeterministicCorePort {
       if (
         resolveAlertStatus(rule) === "active" &&
         rule.enabled &&
-        this.dataFoundation.instruments.get(rule.instrumentId)
+        this.dataFoundation.instruments.get(rule.instrumentId) &&
+        !isConsolidatableTimeframe(rule.timeframe)
       ) {
         desiredBars.set(`${rule.instrumentId}:${rule.timeframe}`, {
           instrumentId: rule.instrumentId,
@@ -1928,6 +1948,7 @@ export class DeterministicCore implements DeterministicCorePort {
     if (this.isClosed) {
       return;
     }
+    this.syncSynthesizedTargetsFromOwners();
     const desiredBars = this.computeDesiredBarTargets();
 
     for (const [key, entry] of this.managedBarStreams.entries()) {
@@ -2979,6 +3000,25 @@ export class DeterministicCore implements DeterministicCorePort {
       if (this.explicitSynthesizedTargets.has(instrumentId)) {
         return true;
       }
+      if (
+        this.focusedStreamTargets.some(
+          (t) => t.instrumentId === instrumentId && isConsolidatableTimeframe(t.timeframe),
+        )
+      ) {
+        return true;
+      }
+      if (
+        this.store
+          .listAlertRules(instrumentId)
+          .some(
+            (r) =>
+              resolveAlertStatus(r) === "active" &&
+              r.enabled &&
+              isConsolidatableTimeframe(r.timeframe),
+          )
+      ) {
+        return true;
+      }
       if (this.store.listPinnedCollectors().includes(instrumentId)) {
         return true;
       }
@@ -3031,8 +3071,16 @@ export class DeterministicCore implements DeterministicCorePort {
     const isSynthesized = options.synthesized === true;
     const isWatchlistOnly = this.isWatchlistOnlyStream(tick.instrumentId, tick.timeframe);
     const localOnlyEval = isSynthesized || isWatchlistOnly;
-    if (isSynthesized && tick.isBarClosed) {
-      this.dataFoundation.ingestSynthesizedClosedBar?.(tick.bar);
+    if (isSynthesized) {
+      if (tick.isBarClosed) {
+        this.dataFoundation.ingestSynthesizedClosedBar?.(tick.bar);
+      } else {
+        (
+          this.dataFoundation as {
+            recordSynthesizedFormingTick?: (t: MarketTickEvent) => void;
+          }
+        ).recordSynthesizedFormingTick?.(tick);
+      }
     }
 
     const streamKey = `${tick.instrumentId}:${tick.timeframe}`;

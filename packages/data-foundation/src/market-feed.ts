@@ -6,6 +6,8 @@ import {
   TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
+  maxDec,
+  minDec,
   NOOP_HEALTH_REPORTER,
   type BarRecord,
   type DecimalStr,
@@ -176,8 +178,16 @@ export interface CcxtRestLike {
   close?(): Promise<void>;
 }
 
+export interface RawTradeEntry {
+  readonly price?: number | string;
+  readonly amount?: number | string;
+  readonly timestamp?: number;
+  readonly symbol?: string;
+}
+
 export interface CcxtWsLike {
   watchOHLCV(symbol: string, timeframe: string): Promise<readonly RawOhlcvTuple[]>;
+  watchTrades?(symbol: string): Promise<readonly RawTradeEntry[]>;
   watchMarkPrice?(symbol: string): Promise<RawFundingRateEntry>;
   watchFundingRate?(symbol: string): Promise<RawFundingRateEntry>;
   close?(): Promise<void>;
@@ -225,6 +235,9 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly combinedStreamMaxStreams?: number;
   readonly combinedStreamControlPaceMs?: number;
   readonly combinedStreamMaxLifetimeMs?: number;
+  readonly enableTradeFormingBars?: boolean;
+  readonly realtimeQuoteStream?: "aggTrade" | "bookTicker";
+  readonly tradeFormingThrottleMs?: number;
   readonly wsPingIntervalMs?: number;
   readonly wsPongTimeoutMs?: number;
   readonly now?: () => number;
@@ -590,6 +603,18 @@ function bindManagedNativeWebSocket(params: {
   };
 }
 
+function parsePositiveTradeDecimal(raw: unknown): DecimalStr | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw === "string" && raw.trim().length === 0) return null;
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  try {
+    const dec = normalizeExchangeDecimal(raw);
+    return cmpDec(dec, assertDecimalStr("0")) > 0 ? dec : null;
+  } catch {
+    return null;
+  }
+}
+
 function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
   return (
     a.tsEvent === b.tsEvent &&
@@ -680,6 +705,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly combinedStreamMaxStreams: number | undefined;
   private readonly combinedStreamControlPaceMs: number | undefined;
   private readonly combinedStreamMaxLifetimeMs: number | undefined;
+  private readonly enableTradeFormingBars: boolean;
+  private readonly realtimeQuoteStream: "aggTrade" | "bookTicker";
+  private readonly tradeFormingThrottleMs: number;
   private readonly wsPingIntervalMs: number;
   private readonly wsPongTimeoutMs: number;
   private readonly combinedMuxByScope = new Map<"fapi" | "spot", BinanceCombinedStreamMux>();
@@ -808,6 +836,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.combinedStreamMaxStreams = options.combinedStreamMaxStreams;
     this.combinedStreamControlPaceMs = options.combinedStreamControlPaceMs;
     this.combinedStreamMaxLifetimeMs = options.combinedStreamMaxLifetimeMs;
+    this.enableTradeFormingBars = options.enableTradeFormingBars ?? true;
+    this.realtimeQuoteStream = options.realtimeQuoteStream ?? "aggTrade";
+    this.tradeFormingThrottleMs = Math.max(0, options.tradeFormingThrottleMs ?? 50);
     this.wsPingIntervalMs = Math.max(0, options.wsPingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS);
     this.wsPongTimeoutMs = Math.max(0, options.wsPongTimeoutMs ?? DEFAULT_WS_PONG_TIMEOUT_MS);
     this.now = options.now ?? (() => Date.now());
@@ -3083,7 +3114,39 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const key = `${scope}:${streamName}`;
     const resets = this.combinedPreviewResets.get(key) ?? new Set<() => void>();
     this.combinedPreviewResets.set(key, resets);
+    let lastTradePreviewEmitTs = 0;
+    let pendingTradePreviewTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingTradePreviewPending = false;
+    const cancelPendingTradePreview = (): void => {
+      pendingTradePreviewPending = false;
+      if (pendingTradePreviewTimer !== null) {
+        clearTimeout(pendingTradePreviewTimer);
+        pendingTradePreviewTimer = null;
+      }
+    };
+    const flushTradePreview = (): void => {
+      if (pendingTradePreviewTimer !== null) {
+        clearTimeout(pendingTradePreviewTimer);
+        pendingTradePreviewTimer = null;
+      }
+      pendingTradePreviewPending = false;
+      const latest = klineState.currentOpenBar;
+      if (!latest || latest.isClosed || latest.tsEvent <= klineState.lastClosedTsEvent) {
+        return;
+      }
+      lastTradePreviewEmitTs = this.now();
+      queue.push({
+        instrumentId: instrument.instrumentId,
+        timeframe,
+        tsEvent: latest.tsEvent,
+        tsAvailable: latest.tsAvailable,
+        bar: latest,
+        isBarClosed: false,
+      });
+      notifyWake();
+    };
     const resetPreview = (): void => {
+      cancelPendingTradePreview();
       klineState.currentOpenBar = null;
     };
     resets.add(resetPreview);
@@ -3097,7 +3160,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
     const unsubscribe = mux.subscribe(streamName, (data) => {
       try {
+        const beforeLen = queue.length;
         if (this.processKlineEnvelope(data, instrument, timeframe, rawSymbol, klineState, queue)) {
+          if (klineState.currentOpenBar === null || queue.length > beforeLen) {
+            cancelPendingTradePreview();
+          }
           notifyWake();
           return true;
         }
@@ -3106,6 +3173,84 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
       return false;
     });
+    const unsubscribeQuote = this.enableTradeFormingBars
+      ? mux.subscribe(`${rawSymbol.toLowerCase()}@${this.realtimeQuoteStream}`, (data) => {
+          try {
+            if (!data || typeof data !== "object") return false;
+            const payload = data as Record<string, unknown>;
+            if (
+              typeof payload.s === "string" &&
+              payload.s.toUpperCase() !== rawSymbol.toUpperCase()
+            ) {
+              return false;
+            }
+            let priceDec: DecimalStr | null = null;
+            if (this.realtimeQuoteStream === "bookTicker") {
+              const bid = parsePositiveTradeDecimal(payload.b);
+              const ask = parsePositiveTradeDecimal(payload.a);
+              if (bid !== null && ask !== null) {
+                priceDec = divideExchangeDecimal(
+                  addExchangeDecimal(bid, ask),
+                  assertDecimalStr("2"),
+                );
+              }
+            } else {
+              if (payload.e !== undefined && payload.e !== "aggTrade") {
+                return false;
+              }
+              priceDec = parsePositiveTradeDecimal(payload.p);
+            }
+            if (priceDec === null) {
+              return false;
+            }
+            const openBar = klineState.currentOpenBar;
+            if (!openBar || openBar.isClosed || openBar.tsEvent <= klineState.lastClosedTsEvent) {
+              return true;
+            }
+            const tsAvailable = this.now();
+            const eventTs = parseSafeInt(payload.T) ?? parseSafeInt(payload.E) ?? tsAvailable;
+            if (eventTs < openBar.tsEvent || eventTs >= barCloseTs(openBar.tsEvent, timeframe)) {
+              return true;
+            }
+            const nextHigh = maxDec(openBar.high, priceDec);
+            const nextLow = minDec(openBar.low, priceDec);
+            const nextClose = priceDec;
+            if (
+              nextHigh === openBar.high &&
+              nextLow === openBar.low &&
+              nextClose === openBar.close
+            ) {
+              return true;
+            }
+            klineState.currentOpenBar = {
+              ...openBar,
+              high: nextHigh,
+              low: nextLow,
+              close: nextClose,
+              tsAvailable,
+              isClosed: false,
+            };
+            const throttleMs = this.tradeFormingThrottleMs;
+            if (throttleMs <= 0 || tsAvailable - lastTradePreviewEmitTs >= throttleMs) {
+              flushTradePreview();
+            } else {
+              pendingTradePreviewPending = true;
+              if (pendingTradePreviewTimer === null) {
+                pendingTradePreviewTimer = setTimeout(() => {
+                  pendingTradePreviewTimer = null;
+                  if (pendingTradePreviewPending && !signal?.aborted && !this.closed) {
+                    flushTradePreview();
+                  }
+                }, throttleMs - (tsAvailable - lastTradePreviewEmitTs));
+                pendingTradePreviewTimer.unref?.();
+              }
+            }
+            return true;
+          } catch {
+            return false;
+          }
+        })
+      : null;
     signal?.addEventListener("abort", notifyWake, { once: true });
     this.closeController.signal.addEventListener("abort", notifyWake, { once: true });
 
@@ -3127,6 +3272,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         });
       }
     } finally {
+      cancelPendingTradePreview();
+      unsubscribeQuote?.();
       unsubscribe();
       scopeListeners.delete(onFatalError);
       resets.delete(resetPreview);
