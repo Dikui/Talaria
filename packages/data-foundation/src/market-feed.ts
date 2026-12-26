@@ -2944,7 +2944,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     instrument: Instrument,
     timeframe: Timeframe,
     rawSymbol: string,
-    state: { currentOpenBar: BarRecord | null; lastClosedTsEvent: number },
+    state: { currentOpenBar: BarRecord | null; lastClosedTsEvent: number; dirtyByTrade?: boolean },
     queue: MarketTickEvent[],
   ): boolean {
     if (!parsed || typeof parsed !== "object") return false;
@@ -3000,10 +3000,11 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       state.currentOpenBar.tsEvent > state.lastClosedTsEvent
     ) {
       const gapMs = tsOpen - state.currentOpenBar.tsEvent;
-      if (gapMs === timeframeToMs(timeframe)) {
+      if (gapMs === timeframeToMs(timeframe) && !state.dirtyByTrade) {
         const closedPrev: BarRecord = { ...state.currentOpenBar, isClosed: true, tsAvailable };
         state.lastClosedTsEvent = closedPrev.tsEvent;
         state.currentOpenBar = null;
+        state.dirtyByTrade = false;
         queue.push({
           instrumentId: instrument.instrumentId,
           timeframe,
@@ -3014,14 +3015,16 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         });
         pushed = true;
       } else {
-        // Skipped across a gap/disconnect: drop unclosed preview instead of fabricating a close.
+        // Skipped across a gap/disconnect or mutated by trade/quote preview: drop unclosed preview instead of fabricating a close.
         state.currentOpenBar = null;
+        state.dirtyByTrade = false;
       }
     }
 
     if (isClosed) {
       state.lastClosedTsEvent = candidate.tsEvent;
       state.currentOpenBar = null;
+      state.dirtyByTrade = false;
       queue.push({
         instrumentId: instrument.instrumentId,
         timeframe,
@@ -3033,6 +3036,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return true;
     }
 
+    const wasDirtyByTrade = state.dirtyByTrade === true;
+    state.dirtyByTrade = false;
     if (!state.currentOpenBar || !sameOhlcvBar(state.currentOpenBar, candidate)) {
       state.currentOpenBar = candidate;
       queue.push({
@@ -3044,6 +3049,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         isBarClosed: false,
       });
       return true;
+    }
+    if (wasDirtyByTrade) {
+      state.currentOpenBar = candidate;
     }
     return pushed;
   }
@@ -3090,9 +3098,14 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const streamName = `${rawSymbol.toLowerCase()}@kline_${timeframe}`;
     const mux = this.getCombinedStreamMux(scope);
     const queue: MarketTickEvent[] = [];
-    const klineState: { currentOpenBar: BarRecord | null; lastClosedTsEvent: number } = {
+    const klineState: {
+      currentOpenBar: BarRecord | null;
+      lastClosedTsEvent: number;
+      dirtyByTrade: boolean;
+    } = {
       currentOpenBar: null,
       lastClosedTsEvent: -1,
+      dirtyByTrade: false,
     };
     let wake: (() => void) | null = null;
     let fatalError: ExchangeAccessBlockedError | null = null;
@@ -3148,6 +3161,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const resetPreview = (): void => {
       cancelPendingTradePreview();
       klineState.currentOpenBar = null;
+      klineState.dirtyByTrade = false;
     };
     resets.add(resetPreview);
     const onReconnected = callbacks?.onReconnected;
@@ -3230,6 +3244,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
               tsAvailable,
               isClosed: false,
             };
+            klineState.dirtyByTrade = true;
             const throttleMs = this.tradeFormingThrottleMs;
             if (throttleMs <= 0 || tsAvailable - lastTradePreviewEmitTs >= throttleMs) {
               flushTradePreview();

@@ -636,4 +636,162 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
     core.close();
     stub.cleanup();
   });
+
+  it("does not force localOnly:true for a single-symbol plugin_signal alert on a synthesized 15m timeframe and triggers lazy warmup", async () => {
+    const t0 = 1_760_000_040_000 - (1_760_000_040_000 % 900_000);
+    const stub = createStubDataFoundation(t0);
+    const queryCalls: Array<{
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly localOnly?: boolean;
+    }> = [];
+    const warmupCalls: Array<{
+      readonly instrumentId: string;
+      readonly timeframe: Timeframe;
+      readonly limitBars?: number;
+    }> = [];
+    const baseQueryPit = stub.port.queryPit.bind(stub.port);
+    const port: DataFoundationPort = {
+      ...stub.port,
+      async queryPit(opts) {
+        queryCalls.push({
+          instrumentId: opts.instrumentId,
+          timeframe: opts.timeframe,
+          localOnly: opts.localOnly,
+        });
+        return baseQueryPit(opts);
+      },
+      async warmupViewingHistory(instrumentId, timeframe, limitBars) {
+        warmupCalls.push({ instrumentId, timeframe, limitBars });
+        return 0;
+      },
+    };
+
+    const registry = new PluginRegistry();
+    registry.registerPlugin({
+      manifest: {
+        id: "signal.test",
+        version: "0.1.0",
+        kind: "signal",
+        displayName: "Test Breakout Signal",
+        paramsSchema: {},
+        signalsSchema: {
+          breakout: {
+            label: "Breakout",
+            direction: "bullish",
+            description: "Fires on bar close",
+          },
+        },
+      },
+      compute() {
+        return { overlays: [], signals: [] };
+      },
+    });
+
+    const core = new DeterministicCore({
+      dataFoundation: port,
+      registry,
+      dbPath: ":memory:",
+      includeClassicIndicators: false,
+      now: () => t0 + 900_000,
+    });
+    await core.initialize();
+
+    await core.upsertAlertRule({
+      alertId: "alert-btc-15m-plugin",
+      instrumentId: "OKX:BTC-USDT-PERP",
+      timeframe: "15m",
+      name: "BTC 15m plugin signal",
+      condition: {
+        kind: "plugin_signal",
+        pluginId: "signal.test",
+        signalName: "breakout",
+      },
+      enabled: true,
+      cooldownMs: 60_000,
+      createdTs: t0,
+      updatedTs: t0,
+    });
+
+    // Also add a watchlist-only 15m plugin_signal alert on ETH to verify it stays localOnly:true
+    await core.upsertWatchlist({
+      watchlistId: "wl-eth-only",
+      name: "ETH only",
+      instrumentIds: ["OKX:ETH-USDT-PERP"],
+      source: "HUMAN",
+      active: true,
+      createdTs: t0,
+      updatedTs: t0,
+    });
+    await core.upsertWatchlistAlertRule({
+      watchlistAlertId: "wla-eth-15m-plugin",
+      name: "ETH 15m plugin signal",
+      target: { kind: "watchlist", watchlistId: "wl-eth-only" },
+      timeframe: "15m",
+      condition: {
+        kind: "plugin_signal",
+        pluginId: "signal.test",
+        signalName: "breakout",
+      },
+      source: "HUMAN",
+      status: "active",
+      enabled: true,
+      perInstrumentCooldownMs: 60_000,
+      batchWindowMs: 10_000,
+      rateLimitWindowMs: 180_000,
+      maxTriggersPerWindow: 30,
+      createdTs: t0,
+      updatedTs: t0,
+    });
+
+    // Wait for non-blocking lazy warmup dispatch
+    await new Promise((r) => setTimeout(r, 10));
+    expect(warmupCalls).toEqual(
+      expect.arrayContaining([
+        { instrumentId: "OKX:BTC-USDT-PERP", timeframe: "15m", limitBars: 250 },
+        { instrumentId: "OKX:ETH-USDT-PERP", timeframe: "15m", limitBars: 250 },
+      ]),
+    );
+
+    // Feed 15 consecutive closed 1m bars for BTC and ETH to emit synthesized closed 15m bars
+    for (const instrumentId of ["OKX:BTC-USDT-PERP", "OKX:ETH-USDT-PERP"]) {
+      for (let i = 0; i < 15; i += 1) {
+        const ts = t0 + i * 60_000;
+        const bar: BarRecord = {
+          instrumentId,
+          timeframe: "1m",
+          tsEvent: ts,
+          tsAvailable: ts + 60_000,
+          open: assertDecimalStr("90000"),
+          high: assertDecimalStr("90100"),
+          low: assertDecimalStr("89900"),
+          close: assertDecimalStr("90050"),
+          volume: assertDecimalStr("1"),
+          isClosed: true,
+        };
+        await core.processMarketTick({
+          instrumentId: bar.instrumentId,
+          timeframe: "1m",
+          tsEvent: ts,
+          tsAvailable: bar.tsAvailable,
+          bar,
+          isBarClosed: true,
+        });
+      }
+    }
+
+    const btc15mCalls = queryCalls.filter(
+      (c) => c.instrumentId === "OKX:BTC-USDT-PERP" && c.timeframe === "15m",
+    );
+    const eth15mCalls = queryCalls.filter(
+      (c) => c.instrumentId === "OKX:ETH-USDT-PERP" && c.timeframe === "15m",
+    );
+    expect(btc15mCalls.length).toBeGreaterThanOrEqual(1);
+    expect(btc15mCalls.every((c) => c.localOnly !== true)).toBe(true);
+    expect(eth15mCalls.length).toBeGreaterThanOrEqual(1);
+    expect(eth15mCalls.every((c) => c.localOnly === true)).toBe(true);
+
+    core.close();
+    stub.cleanup();
+  });
 });
