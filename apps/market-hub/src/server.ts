@@ -350,6 +350,15 @@ export class MarketHubServer {
           if (this.closed) return;
           this.broadcastEphemeralEvent(event);
         },
+        onTickerSnapshots: (event) => {
+          if (this.closed) return;
+          this.store.recordLatestTickers(event.venue, event.snapshots);
+          this.broadcastEphemeralEvent({
+            channel: event.channel,
+            tsAvailable: event.tsAvailable,
+            payload: event.snapshots,
+          });
+        },
         onHealthChange: (venues) => {
           if (this.closed) return;
           this.broadcastHealth(venues);
@@ -816,7 +825,7 @@ export class MarketHubServer {
   private broadcastEphemeralEvent(event: {
     readonly channel: string;
     readonly tsAvailable: number;
-    readonly payload: MarketTickEvent;
+    readonly payload: MarketTickEvent | readonly MarketTickerSnapshot[];
   }): void {
     const frame: HubServerFrame = {
       type: "event",

@@ -39,7 +39,14 @@ export interface HubCollectorCallbacks {
   readonly onEphemeralEvent: (event: {
     readonly channel: string;
     readonly tsAvailable: number;
-    readonly payload: MarketTickEvent;
+    readonly payload: MarketTickEvent | readonly MarketTickerSnapshot[];
+  }) => void;
+  readonly onTickerSnapshots?: (event: {
+    readonly channel: string;
+    readonly venue: string;
+    readonly tsEvent: number;
+    readonly tsAvailable: number;
+    readonly snapshots: readonly MarketTickerSnapshot[];
   }) => void;
   readonly onHealthChange?: (venues: Record<string, HubVenueHealth>) => void;
 }
@@ -446,15 +453,21 @@ export class MarketHubCollector {
             }
             const state = this.getVenueState(venue);
             state.lastEventTs = maxAvailTs;
-            this.callbacks.onPersistableEvent({
-              channel: parsed.channel,
-              venue,
-              kind: "ticker",
-              tsEvent: maxEventTs,
-              tsAvailable: maxAvailTs,
-              payload: filtered,
-              tickerSnapshots: filtered,
-            });
+            if (this.callbacks.onTickerSnapshots) {
+              this.callbacks.onTickerSnapshots({
+                channel: parsed.channel,
+                venue,
+                tsEvent: maxEventTs,
+                tsAvailable: maxAvailTs,
+                snapshots: filtered,
+              });
+            } else {
+              this.callbacks.onEphemeralEvent({
+                channel: parsed.channel,
+                tsAvailable: maxAvailTs,
+                payload: filtered,
+              });
+            }
           }
         }
 

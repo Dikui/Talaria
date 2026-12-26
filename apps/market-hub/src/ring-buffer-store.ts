@@ -67,6 +67,7 @@ export interface RingBufferStoreOptions {
   readonly dbPath: string;
   readonly retentionMs?: number;
   readonly maxMemoryEvents?: number;
+  readonly tickerPersistIntervalMs?: number;
   readonly now?: () => number;
 }
 
@@ -125,9 +126,12 @@ export class RingBufferStore {
 
   private readonly db: DatabaseSync;
   private readonly now: () => number;
+  private readonly tickerPersistIntervalMs: number;
   private readonly ring: BufferedHubEvent[] = [];
   private readonly latestTickersByVenue = new Map<string, Map<string, MarketTickerSnapshot>>();
   private readonly latestTickersUpdatedTs = new Map<string, number>();
+  private readonly dirtyTickerVenues = new Set<string>();
+  private readonly lastTickerPersistTs = new Map<string, number>();
 
   private hubBootIdValue: string;
   private headSeqValue: number;
@@ -142,6 +146,7 @@ export class RingBufferStore {
     this.dbPath = options.dbPath;
     this.retentionMs = Math.max(1_000, options.retentionMs ?? HUB_RETENTION_MS);
     this.maxMemoryEvents = Math.max(100, options.maxMemoryEvents ?? 50_000);
+    this.tickerPersistIntervalMs = Math.max(0, options.tickerPersistIntervalMs ?? 15_000);
     this.now = options.now ?? (() => Date.now());
 
     if (this.dbPath !== ":memory:") {
@@ -413,6 +418,96 @@ export class RingBufferStore {
     }
 
     return record;
+  }
+
+  /**
+   * Updates the in-memory latest ticker cache for a venue without appending to `hub_events`
+   * or the replay ring buffer, and flushes `hub_latest_tickers` on a throttled interval.
+   */
+  recordLatestTickers(
+    venue: string,
+    snapshots: readonly MarketTickerSnapshot[],
+    options?: { readonly flushNow?: boolean },
+  ): void {
+    this.assertOpen();
+    if (snapshots.length === 0) {
+      return;
+    }
+    const venueKey = venue.trim().toLowerCase();
+    let bucket = this.latestTickersByVenue.get(venueKey);
+    let latestTs = this.latestTickersUpdatedTs.get(venueKey) ?? 0;
+    let matched = false;
+
+    for (const snap of snapshots) {
+      if (snap.venue.toLowerCase() !== venueKey) {
+        continue;
+      }
+      matched = true;
+      if (!bucket) {
+        bucket = new Map();
+        this.latestTickersByVenue.set(venueKey, bucket);
+      }
+      const existing = bucket.get(snap.instrumentId);
+      if (!existing || snap.tsAvailable >= existing.tsAvailable) {
+        bucket.set(snap.instrumentId, snap);
+      }
+      if (snap.tsAvailable > latestTs) {
+        latestTs = snap.tsAvailable;
+      }
+    }
+
+    if (!matched) {
+      return;
+    }
+
+    this.latestTickersUpdatedTs.set(venueKey, latestTs);
+    this.dirtyTickerVenues.add(venueKey);
+
+    const nowTs = this.now();
+    const lastPersist = this.lastTickerPersistTs.get(venueKey);
+    if (
+      options?.flushNow === true ||
+      this.tickerPersistIntervalMs === 0 ||
+      lastPersist === undefined ||
+      nowTs - lastPersist >= this.tickerPersistIntervalMs
+    ) {
+      this.flushVenueTickers(venueKey, nowTs);
+    }
+  }
+
+  flushDirtyTickers(nowTs: number = this.now()): void {
+    if (this.closed) {
+      return;
+    }
+    for (const venueKey of [...this.dirtyTickerVenues]) {
+      this.flushVenueTickers(venueKey, nowTs);
+    }
+  }
+
+  private flushVenueTickers(venueKey: string, nowTs: number): void {
+    const bucket = this.latestTickersByVenue.get(venueKey);
+    if (!bucket || bucket.size === 0) {
+      this.dirtyTickerVenues.delete(venueKey);
+      return;
+    }
+    this.db.exec("BEGIN");
+    try {
+      for (const snap of bucket.values()) {
+        this.upsertTickerStmt.run(
+          venueKey,
+          snap.instrumentId,
+          snap.tsEvent,
+          snap.tsAvailable,
+          JSON.stringify(snap),
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+    this.lastTickerPersistTs.set(venueKey, nowTs);
+    this.dirtyTickerVenues.delete(venueKey);
   }
 
   checkResume(clientBootId: string, lastSeq: number): ResumeCheckResult {
@@ -770,6 +865,11 @@ export class RingBufferStore {
   close(): void {
     if (this.closed) {
       return;
+    }
+    try {
+      this.flushDirtyTickers();
+    } catch {
+      // Best-effort flush during shutdown.
     }
     this.closed = true;
     this.db.close();

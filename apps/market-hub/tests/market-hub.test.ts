@@ -540,40 +540,56 @@ describe("MarketHubServer", () => {
     okxFeed.getDerivQueue(OKX_ID, "funding_rate").push(
       makeDerivative(OKX_ID, "funding_rate", 1_700_000_001_000, "0.000125"),
     );
-    // Bybit ticker batch (with spoofed binance item stripped out) gets seq 3.
+    // Bybit ticker batch (with spoofed binance item stripped out) streams ephemerally (seq:0, replayable:false)
+    // and updates hub_latest_tickers without bloating hub_events.
+    const tickerNowTs = Date.now();
     bybitFeed.tickerQueue.push([
-      makeTicker("binance", BINANCE_ID, "111.11", 1_700_000_002_000),
-      makeTicker("bybit", BYBIT_ID, "95003.75", 1_700_000_002_000),
+      makeTicker("binance", BINANCE_ID, "111.11", tickerNowTs),
+      makeTicker("bybit", BYBIT_ID, "95003.75", tickerNowTs),
     ]);
 
-    await client.waitFor((f) => f.type === "event" && f.seq === 3);
+    await client.waitFor(
+      () =>
+        client.frames.some((f) => f.type === "event" && f.seq === 2) &&
+        client.frames.some(
+          (f) =>
+            f.type === "event" &&
+            f.channel === bybitTickerCh &&
+            f.replayable === false &&
+            f.seq === 0,
+        ),
+    );
 
     const events = client.frames.filter(
       (f): f is Extract<HubServerFrame, { type: "event" }> => f.type === "event",
     );
     expect(events).toHaveLength(4);
     const ephemeralEvents = events.filter((e) => e.replayable === false);
-    expect(ephemeralEvents).toHaveLength(1);
-    expect(ephemeralEvents[0]).toMatchObject({
-      type: "event",
-      seq: 0,
-      channel: binanceBarCh,
-      replayable: false,
-    });
+    expect(ephemeralEvents).toHaveLength(2);
+    expect(ephemeralEvents.map((e) => e.channel)).toEqual([binanceBarCh, bybitTickerCh]);
+    expect(ephemeralEvents.every((e) => e.seq === 0)).toBe(true);
 
     const persistedEvents = events.filter((e) => e.replayable !== false);
-    expect(persistedEvents.map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect(persistedEvents.map((e) => e.seq)).toEqual([1, 2]);
     expect(new Set(persistedEvents.map((e) => e.channel))).toEqual(
-      new Set([binanceBarCh, okxDerivCh, bybitTickerCh]),
+      new Set([binanceBarCh, okxDerivCh]),
     );
-    const bybitEvent = persistedEvents.find((e) => e.channel === bybitTickerCh)!;
+    const bybitEvent = ephemeralEvents.find((e) => e.channel === bybitTickerCh)!;
     expect(bybitEvent.payload as MarketTickerSnapshot[]).toHaveLength(1);
     expect((bybitEvent.payload as MarketTickerSnapshot[])[0]!.venue).toBe("bybit");
 
-    // Verify SQLite buffer persisted only the 3 replayable events (zero unclosed bars).
+    // Verify SQLite buffer persisted only the 2 replayable events (zero unclosed bars or ticker batches).
     const stats = hub.store.getStats();
-    expect(stats.bufferedEvents).toBe(3);
-    expect(stats.headSeq).toBe(3);
+    expect(stats.bufferedEvents).toBe(2);
+    expect(stats.headSeq).toBe(2);
+
+    const bybitTickerRes = await fetch(`${hub.baseUrl}/api/v1/tickers?venue=bybit`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect(bybitTickerRes.status).toBe(200);
+    const bybitTickerBody = (await bybitTickerRes.json()) as HubTickersResponse;
+    expect(bybitTickerBody.tickers).toHaveLength(1);
+    expect(bybitTickerBody.tickers[0]!.lastPrice).toBe("95003.75");
 
     // Unsubscribe stops further updates for that channel.
     client.send({ type: "unsubscribe", channels: [binanceBarCh] });
@@ -583,7 +599,7 @@ describe("MarketHubServer", () => {
     );
     await new Promise((resolve) => setTimeout(resolve, 35));
     expect(
-      client.frames.filter((f) => f.type === "event" && f.channel === binanceBarCh && f.seq > 3),
+      client.frames.filter((f) => f.type === "event" && f.channel === binanceBarCh && f.seq > 2),
     ).toHaveLength(0);
   });
 
@@ -1198,5 +1214,65 @@ describe("MarketHubServer", () => {
       hubBootId: hub.hubBootId,
     });
     expect(client.frames.some((f) => f.type === "replay_complete")).toBe(false);
+  });
+
+  it("streams ticker batches ephemerally without bloating hub_events and flushes latest state on close", async () => {
+    const dir = makeTempDir();
+    let clockTs = 1_700_000_000_000;
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    const hub1 = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+      now: () => clockTs,
+    });
+
+    const tickerCh = formatTickersChannel("binance");
+    const client = await connectWs(hub1.wsUrl, { token: TOKEN });
+    await client.waitFor((f) => f.type === "welcome");
+    client.send({ type: "subscribe", channels: [tickerCh] });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    for (let i = 1; i <= 10; i += 1) {
+      clockTs += 100;
+      binanceFeed.tickerQueue.push([makeTicker("binance", BINANCE_ID, `9500${i}.25`, clockTs)]);
+    }
+
+    await client.waitFor(
+      () => client.frames.filter((f) => f.type === "event" && f.channel === tickerCh).length === 10,
+    );
+    const liveTickers = client.frames.filter(
+      (f): f is Extract<HubServerFrame, { type: "event" }> =>
+        f.type === "event" && f.channel === tickerCh,
+    );
+    expect(liveTickers).toHaveLength(10);
+    expect(liveTickers.every((e) => e.replayable === false && e.seq === 0)).toBe(true);
+    expect(hub1.store.getStats().bufferedEvents).toBe(0);
+    expect(hub1.store.getStats().headSeq).toBe(0);
+
+    await client.close();
+    await hub1.close();
+
+    // Restart over the same dataDir: latest ticker snapshot flushed during close() is restored.
+    const hub2 = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      tickersCacheTtlMs: 60_000,
+      venueFeeds: { binance: new FakeVenueFeed("binance", [BINANCE_BTC]), okx: new FakeVenueFeed("okx", [OKX_BTC]) },
+      now: () => clockTs,
+    });
+    cleanups.push(() => hub2.close());
+
+    const res = await fetch(`${hub2.baseUrl}/api/v1/tickers?venue=binance`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as HubTickersResponse;
+    expect(body.tickers).toHaveLength(1);
+    expect(body.tickers[0]!.lastPrice).toBe("950010.25");
+    expect(hub2.store.getStats().bufferedEvents).toBe(0);
   });
 });
