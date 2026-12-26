@@ -195,4 +195,13 @@ export {
   type PlannedDerivativeGranularityDownload,
   type VenueDerivativeRangeBound,
 } from "./venue-capabilities.js";
+export {
+  RemoteHubMarketFeed,
+  normalizeHubEndpoints,
+  type HubFetchLike,
+  type HubWebSocketFactory,
+  type RemoteHubEndpoints,
+  type RemoteHubMarketFeedOptions,
+  type RemoteHubResumeResetEvent,
+} from "./remote-hub-market-feed.js";
 export { extractZipTextEntries, parseCsvRows, type ZipEntryText } from "./zip-csv.js";
