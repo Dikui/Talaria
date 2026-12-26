@@ -934,7 +934,14 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
       bars: readonly BarRecord[];
       reason: "gap_heal" | "catchup" | "warmup";
     }> = [];
-    const unsubscribe = foundation.onBarsBackfilled((ev) => backfilledEvents.push(ev));
+    let resolveBackfilled!: () => void;
+    const backfilledDone = new Promise<void>((resolve) => {
+      resolveBackfilled = resolve;
+    });
+    const unsubscribe = foundation.onBarsBackfilled((ev) => {
+      backfilledEvents.push(ev);
+      resolveBackfilled();
+    });
 
     const iter1 = foundation.subscribeRealtime(targetId, "1m")[Symbol.asyncIterator]();
     const firstNext = iter1.next();
@@ -987,6 +994,7 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     expect((await next1FromSub1).value).toEqual(tick13);
     expect((await next1FromSub2).value).toEqual(tick13);
 
+    await backfilledDone;
     expect(backfilledEvents).toHaveLength(1);
     expect(backfilledEvents[0]!.instrumentId).toBe(targetId);
     expect(backfilledEvents[0]!.timeframe).toBe("1m");
@@ -996,6 +1004,9 @@ describe("Viewing Cache vs Archived Dataset physical isolation (ADR-0006)", () =
     unsubscribe();
     closeLiveStream();
     const barStatus = () => foundation.getFeedStatuses().find((s) => s.streamKey === targetId + ":1m");
+    for (let i = 0; i < 20 && barStatus()?.mode === "BACKFILLING"; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
     await iter1.return?.();
     expect(barStatus()?.mode).toBe("LIVE");
     await iter2.return?.();

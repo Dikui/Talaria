@@ -216,7 +216,12 @@ describe("BinanceCombinedStreamMux", () => {
         [t0, "95000", "95010", "94990", "95008", "12", t0 + 59_999],
       ]),
     } });
-    const df = new TalariaDataFoundation({ dataDir: makeTempDir(), feed, feedMode: "LIVE" });
+    const df = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed,
+      feedMode: "LIVE",
+      barStreamMaxSilenceMs: 180_000,
+    });
     const ac = new AbortController();
     df.registerInstrument(btc);
     const frames = ["1m", "15m", "1h", "4h", "1d"] as const;
@@ -1527,5 +1532,252 @@ describe("warmupViewingHistory", () => {
     expect(events).toEqual(["1m", "3m"]);
     ac.abort();
     await Promise.allSettled(pumps);
+  });
+
+  it("sends active RFC 6455 Ping every 10s on mux and tears down silent sockets in under 20s", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+
+    interface PingableSocket extends FakeMuxSocket {
+      pings: number;
+      terminated: boolean;
+      pongListeners: Array<(data?: unknown) => void>;
+      ping(data?: unknown): void;
+      on(event: "pong", listener: (data?: unknown) => void): void;
+      off(event: "pong", listener: (data?: unknown) => void): void;
+      terminate(): void;
+    }
+    const sockets: PingableSocket[] = [];
+    const makePingable = (url: string): PingableSocket => {
+      const base = new FakeMuxSocket(url) as PingableSocket;
+      base.pings = 0;
+      base.terminated = false;
+      base.pongListeners = [];
+      base.ping = () => { base.pings += 1; };
+      base.on = (_ev, fn) => { base.pongListeners.push(fn); };
+      base.off = (_ev, fn) => {
+        const idx = base.pongListeners.indexOf(fn);
+        if (idx >= 0) base.pongListeners.splice(idx, 1);
+      };
+      base.terminate = () => {
+        base.terminated = true;
+        base.close();
+      };
+      return base;
+    };
+
+    const mux = new BinanceCombinedStreamMux({
+      url: "wss://fstream.binance.com/stream",
+      reconnectBaseMs: 100,
+      wsFactory: (url) => {
+        const s = makePingable(url);
+        sockets.push(s);
+        return s;
+      },
+    });
+    cleanups.push(() => mux.close());
+    mux.subscribe("btcusdt@kline_1m", () => {});
+
+    const s0 = sockets[0]!;
+    s0.open();
+    // 10s: first ping sent; reply with pong -> socket stays healthy
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(s0.pings).toBe(1);
+    s0.pongListeners.forEach((fn) => fn());
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(s0.terminated).toBe(false);
+    expect(sockets).toHaveLength(1);
+
+    // 20s: second ping sent; no pong -> teardown at 25s (5s after ping, 15s from last pong) and reconnect <20s
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(s0.pings).toBe(2);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(s0.terminated).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s0.terminated).toBe(true);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it("folds Binance perpetual markPrice@1s into shared CombinedStreamMux and enforces 451 error propagation", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+    const sockets: FakeMuxSocket[] = [];
+    const feed = new CcxtBinanceUsdmFeed({
+      now: () => 1_700_000_060_000,
+      combinedStreamControlPaceMs: 5,
+      combinedStreamWsFactory: (url) => {
+        const ws = new FakeMuxSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      fetchFn: async () => Response.json([]),
+    });
+    cleanups.push(() => feed.close());
+
+    const eth = {
+      ...btc,
+      instrumentId: "BINANCE:ETH-USDT-PERP",
+      symbol: "ETH/USDT:USDT",
+      baseAsset: "ETH",
+    };
+    const ac = new AbortController();
+    const derivs: Array<{ id: string; kind: string; value: string }> = [];
+    const klines: string[] = [];
+
+    const p1 = (async () => {
+      for await (const tick of feed.streamBars(btc, "1m", ac.signal)) {
+        klines.push(`${tick.instrumentId}:${tick.bar.close}`);
+      }
+    })().catch(() => {});
+    const p2 = (async () => {
+      for await (const tick of feed.streamBars(eth, "1m", ac.signal)) {
+        klines.push(`${tick.instrumentId}:${tick.bar.close}`);
+      }
+    })().catch(() => {});
+    let derivError: unknown = null;
+    const p3 = (async () => {
+      try {
+        for await (const rec of feed.streamDerivatives(
+          btc,
+          ["mark_price", "index_price", "premium_index", "funding_rate"],
+          ac.signal,
+        )) {
+          derivs.push({ id: rec.instrumentId, kind: rec.kind, value: rec.value });
+        }
+      } catch (err) {
+        derivError = err;
+      }
+    })();
+    const p4 = (async () => {
+      for await (const rec of feed.streamDerivatives(eth, ["mark_price"], ac.signal)) {
+        derivs.push({ id: rec.instrumentId, kind: rec.kind, value: rec.value });
+      }
+    })().catch(() => {});
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sockets).toHaveLength(1);
+    sockets[0]!.open();
+    await vi.advanceTimersByTimeAsync(20);
+    const subscribed = sockets[0]!.sent.flatMap((f) => f.payload.params ?? []);
+    expect(subscribed.sort()).toEqual([
+      "btcusdt@kline_1m",
+      "btcusdt@markPrice@1s",
+      "ethusdt@kline_1m",
+      "ethusdt@markPrice@1s",
+    ]);
+
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "btcusdt@markPrice@1s",
+        data: {
+          e: "markPriceUpdate",
+          E: 1_700_000_060_000,
+          s: "BTCUSDT",
+          p: "95100",
+          i: "95000",
+          r: "0.0001",
+          T: 1_700_028_800_000,
+        },
+      }),
+    });
+    sockets[0]!.emit("message", {
+      data: JSON.stringify({
+        stream: "ethusdt@markPrice@1s",
+        data: {
+          e: "markPriceUpdate",
+          E: 1_700_000_060_000,
+          s: "ETHUSDT",
+          p: "3300.5",
+        },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(derivs.some((d) => d.id === btc.instrumentId && d.kind === "mark_price" && d.value === "95100")).toBe(true);
+    expect(derivs.some((d) => d.id === btc.instrumentId && d.kind === "index_price" && d.value === "95000")).toBe(true);
+    expect(derivs.some((d) => d.id === btc.instrumentId && d.kind === "funding_rate" && d.value === "0.0001")).toBe(true);
+    expect(derivs.some((d) => d.id === eth.instrumentId && d.kind === "mark_price" && d.value === "3300.5")).toBe(true);
+
+    sockets[0]!.emit("error", { error: new Error("Unexpected server response: 451") });
+    await vi.advanceTimersByTimeAsync(10);
+    await p3;
+    expect(String(derivError)).toMatch(/451/);
+
+    ac.abort();
+    await Promise.allSettled([p1, p2, p4]);
+    expect(sockets).toHaveLength(1);
+  });
+
+  it("applies active 10s Ping/Pong teardown (<20s) to auxiliary native kline and ticker WebSockets", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => { vi.useRealTimers(); });
+
+    const makeSilentPingSocket = () => {
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      const state = { pings: 0, terminated: false, closed: false };
+      const socket = {
+        readyState: 1,
+        addEventListener(type: string, fn: (ev: unknown) => void) {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        removeEventListener(type: string, fn: (ev: unknown) => void) {
+          const list = listeners.get(type) ?? [];
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        },
+        on(_event: "pong", _fn: (data?: unknown) => void) {},
+        off(_event: "pong", _fn: (data?: unknown) => void) {},
+        ping() { state.pings += 1; },
+        terminate() { state.terminated = true; state.closed = true; },
+        close() { state.closed = true; },
+      };
+      return { socket, state };
+    };
+
+    const klineSock = makeSilentPingSocket();
+    const tickerSock = makeSilentPingSocket();
+    const feed = new CcxtBinanceUsdmFeed({
+      useCombinedStreams: false,
+      klineWsFactory: () => klineSock.socket,
+      tickerWsFactory: () => tickerSock.socket,
+      fetchFn: async () => Response.json([]),
+    });
+    cleanups.push(() => feed.close());
+
+    let klineErr: unknown = null;
+    let tickerErr: unknown = null;
+    const pKline = (async () => {
+      try {
+        for await (const _t of feed.streamBars(btc, "1m")) {
+          // drain
+        }
+      } catch (err) {
+        klineErr = err;
+      }
+    })();
+    const pTicker = (async () => {
+      try {
+        for await (const _b of feed.streamMarketTickers("binance")) {
+          // drain
+        }
+      } catch (err) {
+        tickerErr = err;
+      }
+    })();
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(klineSock.state.pings).toBe(1);
+    expect(tickerSock.state.pings).toBe(1);
+    expect(klineSock.state.terminated).toBe(false);
+    expect(tickerSock.state.terminated).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await Promise.all([pKline, pTicker]);
+    expect(klineSock.state.terminated).toBe(true);
+    expect(tickerSock.state.terminated).toBe(true);
+    expect(String(klineErr)).toMatch(/pong timeout/i);
+    expect(String(tickerErr)).toMatch(/pong timeout/i);
   });
 });

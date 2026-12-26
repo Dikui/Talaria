@@ -1410,4 +1410,18 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     ]);
     await feed.close();
   });
+
+  it("configures ccxt.pro.okx WebSocket text ping/pong keepalive under 20s detection window", async () => {
+    const feed = new CcxtOkxFeed({
+      fetchFn: async () => jsonResponse({ code: "0", data: [] }),
+    });
+    const ws = (feed as unknown as { getWs: () => { streaming?: { keepAlive?: number; maxPingPongMisses?: number }; client?: (url: string) => { keepAlive?: number; maxPingPongMisses?: number; ping?: unknown } } }).getWs();
+    expect(ws.streaming?.keepAlive).toBe(5_000);
+    expect(ws.streaming?.maxPingPongMisses).toBe(2);
+    const client = ws.client?.("wss://ws.okx.com:8443/ws/v5/public");
+    expect(client?.keepAlive).toBe(5_000);
+    expect(client?.maxPingPongMisses).toBe(2);
+    expect(typeof client?.ping).toBe("function");
+    await feed.close();
+  });
 });
