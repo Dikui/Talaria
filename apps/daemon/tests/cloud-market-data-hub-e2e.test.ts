@@ -74,6 +74,7 @@ interface StartedHubLike {
       readonly tsAvailable: number;
       readonly payload: unknown;
     }): { readonly seq: number };
+    prune(nowTs: number): number;
   };
   readonly collector: {
     recordUpstreamHttpFailure(venue: string, scope: string, err: unknown): void;
@@ -86,6 +87,7 @@ interface HubModuleLike {
     readonly port: number;
     readonly authToken: string;
     readonly dataDir: string;
+    readonly retentionMs?: number;
     readonly maxReplayChunkSize?: number;
     readonly barsCacheTtlMs?: number;
     readonly derivativesCacheTtlMs?: number;
@@ -203,12 +205,21 @@ class MockUpstreamFeed implements MarketFeed {
     return (await this.fetchHistoricalBarsWithMeta(instrument, timeframe, options)).bars;
   }
 
+  historicalBarsError: Error | null = null;
+  historicalBarsDelayMs = 0;
+
   async fetchHistoricalBarsWithMeta(
     instrument: Instrument,
     timeframe: Timeframe,
     options?: HistoricalQueryOptions,
   ): Promise<HistoricalBarsFetchResult> {
     this.barFetchCalls.push(`${instrument.instrumentId}:${timeframe}`);
+    if (this.historicalBarsDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.historicalBarsDelayMs));
+    }
+    if (this.historicalBarsError) {
+      throw this.historicalBarsError;
+    }
     const sinceTs = options?.sinceTs ?? 0;
     const untilTs = options?.untilTs ?? Number.MAX_SAFE_INTEGER;
     return {
@@ -781,5 +792,148 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     expect(pit5m.bars[0]!.tsEvent).toBe(BASE_15M_TS);
     expect(pit5m.bars[0]!.close).toBe("95048.7");
     expect(pit15m.bars).toHaveLength(0);
+  });
+
+  it("handles real-Hub WSS 401 probe, 502 UPSTREAM_ERROR isolation, initial health push, and resume_reset live buffering", async () => {
+    const hubMod = await loadHubModule();
+    const binance = new MockUpstreamFeed([BINANCE_BTC]);
+    const okx = new MockUpstreamFeed([OKX_BTC]);
+    let clockTs = BASE_15M_TS;
+
+    const hub = await hubMod.startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      retentionMs: 48 * 60 * 60 * 1_000,
+      maxReplayChunkSize: 1,
+      barsCacheTtlMs: 0,
+      venueFeeds: { binance, okx },
+      now: () => clockTs,
+    });
+    cleanups.push(() => hub.close());
+
+    // 1) Real RemoteHubMarketFeed default undici WSS 401 probe reports HUB_AUTH_FAILED and stops retrying.
+    const authHealth = new SystemHealthMonitor({ dbPath: ":memory:", now: () => clockTs });
+    cleanups.push(() => authHealth.close());
+    const badFeed = new RemoteHubMarketFeed({
+      hubUrl: hub.baseUrl,
+      authToken: "bad-e2e-token",
+      health: authHealth,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    cleanups.push(() => badFeed.close());
+    const badAc = new AbortController();
+    cleanups.push(() => badAc.abort());
+    const badLoop = (async () => {
+      for await (const _ of badFeed.streamBars(BINANCE_BTC, "1m", badAc.signal)) {
+        // noop
+      }
+    })();
+    await waitForCondition(() =>
+      authHealth.listAnomalies({ status: "active" }).some((a) => a.code === "HUB_AUTH_FAILED"),
+    );
+    expect(
+      authHealth.listAnomalies({ status: "active" }).some((a) => a.code === "HUB_CONNECTION_LOST"),
+    ).toBe(false);
+    badAc.abort();
+    await Promise.allSettled([badLoop]);
+
+    // 2) Upstream 502 UPSTREAM_ERROR isolates to venue health without triggering HUB_CONNECTION_LOST.
+    const okHealth = new SystemHealthMonitor({ dbPath: ":memory:", now: () => clockTs });
+    cleanups.push(() => okHealth.close());
+    const okFeed = new RemoteHubMarketFeed({
+      hubUrl: hub.baseUrl,
+      authToken: TOKEN,
+      health: okHealth,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+    });
+    cleanups.push(() => okFeed.close());
+    okx.historicalBarsError = new Error("OKX REST socket hang up");
+    await expect(okFeed.fetchHistoricalBars(OKX_BTC, "1m")).rejects.toThrow(/Hub HTTP 502/);
+    await waitForCondition(() =>
+      okHealth
+        .listAnomalies({ status: "active" })
+        .some((a) => a.code === "HUB_VENUE_DEGRADED" && a.venue === "okx"),
+    );
+    expect(
+      okHealth.listAnomalies({ status: "active" }).some((a) => a.code === "HUB_CONNECTION_LOST"),
+    ).toBe(false);
+    okx.historicalBarsError = null;
+
+    // 3) Client connecting AFTER OKX degraded receives initial health frame immediately after welcome.
+    const resets: RemoteHubResumeResetEvent[] = [];
+    const WsCtor = loadWsCtor();
+    const clientSockets: TestWsLike[] = [];
+    const streamFeed = new RemoteHubMarketFeed({
+      hubUrl: hub.baseUrl,
+      authToken: TOKEN,
+      health: okHealth,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+      onResumeReset: (ev) => resets.push(ev),
+      wsFactory: (url, headers) => {
+        const ws = new WsCtor(url, { headers });
+        clientSockets.push(ws);
+        return ws;
+      },
+    });
+    cleanups.push(() => streamFeed.close());
+    const streamAc = new AbortController();
+    cleanups.push(() => streamAc.abort());
+    const received: MarketTickEvent[] = [];
+    const streamLoop = (async () => {
+      for await (const tick of streamFeed.streamBars(BINANCE_BTC, "1m", streamAc.signal)) {
+        received.push(tick);
+      }
+    })();
+
+    await waitForCondition(() => streamFeed.isConnected && clientSockets.length === 1);
+    await waitForCondition(() => streamFeed.getVenueHealthSnapshot().okx?.status === "degraded");
+
+    // 4) Seed T=0, then simulate >48h eviction + slow HTTP backfill returning T+1..T+3 while live T+4 arrives.
+    const ch = formatBarChannel(BINANCE_ID, "1m");
+    const t0 = make1mBar({ tsEvent: BASE_15M_TS, open: "95000", high: "95000", low: "95000", close: "95000" });
+    binance.barQueue(BINANCE_ID, "1m").push(makeTick(t0));
+    await waitForCondition(() => received.length === 1);
+
+    const oldSocket = clientSockets[0]!;
+    clockTs += 48 * 60 * 60 * 1_000 + 10 * ONE_MIN_MS;
+    const t1 = make1mBar({ tsEvent: BASE_15M_TS + ONE_MIN_MS, open: "95001", high: "95001", low: "95001", close: "95001" });
+    const t2 = make1mBar({ tsEvent: BASE_15M_TS + 2 * ONE_MIN_MS, open: "95002", high: "95002", low: "95002", close: "95002" });
+    const t3 = make1mBar({ tsEvent: BASE_15M_TS + 3 * ONE_MIN_MS, open: "95003", high: "95003", low: "95003", close: "95003" });
+    const t4 = make1mBar({ tsEvent: BASE_15M_TS + 4 * ONE_MIN_MS, open: "95004", high: "95004", low: "95004", close: "95004" });
+    binance.historicalBars = [t0, t1, t2, t3];
+    binance.historicalBarsDelayMs = 150;
+    hub.store.append({
+      channel: ch,
+      venue: "binance",
+      kind: "bar",
+      tsEvent: t1.tsEvent,
+      tsAvailable: t1.tsAvailable,
+      payload: makeTick(t1),
+    });
+    hub.store.append({
+      channel: ch,
+      venue: "binance",
+      kind: "bar",
+      tsEvent: clockTs,
+      tsAvailable: clockTs,
+      payload: makeTick(t3),
+    });
+    expect(hub.store.prune(clockTs)).toBe(2);
+
+    oldSocket.terminate();
+    await waitForCondition(() => resets.some((r) => r.reason === "seq_evicted"));
+    // Push live T+4 while delayed HTTP backfill (T+1..T+3) is still running.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    binance.barQueue(BINANCE_ID, "1m").push(makeTick(t4));
+
+    await waitForCondition(() => received.length === 5);
+    expect(received.map((r) => r.bar.close)).toEqual(["95000", "95001", "95002", "95003", "95004"]);
+
+    streamAc.abort();
+    await Promise.allSettled([streamLoop]);
   });
 });

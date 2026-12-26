@@ -177,4 +177,25 @@ describe("architecture and precision boundary gates", () => {
     expect(report.violations.some((v) => v.file.startsWith("packages/gateway/") && v.rule === "DAG_VIOLATION")).toBe(true);
     expect(report.violations.some((v) => v.file.startsWith("apps/daemon/"))).toBe(false);
   });
+
+  it("rejects root @talaria/data-foundation imports in apps/market-hub while allowing @talaria/data-foundation/feeds", () => {
+    const fixture = createFixtureWorkspace({
+      "apps/market-hub/package.json": JSON.stringify({
+        name: "@talaria/market-hub",
+        dependencies: {
+          "@talaria/types": "workspace:*",
+          "@talaria/health": "workspace:*",
+          "@talaria/data-foundation": "workspace:*",
+        },
+      }),
+      "apps/market-hub/src/ok.ts": `import { HUB_WS_PATH } from "@talaria/data-foundation/feeds";\nexport { HUB_WS_PATH };\n`,
+      "apps/market-hub/src/bad.ts": `import { TalariaDataFoundation } from "@talaria/data-foundation";\nexport { TalariaDataFoundation };\n`,
+    });
+
+    const report = checkBoundaries(fixture);
+    expect(report.violations.filter((v) => v.file.includes("apps/market-hub/src/ok.ts"))).toEqual([]);
+    expect(report.violations.filter((v) => v.file.includes("apps/market-hub/package.json"))).toEqual([]);
+    const badViolations = report.violations.filter((v) => v.file.includes("apps/market-hub/src/bad.ts"));
+    expect(badViolations.some((v) => v.rule === "DAG_VIOLATION")).toBe(true);
+  });
 });

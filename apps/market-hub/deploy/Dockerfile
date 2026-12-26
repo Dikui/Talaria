@@ -3,23 +3,17 @@
 FROM node:24-slim AS build
 
 WORKDIR /app
-RUN corepack enable
+RUN corepack enable && corepack prepare pnpm@12.21.0 --activate
 
-COPY pnpm-lock.yaml pnpm-workspace.yaml package.json tsconfig.base.json ./
-COPY packages/types/package.json packages/types/
-COPY packages/health/package.json packages/health/
-COPY packages/data-foundation/package.json packages/data-foundation/
-COPY apps/market-hub/package.json apps/market-hub/
+# Copy full workspace manifests & sources so filtered --frozen-lockfile install
+# succeeds across all workspace importers and resolves root typescript/@types/node.
+COPY . .
 
 # Skip native build scripts (notably @duckdb/node-bindings); @talaria/market-hub
 # exclusively imports @talaria/data-foundation/feeds and never loads DuckDB.
 RUN pnpm install --frozen-lockfile --ignore-scripts \
+  --filter . \
   --filter @talaria/market-hub...
-
-COPY packages/types packages/types
-COPY packages/health packages/health
-COPY packages/data-foundation packages/data-foundation
-COPY apps/market-hub apps/market-hub
 
 RUN pnpm --filter @talaria/types build \
   && pnpm --filter @talaria/health build \

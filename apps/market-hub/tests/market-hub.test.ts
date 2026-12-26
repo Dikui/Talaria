@@ -30,7 +30,8 @@ import {
   type MarketTickerSnapshot,
   type Timeframe,
 } from "@talaria/types";
-import { startMarketHubServer, type StartedMarketHubServer } from "../src/index.js";
+import { SystemHealthMonitor } from "@talaria/health";
+import { MarketHubServer, startMarketHubServer, type StartedMarketHubServer } from "../src/index.js";
 
 const TOKEN = "test-hub-bearer-token-9f8e7d";
 
@@ -245,11 +246,16 @@ class FakeVenueFeed implements MarketFeed {
     return this.tickerQueue.iterate(signal);
   }
 
-  async discoverInstruments(): Promise<readonly Instrument[]> {
-    return this.instruments;
+  discoverInstrumentsHandler: (venue: string) => Promise<readonly Instrument[]> = async () =>
+    this.instruments;
+  closeCalls = 0;
+
+  async discoverInstruments(venue: string): Promise<readonly Instrument[]> {
+    return await this.discoverInstrumentsHandler(venue);
   }
 
   async close(): Promise<void> {
+    this.closeCalls += 1;
     for (const q of this.barQueues.values()) q.close();
     for (const q of this.derivQueues.values()) q.close();
     this.tickerQueue.close();
@@ -928,5 +934,269 @@ describe("MarketHubServer", () => {
     });
     expect(silentClosed).toBe(true);
     expect(alive.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("escalates retry backoff without premature recovery on failing streams and preserves externally injected venueFeeds/healthMonitor on close", async () => {
+    const dir = makeTempDir();
+    const externalHealth = new SystemHealthMonitor({ dbPath: ":memory:" });
+    let healthCloseCalls = 0;
+    const origHealthClose = externalHealth.close.bind(externalHealth);
+    externalHealth.close = async () => {
+      healthCloseCalls += 1;
+      await origHealthClose();
+    };
+
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    let streamAttempts = 0;
+    const attemptTimestamps: number[] = [];
+    binanceFeed.streamBars = async function* () {
+      streamAttempts += 1;
+      attemptTimestamps.push(Date.now());
+      throw new Error(`boom attempt ${streamAttempts}`);
+    };
+
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      healthMonitor: externalHealth,
+      reconnectBaseMs: 40,
+      reconnectMaxMs: 200,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+      collectorConfig: {
+        bars: [{ instrumentId: BINANCE_ID, timeframes: ["1m"] }],
+        derivatives: [],
+        tickerVenues: [],
+      },
+    });
+
+    const deadline = Date.now() + 2_000;
+    while (streamAttempts < 3 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(streamAttempts).toBeGreaterThanOrEqual(3);
+    // Exponential backoff: 2nd gap >= 1st gap (40ms -> 80ms).
+    expect(attemptTimestamps[2]! - attemptTimestamps[1]!).toBeGreaterThanOrEqual(55);
+
+    const active = externalHealth.listAnomalies({ status: "active" });
+    const binanceAnomaly = active.find(
+      (a) => a.venue === "binance" && a.code === "NET_WS_RECONNECT",
+    );
+    expect(binanceAnomaly).toBeDefined();
+    expect(binanceAnomaly!.severity).toBe("error");
+    expect(binanceAnomaly!.status).toBe("active");
+    expect(binanceAnomaly!.occurrenceCount).toBeGreaterThanOrEqual(3);
+
+    const healthMap = hub.collector.getVenueHealthMap();
+    expect(healthMap.binance?.status).toBe("unhealthy");
+    expect(healthMap.binance?.connected).toBe(false);
+    expect(healthMap.okx?.status).toBe("healthy");
+
+    await hub.close();
+    expect(binanceFeed.closeCalls).toBe(0);
+    expect(okxFeed.closeCalls).toBe(0);
+    expect(healthCloseCalls).toBe(0);
+    await origHealthClose();
+  });
+
+  it("cleans up httpServer/wss on failed start() and maps uncached instrument discovery HTTP 451 instead of 500", async () => {
+    const dir = makeTempDir();
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    const discoverCalls: string[] = [];
+    okxFeed.discoverInstrumentsHandler = async (venue) => {
+      discoverCalls.push(venue);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      throw new ExchangeAccessBlockedError({
+        venue: "okx",
+        scope: "rest:instruments",
+        status: 451,
+        code: "EXCHANGE_GEO_BLOCKED",
+        message: "HTTP 451 restricted location",
+      });
+    };
+
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      barsCacheTtlMs: 5_000,
+      instrumentsCacheTtlMs: 5_000,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+    });
+    cleanups.push(() => hub.close());
+
+    // Second server attempting to bind the same port must fail cleanly without leaving stuck state.
+    const occupiedPort = hub.port;
+    const conflicting = new MarketHubServer({
+      port: occupiedPort,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      venueFeeds: {
+        binance: new FakeVenueFeed("binance", [BINANCE_BTC]),
+        okx: new FakeVenueFeed("okx", [OKX_BTC]),
+      },
+    });
+    await expect(conflicting.start()).rejects.toThrow();
+    // After failed start, internal httpServer/wss are reset so a retry/close does not throw "already started".
+    await expect(conflicting.close()).resolves.toBeUndefined();
+
+    // Concurrent requests for an uncached OKX instrument coalesce discovery and return HTTP 451.
+    const headers = { Authorization: `Bearer ${TOKEN}` };
+    const url = `${hub.baseUrl}/api/v1/bars?instrumentId=OKX:UNKNOWN-USDT-PERP&timeframe=1m`;
+    const [r1, r2] = await Promise.all([fetch(url, { headers }), fetch(url, { headers })]);
+    expect(r1.status).toBe(451);
+    expect(r2.status).toBe(451);
+    const body = (await r1.json()) as { error: { code: string } };
+    expect(body.error.code).toBe("EXCHANGE_GEO_BLOCKED");
+    expect(discoverCalls).toHaveLength(1);
+    expect(hub.collector.getVenueHealthMap().okx?.status).toBe("unhealthy");
+  });
+
+  it("pushes initial health frame immediately after welcome on connect and reconnect", async () => {
+    const dir = makeTempDir();
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+      collectorConfig: {
+        bars: [{ instrumentId: OKX_ID, timeframes: ["1m"] }],
+        derivatives: [],
+        tickerVenues: [],
+      },
+    });
+    cleanups.push(() => hub.close());
+
+    // Push an initial valid OKX tick so the pinned stream is established before degrading.
+    okxFeed.getBarQueue(OKX_ID, "1m").push(makeTick(OKX_ID, "1m", 1_700_000_000_000, "94000.0", true));
+    const readyDeadline = Date.now() + 2_000;
+    while (!hub.collector.getVenueHealthMap().okx?.connected && Date.now() < readyDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(hub.collector.getVenueHealthMap().okx?.connected).toBe(true);
+
+    // Degrade OKX BEFORE the client connects.
+    hub.collector.recordUpstreamHttpFailure(
+      "okx",
+      "http:bars:OKX:BTC-USDT-PERP",
+      new ExchangeAccessBlockedError({
+        venue: "okx",
+        scope: "rest:bars",
+        status: 451,
+        code: "EXCHANGE_GEO_BLOCKED",
+        message: "HTTP 451 restricted",
+      }),
+    );
+
+    const client1 = await connectWs(hub.wsUrl, { token: TOKEN });
+    await client1.waitForCount(2);
+    expect(client1.frames[0]?.type).toBe("welcome");
+    expect(client1.frames[1]?.type).toBe("health");
+    const firstHealth = client1.frames[1] as Extract<HubServerFrame, { type: "health" }>;
+    expect((firstHealth.venues.okx as { status: string }).status).toBe("unhealthy");
+    expect((firstHealth.venues.binance as { status: string }).status).toBe("healthy");
+    await client1.close();
+
+    // Recover OKX while client is disconnected: resolving alone leaves accessBlocked until real OKX data arrives.
+    hub.healthMonitor.resolveAnomaly({
+      code: "EXCHANGE_GEO_BLOCKED",
+      venue: "okx",
+      streamKey: "http:bars:OKX:BTC-USDT-PERP",
+      immediate: true,
+      reason: "recovered",
+    });
+    expect(hub.collector.getVenueHealthMap().okx?.status).toBe("unhealthy");
+
+    // Re-cycle the OKX stream so an actual post-recovery tick triggers markVenueRecovered().
+    okxFeed.getBarQueue(OKX_ID, "1m").close();
+    okxFeed.barQueues.delete(`${OKX_ID}:1m`);
+    okxFeed.getBarQueue(OKX_ID, "1m").push(makeTick(OKX_ID, "1m", 1_700_000_060_000, "94010.0", true));
+    const recoverDeadline = Date.now() + 2_500;
+    while (
+      hub.collector.getVenueHealthMap().okx?.status !== "healthy" &&
+      Date.now() < recoverDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    const client2 = await connectWs(hub.wsUrl, { token: TOKEN });
+    await client2.waitForCount(2);
+    expect(client2.frames[0]?.type).toBe("welcome");
+    expect(client2.frames[1]?.type).toBe("health");
+    const secondHealth = client2.frames[1] as Extract<HubServerFrame, { type: "health" }>;
+    expect((secondHealth.venues.okx as { status: string }).status).toBe("healthy");
+  });
+
+  it("aborts chunked replay with resume_reset when prune() evicts cursor mid-replay and binds parameterized LIMIT ?", async () => {
+    const dir = makeTempDir();
+    let clockTs = 1_700_000_000_000;
+    const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      retentionMs: 48 * 60 * 60 * 1_000,
+      maxReplayChunkSize: 1,
+      venueFeeds: { binance: binanceFeed, okx: okxFeed },
+      now: () => clockTs,
+    });
+    cleanups.push(() => hub.close());
+
+    const ch = formatBarChannel(BINANCE_ID, "1m");
+    for (let i = 1; i <= 5; i += 1) {
+      hub.store.append({
+        channel: ch,
+        venue: "binance",
+        kind: "bar",
+        tsEvent: clockTs + i * 60_000,
+        tsAvailable: clockTs + i * 60_000,
+        payload: makeTick(BINANCE_ID, "1m", clockTs + i * 60_000, `9500${i}.0`, true),
+      });
+    }
+
+    // Parameterized LIMIT ? validation and SQLite query path.
+    const limited = hub.store.queryRange(1, 5, new Set([ch]), 2);
+    expect(limited.map((e) => e.seq)).toEqual([1, 2]);
+    const clamped = hub.store.queryRange(1, 5, new Set([ch]), 0);
+    expect(clamped.map((e) => e.seq)).toEqual([1]);
+    expect(() => hub.store.queryRange(1, 5, new Set([ch]), Number.NaN)).toThrow(RangeError);
+    expect(() => hub.store.queryRange(1, 5, new Set([ch]), Number.POSITIVE_INFINITY)).toThrow(
+      RangeError,
+    );
+
+    const client = await connectWs(hub.wsUrl, { token: TOKEN });
+    await client.waitFor((f) => f.type === "welcome");
+
+    // Trigger prune() right after replay_start so remaining cursor seqs get evicted mid-replay.
+    let prunedMidReplay = false;
+    client.ws.on("message", (data) => {
+      const frame = JSON.parse(data.toString()) as HubServerFrame;
+      if (!prunedMidReplay && frame.type === "replay_start") {
+        prunedMidReplay = true;
+        clockTs += 48 * 60 * 60 * 1_000 + 10 * 60_000;
+        hub.store.prune(clockTs);
+      }
+    });
+
+    client.send({
+      type: "resume",
+      hubBootId: hub.hubBootId,
+      lastSeq: 0,
+      channels: [ch],
+    });
+
+    const reset = await client.waitFor((f) => f.type === "resume_reset");
+    expect(reset).toMatchObject({
+      type: "resume_reset",
+      reason: "seq_evicted",
+      hubBootId: hub.hubBootId,
+    });
+    expect(client.frames.some((f) => f.type === "replay_complete")).toBe(false);
   });
 });

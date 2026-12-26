@@ -5,7 +5,7 @@
   "retentionHours": 48,
   "maxMemoryEvents": 50000,
   "pingIntervalMs": 10000,
-  "pongTimeoutMs": 18000,
+  "pongTimeoutMs": 8000,
   "barsCacheTtlMs": 2000,
   "derivativesCacheTtlMs": 3000,
   "tickersCacheTtlMs": 3000,

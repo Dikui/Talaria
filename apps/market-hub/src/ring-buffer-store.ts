@@ -470,7 +470,14 @@ export class RingBufferStore {
     if (channels.size === 0 || fromSeq > toSeq) {
       return [];
     }
-    const maxItems = limit !== undefined ? Math.max(1, limit) : undefined;
+    let maxItems: number | undefined;
+    if (limit !== undefined) {
+      const normalized = Math.floor(limit);
+      if (!Number.isSafeInteger(normalized)) {
+        throw new RangeError("queryRange limit must be a finite safe integer");
+      }
+      maxItems = Math.max(1, normalized);
+    }
     const firstRingSeq = this.ring.length > 0 ? this.ring[0]!.seq : this.headSeqValue + 1;
 
     if (fromSeq >= firstRingSeq) {
@@ -496,7 +503,11 @@ export class RingBufferStore {
     const results: BufferedHubEvent[] = [];
     if (channelList.length <= 200) {
       const placeholders = channelList.map(() => "?").join(", ");
-      const limitClause = maxItems !== undefined ? `LIMIT ${maxItems}` : "";
+      const limitClause = maxItems !== undefined ? "LIMIT ?" : "";
+      const params =
+        maxItems !== undefined
+          ? [fromSeq, toSeq, ...channelList, maxItems]
+          : [fromSeq, toSeq, ...channelList];
       const rows = this.db
         .prepare(
           `
@@ -507,7 +518,7 @@ export class RingBufferStore {
           ${limitClause}
         `,
         )
-        .all(fromSeq, toSeq, ...channelList) as unknown as RawEventRow[];
+        .all(...params) as unknown as RawEventRow[];
       for (const row of rows) {
         results.push(rowToEvent(row));
       }

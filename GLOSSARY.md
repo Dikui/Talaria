@@ -8,6 +8,10 @@
 全系统行情、衍生品与快照的唯一数据入口，统一负责实时流接入、本地冷库追加存储、防前视快照查询与证据快照固化。
 _Avoid_: Data cache, backend DB, multi-source reader
 
+**Market Data Hub（云端近源行情中枢）**:
+部署在紧邻交易所撮合机房的独享静态 IPv4 节点上的单进程、无 DuckDB 依赖采集与 48 小时顺序缓冲服务（`apps/market-hub`），通过 Bearer 鉴权 HTTP 与单条复用 WSS 向本机 `RemoteHubMarketFeed` 分发行情并支持基于 `(hubBootId, seq)` 的有序回放与单场所健康隔离。
+_Avoid_: Cloud daemon, NATS broker, raw proxy relay
+
 **Deterministic Core（确定性核心）**:
 在相同输入快照与参数下产生唯一确定结果的业务内核，承载插件化的指标、市场结构与信号求值，并预留风控、执行与外部对账标准边界。
 _Avoid_: Strategy bot, AI engine
