@@ -50,4 +50,13 @@ apps/desktop/src/renderer/components/TaskBannerStack.tsx  (data-testid="task-ban
 apps/desktop/src/renderer/styles.css  ^\.task-banner-switcher-(item|summary|current)
 apps/desktop/tests/banners-unified.test.tsx  task-banner-(switch-(snapshot|wakeup)|return-top-btn)
 apps/desktop/tests/vela-workbench-host.test.tsx  task-banner-switch-wakeup
+apps/daemon/src/daemon.ts  authToken: marketHubConfig\.token,$
+apps/daemon/src/market-data-hub.ts  (const envToken = env\.TALARIA_HUB_TOKEN\?\.trim\(\);|token: envToken,|const token = obj\.token\.trim\(\);)$
+apps/daemon/tests/cloud-market-data-hub-e2e.test.ts  (const TOKEN = "e2e-cloud-hub-secret-2026";|authToken: (options\.authToken|"(invalid-token|bad-e2e-token)"),)$
+apps/daemon/tests/market-data-hub.test.ts  (const TOKEN = "daemon-hub-token-777";|JSON\.stringify\(\{ url: "https://file-hub\.example\.com", token: "file-token", pingIntervalMs: 8000 \}\),|token: "(file|env)-token",|TALARIA_HUB_TOKEN: "env-token",)$
+apps/market-hub/src/config.ts  (authToken: (z\.string\(\)\.min\(1\)|merged\.authToken\.trim\(\)),|\.\.\.\(tokenEnv \? \{ authToken: tokenEnv \} : \{\}\),)$
+apps/market-hub/src/server.ts  (authToken: config\.authToken,|const token = extractBearerToken\(req\);)$
+apps/market-hub/tests/feeds-entry-and-protocol.test.ts  authToken: "secret-no-duckdb",$
+apps/market-hub/tests/market-hub.test.ts  const TOKEN = "test-hub-bearer-token-9f8e7d";$
+packages/data-foundation/tests/remote-hub-market-feed.test.ts  (const TOKEN = "remote-hub-test-token-4242";|expect\(\(\) => normalizeHubEndpoints\("https://user:pass@hub\.example\.com"\)\)\.toThrow\(/credentials/i\);|authToken: "wrong-token",)$
 ```
