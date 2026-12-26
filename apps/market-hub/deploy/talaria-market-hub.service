@@ -1,0 +1,27 @@
+[Unit]
+Description=Talaria Cloud Market Data Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=talaria
+Group=talaria
+WorkingDirectory=/opt/talaria
+EnvironmentFile=/etc/talaria-hub/hub.env
+ExecStart=/usr/bin/node /opt/talaria/apps/market-hub/dist/cli.js --config /etc/talaria-hub/config.json
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Resource and sandboxing limits tailored for a small dedicated IPv4 VPS
+MemoryMax=256M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/talaria-hub
+
+[Install]
+WantedBy=multi-user.target

@@ -143,6 +143,22 @@ const MODULE_RULES = [
     noRawFloat: false,
   },
   {
+    id: "market-hub",
+    pkgName: "@talaria/market-hub",
+    relPrefix: "apps/market-hub",
+    allowedInternal: new Set([
+      "@talaria/types",
+      "@talaria/health",
+      "@talaria/data-foundation",
+    ]),
+    forbiddenExternal: new Set([
+      "@duckdb/node-api",
+      "@duckdb/node-bindings",
+    ]),
+    zeroIo: false,
+    noRawFloat: true,
+  },
+  {
     id: "vela-ui",
     pkgName: "@talaria/vela-ui",
     relPrefix: "packages/vela-ui",
