@@ -70,7 +70,7 @@ docker run -d --name talaria-market-hub \
 
 > 说明：请在目标 Linux 宿主机（沙箱外）实际执行一次 `docker build`，核验 filtered `--frozen-lockfile` 安装与容器内 `HEALTHCHECK` 通过。
 
-## 5. 加密传输（二选一）
+## 5. 加密传输
 
 ### 选项 A：Tailscale 私网（推荐，免证书）
 
@@ -87,6 +87,20 @@ hub.example.com {
 ```
 
 Caddy 自动签发 TLS 证书并原生透传 HTTP/1.1 WebSocket `Upgrade` 与 `Authorization` 请求头；保持公网防火墙仅放行 `80/443`。
+
+### 选项 C：Mac 本机双路 SSH 转发
+
+适用于已有两个本机 HTTP CONNECT 入口，且已确认它们经不同出口到达同一台 VPS 的场景。先核对并保存 VPS 的 SSH 主机密钥，确认指定身份文件可免交互登录。脚本用系统 `ssh` 和 `nc`，跳过个人 SSH 配置并强制校验主机密钥。需要可直接运行 TypeScript 且支持 `import.meta.main` 的 Node（本机验证使用 26.10）。
+
+```bash
+node apps/market-hub/deploy/ssh-tunnel.ts 8787 "$PRIMARY_PROXY_PORT" "$BACKUP_PROXY_PORT" \
+  -i "$SSH_IDENTITY_FILE" "$SSH_USER@$SSH_HOST"
+```
+
+- 将下节的 `url` 设为 `http://127.0.0.1:8787`，保留原有 Token。转发器仅监听回环地址，经私有 Unix 套接字连接两条 SSH 隧道，远端目标固定为 `127.0.0.1:8787`。
+- 两路并行建立。冷启动时优先等待首选出口的首次连接，最多 5 秒。空闲时用不携带凭证的健康请求检查转发，预期收到 Hub 的 `401` 鉴权挑战。该探测仅验证可达性，验收仍需携带凭证检查 `200` 和递增的 `headSeq`。
+- SSH 退出或连续两次探测失败时，关闭受影响的连接。下一次连接可用另一条已就绪的隧道，行情客户端通过 `resume` 补回可回放的事件。恢复首选线路时保留现有连接。两路都不可用时，新连接最多等待 6 秒。两个出口仍可能共用本机网络和代理进程。
+- 由 launchd 管理时，将该单文件复制为用户私有的 `.mts` 文件，备份原任务后用绝对路径更新同一任务的 `ProgramArguments`。先用空闲端口验证，再切换正式端口。回滚时还原原任务配置并重新加载该任务。
 
 ## 6. 本机 Mac 接入与代理退场
 
