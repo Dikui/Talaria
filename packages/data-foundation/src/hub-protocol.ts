@@ -193,6 +193,7 @@ export interface HubVenueHealth {
   readonly status: HealthState;
   readonly connected: boolean;
   readonly activeStreams: number;
+  readonly unsupportedChannels?: readonly string[];
   readonly activeAnomalyCount: number;
   readonly degradedNotice: string | null;
   readonly lastEventTs?: number;
@@ -254,6 +255,9 @@ export const HubVenueHealthSchema = {
     if (!isNonNegativeInt(raw.activeStreams)) {
       return fail("Expected non-negative integer activeStreams");
     }
+    if (raw.unsupportedChannels !== undefined && !isStringArray(raw.unsupportedChannels, 0)) {
+      return fail("Invalid unsupportedChannels");
+    }
     if (!isNonNegativeInt(raw.activeAnomalyCount)) {
       return fail("Expected non-negative integer activeAnomalyCount");
     }
@@ -279,6 +283,7 @@ export const HubVenueHealthSchema = {
         status: raw.status as HealthState,
         connected: raw.connected,
         activeStreams: raw.activeStreams,
+        ...(raw.unsupportedChannels !== undefined ? { unsupportedChannels: raw.unsupportedChannels } : {}),
         activeAnomalyCount: raw.activeAnomalyCount,
         degradedNotice: raw.degradedNotice,
         ...(raw.lastEventTs !== undefined ? { lastEventTs: raw.lastEventTs } : {}),

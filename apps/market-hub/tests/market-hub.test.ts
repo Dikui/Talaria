@@ -1,9 +1,12 @@
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { WebSocket } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import {
+  CcxtOkxFeed,
   DEFAULT_INSTRUMENTS,
   ExchangeAccessBlockedError,
   formatBarChannel,
@@ -351,7 +354,12 @@ interface TestWsClient {
 
 async function connectWs(
   url: string,
-  options?: { readonly token?: string; readonly autoPong?: boolean },
+  options?: {
+    readonly token?: string;
+    readonly autoPong?: boolean;
+    readonly perMessageDeflate?: boolean;
+    readonly captureSocket?: (socket: Socket) => void;
+  },
 ): Promise<TestWsClient> {
   const headers: Record<string, string> = {};
   if (options?.token !== undefined) {
@@ -360,8 +368,10 @@ async function connectWs(
   const ws = new WebSocket(url, {
     headers,
     autoPong: options?.autoPong ?? true,
+    perMessageDeflate: options?.perMessageDeflate ?? true,
   });
   const frames: HubServerFrame[] = [];
+  if (options?.captureSocket) ws.once("upgrade", (response) => options.captureSocket!(response.socket));
   const listeners = new Set<() => void>();
 
   ws.on("message", (data) => {
@@ -1070,6 +1080,164 @@ describe("MarketHubServer", () => {
     expect(hub.collector.getVenueHealthMap().okx?.status).toBe("unhealthy");
   });
 
+  it("pushes delayed venue degradation and escalation before a new tick arrives", async () => {
+    const healthMonitor = new SystemHealthMonitor({ jitterSuppressionMs: 40, broadcastThrottleMs: 0 });
+    cleanups.push(() => healthMonitor.close());
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      healthMonitor,
+      venueFeeds: { okx: new FakeVenueFeed("okx", [OKX_BTC]) },
+    });
+    cleanups.push(() => hub.close());
+    const client = await connectWs(hub.wsUrl, { token: TOKEN });
+    const status = (frame: HubServerFrame) =>
+      frame.type === "health" && (frame.venues.okx as { status: string }).status;
+    await client.waitFor((f) => status(f) === "healthy");
+    const fault = {
+      code: "NET_WS_RECONNECT",
+      category: "network",
+      sourceLayer: "data-foundation",
+      venue: "okx",
+      streamKey: formatDerivativeChannel(OKX_ID, "index_price"),
+      message: "silent index channel",
+    } as const;
+    healthMonitor.reportAnomaly({ ...fault, severity: "warn", transient: true, ts: Date.now() });
+    await client.waitFor((f) => status(f) === "degraded", 1_000);
+    healthMonitor.reportAnomaly({ ...fault, severity: "warn", transient: true, ts: Date.now() });
+    const pong = once(client.ws, "pong");
+    client.ws.ping();
+    await pong;
+    healthMonitor.reportAnomaly({ ...fault, severity: "error", transient: false, ts: Date.now() });
+    await client.waitFor((f) => status(f) === "unhealthy", 1_000);
+    expect(client.frames.map(status).filter(Boolean)).toEqual(["healthy", "degraded", "unhealthy"]);
+  });
+
+  it("retires a channel's reconnect fault only when its last subscriber leaves", async () => {
+    const okx = new FakeVenueFeed("okx", [OKX_BTC]);
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      venueFeeds: { okx },
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 25,
+    });
+    cleanups.push(() => hub.close());
+    const clients = await Promise.all([connectWs(hub.wsUrl, { token: TOKEN }), connectWs(hub.wsUrl, { token: TOKEN })]);
+    const channel = formatDerivativeChannel(OKX_ID, "index_price");
+    const request = async (client: TestWsClient, type: "subscribe" | "unsubscribe") => {
+      client.send({ type, channels: [channel] });
+      const pong = once(client.ws, "pong");
+      client.ws.ping();
+      await pong;
+    };
+    for (const client of clients) await request(client, "subscribe");
+    okx.getDerivQueue(OKX_ID, "index_price").fail(new Error("index stream offline"));
+    await clients[0]!.waitFor((f) => f.type === "health" &&
+      (f.venues.okx as { status: string }).status === "unhealthy", 1_000);
+    await request(clients[0]!, "unsubscribe");
+    expect(hub.collector.getVenueHealthMap().okx?.activeAnomalyCount).toBe(1);
+    await request(clients[1]!, "unsubscribe");
+    expect(hub.collector.getVenueHealthMap().okx).toMatchObject({
+      activeStreams: 0, activeAnomalyCount: 0, status: "healthy",
+    });
+  });
+
+  it("isolates an unsupported OKX index without retrying or degrading other channels", async () => {
+    const upstream = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await once(upstream, "listening");
+    cleanups.push(() => new Promise<void>((resolve) => upstream.close(() => resolve())));
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("Missing test port");
+    const subscriptions: string[] = [];
+    upstream.on("connection", (ws) => ws.on("message", (raw) => {
+      if (raw.toString() === "ping") return ws.send("pong");
+      const { id, op, args: [arg] } = JSON.parse(raw.toString());
+      if (op !== "subscribe") return;
+      subscriptions.push(arg.instId);
+      if (arg.instId === "ONLY-USDT") {
+        ws.send(JSON.stringify({ id, event: "error", code: "60018", msg: "Index does not exist" }));
+      } else {
+        ws.send(JSON.stringify({ arg, data: [{ instId: arg.instId, idxPx: "91234.5", ts: String(Date.now()) }] }));
+      }
+    }));
+    const okx = new CcxtOkxFeed({
+      indexWsFactory: () => new WebSocket(`ws://127.0.0.1:${address.port}`),
+    });
+    cleanups.push(() => okx.close());
+    const unsupported = { ...OKX_BTC, instrumentId: "OKX:ONLY-USDT-PERP", baseAsset: "ONLY", symbol: "ONLY/USDT:USDT" };
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      instruments: [unsupported],
+      venueFeeds: { okx },
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 25,
+    });
+    cleanups.push(() => hub.close());
+    const client = await connectWs(hub.wsUrl, { token: TOKEN });
+    const valid = formatDerivativeChannel(OKX_ID, "index_price");
+    const rejected = formatDerivativeChannel(unsupported.instrumentId, "index_price");
+    client.send({ type: "subscribe", channels: [valid, rejected] });
+    await client.waitFor((f) => f.type === "event" && f.channel === valid, 1_000);
+    await client.waitFor((f) => f.type === "health" &&
+      (f.venues.okx as { unsupportedChannels?: string[] }).unsupportedChannels?.includes(rejected) === true, 1_000);
+    expect(hub.collector.getVenueHealthMap().okx).toMatchObject({
+      activeStreams: 1, status: "healthy", activeAnomalyCount: 0, unsupportedChannels: [rejected],
+    });
+    client.send({ type: "unsubscribe", channels: [rejected] });
+    const pong = once(client.ws, "pong");
+    client.ws.ping();
+    await pong;
+    expect(hub.collector.getVenueHealthMap().okx?.unsupportedChannels).toBeUndefined();
+    expect(subscriptions.sort()).toEqual(["BTC-USDT", "ONLY-USDT"]);
+  });
+
+  // ADR-0017: a connected client must see recovery after the health monitor's stable window.
+  it("pushes OKX index recovery after the first genuine index tick without a client reconnect", async () => {
+    const healthMonitor = new SystemHealthMonitor({ autoResolveMs: 40, jitterSuppressionMs: 0 });
+    cleanups.push(() => healthMonitor.close());
+    const okx = new FakeVenueFeed("okx", [OKX_BTC]);
+    healthMonitor.reportAnomaly({
+      code: "NET_WS_RECONNECT",
+      category: "network",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      venue: "okx",
+      streamKey: formatDerivativeChannel(OKX_ID, "index_price"),
+      message: "index stream disconnected",
+      ts: Date.now(),
+    });
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      healthMonitor,
+      venueFeeds: { binance: new FakeVenueFeed("binance", [BINANCE_BTC]), okx },
+      collectorConfig: {
+        bars: [],
+        derivatives: [{ instrumentId: OKX_ID, kinds: ["index_price"] }],
+        tickerVenues: [],
+      },
+    });
+    cleanups.push(() => hub.close());
+    const client = await connectWs(hub.wsUrl, { token: TOKEN });
+    const okxStatus = (frame: HubServerFrame) =>
+      frame.type === "health" && (frame.venues.okx as { status: string }).status;
+    await client.waitFor((frame) => okxStatus(frame) === "unhealthy", 1_000);
+    const queue = okx.getDerivQueue(OKX_ID, "index_price");
+    queue.push(makeDerivative(OKX_ID, "mark_price", Date.now() - 510, "91235.1"));
+    queue.push(makeDerivative(OKX_ID, "index_price", Date.now() - 500, "91234.5678"));
+    await client.waitFor((frame) => okxStatus(frame) === "healthy", 1_000);
+    expect(healthMonitor.listAnomalies({ status: "active" })).toEqual([]);
+    expect(hub.store.headSeq).toBe(1);
+    expect(hub.store.queryRange(1, 1, new Set([formatDerivativeChannel(OKX_ID, "index_price")]))[0]?.payload)
+      .toMatchObject({ kind: "index_price", value: "91234.5678" });
+  });
+
   it("pushes initial health frame immediately after welcome on connect and reconnect", async () => {
     const dir = makeTempDir();
     const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
@@ -1214,6 +1382,114 @@ describe("MarketHubServer", () => {
       hubBootId: hub.hubBootId,
     });
     expect(client.frames.some((f) => f.type === "replay_complete")).toBe(false);
+  });
+
+  it("compresses only large ticker messages on the wire, even with large bars, marks and health updates", async () => {
+    const feed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const hub = await startMarketHubServer({
+      port: 0, authToken: TOKEN, dataDir: makeTempDir(), venueFeeds: { binance: feed },
+    });
+    cleanups.push(() => hub.close());
+    let socket!: Socket;
+    const client = await connectWs(hub.wsUrl, { token: TOKEN, captureSocket: (s) => { socket = s; } });
+    const tickers = formatTickersChannel("binance");
+    const bars = formatBarChannel(BINANCE_ID, "1m");
+    const marks = formatDerivativeChannel(BINANCE_ID, "mark_price");
+    client.send({ type: "subscribe", channels: [tickers, bars, marks] });
+
+    // A pong fences earlier frames. Inspect RSV1 in the next text frame before
+    // the WebSocket client inflates it, regardless of TCP segmentation.
+    const compressed = async (send: () => void, matches: (f: HubServerFrame) => boolean) => {
+      const pong = once(client.ws, "pong");
+      client.ws.ping();
+      await pong;
+      const wire = once(socket, "data");
+      send();
+      const [[bytes], frame] = await Promise.all([wire, client.waitFor(matches, 1_000)]);
+      expect(bytes[0] & 0x0f).toBe(1);
+      expect(Buffer.byteLength(JSON.stringify(frame))).toBeGreaterThan(1_024);
+      return (bytes[0] & 0x40) !== 0;
+    };
+    const event = (channel: string) => (f: HubServerFrame) => f.type === "event" && f.channel === channel;
+    const ts = Date.now() - 2_000;
+    const price = "91." + "1234".repeat(300);
+    expect(await compressed(() => feed.tickerQueue.push(
+      Array.from({ length: 32 }, (_, i) => makeTicker("binance", `BINANCE:TEST${i}-USDT-PERP`, "12.3", ts)),
+    ), event(tickers))).toBe(true);
+    expect(await compressed(() => feed.getBarQueue(BINANCE_ID, "1m").push(
+      makeTick(BINANCE_ID, "1m", ts, price, false),
+    ), event(bars))).toBe(false);
+    expect(await compressed(() => feed.getDerivQueue(BINANCE_ID, "mark_price").push(
+      makeDerivative(BINANCE_ID, "mark_price", ts, price),
+    ), event(marks))).toBe(false);
+    expect(await compressed(() => hub.healthMonitor.reportAnomaly({
+      code: "NET_WS_RECONNECT", category: "network", severity: "error", transient: false,
+      sourceLayer: "data-foundation", venue: "binance", streamKey: marks,
+      message: "test".repeat(300), ts: Date.now(),
+    }), (f) => f.type === "health" && (f.venues.binance as { status: string }).status === "unhealthy")).toBe(false);
+  });
+
+  it("sends complete ticker rows only when changed and refreshes each new subscription", async () => {
+    const feed = new FakeVenueFeed("binance", [BINANCE_BTC]);
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      venueFeeds: { binance: feed },
+    });
+    cleanups.push(() => hub.close());
+    const channel = formatTickersChannel("binance");
+    const subscribe = async (client: TestWsClient) => {
+      client.send({ type: "subscribe", channels: [channel] });
+      const pong = once(client.ws, "pong");
+      client.ws.ping();
+      await pong;
+    };
+    const events = (client: TestWsClient) => client.frames.filter(
+      (f): f is Extract<HubServerFrame, { type: "event" }> =>
+        f.type === "event" && f.channel === channel,
+    );
+    const client = await connectWs(hub.wsUrl, { token: TOKEN });
+    await subscribe(client);
+    const ts = 1_700_000_000_000;
+    const initial = Array.from({ length: 64 }, (_, i) =>
+      makeTicker("binance", `BINANCE:TEST${i}-USDT-PERP`, "12.345678901", ts),
+    );
+    feed.tickerQueue.push(initial);
+    await client.waitFor(() => events(client).length === 1);
+    expect(events(client)[0]).toMatchObject({ seq: 0, replayable: false, payload: initial });
+
+    const plain = await connectWs(hub.wsUrl, { token: TOKEN, perMessageDeflate: false });
+    await subscribe(plain);
+    feed.tickerQueue.push(initial.map((row) => ({ ...row })));
+    await plain.waitFor(() => events(plain).length === 1);
+    expect(events(plain)[0]!.payload).toEqual(initial);
+    const corrected = { ...initial[0]!, lastPrice: assertDecimalStr("12.345678902") };
+    const fresh = { ...initial[1]!, tsEvent: ts + 1, tsAvailable: ts + 501 };
+    const updated = [corrected, fresh, ...initial.slice(2)];
+    feed.tickerQueue.push(updated);
+    for (const c of [client, plain]) {
+      await c.waitFor(() => events(c).length >= 2);
+      expect(events(c)[1]!.payload).toEqual([corrected, fresh]);
+    }
+    expect(client.ws.extensions).toContain("permessage-deflate");
+    expect(plain.ws.extensions).toBe("");
+    client.send({ type: "unsubscribe", channels: [channel] });
+    await subscribe(client);
+    feed.tickerQueue.push(updated);
+    await client.waitFor(() => events(client).length === 3);
+    expect(events(client)[2]!.payload).toEqual(updated);
+
+    plain.send({ type: "resume", hubBootId: hub.hubBootId, lastSeq: 0, channels: [channel] });
+    await plain.waitFor((f) => f.type === "replay_complete");
+    expect(events(plain)).toHaveLength(2);
+    feed.tickerQueue.push(updated);
+    await plain.waitFor(() => events(plain).length === 3);
+    expect(events(plain)[2]!.payload).toEqual(updated);
+    const latest = hub.store.getLatestTickers("binance").tickers;
+    expect(latest).toHaveLength(initial.length);
+    expect(latest).toEqual(expect.arrayContaining([corrected, fresh]));
+    expect(hub.store.getStats().headSeq).toBe(0);
   });
 
   it("streams ticker batches ephemerally without bloating hub_events and flushes latest state on close", async () => {

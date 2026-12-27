@@ -1,6 +1,11 @@
 export const DEFAULT_RATE_LIMIT_BACKOFF_MS = 60_000;
 export const MIN_RATE_LIMIT_BACKOFF_MS = 5_000;
 
+/** A venue rejected this instrument/kind. Reconnecting the transport cannot fix it. */
+export class UnsupportedDerivativeChannelError extends Error {
+  override readonly name = "UnsupportedDerivativeChannelError";
+}
+
 export interface ParsedRateLimitErrorInfo {
   readonly status: 418 | 429;
   readonly code: "RATE_LIMIT_IP_BANNED" | "RATE_LIMIT_EXCEEDED";

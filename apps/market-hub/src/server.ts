@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   ExchangeAccessBlockedError,
@@ -65,6 +66,8 @@ class HttpError extends Error {
 interface WsClientSession {
   readonly ws: WebSocket;
   readonly subscriptions: Set<string>;
+  readonly lastTickerBatches: Map<string, ReadonlyMap<string, MarketTickerSnapshot>>;
+  lastHealthSignature?: string;
   replaying: boolean;
   replayTargetSeq: number;
   lastEmittedReplaySeq: number;
@@ -394,6 +397,13 @@ export class MarketHubServer {
     const wss = new WebSocketServer({
       noServer: true,
       maxPayload: MAX_WS_PAYLOAD_BYTES,
+      perMessageDeflate: {
+        serverNoContextTakeover: true,
+        clientNoContextTakeover: true,
+        threshold: 1_024,
+        zlibDeflateOptions: { level: 3 },
+        concurrencyLimit: 2,
+      },
     });
     this.wss = wss;
 
@@ -495,6 +505,7 @@ export class MarketHubServer {
     const session: WsClientSession = {
       ws,
       subscriptions: new Set(),
+      lastTickerBatches: new Map(),
       replaying: false,
       replayTargetSeq: 0,
       lastEmittedReplaySeq: 0,
@@ -561,6 +572,7 @@ export class MarketHubServer {
         this.collector.releaseChannel(ch);
       }
       session.subscriptions.clear();
+      session.lastTickerBatches.clear();
       session.pendingLiveQueue.length = 0;
     };
 
@@ -619,6 +631,7 @@ export class MarketHubServer {
       for (const ch of validChannels) {
         if (!session.subscriptions.has(ch.channel)) {
           session.subscriptions.add(ch.channel);
+          session.lastHealthSignature = undefined;
           this.collector.retainChannel(ch);
         }
       }
@@ -630,6 +643,7 @@ export class MarketHubServer {
         const parsed = parseHubChannel(rawCh);
         const key = parsed ? parsed.channel : rawCh.trim();
         if (session.subscriptions.delete(key)) {
+          session.lastTickerBatches.delete(key);
           this.collector.releaseChannel(key);
         }
       }
@@ -662,6 +676,8 @@ export class MarketHubServer {
     }
 
     for (const ch of validChannels) {
+      session.lastTickerBatches.delete(ch.channel);
+      session.lastHealthSignature = undefined;
       if (!session.subscriptions.has(ch.channel)) {
         session.subscriptions.add(ch.channel);
         this.collector.retainChannel(ch);
@@ -877,12 +893,52 @@ export class MarketHubServer {
     session.pendingLiveQueue.push(frame);
   }
 
+  private sendTickerBatch(
+    session: WsClientSession,
+    frame: Extract<HubServerFrame, { type: "event" }>,
+    snapshots: readonly MarketTickerSnapshot[],
+  ): void {
+    // Each socket needs its own first batch. Only advance its baseline at send time:
+    // live events queued during replay can be discarded on a resume reset.
+    const previous = session.lastTickerBatches.get(frame.channel);
+    const next = new Map<string, MarketTickerSnapshot>();
+    const updates: MarketTickerSnapshot[] = [];
+    for (const row of snapshots) {
+      const prior = next.get(row.instrumentId) ?? previous?.get(row.instrumentId);
+      next.set(row.instrumentId, row);
+      if (!prior || prior.tsAvailable !== row.tsAvailable || !isDeepStrictEqual(prior, row)) {
+        updates.push(row);
+      }
+    }
+    if (updates.length > 0) {
+      session.ws.send(JSON.stringify({ ...frame, payload: updates }), { compress: true });
+    }
+    session.lastTickerBatches.set(frame.channel, next);
+  }
+
   private sendFrame(session: WsClientSession, frame: HubServerFrame): void {
     if (session.closed || session.ws.readyState !== WebSocket.OPEN) {
       return;
     }
     try {
-      session.ws.send(JSON.stringify(frame));
+      if (frame.type === "health") {
+        // Keep changing event/error times in the HTTP snapshot, without
+        // re-announcing the same ongoing incident on every retry or tick.
+        const signature = JSON.stringify(frame.venues, (key, value) =>
+          key === "lastEventTs" || key === "lastErrorTs" ? undefined : value,
+        );
+        if (signature === session.lastHealthSignature) return;
+        session.lastHealthSignature = signature;
+      }
+      if (
+        frame.type === "event" && frame.replayable === false &&
+        frame.channel.startsWith("tickers:") && Array.isArray(frame.payload)
+      ) {
+        this.sendTickerBatch(session, frame, frame.payload);
+        return;
+      }
+      // Keep latency-sensitive bars, derivatives and control frames out of zlib.
+      session.ws.send(JSON.stringify(frame), { compress: false });
     } catch {
       // Ignore send error on closing socket; close handler cleans up session.
     }

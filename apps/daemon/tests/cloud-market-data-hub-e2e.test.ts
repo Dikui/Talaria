@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertDecimalStr,
   isInstrumentAlertsPaused,
@@ -26,6 +26,7 @@ import {
   addExchangeDecimal,
   barCloseTs,
   formatBarChannel,
+  formatDerivativeChannel,
   type HistoricalBarsFetchResult,
   type HistoricalQueryOptions,
   type MarketFeed,
@@ -370,6 +371,94 @@ function queryPitBars(
 }
 
 describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
+  it("attributes a shared outage to the Hub once, retaining all streams and pausing alerts through replay", async () => {
+    // Simulate a tunnel reset lasting longer than both 30s stream watchdogs.
+    vi.useFakeTimers({ now: BASE_15M_TS });
+    cleanups.push(() => { vi.useRealTimers(); });
+    class Socket extends EventTarget {
+      readonly sent: string[] = [];
+      send(data: string) { this.sent.push(data); }
+      ping() {}
+      close() { this.dispatchEvent(new Event("close")); }
+      receive(frame: object) {
+        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }));
+      }
+      welcome() {
+        this.dispatchEvent(new Event("open"));
+        this.receive({ type: "welcome", hubBootId: "same-hub", headSeq: 0 });
+      }
+    }
+    const sockets: Socket[] = [];
+    const health = new SystemHealthMonitor();
+    cleanups.push(() => health.close());
+    const fetch = vi.fn(async () => { throw new Error("Unexpected HTTP backfill"); });
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: "https://hub.invalid",
+      authToken: TOKEN,
+      health,
+      fetch,
+      reconnectBaseMs: 44_900,
+      wsFactory: () => {
+        const socket = new Socket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const df = new TalariaDataFoundation({ dataDir: makeTempDir(), feed, health });
+    cleanups.push(() => df.close());
+    const ac = new AbortController();
+    const bars = df.subscribeRealtime(BINANCE_ID, "1m", {
+      signal: ac.signal, healPreSubscriptionGap: false,
+    })[Symbol.asyncIterator]();
+    const marks = df.subscribeDerivatives(BINANCE_ID, ["mark_price"], ac.signal)[Symbol.asyncIterator]();
+    const nextBar = bars.next();
+    const nextMark = marks.next();
+    cleanups.push(() => ac.abort());
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0]!.welcome();
+    sockets[0]!.close();
+    await vi.advanceTimersByTimeAsync(44_000);
+    const active = health.listAnomalies({ status: "active" });
+    expect(active.map((a) => a.code)).toEqual(["HUB_CONNECTION_LOST"]);
+    expect(active[0]?.severity).toBe("error");
+    expect(health.getInstrumentHealth(BINANCE_ID).pauseAlerts).toBe(true);
+    expect(isInstrumentAlertsPaused(OKX_ID, active)).toBe(true);
+    expect(df.getFeedStatuses().map((s) => s.mode)).toEqual(["RECONNECTING", "RECONNECTING"]);
+
+    await vi.advanceTimersByTimeAsync(900);
+    const resumed = sockets[1]!;
+    resumed.welcome();
+    const barChannel = formatBarChannel(BINANCE_ID, "1m");
+    const markChannel = formatDerivativeChannel(BINANCE_ID, "mark_price");
+    expect(JSON.parse(resumed.sent[0]!)).toMatchObject({
+      type: "resume", lastSeq: 0, channels: expect.arrayContaining([barChannel, markChannel]),
+    });
+    expect(health.getInstrumentHealth(BINANCE_ID).pauseAlerts).toBe(true);
+    resumed.receive({ type: "replay_start", hubBootId: "same-hub", fromSeq: 1, toSeq: 0 });
+    expect(health.getInstrumentHealth(BINANCE_ID).pauseAlerts).toBe(true);
+    resumed.receive({ type: "replay_complete", hubBootId: "same-hub", headSeq: 0 });
+    // A watchdog tick can fall between replay_complete and the first live frame.
+    await vi.advanceTimersByTimeAsync(150);
+    expect(resumed.sent.map((msg) => JSON.parse(msg).type)).toEqual(["resume"]);
+    resumed.receive({
+      type: "event", seq: 1, channel: markChannel, tsAvailable: Date.now(),
+      payload: { instrumentId: BINANCE_ID, kind: "mark_price", tsEvent: Date.now(),
+        tsAvailable: Date.now(), value: "95000.0" },
+    });
+    resumed.receive({
+      type: "event", seq: 0, replayable: false, channel: barChannel, tsAvailable: Date.now(),
+      payload: makeTick(make1mBar({ tsEvent: BASE_15M_TS, tsAvailable: Date.now(), isClosed: false,
+        open: "95000.0", high: "95000.0", low: "95000.0", close: "95000.0" })),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await nextBar).done).toBe(false);
+    expect((await nextMark).done).toBe(false);
+    expect(df.getFeedStatuses().map((s) => s.mode)).toEqual(["LIVE", "LIVE"]);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(health.getSummary().status).toBe("healthy");
+    expect(health.listAnomalies().map((a) => a.code)).toEqual(["HUB_CONNECTION_LOST"]);
+  });
+
   it("recovers from forced WSS disconnect and simulated 10-minute laptop sleep via seq replay with zero duplicates, gaps, or HTTP bar fetches", async () => {
     const hubMod = await loadHubModule();
     const WsCtor = loadWsCtor();

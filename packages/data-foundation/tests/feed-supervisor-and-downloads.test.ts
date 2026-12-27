@@ -8,8 +8,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  NOOP_HEALTH_REPORTER,
   assertDecimalStr,
   type BarRecord,
   type DerivativeRecord,
@@ -24,6 +25,7 @@ import {
   type MarketFeed,
 } from "../src/index.js";
 import { STALE_STREAM_ABORT_REASON } from "../src/feed-microstructure-helpers.js";
+import { UnsupportedDerivativeChannelError } from "../src/health-probes.js";
 
 const tempDirs: string[] = [];
 
@@ -61,6 +63,87 @@ afterEach(() => {
 });
 
 describe("FeedSupervisor & DownloadManager (Ticket 03)", () => {
+  it.each([
+    ["OKX:BTC-USDT-PERP", ["index_price"], undefined, 75_000],
+    ["OKX:BTC-USDT-PERP", ["index_price", "mark_price"], undefined, 30_000],
+    ["BINANCE:BTC-USDT-PERP", ["index_price"], undefined, 30_000],
+    ["OKX:BTC-USDT-PERP", ["index_price"], 12_000, 12_000],
+  ] as const)("uses the expected silence window for %s %j (override %s)", async (id, kinds, override, limit) => {
+    let now = 1_760_000_000_000;
+    const ac = new AbortController();
+    const statuses: FeedStreamStatus[] = [];
+    const foundation = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feedMode: "LIVE",
+      now: () => now,
+      auxStreamWatchdogIntervalMs: 1_000,
+      ...(override === undefined ? {} : { derivStaleTimeoutMs: override }),
+      feed: {
+        async fetchHistoricalBars() { return []; },
+        async fetchHistoricalDerivatives() { return []; },
+        async *streamBars() {},
+        async *streamDerivatives(_instrument, _kinds, signal) {
+          await new Promise<void>((resolve) => {
+            if (signal?.aborted) resolve();
+            else signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      },
+    });
+    const off = foundation.onFeedStatus((status) => statuses.push(status));
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const reader = foundation.subscribeDerivatives(id, kinds, ac.signal)[Symbol.asyncIterator]();
+    const pending = reader.next();
+    try {
+      now += limit - 1;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(statuses.map((status) => status.mode)).toEqual(["LIVE"]);
+      now++;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(statuses.some((status) => status.mode === "STALE")).toBe(true);
+    } finally {
+      ac.abort();
+      await pending;
+      vi.useRealTimers();
+      off();
+      await foundation.close();
+    }
+  });
+
+  it("ends an unsupported derivative without leaving a live stream or retrying", async () => {
+    const recordComponentCheck = vi.fn();
+    const reportAnomaly = vi.fn();
+    let attempts = 0;
+    const foundation = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feedMode: "LIVE",
+      health: { ...NOOP_HEALTH_REPORTER, recordComponentCheck, reportAnomaly },
+      feed: {
+        async fetchHistoricalBars() { return []; },
+        async fetchHistoricalDerivatives() { return []; },
+        async *streamBars() {},
+        async *streamDerivatives() {
+          attempts++;
+          throw new UnsupportedDerivativeChannelError("unsupported index");
+        },
+      },
+    });
+    try {
+      const reader = foundation.subscribeDerivatives("OKX:BTC-USDT-PERP", ["index_price"])[Symbol.asyncIterator]();
+      expect((await reader.next()).done).toBe(true);
+      expect(attempts).toBe(1);
+      expect(foundation.getFeedStatuses()).toEqual([]);
+      expect(reportAnomaly).not.toHaveBeenCalled();
+      expect(recordComponentCheck).toHaveBeenLastCalledWith(expect.objectContaining({
+        componentId: "stream:deriv:OKX:BTC-USDT-PERP",
+        status: "warn",
+        details: { advisory: true },
+      }));
+    } finally {
+      await foundation.close();
+    }
+  });
+
   it("reconnects on WS error with backoff, emits status transitions, and backfills missed closed bars", async () => {
     const dataDir = makeTempDir();
     const t0 = 1_760_000_000_000;

@@ -5,6 +5,7 @@ import {
   MultiVenueMarketFeed,
   OKX_VENUE,
   RateLimitCooldownError,
+  UnsupportedDerivativeChannelError,
   extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
   formatBarChannel,
@@ -73,6 +74,7 @@ interface ActiveStreamEntry {
   pinCount: number;
   subscriberCount: number;
   connected: boolean;
+  unsupported?: boolean;
 }
 
 interface VenueRuntimeState {
@@ -129,6 +131,7 @@ export class MarketHubCollector {
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly callbacks: HubCollectorCallbacks;
+  private readonly unsubscribeHealth: () => void;
 
   private readonly instruments = new Map<string, Instrument>();
   private readonly venueDiscoveryInFlight = new Map<string, Promise<void>>();
@@ -137,6 +140,7 @@ export class MarketHubCollector {
   private readonly venueStates = new Map<string, VenueRuntimeState>();
   private readonly collectorConfig: HubCollectorConfig;
   private stopped = false;
+  private healthSnapshotQueued = false;
 
   constructor(options: HubCollectorOptions) {
     this.now = options.now ?? (() => Date.now());
@@ -187,6 +191,12 @@ export class MarketHubCollector {
     for (const inst of options.instruments ?? []) {
       this.registerInstrument(inst);
     }
+    // Suppression and recovery timers can change venue health between ticks.
+    this.unsubscribeHealth = this.healthMonitor.subscribe((event) => {
+      if (event.type === "system.anomaly" && event.anomaly.venue && this.hasVenue(event.anomaly.venue)) {
+        this.emitHealthSnapshot();
+      }
+    });
   }
 
   private getVenueState(venue: string): VenueRuntimeState {
@@ -322,6 +332,15 @@ export class MarketHubCollector {
     if (entry.pinCount === 0 && entry.subscriberCount === 0) {
       entry.abort.abort();
       this.streams.delete(channel);
+      // A retired stream will never produce a tick to clear its reconnect fault.
+      this.healthMonitor.resolveAnomaly({
+        code: "NET_WS_RECONNECT",
+        venue: entry.parsed.venue,
+        streamKey: channel,
+        immediate: true,
+        reason: "channel_released",
+      });
+      this.emitHealthSnapshot();
     }
   }
 
@@ -332,6 +351,7 @@ export class MarketHubCollector {
         existing.pinCount += 1;
       } else {
         existing.subscriberCount += 1;
+        if (existing.unsupported) this.emitHealthSnapshot();
       }
       return;
     }
@@ -409,7 +429,7 @@ export class MarketHubCollector {
             abort.signal,
           )) {
             if (abort.signal.aborted || this.stopped) break;
-            if (record.instrumentId !== inst.instrumentId) {
+            if (record.instrumentId !== inst.instrumentId || record.kind !== parsed.derivativeKind) {
               continue;
             }
             if (!receivedFirstEvent) {
@@ -481,6 +501,18 @@ export class MarketHubCollector {
       } catch (err) {
         entry.connected = false;
         if (abort.signal.aborted || this.stopped) {
+          return;
+        }
+        if (err instanceof UnsupportedDerivativeChannelError) {
+          entry.unsupported = true;
+          this.healthMonitor.resolveAnomaly({
+            code: "NET_WS_RECONNECT",
+            venue,
+            streamKey: parsed.channel,
+            immediate: true,
+            reason: "unsupported_derivative_channel",
+          });
+          this.emitHealthSnapshot();
           return;
         }
         const nowTs = this.now();
@@ -563,7 +595,13 @@ export class MarketHubCollector {
   }
 
   private emitHealthSnapshot(): void {
-    this.callbacks.onHealthChange?.(this.getVenueHealthMap());
+    if (this.stopped || this.healthSnapshotQueued || !this.callbacks.onHealthChange) return;
+    this.healthSnapshotQueued = true;
+    // Coalesce synchronous stream, anomaly and venue rollup changes.
+    queueMicrotask(() => {
+      this.healthSnapshotQueued = false;
+      if (!this.stopped) this.callbacks.onHealthChange?.(this.getVenueHealthMap());
+    });
   }
 
   recordUpstreamHttpFailure(venue: string, scope: string, err: unknown): void {
@@ -649,8 +687,13 @@ export class MarketHubCollector {
       const state = this.getVenueState(venue);
       let activeStreams = 0;
       let connectedStreams = 0;
+      const unsupportedChannels: string[] = [];
       for (const entry of this.streams.values()) {
         if (entry.parsed.venue === venue) {
+          if (entry.unsupported) {
+            unsupportedChannels.push(entry.parsed.channel);
+            continue;
+          }
           activeStreams += 1;
           if (entry.connected) {
             connectedStreams += 1;
@@ -688,6 +731,7 @@ export class MarketHubCollector {
         status,
         connected: activeStreams > 0 ? connectedStreams > 0 : !state.accessBlocked,
         activeStreams,
+        ...(unsupportedChannels.length ? { unsupportedChannels } : {}),
         activeAnomalyCount: venueAnomalies.length,
         degradedNotice,
         ...(state.lastEventTs !== undefined ? { lastEventTs: state.lastEventTs } : {}),
@@ -723,6 +767,7 @@ export class MarketHubCollector {
       return;
     }
     this.stopped = true;
+    this.unsubscribeHealth();
     const tasks: Promise<void>[] = [];
     for (const entry of this.streams.values()) {
       entry.abort.abort();

@@ -71,9 +71,20 @@ export function isAlertPauseAnomaly(anomaly: SystemAnomalyRecord): boolean {
   return ALERT_PAUSE_CATEGORY_SET.has(anomaly.category);
 }
 
+/** In Hub mode every venue uses the same authenticated market-data connection. */
+export function isSharedMarketFeedAnomaly(anomaly: SystemAnomalyRecord): boolean {
+  return (
+    anomaly.sourceLayer === "data-foundation" &&
+    anomaly.category === "network" &&
+    !anomaly.venue &&
+    !anomaly.instrumentId &&
+    (anomaly.code === "HUB_CONNECTION_LOST" || anomaly.code === "HUB_AUTH_FAILED")
+  );
+}
+
 /**
  * Returns true if alert evaluation for `instrumentId` is currently paused by any active severe
- * freshness, connectivity, or hard data-integrity anomaly (either instrument-scoped or venue-wide).
+ * freshness, connectivity, or hard data-integrity anomaly affecting its feed.
  */
 export function isInstrumentAlertsPaused(
   instrumentId: string,
@@ -88,7 +99,7 @@ export function isInstrumentAlertsPaused(
     if (!isAlertPauseAnomaly(anomaly)) {
       continue;
     }
-    if (anomaly.instrumentId === instrumentId) {
+    if (anomaly.instrumentId === instrumentId || isSharedMarketFeedAnomaly(anomaly)) {
       return true;
     }
     if (

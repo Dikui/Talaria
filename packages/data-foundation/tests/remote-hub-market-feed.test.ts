@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertDecimalStr,
   isInstrumentAlertsPaused,
@@ -643,6 +643,13 @@ class ControlledSocket implements WebSocketLike {
     this.emit("open", {});
   }
 
+  welcome(): void {
+    this.open();
+    this.emit("message", {
+      data: JSON.stringify({ type: "welcome", hubBootId: "b1", headSeq: 0 }),
+    });
+  }
+
   emit(type: string, event: unknown): void {
     for (const listener of this.listeners.get(type) ?? []) {
       listener(event);
@@ -650,7 +657,114 @@ class ControlledSocket implements WebSocketLike {
   }
 }
 
+function controlledSubscription(options: { available?: () => boolean; hubUrl?: string } = {}) {
+  vi.useFakeTimers();
+  cleanups.push(() => { vi.useRealTimers(); });
+  const sockets: ControlledSocket[] = [];
+  const health = createRecordingHealthReporter();
+  const report = vi.spyOn(health.reporter, "reportAnomaly");
+  const feed = new RemoteHubMarketFeed({
+    hubUrl: options.hubUrl ?? "http://127.0.0.1:8787",
+    authToken: TOKEN,
+    health: health.reporter,
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ venues: {} }) }),
+    wsFactory: () => {
+      if (options.available?.() === false) throw new Error("connection refused");
+      const socket = new ControlledSocket();
+      sockets.push(socket);
+      return socket;
+    },
+  });
+  cleanups.push(() => feed.close());
+  const ac = new AbortController();
+  const reader = feed.streamBars(BINANCE_BTC, "1m", ac.signal)[Symbol.asyncIterator]();
+  const pending = reader.next();
+  return { feed, sockets, health, report, unsubscribe: () => { ac.abort(); return pending; } };
+}
+
 describe("RemoteHubMarketFeed", () => {
+  it("retires the shared outage when its last subscription is removed", async () => {
+    const { sockets, health, unsubscribe } = controlledSubscription();
+    sockets[0]!.welcome();
+    sockets[0]!.terminate();
+    await unsubscribe();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(health.listActive()).toEqual([]);
+    expect(sockets).toHaveLength(1);
+  });
+
+  it("resumes promptly when a local tunnel returns between exponential retries", async () => {
+    let available = true;
+    const { sockets, report } = controlledSubscription({ available: () => available });
+    sockets[0]!.welcome();
+    available = false;
+    sockets[0]!.terminate();
+    await vi.advanceTimersByTimeAsync(16_000);
+    available = true;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.welcome();
+    expect(JSON.parse(sockets[1]!.sent[0]!)).toMatchObject({ type: "resume" });
+    expect(report).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["http://127.0.0.1:8787", 60_000, 20],
+    ["https://hub.example.com", 29_999, 5],
+  ] as const)("bounds retries during an extended outage of %s", async (hubUrl, duration, max) => {
+    const available = vi.fn(() => false);
+    controlledSubscription({ available, hubUrl });
+    await vi.advanceTimersByTimeAsync(duration);
+    expect(available.mock.calls.length).toBeLessThanOrEqual(max);
+    expect(available.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("reports a pong timeout once with jitter suppression and waits for replay to recover", async () => {
+    const { feed, sockets, health, report } = controlledSubscription();
+    sockets[0]!.welcome();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(sockets[0]!.terminated).toBe(true);
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report).toHaveBeenCalledWith(expect.objectContaining({
+      code: "HUB_CONNECTION_LOST", severity: "error", transient: true,
+    }));
+    await vi.advanceTimersByTimeAsync(1_000);
+    sockets[1]!.welcome();
+    await feed.fetchHubHealth();
+    expect(health.listActive().map((a) => a.code)).toEqual(["HUB_CONNECTION_LOST"]);
+    sockets[1]!.emit("message", {
+      data: JSON.stringify({ type: "replay_complete", hubBootId: "b1", headSeq: 0 }),
+    });
+    expect(health.listActive()).toHaveLength(0);
+  });
+
+  it.each(["connecting", "waiting for welcome", "waiting for replay"])(
+    "recovers a stuck socket while %s even without a close event", async (phase) => {
+      const { sockets, feed } = controlledSubscription();
+      if (phase === "waiting for welcome") sockets[0]!.open();
+      if (phase === "waiting for replay") {
+        sockets[0]!.welcome();
+        sockets[0]!.terminate();
+        await vi.advanceTimersByTimeAsync(1_000);
+        sockets[1]!.welcome();
+      }
+      const stalled = sockets.at(-1)!;
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(stalled.terminated).toBe(true);
+      expect(sockets.at(-1)).not.toBe(stalled);
+      stalled.welcome();
+      expect(feed.isConnected).toBe(false);
+    },
+  );
+
+  it("allows recovery of an individually silent channel on a working Hub connection", async () => {
+    const { feed, sockets } = controlledSubscription();
+    sockets[0]!.welcome();
+    expect(feed.probeBarConnection(BINANCE_BTC, "1m")).toBe(false);
+    sockets[0]!.terminate();
+    expect(feed.probeBarConnection(BINANCE_BTC, "1m")).toBe(true);
+  });
+
   it("normalizes Hub URLs and rejects invalid protocols or embedded credentials", () => {
     expect(normalizeHubEndpoints("https://hub.example.com")).toEqual({
       httpBaseUrl: "https://hub.example.com",
@@ -666,6 +780,37 @@ describe("RemoteHubMarketFeed", () => {
     });
     expect(() => normalizeHubEndpoints("ftp://hub.example.com")).toThrow(/protocol/i);
     expect(() => normalizeHubEndpoints("https://user:pass@hub.example.com")).toThrow(/credentials/i);
+  });
+
+  it("reports a rejected index to its reader while a shared mark feed stays live", async () => {
+    const stub = createRfc6455StubHub({ authToken: TOKEN });
+    const { baseUrl } = await stub.listen();
+    cleanups.push(() => stub.close());
+    const feed = new RemoteHubMarketFeed({ hubUrl: baseUrl, authToken: TOKEN });
+    cleanups.push(() => feed.close());
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const index = feed.streamDerivatives(OKX_BTC, ["index_price"], ac.signal)[Symbol.asyncIterator]();
+    const mixed = feed.streamDerivatives(OKX_BTC, ["mark_price", "index_price"], ac.signal)[Symbol.asyncIterator]();
+    const rejected = index.next().catch((error: Error) => error.name);
+    const mark = mixed.next();
+    await waitForCondition(() => stub.connections[0]?.subscriptions.size === 2);
+    stub.connections[0]!.sendFrame({
+      type: "health",
+      venues: { okx: {
+        venue: "okx", status: "healthy", connected: true, activeStreams: 1,
+        activeAnomalyCount: 0, degradedNotice: null,
+        unsupportedChannels: [formatDerivativeChannel(OKX_ID, "index_price")],
+      } },
+    });
+    const ts = Date.now();
+    stub.emitEvent(formatDerivativeChannel(OKX_ID, "mark_price"), ts, {
+      instrumentId: OKX_ID, kind: "mark_price", tsEvent: ts, tsAvailable: ts, value: "92001.5",
+    });
+    expect((await mark).value).toMatchObject({ kind: "mark_price", value: "92001.5" });
+    ac.abort();
+    expect(await rejected).toBe("UnsupportedDerivativeChannelError");
+    await mixed.return?.();
   });
 
   it("multiplexes concurrent subscriptions over one authenticated WSS connection and preserves DecimalStr across HTTP & live", async () => {

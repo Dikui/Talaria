@@ -1,5 +1,6 @@
 import diagnosticsChannel from "node:diagnostics_channel";
 import { createRequire } from "node:module";
+import { UnsupportedDerivativeChannelError } from "./health-probes.js";
 import {
   BarRecordSchema,
   DerivativeRecordSchema,
@@ -45,6 +46,7 @@ import type {
 import {
   DEFAULT_WS_PONG_TIMEOUT_MS,
   attachWebSocketKeepalive,
+  runWithRequestTimeout,
 } from "./proxy-support.js";
 
 const HUB_LINK_STREAM_KEY = "feed:hub:connection" as const;
@@ -52,6 +54,8 @@ const HUB_VENUE_STREAM_PREFIX = "feed:hub:venue:" as const;
 const DEFAULT_HUB_REST_TIMEOUT_MS = 10_000;
 const DEFAULT_HUB_RECONNECT_BASE_MS = 1_000;
 const DEFAULT_HUB_RECONNECT_MAX_MS = 15_000;
+const LOCAL_TUNNEL_RETRY_WINDOW_MS = 30_000;
+const LOCAL_TUNNEL_RETRY_CAP_MS = 2_000;
 const DEFAULT_RESET_BACKFILL_LOOKBACK_MS = 60 * 60 * 1_000;
 
 export type HubFetchLike = (
@@ -331,6 +335,7 @@ class AsyncPushQueue<T> {
   private readonly items: T[] = [];
   private readonly waiters: Array<(result: IteratorResult<T>) => void> = [];
   private closed = false;
+  private failure?: Error;
 
   push(item: T): void {
     if (this.closed) {
@@ -344,11 +349,12 @@ class AsyncPushQueue<T> {
     this.items.push(item);
   }
 
-  close(): void {
+  close(error?: Error): void {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    this.failure = error;
     while (this.waiters.length > 0) {
       this.waiters.shift()!({ value: undefined as unknown as T, done: true });
     }
@@ -369,10 +375,11 @@ class AsyncPushQueue<T> {
           this.waiters.push(resolve);
         });
         if (next.done || signal?.aborted) {
-          return;
+          break;
         }
         yield next.value;
       }
+      if (this.failure) throw this.failure;
     } finally {
       signal?.removeEventListener("abort", onAbort);
       this.close();
@@ -382,6 +389,7 @@ class AsyncPushQueue<T> {
 
 interface ChannelDispatchEntry {
   readonly dispatch: (frame: Extract<HubServerFrame, { type: "event" }>) => void;
+  readonly unsupported?: (channels: readonly string[]) => void;
   readonly close: () => void;
 }
 
@@ -493,6 +501,7 @@ export class RemoteHubMarketFeed implements MarketFeed {
   private readonly pongTimeoutMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly isLocalHub: boolean;
   private readonly restTimeoutMs: number;
   private readonly onResumeReset?: (event: RemoteHubResumeResetEvent) => void;
 
@@ -514,21 +523,21 @@ export class RemoteHubMarketFeed implements MarketFeed {
   private readonly venueHealthCache = new Map<string, HubVenueHealth>();
 
   private activeSocket: WebSocketLike | null = null;
-  private activeKeepalive: { start(): void; dispose(): void } | null = null;
+  private disposeSocketTimers: (() => void) | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private authProbeController: AbortController | null = null;
   private connectAttempt = 0;
+  private reconnectStartedTs?: number;
   private connecting = false;
   private connected = false;
   private welcomed = false;
-  private socketWelcomed = false;
   private authFailed = false;
   private closed = false;
 
   private hubBootIdValue: string | null = null;
   private lastSeqValue = 0;
   private replayingValue = false;
-  private hubLinkAnomalyActive = false;
+  private linkFailure: "http" | "websocket" | null = null;
 
   constructor(options: RemoteHubMarketFeedOptions) {
     if (!options.authToken || options.authToken.trim().length === 0) {
@@ -537,6 +546,7 @@ export class RemoteHubMarketFeed implements MarketFeed {
     const endpoints = normalizeHubEndpoints(options.hubUrl);
     this.httpBaseUrl = endpoints.httpBaseUrl;
     this.wsUrl = endpoints.wsUrl;
+    this.isLocalHub = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(this.wsUrl).hostname);
     this.authHeader = `Bearer ${options.authToken.trim()}`;
     this.health = options.health ?? NOOP_HEALTH_REPORTER;
     this.now = options.now ?? (() => Date.now());
@@ -618,12 +628,12 @@ export class RemoteHubMarketFeed implements MarketFeed {
             void this.fetchHubHealth().catch(() => {});
           }
         } else if (response.status >= 500) {
-          this.reportHubLinkDown(`Hub HTTP ${response.status}: ${message}`, true);
+          this.reportHubLinkDown(`Hub HTTP ${response.status}: ${message}`, "http");
         }
         throw new Error(`Hub HTTP ${response.status} on ${pathAndQuery}: ${message}`);
       }
       if (
-        this.hubLinkAnomalyActive &&
+        this.linkFailure === "http" &&
         !this.authFailed &&
         (this.subscribers.size === 0 || (this.connected && this.welcomed))
       ) {
@@ -634,7 +644,7 @@ export class RemoteHubMarketFeed implements MarketFeed {
       if (!signal?.aborted) {
         const msg = err instanceof Error ? err.message : String(err);
         if (!/^Hub HTTP (?:4\d\d|5\d\d)\b/.test(msg)) {
-          this.reportHubLinkDown(`Hub HTTP unreachable: ${msg}`, true);
+          this.reportHubLinkDown(`Hub HTTP unreachable: ${msg}`, "http");
         }
       }
       throw err;
@@ -766,8 +776,13 @@ export class RemoteHubMarketFeed implements MarketFeed {
     return parseTickersPayload(res.tickers, venueLower);
   }
 
-  probeBarConnection(_instrument: Instrument, _timeframe: Timeframe): boolean {
-    return !this.closed && (this.connected || this.connecting || this.reconnectTimer !== null);
+  isSharedLinkUnavailable(): boolean {
+    return !this.closed && (this.authFailed || this.linkFailure === "websocket");
+  }
+
+  probeBarConnection(instrument: Instrument, timeframe: Timeframe): boolean {
+    return this.isSharedLinkUnavailable() ||
+      this.activeBackfills.has(formatBarChannel(instrument.instrumentId, timeframe));
   }
 
   streamBars(
@@ -810,6 +825,11 @@ export class RemoteHubMarketFeed implements MarketFeed {
     for (const kind of uniqueKinds) {
       const channel = formatDerivativeChannel(instrument.instrumentId, kind);
       const entry: ChannelDispatchEntry = {
+        unsupported: (channels) => {
+          if (entries.every((item) => channels.includes(item.channel))) {
+            queue.close(new UnsupportedDerivativeChannelError(`Hub does not support ${channel}`));
+          }
+        },
         dispatch: (frame) => {
           const parsed = DerivativeRecordSchema.safeParse(frame.payload);
           if (!parsed.success || parsed.data.instrumentId !== instrument.instrumentId) {
@@ -892,6 +912,11 @@ export class RemoteHubMarketFeed implements MarketFeed {
       this.subscribers.set(channel, set);
     }
     set.add(entry);
+    if (!isNewChannel && entry.unsupported) {
+      const venue = parseHubChannel(channel)?.venue;
+      const unsupported = venue && this.venueHealthCache.get(venue)?.unsupportedChannels;
+      if (unsupported && unsupported.includes(channel)) entry.unsupported(unsupported);
+    }
 
     if (isNewChannel && this.welcomed && this.connected) {
       this.sendFrame({ type: "subscribe", channels: [channel] });
@@ -910,6 +935,9 @@ export class RemoteHubMarketFeed implements MarketFeed {
       this.resetPendingLiveFrames.delete(channel);
       if (this.welcomed && this.connected && !this.closed) {
         this.sendFrame({ type: "unsubscribe", channels: [channel] });
+      }
+      if (this.subscribers.size === 0 && this.linkFailure === "websocket") {
+        this.endLinkFailure("no_active_subscriptions");
       }
     }
   }
@@ -942,6 +970,7 @@ export class RemoteHubMarketFeed implements MarketFeed {
       this.authFailed ||
       this.connected ||
       this.connecting ||
+      this.authProbeController !== null ||
       this.reconnectTimer !== null
     ) {
       return;
@@ -955,7 +984,6 @@ export class RemoteHubMarketFeed implements MarketFeed {
     }
     this.connecting = true;
     this.welcomed = false;
-    this.socketWelcomed = false;
     this.replayingValue = false;
 
     let socket: WebSocketLike;
@@ -964,7 +992,7 @@ export class RemoteHubMarketFeed implements MarketFeed {
     } catch (err) {
       this.connecting = false;
       const msg = err instanceof Error ? err.message : String(err);
-      this.reportHubLinkDown(`Hub WebSocket connect failed: ${msg}`, this.connectAttempt < 2);
+      this.reportHubLinkDown(`Hub WebSocket connect failed: ${msg}`, "websocket");
       this.scheduleReconnect();
       return;
     }
@@ -972,56 +1000,55 @@ export class RemoteHubMarketFeed implements MarketFeed {
     this.activeSocket = socket;
     let socketEnded = false;
 
+    const dropSocket = (reason: string): void => {
+      if (socketEnded || this.activeSocket !== socket) return;
+      handleDisconnect(reason, false);
+      try {
+        if (socket.terminate) socket.terminate();
+        else socket.close();
+      } catch {
+        // Already detached. A late error/close must not affect the next socket.
+      }
+    };
+
+    // Ping/Pong cannot detect a stalled upgrade, missing welcome, or a Hub
+    // that pongs but never finishes replay. Bound inactivity, not replay size.
+    const progressTimer = setTimeout(() => {
+      dropSocket(this.welcomed ? "Hub replay stalled" : "Hub WebSocket handshake timed out");
+    }, HUB_PING_INTERVAL_MS);
+    progressTimer.unref?.();
     const keepalive = attachKeepaliveToHubSocket(socket, {
       pingIntervalMs: this.pingIntervalMs,
       pongTimeoutMs: this.pongTimeoutMs,
-      onTimeout: (err) => {
-        if (socketEnded || this.activeSocket !== socket) {
-          return;
-        }
-        this.reportHubLinkDown(err.message, false);
-        handleDisconnect(err.message);
-        try {
-          if (typeof socket.terminate === "function") {
-            socket.terminate();
-          } else {
-            socket.close?.();
-          }
-        } catch {
-          // Ignore teardown error on dead socket.
-        }
-      },
+      onTimeout: (err) => dropSocket(err.message),
     });
-    this.activeKeepalive = keepalive;
+    this.disposeSocketTimers = () => {
+      clearTimeout(progressTimer);
+      keepalive.dispose();
+    };
 
-    const handleDisconnect = (reason: string): void => {
-      if (socketEnded) {
+    const handleDisconnect = (reason: string, probeAuth = true): void => {
+      if (socketEnded || this.activeSocket !== socket) {
         return;
       }
       socketEnded = true;
-      const wasActiveSocket = this.activeSocket === socket;
-      const welcomedOnThisSocket = wasActiveSocket ? this.socketWelcomed : false;
-      keepalive.dispose();
-      if (this.activeKeepalive === keepalive) {
-        this.activeKeepalive = null;
-      }
-      if (wasActiveSocket) {
-        this.activeSocket = null;
-      }
+      const welcomedOnThisSocket = this.welcomed;
+      this.disposeSocketTimers?.();
+      this.disposeSocketTimers = null;
+      this.activeSocket = null;
       this.connecting = false;
       this.connected = false;
       this.welcomed = false;
-      this.socketWelcomed = false;
       this.replayingValue = false;
 
-      if (this.closed || this.authFailed) {
+      if (this.closed || this.authFailed || this.subscribers.size === 0) {
         return;
       }
-      if (!welcomedOnThisSocket) {
+      if (!welcomedOnThisSocket && probeAuth) {
         void this.probeAuthAfterPreWelcomeDisconnect(reason);
         return;
       }
-      this.reportHubLinkDown(reason, this.connectAttempt === 0);
+      this.reportHubLinkDown(reason, "websocket");
       this.scheduleReconnect();
     };
 
@@ -1031,7 +1058,6 @@ export class RemoteHubMarketFeed implements MarketFeed {
       }
       this.connecting = false;
       this.connected = true;
-      this.connectAttempt = 0;
       keepalive.start();
     };
 
@@ -1053,7 +1079,16 @@ export class RemoteHubMarketFeed implements MarketFeed {
       if (!parsed.success) {
         return;
       }
-      this.handleServerFrame(parsed.data);
+      const frame = parsed.data;
+      if (frame.type === "welcome" ? this.welcomed : !this.welcomed) return;
+      const waitingForProgress = !this.welcomed || this.replayingValue;
+      this.handleServerFrame(frame);
+      if (!waitingForProgress) return;
+      if (!this.replayingValue) {
+        clearTimeout(progressTimer);
+      } else if (frame.type === "welcome" || frame.type === "replay_start" || frame.type === "event") {
+        progressTimer.refresh();
+      }
     };
 
     const onError = (event: unknown): void => {
@@ -1069,11 +1104,11 @@ export class RemoteHubMarketFeed implements MarketFeed {
             : "Hub WebSocket error";
       if (/\b401\b/.test(rawMsg)) {
         this.reportHubAuthFailure(`Hub WSS rejected (401): ${rawMsg}`);
-      } else if (!this.socketWelcomed && !this.authFailed) {
+      } else if (!this.welcomed && !this.authFailed) {
         // undici.WebSocket omits HTTP 401 status on upgrade errors; defer to the close-path health probe.
         return;
       } else if (!this.authFailed) {
-        this.reportHubLinkDown(rawMsg, this.connectAttempt === 0);
+        dropSocket(rawMsg);
       }
     };
 
@@ -1100,38 +1135,34 @@ export class RemoteHubMarketFeed implements MarketFeed {
     this.authProbeController?.abort();
     const controller = new AbortController();
     this.authProbeController = controller;
-    const timer = setTimeout(() => {
-      controller.abort(new Error(`Hub auth probe timed out after ${this.restTimeoutMs}ms`));
-    }, this.restTimeoutMs);
-    timer.unref?.();
-
     let detectedAuthFailure = false;
     try {
-      const response = await this.fetchImpl(`${this.httpBaseUrl}${HUB_API_PATHS.health}`, {
-        method: "GET",
-        headers: this.authHeaders(),
-        signal: controller.signal,
-      });
+      const response = await runWithRequestTimeout(this.restTimeoutMs, controller.signal, (signal) =>
+        this.fetchImpl(`${this.httpBaseUrl}${HUB_API_PATHS.health}`, {
+          method: "GET",
+          headers: this.authHeaders(),
+          signal,
+        }),
+      );
       if (response.status === 401) {
         detectedAuthFailure = true;
       }
     } catch {
       // Network/timeout error during probe falls back to normal link-down reconnect handling.
     } finally {
-      clearTimeout(timer);
       if (this.authProbeController === controller) {
         this.authProbeController = null;
       }
     }
 
-    if (this.closed || this.authFailed) {
+    if (this.closed || this.authFailed || this.subscribers.size === 0) {
       return;
     }
     if (detectedAuthFailure) {
       this.reportHubAuthFailure(`Hub WSS rejected (401 via health probe): ${reason}`);
       return;
     }
-    this.reportHubLinkDown(reason, this.connectAttempt === 0);
+    this.reportHubLinkDown(reason, "websocket");
     this.scheduleReconnect();
   }
 
@@ -1140,8 +1171,14 @@ export class RemoteHubMarketFeed implements MarketFeed {
       return;
     }
     this.connectAttempt += 1;
+    // A local SSH forward can be listening again well before the next 15s
+    // backoff. Probe it promptly for one watchdog window, then back off fully.
+    const now = this.now();
+    this.reconnectStartedTs ??= now;
+    const fastRetry = this.isLocalHub && now - this.reconnectStartedTs < LOCAL_TUNNEL_RETRY_WINDOW_MS;
     const delayMs = Math.min(
       this.reconnectMaxMs,
+      fastRetry ? Math.max(this.reconnectBaseMs, LOCAL_TUNNEL_RETRY_CAP_MS) : Infinity,
       this.reconnectBaseMs * 2 ** Math.min(this.connectAttempt - 1, 8),
     );
     this.reconnectTimer = setTimeout(() => {
@@ -1169,25 +1206,19 @@ export class RemoteHubMarketFeed implements MarketFeed {
     switch (frame.type) {
       case "welcome": {
         this.welcomed = true;
-        this.socketWelcomed = true;
-        this.resolveHubLinkRecovered();
         const channels = [...this.subscribers.keys()];
 
-        if (this.hubBootIdValue === null) {
+        if (this.hubBootIdValue === null || channels.length === 0) {
           this.hubBootIdValue = frame.hubBootId;
           this.lastSeqValue = frame.headSeq;
           if (channels.length > 0) {
             this.sendFrame({ type: "subscribe", channels });
           }
+          this.resolveHubLinkRecovered();
           return;
         }
 
-        if (channels.length === 0) {
-          this.hubBootIdValue = frame.hubBootId;
-          this.lastSeqValue = frame.headSeq;
-          return;
-        }
-
+        this.replayingValue = true;
         this.sendFrame({
           type: "resume",
           hubBootId: this.hubBootIdValue,
@@ -1226,13 +1257,10 @@ export class RemoteHubMarketFeed implements MarketFeed {
       }
 
       case "replay_complete": {
+        if (!this.replayingValue || this.hubBootIdValue !== frame.hubBootId) return;
         this.replayingValue = false;
-        if (this.hubBootIdValue === null || this.hubBootIdValue === frame.hubBootId) {
-          this.hubBootIdValue = frame.hubBootId;
-          if (frame.headSeq > this.lastSeqValue) {
-            this.lastSeqValue = frame.headSeq;
-          }
-        }
+        this.lastSeqValue = Math.max(this.lastSeqValue, frame.headSeq);
+        this.resolveHubLinkRecovered();
         return;
       }
 
@@ -1255,7 +1283,10 @@ export class RemoteHubMarketFeed implements MarketFeed {
           headSeq: frame.headSeq,
           channels,
         });
-        void this.backfillChannelsAfterReset(channels);
+        const socket = this.activeSocket;
+        void this.backfillChannelsAfterReset(channels).then(() => {
+          if (socket === this.activeSocket) this.resolveHubLinkRecovered();
+        });
         return;
       }
 
@@ -1474,27 +1505,27 @@ export class RemoteHubMarketFeed implements MarketFeed {
     }
   }
 
-  private reportHubLinkDown(message: string, transient: boolean): void {
-    this.hubLinkAnomalyActive = true;
+  private reportHubLinkDown(message: string, source: "http" | "websocket"): void {
+    // Retries belong to the same outage. An HTTP probe cannot supersede a
+    // WebSocket failure, and a second attempt must not bypass jitter suppression.
+    if (this.closed || this.authFailed || this.linkFailure === "websocket") return;
+    this.linkFailure = source;
     this.health.reportAnomaly({
       code: "HUB_CONNECTION_LOST",
       category: "network",
-      severity: transient ? "warn" : "error",
+      severity: source === "websocket" ? "error" : "warn",
       sourceLayer: "data-foundation",
       streamKey: HUB_LINK_STREAM_KEY,
       message,
       ts: this.now(),
-      transient,
+      transient: true,
     });
   }
 
   private reportHubAuthFailure(message: string): void {
+    if (this.closed || this.authFailed) return;
     this.authFailed = true;
-    this.hubLinkAnomalyActive = true;
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.endLinkFailure("hub_auth_failed");
     this.health.reportAnomaly({
       code: "HUB_AUTH_FAILED",
       category: "network",
@@ -1507,31 +1538,34 @@ export class RemoteHubMarketFeed implements MarketFeed {
     });
   }
 
-  private resolveHubLinkRecovered(): void {
-    const nowTs = this.now();
-    if (this.hubLinkAnomalyActive) {
-      this.hubLinkAnomalyActive = false;
+  private endLinkFailure(reason: string): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.connectAttempt = 0;
+    this.reconnectStartedTs = undefined;
+    if (this.linkFailure) {
+      this.linkFailure = null;
       this.health.resolveAnomaly({
         code: "HUB_CONNECTION_LOST",
         streamKey: HUB_LINK_STREAM_KEY,
         immediate: true,
-        reason: "hub_reconnected",
-        ts: nowTs,
-      });
-      this.health.resolveAnomaly({
-        code: "HUB_AUTH_FAILED",
-        streamKey: HUB_LINK_STREAM_KEY,
-        immediate: true,
-        reason: "hub_reconnected",
-        ts: nowTs,
+        reason,
+        ts: this.now(),
       });
     }
+  }
+
+  private resolveHubLinkRecovered(): void {
+    if (this.closed || this.authFailed) return;
+    this.endLinkFailure("hub_reconnected");
     this.health.recordComponentCheck({
       componentId: HUB_LINK_STREAM_KEY,
       sourceLayer: "data-foundation",
       status: "pass",
       streamKey: HUB_LINK_STREAM_KEY,
-      checkedTs: nowTs,
+      checkedTs: this.now(),
     });
   }
 
@@ -1546,6 +1580,12 @@ export class RemoteHubMarketFeed implements MarketFeed {
       const venue = (venueState.venue || key).trim().toLowerCase();
       const streamKey = `${HUB_VENUE_STREAM_PREFIX}${venue}`;
       this.venueHealthCache.set(venue, venueState);
+      for (const channel of venueState.unsupportedChannels ?? []) {
+        if (parseHubChannel(channel)?.venue !== venue) continue;
+        for (const entry of this.subscribers.get(channel) ?? []) {
+          entry.unsupported?.(venueState.unsupportedChannels!);
+        }
+      }
 
       if (venueState.status === "healthy") {
         this.health.resolveAnomaly({
@@ -1595,16 +1635,13 @@ export class RemoteHubMarketFeed implements MarketFeed {
       this.authProbeController.abort();
       this.authProbeController = null;
     }
-    if (this.activeKeepalive) {
-      this.activeKeepalive.dispose();
-      this.activeKeepalive = null;
-    }
+    this.disposeSocketTimers?.();
+    this.disposeSocketTimers = null;
     const socket = this.activeSocket;
     this.activeSocket = null;
     this.connected = false;
     this.connecting = false;
     this.welcomed = false;
-    this.socketWelcomed = false;
     this.replayingValue = false;
 
     if (socket) {

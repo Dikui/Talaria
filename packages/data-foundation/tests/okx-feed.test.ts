@@ -29,10 +29,30 @@ import {
   type CcxtWsLike,
   type MarketFeed,
   type OkxFetchLike,
+  type WebSocketLike,
 } from "../src/index.js";
 import { STALE_STREAM_ABORT_REASON } from "../src/feed-microstructure-helpers.js";
 
 const tempDirs: string[] = [];
+
+class IndexSocket extends EventTarget implements WebSocketLike {
+  readonly requests: { id: string; op: string; args: { channel: string; instId: string }[] }[] = [];
+  closed = false;
+
+  send(data: string) {
+    if (data !== "ping") this.requests.push(JSON.parse(data));
+  }
+  receive(frame: unknown) {
+    this.dispatchEvent(Object.assign(new Event("message"), { data: JSON.stringify(frame) }));
+  }
+  price(instId: string, idxPx: string) {
+    this.receive({ arg: { channel: "index-tickers", instId }, data: [{ instId, idxPx, ts: "1760000000123" }] });
+  }
+  close() {
+    this.closed = true;
+    this.dispatchEvent(new Event("close"));
+  }
+}
 
 function makeTempDir(): string {
   const dir = mkdtempSync(path.join(tmpdir(), "talaria-okx-feed-"));
@@ -912,6 +932,318 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     expect(resB.coveredRanges).toEqual([
       { startTs: endBarTs - 119 * m1Ms, endTs: endBarTs + m1Ms },
     ]);
+  });
+
+  it("subscribes to the OKX underlying even if the perpetual has no spot listing", async () => {
+    const socket = new IndexSocket();
+    const feed = new CcxtOkxFeed({
+      indexWsFactory: () => socket,
+      wsClient: {
+        async watchOHLCV() { return []; },
+        async watchTicker() { throw new ccxt.BadSymbol("no ONLY/USDT spot market"); },
+      },
+    });
+    const swap = {
+      ...OKX_EXCHANGE_MARKETS[0]!,
+      instrumentId: "OKX:ONLY-USDT-PERP", baseAsset: "ONLY", symbol: "ONLY/USDT:USDT",
+    };
+    const stream = feed.streamDerivatives(swap, ["index_price"])[Symbol.asyncIterator]();
+    try {
+      const tick = stream.next();
+      socket.dispatchEvent(new Event("open"));
+      socket.price("ONLY-USDT", "0.00001234567");
+      expect((await tick).value).toMatchObject({
+        instrumentId: swap.instrumentId, kind: "index_price", value: "0.00001234567", tsEvent: 1760000000123,
+      });
+      expect(socket.requests).toMatchObject([
+        { op: "subscribe", args: [{ channel: "index-tickers", instId: "ONLY-USDT" }] },
+      ]);
+    } finally {
+      await stream.return?.();
+      await feed.close();
+    }
+  });
+
+  it("shares index channels and sends an unsubscribe only after the last reader leaves", async () => {
+    const socket = new IndexSocket();
+    const feed = new CcxtOkxFeed({ indexWsFactory: () => socket });
+    const controllers = [new AbortController(), new AbortController(), new AbortController()];
+    const streams = controllers.map((controller, i) =>
+      feed.streamDerivatives(OKX_EXCHANGE_MARKETS[i === 2 ? 1 : 0]!, ["index_price"], controller.signal)
+        [Symbol.asyncIterator](),
+    );
+    try {
+      const first = streams.map((stream) => stream.next());
+      socket.dispatchEvent(new Event("open"));
+      socket.price("BTC-USDT", "91000.5");
+      socket.price("ETH-USDT", "3100.9");
+      expect((await Promise.all(first)).map((result) => result.value.value)).toEqual([
+        "91000.5", "91000.5", "3100.9",
+      ]);
+      controllers[0]!.abort();
+      expect(socket.requests.map((r) => r.op)).toEqual(["subscribe", "subscribe"]);
+      const pending = streams[1]!.next();
+      controllers[1]!.abort();
+      expect((await pending).done).toBe(true);
+      expect(socket.requests.at(-1)).toMatchObject({
+        op: "unsubscribe", args: [{ channel: "index-tickers", instId: "BTC-USDT" }],
+      });
+      expect(socket.closed).toBe(false);
+      socket.price("ETH-USDT", "3101");
+      expect((await streams[2]!.next()).value.value).toBe("3101");
+      controllers[2]!.abort();
+      expect(socket.requests.at(-1)).toMatchObject({ op: "unsubscribe", args: [{ instId: "ETH-USDT" }] });
+      expect(socket.closed).toBe(true);
+    } finally {
+      controllers.forEach((controller) => controller.abort());
+      await Promise.all(streams.map((stream) => stream.return?.()));
+      await feed.close();
+    }
+  });
+
+  it("preserves the order of native index frames when the reader temporarily pauses", async () => {
+    const socket = new IndexSocket();
+    const feed = new CcxtOkxFeed({ indexWsFactory: () => socket });
+    const stream = feed.streamDerivatives(OKX_EXCHANGE_MARKETS[0]!, ["index_price"])[Symbol.asyncIterator]();
+    try {
+      const first = stream.next();
+      socket.dispatchEvent(new Event("open"));
+      socket.price("BTC-USDT", "91234");
+      expect((await first).value.value).toBe("91234");
+      socket.price("BTC-USDT", "91235");
+      socket.price("BTC-USDT", "91236");
+      expect((await stream.next()).value.value).toBe("91235");
+      expect((await stream.next()).value.value).toBe("91236");
+    } finally {
+      await stream.return?.();
+      await feed.close();
+    }
+  });
+
+  it("terminates a silent index socket within the transport watchdog window", async () => {
+    vi.useFakeTimers();
+    const socket = new IndexSocket();
+    const feed = new CcxtOkxFeed({ indexWsFactory: () => socket });
+    const controller = new AbortController();
+    const stream = feed.streamDerivatives(OKX_EXCHANGE_MARKETS[0]!, ["index_price"], controller.signal)
+      [Symbol.asyncIterator]();
+    try {
+      const outcome = stream.next().catch((error: Error) => error.message);
+      socket.dispatchEvent(new Event("open"));
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(socket.closed).toBe(true);
+      expect(await outcome).toMatch(/timeout/i);
+    } finally {
+      controller.abort();
+      await stream.return?.();
+      await feed.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("ignores a previous socket's late frames and closes a pending read cleanly on shutdown", async () => {
+    const sockets: IndexSocket[] = [];
+    const feed = new CcxtOkxFeed({ indexWsFactory: () => {
+      const socket = new IndexSocket();
+      sockets.push(socket);
+      return socket;
+    } });
+    const subscribe = () => feed.streamDerivatives(OKX_EXCHANGE_MARKETS[0]!, ["index_price"])[Symbol.asyncIterator]();
+    const first = subscribe();
+    const abandoned = first.next();
+    sockets[0]!.close();
+    await expect(abandoned).rejects.toThrow(/disconnected/);
+    const second = subscribe();
+    const fresh = second.next();
+    sockets[1]!.dispatchEvent(new Event("open"));
+    sockets[0]!.price("BTC-USDT", "1000");
+    sockets[1]!.price("BTC-USDT", "2000");
+    expect((await fresh).value.value).toBe("2000");
+    const [stopped] = await Promise.all([second.next(), feed.close()]);
+    expect(stopped.done).toBe(true);
+    expect(sockets[1]!.closed).toBe(true);
+    expect((await subscribe().next()).done).toBe(true);
+    expect(sockets).toHaveLength(2);
+  });
+
+  it("detects a stalled index while another index keeps the same socket alive", async () => {
+    vi.useFakeTimers();
+    const socket = new IndexSocket();
+    const feed = new CcxtOkxFeed({ indexWsFactory: () => socket });
+    const controller = new AbortController();
+    const [btc, eth] = [0, 1].map((i) =>
+      feed.streamDerivatives(OKX_EXCHANGE_MARKETS[i]!, ["index_price"], controller.signal)[Symbol.asyncIterator](),
+    );
+    try {
+      const stalled = btc!.next().catch((error: Error) => error.message);
+      const active = eth!.next();
+      socket.dispatchEvent(new Event("open"));
+      for (let second = 0; second < 80; second += 5) {
+        socket.price("ETH-USDT", "3123");
+        await vi.advanceTimersByTimeAsync(5_000);
+        if (second < 60) expect(socket.requests).toHaveLength(2);
+      }
+      expect(socket.requests.at(-1)).toMatchObject({ op: "unsubscribe", args: [{ instId: "BTC-USDT" }] });
+      expect(await stalled).toMatch(/BTC-USDT.*timeout/);
+      expect((await active).value).toMatchObject({ kind: "index_price", value: "3123" });
+      expect(socket.closed).toBe(false);
+    } finally {
+      controller.abort();
+      await Promise.all([btc!.return?.(), eth!.return?.()]);
+      await feed.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps live mark prices when OKX rejects only the index subscription", async () => {
+    const socket = new IndexSocket();
+    const feed = new CcxtOkxFeed({
+      indexWsFactory: () => socket,
+      wsClient: {
+        async watchOHLCV() { return []; },
+        async watchMarkPrice() {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return { markPrice: "91234.5", timestamp: 1_760_000_000_123 };
+        },
+      },
+    });
+    const stream = feed.streamDerivatives(OKX_EXCHANGE_MARKETS[0]!, ["mark_price", "index_price"])
+      [Symbol.asyncIterator]();
+    try {
+      const first = stream.next();
+      socket.dispatchEvent(new Event("open"));
+      socket.receive({ id: socket.requests[0]!.id, event: "error", code: "60018", msg: "Unknown index" });
+      expect((await first).value).toMatchObject({ kind: "mark_price", value: "91234.5" });
+      expect((await stream.next()).value).toMatchObject({ kind: "mark_price" });
+    } finally {
+      await stream.return?.();
+      await feed.close();
+    }
+  });
+
+  it("releases an injected ticker client's shared subscription when the final iterator returns", async () => {
+    const unsubscribed: string[] = [];
+    const feed = new CcxtOkxFeed({
+      wsClient: {
+        async watchOHLCV() { return []; },
+        async watchTicker() {
+          return { info: { instId: "BTC-USDT", idxPx: "91200.3", ts: "1760000000123" } };
+        },
+        async unWatchTicker(symbol, { channel }) {
+          unsubscribed.push(`${channel}:${symbol}`);
+        },
+      },
+    });
+    const subscribe = () => feed.streamDerivatives(OKX_EXCHANGE_MARKETS[0]!, ["index_price"])[Symbol.asyncIterator]();
+    const one = subscribe();
+    const two = subscribe();
+    try {
+      await Promise.all([one.next(), two.next()]);
+      await one.return?.();
+      expect(unsubscribed).toEqual([]);
+      await two.return?.();
+      expect(unsubscribed).toEqual(["index-tickers:BTC/USDT"]);
+    } finally {
+      await feed.close();
+    }
+  });
+
+  // ADR-0017: the Hub pins each derivative separately. OKX mark-price has no idxPx.
+  it("receives the native OKX index for an index-only perpetual subscription", async () => {
+    const btc = OKX_EXCHANGE_MARKETS[0]!;
+    const feed = new CcxtOkxFeed({
+      now: () => 1_760_000_000_300,
+      wsClient: {
+        async watchOHLCV() { return []; },
+        async watchMarkPrice() { throw new Error("unexpected swap subscription"); },
+        async watchTicker(symbol, params) {
+          expect(symbol).toBe("BTC/USDT");
+          expect(params.channel).toBe("index-tickers");
+          return {
+            symbol,
+            info: { instId: "BTC-USDT", idxPx: "90123.4567", ts: "1760000000123" },
+          };
+        },
+      },
+    });
+    const rows: DerivativeRecord[] = [];
+    for await (const record of feed.streamDerivatives(btc, ["index_price"])) {
+      rows.push(record);
+      break;
+    }
+    await feed.close();
+    expect(rows).toEqual([{
+      instrumentId: "OKX:BTC-USDT-PERP",
+      kind: "index_price",
+      value: "90123.4567",
+      tsEvent: 1_760_000_000_123,
+      tsAvailable: 1_760_000_000_300,
+    }]);
+  });
+
+  it.each([
+    { instId: "ETH-USDT", idxPx: "3100.01", ts: "1760000000123" },
+    { instId: "BTC-USDT", idxPx: "0", ts: "1760000000123" },
+    { instId: "BTC-USDT", idxPx: "90123.45", ts: "" },
+    { instId: "BTC-USDT", ts: "1760000000123" },
+  ])("rejects an invalid OKX index frame %j", async (info) => {
+    const feed = new CcxtOkxFeed({
+      wsClient: {
+        async watchOHLCV() { return []; },
+        async watchTicker() { return { info }; },
+      },
+    });
+    const stream = feed.streamDerivatives(OKX_EXCHANGE_MARKETS[0]!, ["index_price"]);
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow("Invalid OKX index-tickers");
+    await feed.close();
+  });
+
+  it("keeps concurrent OKX index and mark updates independent across successive frames", async () => {
+    const eth = OKX_EXCHANGE_MARKETS[1]!;
+    const ts = 1_760_000_000_000;
+    let marks = 0;
+    let indices = 0;
+    const feed = new CcxtOkxFeed({
+      wsClient: {
+        async watchOHLCV() { return []; },
+        async watchMarkPrice(symbol) {
+          expect(symbol).toBe("ETH/USDT:USDT");
+          if (++marks > 2) throw new Error("index stream did not advance");
+          return { markPrice: "3170.21", timestamp: ts + marks };
+        },
+        async watchTicker(symbol, params) {
+          expect(symbol).toBe("ETH/USDT");
+          expect(params.channel).toBe("index-tickers");
+          if (++indices > 2) throw new Error("mark stream did not advance");
+          return { indexPrice: "3167.04", timestamp: ts + 10 + indices };
+        },
+      },
+    });
+    const rows: DerivativeRecord[] = [];
+    for await (const record of feed.streamDerivatives(eth, ["index_price", "mark_price"])) {
+      rows.push(record);
+      if (rows.length === 4) break;
+    }
+    await feed.close();
+    expect(rows.map((r) => [r.kind, r.value, r.tsEvent]).sort()).toEqual([
+      ["index_price", "3167.04", ts + 11],
+      ["index_price", "3167.04", ts + 12],
+      ["mark_price", "3170.21", ts + 1],
+      ["mark_price", "3170.21", ts + 2],
+    ]);
+  });
+
+  it("propagates an OKX index disconnection even while the mark channel is silent", async () => {
+    const feed = new CcxtOkxFeed({
+      wsClient: {
+        async watchOHLCV() { return []; },
+        watchMarkPrice: () => new Promise<never>(() => {}),
+        async watchTicker() { throw new Error("index disconnected"); },
+      },
+    });
+    const stream = feed.streamDerivatives(OKX_EXCHANGE_MARKETS[0]!, ["mark_price", "index_price"]);
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow("index disconnected");
+    await feed.close();
   });
 
   // Scale: medium | Kind: regression | Provenance: P1-8-okx-stream-derivatives-lazy-ws-and-cleanup

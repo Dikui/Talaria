@@ -329,6 +329,45 @@ describe("L0 market ticker broadcasts and batch snapshots", () => {
     });
   });
 
+  it("preserves each instrument's last delta while the ticker subscriber is paused", async () => {
+    const ts = 1_700_000_000_000;
+    const ticker = (base: string, price: string): MarketTickerSnapshot => ({
+      instrumentId: `BINANCE:${base}-USDT-PERP`,
+      venue: "binance",
+      symbol: `${base}/USDT:USDT`,
+      contractType: "perpetual",
+      lastPrice: assertDecimalStr(price),
+      priceChangePct24h: assertDecimalStr("1"),
+      quoteVolume24h: assertDecimalStr("100000"),
+      tsEvent: ts,
+      tsAvailable: ts,
+    });
+    const resume = Promise.withResolvers<void>();
+    const sent = Promise.withResolvers<void>();
+    class DeltaFeed extends FixtureMarketFeed {
+      override async *streamMarketTickers() {
+        yield [ticker("BTC", "90000"), ticker("ETH", "3000")];
+        await resume.promise;
+        yield [ticker("BTC", "90001")];
+        yield [ticker("ETH", "3001")];
+        yield [ticker("BTC", "90002")]; // correction with the same timestamp
+        sent.resolve();
+      }
+    }
+    const df = new TalariaDataFoundation({ dataDir: makeTempDir(), feed: new DeltaFeed(), now: () => ts });
+    cleanups.push(() => df.close());
+    const iterator = df.subscribeMarketTickers(["binance"])[Symbol.asyncIterator]();
+    try {
+      expect((await iterator.next()).value).toHaveLength(2);
+      resume.resolve();
+      await sent.promise;
+      expect((await iterator.next()).value).toEqual([ticker("BTC", "90002"), ticker("ETH", "3001")]);
+    } finally {
+      resume.resolve();
+      await iterator.return?.();
+    }
+  });
+
   it("keeps L0 tickers strictly in memory without touching Archived Dataset or Viewing Cache", async () => {
     const dir = makeTempDir();
     const feed = new FixtureMarketFeed({

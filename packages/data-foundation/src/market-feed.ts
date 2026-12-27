@@ -111,6 +111,8 @@ export interface MarketFeed {
   ): AsyncIterable<MarketTickEvent>;
   /** True while a shared socket is probing/reconnecting on behalf of this stream. */
   probeBarConnection?(instrument: Instrument, timeframe: Timeframe): boolean;
+  /** The feed reports and recovers one outage covering all its live subscriptions. */
+  isSharedLinkUnavailable?(): boolean;
   streamDerivatives?(
     instrument: Instrument,
     kinds: readonly DerivativeKind[],

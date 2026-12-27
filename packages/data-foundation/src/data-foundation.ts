@@ -93,6 +93,7 @@ import {
 } from "./feed-microstructure-helpers.js";
 import {
   ExchangeAccessBlockedError,
+  UnsupportedDerivativeChannelError,
   extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
   isExchangeAccessBlockedError,
@@ -195,6 +196,8 @@ const MANUAL_RECONNECT_ABORT_REASON = "talaria_manual_reconnect";
 const DEFAULT_BAR_STREAM_MID_BAR_STALE_MS = 15_000;
 const DEFAULT_BAR_STREAM_MAX_SILENCE_MS = 30_000;
 const DEFAULT_DERIV_STALE_TIMEOUT_MS = 30_000;
+// An unchanged OKX index can go a minute between updates, including over the Hub.
+const DEFAULT_OKX_INDEX_STALE_TIMEOUT_MS = 75_000;
 const DEFAULT_AUX_WATCHDOG_INTERVAL_MS = 5_000;
 const DEFAULT_HOT_BACKLOG_THRESHOLD = 5_000;
 const RECONNECT_STORM_WINDOW_MS = 300_000;
@@ -346,6 +349,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly hotBacklogThreshold: number;
   private readonly downloadHotBacklogThreshold: number;
   private readonly derivStaleTimeoutMs: number;
+  private readonly okxIndexStaleTimeoutMs: number;
   private readonly auxStreamWatchdogIntervalMs: number;
   private readonly integrityGuard: DataIntegrityGuard;
   private readonly manifestStore: ManifestStore;
@@ -523,6 +527,10 @@ export class TalariaDataFoundation implements DataFoundation {
     this.derivStaleTimeoutMs = Math.max(
       0,
       options.derivStaleTimeoutMs ?? DEFAULT_DERIV_STALE_TIMEOUT_MS,
+    );
+    this.okxIndexStaleTimeoutMs = Math.max(
+      0,
+      options.derivStaleTimeoutMs ?? DEFAULT_OKX_INDEX_STALE_TIMEOUT_MS,
     );
     const minAuxTimeout = this.derivStaleTimeoutMs > 0
       ? this.derivStaleTimeoutMs
@@ -1347,6 +1355,7 @@ export class TalariaDataFoundation implements DataFoundation {
   private updateFeedStatus(
     streamKey: string,
     patch: Omit<FeedStreamStatus, "streamKey" | "updatedTs">,
+    healthOwner: "stream" | "shared" = "stream",
   ): void {
     const status: FeedStreamStatus = {
       streamKey,
@@ -1354,10 +1363,33 @@ export class TalariaDataFoundation implements DataFoundation {
       updatedTs: this.now(),
     };
     this.feedStatuses.set(streamKey, status);
-    this.mirrorFeedStatusToHealth(status);
+    if (healthOwner === "stream") this.mirrorFeedStatusToHealth(status);
     for (const listener of this.feedStatusListeners) {
       listener(status);
     }
+  }
+
+  private createSharedLinkGuard(streamKey: string): () => boolean {
+    let waiting = false;
+    return () => {
+      if (!this.feed.isSharedLinkUnavailable?.()) {
+        // Replay may finish just before the watchdog fires. Allow one check
+        // for the next live frame, then detect an independently stalled stream.
+        if (!waiting) return false;
+        waiting = false;
+        return this.feedStatuses.get(streamKey)?.mode === "RECONNECTING";
+      }
+      const previous = this.feedStatuses.get(streamKey);
+      if (previous?.mode === "LIVE") {
+        waiting = true;
+        this.updateFeedStatus(streamKey, {
+          ...previous,
+          mode: "RECONNECTING",
+          message: "Waiting for shared market data connection",
+        }, "shared");
+      }
+      return true;
+    };
   }
 
   private mirrorFeedStatusToHealth(status: FeedStreamStatus): void {
@@ -1861,15 +1893,22 @@ export class TalariaDataFoundation implements DataFoundation {
       this.ensureMarketTickerSupervisor(venue);
     }
 
-    const pendingByVenue = new Map<string, readonly MarketTickerSnapshot[]>();
-    const initial = this.getLatestMarketTickers().filter((snap) =>
-      want.has(snap.venue.toLowerCase()),
-    );
-    for (const snap of initial) {
-      const v = snap.venue.toLowerCase();
-      const existing = pendingByVenue.get(v);
-      pendingByVenue.set(v, existing ? [...existing, snap] : [snap]);
-    }
+    // Hub batches can contain independent deltas. Bound pending work to one
+    // complete row per instrument, including corrections at the same timestamp.
+    const pendingByVenue = new Map<string, Map<string, MarketTickerSnapshot>>();
+    const enqueue = (batch: readonly MarketTickerSnapshot[]): void => {
+      for (const snap of batch) {
+        const venue = snap.venue.toLowerCase();
+        if (!want.has(venue)) continue;
+        let pending = pendingByVenue.get(venue);
+        if (!pending) {
+          pending = new Map();
+          pendingByVenue.set(venue, pending);
+        }
+        pending.set(snap.instrumentId, snap);
+      }
+    };
+    enqueue(this.getLatestMarketTickers());
 
     let notify: (() => void) | null = null;
     const wake = () => {
@@ -1885,22 +1924,8 @@ export class TalariaDataFoundation implements DataFoundation {
     this.closeAbortController.signal.addEventListener("abort", wake, { once: true });
 
     const unsub = this.onMarketTickersUpdated((batch) => {
-      const grouped = new Map<string, MarketTickerSnapshot[]>();
-      for (const snap of batch) {
-        const v = snap.venue.toLowerCase();
-        if (!want.has(v)) continue;
-        const list = grouped.get(v);
-        if (list) {
-          list.push(snap);
-        } else {
-          grouped.set(v, [snap]);
-        }
-      }
-      if (grouped.size === 0) return;
-      for (const [v, list] of grouped.entries()) {
-        pendingByVenue.set(v, list);
-      }
-      wake();
+      enqueue(batch);
+      if (pendingByVenue.size > 0) wake();
     });
 
     try {
@@ -1909,9 +1934,7 @@ export class TalariaDataFoundation implements DataFoundation {
           const firstEntry = pendingByVenue.entries().next().value;
           if (!firstEntry) break;
           pendingByVenue.delete(firstEntry[0]);
-          if (firstEntry[1].length > 0) {
-            yield firstEntry[1];
-          }
+          yield Array.from(firstEntry[1].values());
           if (signal?.aborted || this.closed) {
             return;
           }
@@ -4739,10 +4762,13 @@ export class TalariaDataFoundation implements DataFoundation {
     if (!streamFn) {
       return;
     }
+    const indexOnly = instrument.venue === OKX_VENUE && kinds.length > 0 &&
+      kinds.every((kind) => kind === "index_price");
     yield* this.runSupervisedStream(
       `deriv:${instrumentId}`,
       instrument,
       "derivatives",
+      indexOnly ? this.okxIndexStaleTimeoutMs : this.derivStaleTimeoutMs,
       (sig) => streamFn.call(this.feed, instrument, kinds, sig),
       (record) =>
         this.persistDerivativeForTier(
@@ -4766,6 +4792,7 @@ export class TalariaDataFoundation implements DataFoundation {
     streamKey: string,
     instrument: Instrument,
     kind: FeedStreamStatus["kind"],
+    staleTimeoutMs: number,
     openStream: (sig?: AbortSignal, onConnected?: () => void) => AsyncIterable<T>,
     onRecord: (record: T) => Promise<void>,
     signal?: AbortSignal,
@@ -4777,8 +4804,6 @@ export class TalariaDataFoundation implements DataFoundation {
     const effectiveSignal = signal
       ? AbortSignal.any([this.closeAbortController.signal, signal])
       : this.closeAbortController.signal;
-
-    const staleTimeoutMs = kind === "derivatives" ? this.derivStaleTimeoutMs : 0;
 
     while (!this.closed && !effectiveSignal.aborted) {
       if (reconnectAttempt === 0 || shouldEmitReconnectStatus) {
@@ -4816,6 +4841,7 @@ export class TalariaDataFoundation implements DataFoundation {
         staleTimeoutMs > 0 &&
         this.auxStreamWatchdogIntervalMs > 0
       ) {
+        const waitForSharedLink = this.createSharedLinkGuard(streamKey);
         watchdogTimer = setInterval(() => {
           if (
             this.closed ||
@@ -4824,6 +4850,7 @@ export class TalariaDataFoundation implements DataFoundation {
           ) {
             return;
           }
+          if (waitForSharedLink()) return;
           const silentMs = this.now() - lastActivityTs;
           if (silentMs >= staleTimeoutMs) {
             stalledByWatchdog = true;
@@ -4914,6 +4941,21 @@ export class TalariaDataFoundation implements DataFoundation {
         }
         if (!stalledByWatchdog) {
           const message = error instanceof Error ? error.message : String(error);
+          if (error instanceof UnsupportedDerivativeChannelError) {
+            this.clearStreamHealthState(streamKey, "unsupported_derivative_channel");
+            this.health.recordComponentCheck({
+              componentId: `stream:${streamKey}`,
+              sourceLayer: "data-foundation",
+              status: "warn",
+              venue: instrument.venue,
+              instrumentId: instrument.instrumentId,
+              streamKey,
+              checkedTs: this.now(),
+              message,
+              details: { advisory: true },
+            });
+            return;
+          }
           if (isExchangeAccessBlockedError(error)) {
             reconnectAttempt = Math.max(reconnectAttempt, 1);
             this.updateFeedStatus(streamKey, {
@@ -5827,10 +5869,12 @@ export class TalariaDataFoundation implements DataFoundation {
                 };
 
                 if (self.feedMode === "LIVE" && self.barStreamWatchdogIntervalMs > 0) {
+                  const waitForSharedLink = self.createSharedLinkGuard(key);
                   watchdogTimer = setInterval(() => {
                     if (!isChannelActive() || attemptController.signal.aborted) {
                       return;
                     }
+                    if (waitForSharedLink()) return;
                     if (awaitingSharedRecovery) {
                       recoverStalledStream();
                       return;

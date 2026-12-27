@@ -3,6 +3,7 @@ import {
   ANOMALY_CATEGORIES,
   ANOMALY_SEVERITIES,
   buildAnomalyFingerprint,
+  isSharedMarketFeedAnomaly,
   type AnomalyCategory,
   type AnomalyListFilter,
   type AnomalyReportInput,
@@ -243,6 +244,7 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
   private readonly activeByFingerprint = new Map<string, InternalEntry>();
   private readonly activeByInstrument = new Map<string, Set<string>>();
   private readonly activeVenueWideByVenue = new Map<string, Set<string>>();
+  private readonly activeSharedFeed = new Set<string>();
   private resolvedRecords: SystemAnomalyRecord[] = [];
   private readonly checksByComponent = new Map<string, ComponentHealthCheck>();
   private readonly listeners = new Set<(event: SystemHealthEvent) => void>();
@@ -673,6 +675,14 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
       const matched: SystemAnomalyRecord[] = [];
       const seenFingerprints = new Set<string>();
 
+      for (const fp of this.activeSharedFeed) {
+        const record = this.activeByFingerprint.get(fp)?.record;
+        // A REST-only warning does not interrupt the live multiplexed feed.
+        if (record && (record.severity === "error" || record.severity === "critical")) {
+          matched.push(cloneRecord(record));
+        }
+      }
+
       const directSet = this.activeByInstrument.get(instrumentId);
       if (directSet !== undefined) {
         for (const fp of directSet) {
@@ -1083,6 +1093,10 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
   }
 
   private indexActiveEntry(record: SystemAnomalyRecord): void {
+    if (isSharedMarketFeedAnomaly(record)) {
+      this.activeSharedFeed.add(record.fingerprint);
+      return;
+    }
     if (record.instrumentId !== undefined) {
       let set = this.activeByInstrument.get(record.instrumentId);
       if (set === undefined) {
@@ -1104,6 +1118,7 @@ export class SystemHealthMonitor implements HealthReporter, HealthReader {
   }
 
   private unindexActiveEntry(record: SystemAnomalyRecord): void {
+    this.activeSharedFeed.delete(record.fingerprint);
     if (record.instrumentId !== undefined) {
       const set = this.activeByInstrument.get(record.instrumentId);
       if (set !== undefined) {

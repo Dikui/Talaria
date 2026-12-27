@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { buildAnomalyFingerprint, type SystemHealthEvent } from "@talaria/types";
+import { buildAnomalyFingerprint, isInstrumentAlertsPaused, type SystemHealthEvent } from "@talaria/types";
 import { SystemHealthMonitor } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -223,6 +223,31 @@ describe("@talaria/health SystemHealthMonitor", () => {
       instrumentId: "OKX:BTC-USDT-PERP",
     });
     expect(monitor.listAnomalies({ status: "active" })).toHaveLength(3);
+  });
+
+  it("pauses every venue only for a severe shared market feed failure and clears the pause on recovery", () => {
+    const monitor = createMonitor();
+    const report = {
+      category: "network", sourceLayer: "data-foundation", severity: "error",
+      streamKey: "feed:hub:connection", message: "shared connection", transient: false,
+    } as const;
+    const checkPause = (expected: boolean) => {
+      for (const instrument of ["BINANCE:BTC-USDT-PERP", "OKX:BTC-USDT-PERP"]) {
+        expect(monitor.getInstrumentHealth(instrument).pauseAlerts).toBe(expected);
+        expect(isInstrumentAlertsPaused(instrument, monitor.listAnomalies())).toBe(expected);
+      }
+    };
+    monitor.reportAnomaly({ ...report, code: "OTHER_NETWORK_ERROR" });
+    monitor.reportAnomaly({ ...report, code: "HUB_CONNECTION_LOST", severity: "warn" });
+    checkPause(false);
+    monitor.reportAnomaly({ ...report, code: "HUB_CONNECTION_LOST" });
+    checkPause(true);
+    monitor.resolveAnomaly({ code: "HUB_CONNECTION_LOST", immediate: true });
+    checkPause(false);
+    monitor.reportAnomaly({ ...report, code: "HUB_AUTH_FAILED", severity: "critical" });
+    checkPause(true);
+    monitor.resolveAnomaly({ code: "HUB_AUTH_FAILED", immediate: true });
+    checkPause(false);
   });
 
   it("aggregates >=2 concurrent venue connectivity failures into a single NET_VENUE_UNREACHABLE anomaly and recovers cleanly", () => {

@@ -79,6 +79,7 @@ export {
   ExchangeAccessBlockedError,
   MIN_RATE_LIMIT_BACKOFF_MS,
   RateLimitCooldownError,
+  UnsupportedDerivativeChannelError,
   extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
   getHeaderCaseInsensitive,

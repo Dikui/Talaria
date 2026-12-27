@@ -23,11 +23,13 @@ import {
   subDec,
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
+import { OkxIndexTickers, type OkxIndexTicker } from "./okx-index-tickers.js";
 import {
   DEFAULT_BATCH_REST_TIMEOUT_MS,
   DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
   buildCcxtProxyOptions,
   createProxiedFetch,
+  createProxiedWebSocket,
   resolveUpstreamProxyUrl,
   isRestResetOrTimeout,
   runWithRequestTimeout,
@@ -57,6 +59,7 @@ import type {
   MarketFeed,
   RawFundingRateEntry,
   RawOhlcvTuple,
+  WebSocketLike,
 } from "./market-feed.js";
 import {
   PERIODIC_DERIV_BUCKET_MS,
@@ -69,6 +72,7 @@ import {
 import {
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
   RateLimitCooldownError,
+  UnsupportedDerivativeChannelError,
   parseRateLimitErrorInfo,
   parseRetryAfterUntilTs,
   type HeadersLike,
@@ -145,9 +149,16 @@ export type OkxFetchLike = (
   text?(): Promise<string>;
 }>;
 
+interface OkxWsClient extends CcxtWsLike {
+  getUrl?(channel: string, access: string): string;
+  watchTicker?(symbol: string, params: { channel: "index-tickers" }): Promise<OkxIndexTicker>;
+  unWatchTicker?(symbol: string, params: { channel: "index-tickers" }): Promise<unknown>;
+}
+
 export interface CcxtOkxFeedOptions {
   readonly restClient?: CcxtRestLike;
-  readonly wsClient?: CcxtWsLike;
+  readonly wsClient?: OkxWsClient;
+  readonly indexWsFactory?: (url: string) => WebSocketLike;
   readonly fetchFn?: OkxFetchLike;
   readonly now?: () => number;
   readonly derivPollIntervalMs?: number;
@@ -395,7 +406,9 @@ function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
  */
 export class CcxtOkxFeed implements MarketFeed {
   private restClient: CcxtRestLike | null;
-  private wsClient: CcxtWsLike | null;
+  private wsClient: OkxWsClient | null;
+  private readonly indexTickers?: OkxIndexTickers;
+  private readonly injectedIndexReaders = new Map<string, number>();
   private readonly injectedRestOnly: boolean;
   private readonly injectedWsClient: boolean;
   private readonly hasCustomFetchFn: boolean;
@@ -446,6 +459,14 @@ export class CcxtOkxFeed implements MarketFeed {
     this.archiveTimeoutMs = options.archiveTimeoutMs ?? DEFAULT_OKX_ARCHIVE_TIMEOUT_MS;
     this.wsKeepAliveMs = Math.max(1_000, options.wsKeepAliveMs ?? 5_000);
     this.wsMaxPingPongMisses = Math.max(1, options.wsMaxPingPongMisses ?? 2);
+    if (options.indexWsFactory || options.wsClient?.getUrl || (!options.wsClient && !this.hasCustomFetchFn)) {
+      this.indexTickers = new OkxIndexTickers(() => {
+        const url = options.wsClient?.getUrl?.("index-tickers", "public") ?? "wss://ws.okx.com:8443/ws/v5/public";
+        return options.indexWsFactory?.(url) ?? createProxiedWebSocket(url, {
+          explicitProxy: this.wsProxyUrl ?? this.explicitProxyUrl,
+        });
+      }, this.wsKeepAliveMs, this.wsMaxPingPongMisses);
+    }
     this.enableTradeFormingBars = options.enableTradeFormingBars ?? true;
     this.tradeFormingThrottleMs = Math.max(0, options.tradeFormingThrottleMs ?? 50);
     this.health = options.health ?? NOOP_HEALTH_REPORTER;
@@ -491,7 +512,7 @@ export class CcxtOkxFeed implements MarketFeed {
     return this.restClient;
   }
 
-  private getWs(): CcxtWsLike {
+  private getWs(): OkxWsClient {
     if (!this.wsClient) {
       // CCXT Pro also loads markets over HTTPS. Override only the socket's agent.
       const targetUrl = "wss://ws.okx.com:8443/ws/v5/public";
@@ -507,9 +528,28 @@ export class CcxtOkxFeed implements MarketFeed {
         },
         ...this.resolveCcxtProxyOptions(wsOptions ? OKX_API_BASE : targetUrl),
         ...(wsOptions ? { options: { ws: { options: { agent: wsOptions.agent } } } } : {}),
-      }) as unknown as CcxtWsLike;
+      }) as unknown as OkxWsClient;
     }
     return this.wsClient;
+  }
+
+  private subscribeIndex(ws: OkxWsClient, underlying: string, pair: string, signal: AbortSignal) {
+    if (this.indexTickers) return this.indexTickers.subscribe(underlying, signal);
+    // Compatibility for injected clients exposing just the unified ticker API.
+    const watch = ws.watchTicker?.bind(ws);
+    if (!watch) return undefined;
+    const params = { channel: "index-tickers" } as const;
+    this.injectedIndexReaders.set(pair, (this.injectedIndexReaders.get(pair) ?? 0) + 1);
+    signal.addEventListener("abort", () => {
+      const remaining = (this.injectedIndexReaders.get(pair) ?? 1) - 1;
+      if (remaining > 0) {
+        this.injectedIndexReaders.set(pair, remaining);
+      } else {
+        this.injectedIndexReaders.delete(pair);
+        void ws.unWatchTicker?.(pair, params).catch(() => {});
+      }
+    }, { once: true });
+    return () => watch(pair, params);
   }
 
   private async resetWsClient(stalledWs: CcxtWsLike): Promise<void> {
@@ -2325,7 +2365,7 @@ export class CcxtOkxFeed implements MarketFeed {
     kinds: readonly DerivativeKind[],
     signal?: AbortSignal,
   ): AsyncIterable<DerivativeRecord> {
-    if (instrument.contractType === "spot" || signal?.aborted) {
+    if (this.closed || instrument.contractType === "spot" || signal?.aborted) {
       return;
     }
     const want = new Set(kinds);
@@ -2336,7 +2376,8 @@ export class CcxtOkxFeed implements MarketFeed {
     const streamSignal = streamController.signal;
     const queue: DerivativeRecord[] = [];
     let wake: (() => void) | null = null;
-    let drainWake: (() => void) | null = null;
+    // All concurrent producers must resume when the same batch has been consumed.
+    let drain: PromiseWithResolvers<void> | null = null;
     let streamError: unknown = null;
     const notifyWake = (): void => {
       const fn = wake;
@@ -2344,15 +2385,13 @@ export class CcxtOkxFeed implements MarketFeed {
       fn?.();
     };
     const notifyDrain = (): void => {
-      const fn = drainWake;
-      drainWake = null;
-      fn?.();
+      drain?.resolve();
+      drain = null;
     };
     const waitForDrain = async (): Promise<void> => {
       while (queue.length > 0 && !streamSignal.aborted) {
-        await new Promise<void>((resolve) => {
-          drainWake = resolve;
-        });
+        drain ??= Promise.withResolvers<void>();
+        await drain.promise;
       }
     };
     const pushItem = (rec: DerivativeRecord): void => {
@@ -2362,14 +2401,82 @@ export class CcxtOkxFeed implements MarketFeed {
     };
 
     const tasks: Promise<void>[] = [];
+    const canWatch = !this.hasCustomFetchFn || this.injectedWsClient;
+    const pair = `${instrument.baseAsset}/${instrument.quoteAsset}`;
+    const underlying = toOkxUnderlying(instrument);
+    const watchIndex = want.has("index_price") && (canWatch || this.indexTickers)
+      ? this.subscribeIndex(ws, underlying, pair, streamSignal)
+      : undefined;
+    const onWsFailure = (err: unknown): void => {
+      if (streamSignal.aborted) return;
+      streamError = err;
+      streamController.abort();
+      notifyWake();
+      notifyDrain();
+    };
+
+    // OKX publishes idxPx under the underlying pair, not the perpetual's mark-price.
+    if (watchIndex) {
+      tasks.push(
+        (async () => {
+          while (!streamSignal.aborted) {
+            this.throwIfOkxRateLimited(`index-tickers:${underlying}`);
+            const raced = await raceWithAbort(
+              watchIndex(),
+              streamSignal,
+            ).catch((err) => this.handleOkxCcxtRateLimitError(err));
+            if (raced.aborted || streamSignal.aborted) break;
+            const ticker = raced.value;
+            const tsEvent = parseSafeInt(ticker.info?.ts ?? ticker.timestamp);
+            const value = safeOkxNonNegDecimal(ticker.info?.idxPx ?? ticker.indexPrice);
+            if (
+              (ticker.info?.instId !== undefined && ticker.info.instId !== underlying) ||
+              (ticker.symbol !== undefined && ticker.symbol !== pair) ||
+              tsEvent === null || tsEvent === 0 || value === undefined || value === "0"
+            ) {
+              throw new Error(`Invalid OKX index-tickers update for ${underlying}`);
+            }
+            this.resolveOkxRateLimitIfClear();
+            pushItem(DerivativeRecordSchema.parse({
+              instrumentId: instrument.instrumentId,
+              kind: "index_price",
+              tsEvent,
+              tsAvailable: this.now(),
+              value,
+            }));
+            await waitForDrain();
+          }
+        })().catch((error: unknown) => {
+          if (error instanceof ccxt.BadSymbol) {
+            error = new UnsupportedDerivativeChannelError(error.message);
+          }
+          if (error instanceof UnsupportedDerivativeChannelError && tasks.length > 1) {
+            // Direct mode reads several derivative kinds in one iterator.
+            this.health.recordComponentCheck({
+              componentId: `feed:okx:index_price:${instrument.instrumentId}`,
+              sourceLayer: "data-foundation",
+              status: "warn",
+              venue: OKX_VENUE,
+              instrumentId: instrument.instrumentId,
+              checkedTs: this.now(),
+              message: error.message,
+              details: { advisory: true },
+            });
+            return;
+          }
+          onWsFailure(error);
+        }),
+      );
+    }
+
     const needWsMarkLoop =
       want.has("mark_price") ||
-      want.has("index_price") ||
+      (want.has("index_price") && !watchIndex) ||
       want.has("premium_index") ||
       want.has("funding_rate");
     const shouldRunWsMarkLoop =
       needWsMarkLoop &&
-      (!this.hasCustomFetchFn || this.injectedWsClient) &&
+      canWatch &&
       Boolean(ws.watchMarkPrice || ws.watchFundingRate);
 
     // Mark / Index / Funding WS loop
@@ -2381,9 +2488,14 @@ export class CcxtOkxFeed implements MarketFeed {
               this.throwIfOkxRateLimited(`watchMarkPrice:${instrument.symbol}`);
               let update: RawFundingRateEntry;
               try {
-                update = ws.watchMarkPrice
-                  ? await ws.watchMarkPrice(instrument.symbol)
-                  : await ws.watchFundingRate!(instrument.symbol);
+                const raced = await raceWithAbort(
+                  ws.watchMarkPrice
+                    ? ws.watchMarkPrice(instrument.symbol)
+                    : ws.watchFundingRate!(instrument.symbol),
+                  streamSignal,
+                );
+                if (raced.aborted) break;
+                update = raced.value;
                 this.resolveOkxRateLimitIfClear();
               } catch (err) {
                 this.handleOkxCcxtRateLimitError(err);
@@ -2410,7 +2522,7 @@ export class CcxtOkxFeed implements MarketFeed {
               }
               if (update.indexPrice !== undefined) {
                 indexDec = alignPriceToTick(update.indexPrice, instrument.priceTick);
-                if (want.has("index_price")) {
+                if (want.has("index_price") && !watchIndex) {
                   pushItem(
                     DerivativeRecordSchema.parse({
                       instrumentId: instrument.instrumentId,
@@ -2460,12 +2572,7 @@ export class CcxtOkxFeed implements MarketFeed {
               await waitForDrain();
             }
           } catch (err) {
-            if (!streamSignal.aborted) {
-              streamError = err;
-              streamController.abort();
-              notifyWake();
-              notifyDrain();
-            }
+            onWsFailure(err);
           }
         })(),
       );
@@ -2642,13 +2749,14 @@ export class CcxtOkxFeed implements MarketFeed {
       notifyDrain();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
+    this.closeController.signal.addEventListener("abort", onAbort, { once: true });
 
     try {
-      while (!signal?.aborted) {
+      while (!this.closed && !signal?.aborted) {
         while (queue.length > 0) {
           const next = queue.shift()!;
           yield next;
-          if (signal?.aborted) return;
+          if (this.closed || signal?.aborted) return;
         }
         notifyDrain();
         if (streamError) {
@@ -2666,6 +2774,7 @@ export class CcxtOkxFeed implements MarketFeed {
       }
     } finally {
       signal?.removeEventListener("abort", onAbort);
+      this.closeController.signal.removeEventListener("abort", onAbort);
       streamController.abort();
       notifyDrain();
       await Promise.allSettled(tasks);
@@ -2952,6 +3061,7 @@ export class CcxtOkxFeed implements MarketFeed {
   async close(): Promise<void> {
     this.closed = true;
     this.closeController.abort();
+    this.indexTickers?.close();
     await this.wsClient?.close?.();
     await this.restClient?.close?.();
   }
