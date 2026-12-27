@@ -4,20 +4,16 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { WebSocket, WebSocketServer } from "ws";
 import {
-  ExchangeAccessBlockedError,
   HUB_API_PATHS,
   HUB_PING_INTERVAL_MS,
   HUB_PONG_TIMEOUT_MS,
   HUB_RETENTION_MS,
   HUB_WS_PATH,
   HubClientFrameSchema,
-  RateLimitCooldownError,
+  attachWebSocketKeepalive,
   deriveCoverageFromBars,
-  extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
-  parseExchangeAccessBlockedStatus,
   parseHubChannel,
-  parseRateLimitErrorInfo,
   type HubBarsResponse,
   type HubDerivativesResponse,
   type HubHealthResponse,
@@ -38,7 +34,7 @@ import {
   type MarketTickerSnapshot,
   type Timeframe,
 } from "@talaria/types";
-import { MarketHubCollector } from "./collector.js";
+import { MarketHubCollector, type UpstreamFailure } from "./collector.js";
 import type { HubCollectorConfig, HubConfig } from "./config.js";
 import { RingBufferStore, type BufferedHubEvent } from "./ring-buffer-store.js";
 import { FixedWindowRateLimiter, ShortTtlCache } from "./ttl-cache.js";
@@ -72,9 +68,7 @@ interface WsClientSession {
   replayTargetSeq: number;
   lastEmittedReplaySeq: number;
   pendingLiveQueue: HubServerFrame[];
-  awaitingPong: boolean;
-  pingTimer: ReturnType<typeof setInterval> | null;
-  pongTimer: ReturnType<typeof setTimeout> | null;
+  readonly keepalive: ReturnType<typeof attachWebSocketKeepalive>;
   closed: boolean;
 }
 
@@ -105,6 +99,7 @@ export interface MarketHubServerOptions {
   readonly now?: () => number;
   readonly reconnectBaseMs?: number;
   readonly reconnectMaxMs?: number;
+  readonly disconnectGraceMs?: number;
 }
 
 export interface StartedMarketHubServer {
@@ -219,23 +214,10 @@ function parseDerivativeKinds(url: URL): DerivativeKind[] {
   return [...unique];
 }
 
-function mapUpstreamErrorToHttp(err: unknown, nowTs: number): HttpError {
-  const message = err instanceof Error ? err.message : String(err);
-  const accessStatus = parseExchangeAccessBlockedStatus(err);
-  if (accessStatus !== null || err instanceof ExchangeAccessBlockedError) {
-    const code = accessStatus === 451 ? "EXCHANGE_GEO_BLOCKED" : "EXCHANGE_ACCESS_FORBIDDEN";
-    return new HttpError(accessStatus === 451 ? 451 : 403, code, message);
-  }
-  const rateInfo = parseRateLimitErrorInfo(err, nowTs);
-  if (rateInfo || err instanceof RateLimitCooldownError) {
-    const retryUntilTs = extractRetryUntilTsFromError(err, nowTs) ?? rateInfo?.retryUntilTs;
-    const retryAfterSec =
-      retryUntilTs !== undefined && retryUntilTs > nowTs
-        ? Math.ceil((retryUntilTs - nowTs) / 1_000)
-        : 60;
-    return new HttpError(429, rateInfo?.code ?? "RATE_LIMIT_EXCEEDED", message, retryAfterSec);
-  }
-  return new HttpError(502, "UPSTREAM_ERROR", message);
+function mapUpstreamErrorToHttp(failure: UpstreamFailure, nowTs: number): HttpError {
+  const { status, code, message, retryUntilTs } = failure;
+  const retryAfterSec = retryUntilTs === undefined ? undefined : Math.max(1, Math.ceil((retryUntilTs - nowTs) / 1_000));
+  return new HttpError(status, code, message, retryAfterSec);
 }
 
 function buildConfigOptions(config: HubConfig): MarketHubServerOptions {
@@ -339,6 +321,8 @@ export class MarketHubServer {
       ...(options.instruments ? { instruments: options.instruments } : {}),
       ...(options.collectorConfig ? { collectorConfig: options.collectorConfig } : {}),
       instrumentsCacheTtlMs: this.instrumentsCacheTtlMs,
+      getHeadSeq: () => this.store.headSeq,
+      disconnectGraceMs: options.disconnectGraceMs,
       healthMonitor: this.healthMonitor,
       now: this.now,
       ...(options.reconnectBaseMs !== undefined ? { reconnectBaseMs: options.reconnectBaseMs } : {}),
@@ -510,74 +494,36 @@ export class MarketHubServer {
       replayTargetSeq: 0,
       lastEmittedReplaySeq: 0,
       pendingLiveQueue: [],
-      awaitingPong: false,
-      pingTimer: null,
-      pongTimer: null,
+      keepalive: attachWebSocketKeepalive(ws, {
+        pingIntervalMs: this.pingIntervalMs,
+        pongTimeoutMs: this.pongWaitMs,
+        onTimeout: () => ws.terminate(),
+      }),
       closed: false,
     };
     this.clients.add(session);
-
-    const startPingLoop = (): void => {
-      session.pingTimer = setInterval(() => {
-        if (session.closed || ws.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        if (session.awaitingPong) {
-          return;
-        }
-        session.awaitingPong = true;
-        try {
-          ws.ping();
-        } catch {
-          ws.terminate();
-          return;
-        }
-        session.pongTimer = setTimeout(() => {
-          if (session.awaitingPong && !session.closed) {
-            ws.terminate();
-          }
-        }, this.pongWaitMs);
-        session.pongTimer.unref?.();
-      }, this.pingIntervalMs);
-      session.pingTimer.unref?.();
-    };
-
-    ws.on("pong", () => {
-      session.awaitingPong = false;
-      if (session.pongTimer) {
-        clearTimeout(session.pongTimer);
-        session.pongTimer = null;
-      }
-    });
 
     ws.on("message", (data) => {
       this.handleClientMessage(session, data);
     });
 
-    const cleanup = (): void => {
+    const cleanup = (disconnected: boolean): void => {
       if (session.closed) {
         return;
       }
       session.closed = true;
-      if (session.pingTimer) {
-        clearInterval(session.pingTimer);
-        session.pingTimer = null;
-      }
-      if (session.pongTimer) {
-        clearTimeout(session.pongTimer);
-        session.pongTimer = null;
-      }
+      session.keepalive.dispose();
       this.clients.delete(session);
       for (const ch of session.subscriptions) {
-        this.collector.releaseChannel(ch);
+        this.collector.releaseChannel(ch, disconnected);
       }
       session.subscriptions.clear();
       session.lastTickerBatches.clear();
       session.pendingLiveQueue.length = 0;
     };
 
-    ws.on("close", cleanup);
-    ws.on("error", cleanup);
+    ws.on("close", (code) => cleanup(code !== 1000));
+    ws.on("error", () => cleanup(true));
 
     this.sendFrame(session, {
       type: "welcome",
@@ -588,7 +534,7 @@ export class MarketHubServer {
       type: "health",
       venues: this.collector.getVenueHealthMap(),
     });
-    startPingLoop();
+    session.keepalive.start();
   }
 
   private handleClientMessage(session: WsClientSession, rawData: unknown): void {
@@ -675,12 +621,13 @@ export class MarketHubServer {
       return;
     }
 
+    const backfillChannels: string[] = [];
     for (const ch of validChannels) {
       session.lastTickerBatches.delete(ch.channel);
       session.lastHealthSignature = undefined;
       if (!session.subscriptions.has(ch.channel)) {
         session.subscriptions.add(ch.channel);
-        this.collector.retainChannel(ch);
+        if (!this.collector.retainChannel(ch, frame.lastSeq)) backfillChannels.push(ch.channel);
       }
     }
 
@@ -697,6 +644,7 @@ export class MarketHubServer {
       hubBootId: this.store.hubBootId,
       fromSeq,
       toSeq: replayTargetSeq,
+      ...(backfillChannels.length ? { backfillChannels } : {}),
     });
 
     this.runChunkedReplay(session, replayChannels, fromSeq, replayTargetSeq);
@@ -1055,9 +1003,9 @@ export class MarketHubServer {
             for (const inst of discovered) {
               this.collector.registerInstrument(inst);
             }
-            this.collector.recordUpstreamHttpSuccess(venue, "http:instruments");
+            this.collector.recordUpstreamHttpSuccess(venue, `http:instruments:${venue}`);
           } catch (err) {
-            this.collector.recordUpstreamHttpFailure(venue, "http:instruments", err);
+            this.collector.recordUpstreamHttpFailure(venue, `http:instruments:${venue}`, err);
             // Fall back to already-registered catalog entries for this venue only.
           }
         }
@@ -1077,8 +1025,8 @@ export class MarketHubServer {
       inst = await this.collector.resolveInstrument(instrumentId);
     } catch (err) {
       const venue = extractVenueFromInstrumentId(instrumentId) ?? "unknown";
-      this.collector.recordUpstreamHttpFailure(venue, "http:instruments", err);
-      throw mapUpstreamErrorToHttp(err, this.now());
+      const failure = this.collector.recordUpstreamHttpFailure(venue, `http:instruments:${venue}`, err);
+      throw mapUpstreamErrorToHttp(failure, this.now());
     }
     if (!inst) {
       throw new HttpError(404, "INSTRUMENT_NOT_FOUND", `Unknown instrument: ${instrumentId}`);
@@ -1102,13 +1050,15 @@ export class MarketHubServer {
       throw new HttpError(400, "BAD_REQUEST", "untilTs must be >= sinceTs");
     }
 
-    const cacheKey = `bars|${instrumentId}|${timeframe}|${sinceTs ?? ""}|${untilTs ?? ""}|${limit ?? ""}`;
+    const strictSince = url.searchParams.get("strictSince") === "true";
+    const cacheKey = `bars|${instrumentId}|${timeframe}|${sinceTs ?? ""}|${untilTs ?? ""}|${limit ?? ""}|${strictSince}`;
 
     return await this.cache.getOrLoad(cacheKey, this.barsCacheTtlMs, async () => {
       const inst = await this.resolveInstrumentOrThrow(instrumentId);
       const venue = inst.venue.toLowerCase();
       const feed = this.collector.getFeedForVenue(venue);
       const queryOpts = {
+        ...(strictSince ? { strictSince } : {}),
         ...(sinceTs !== undefined ? { sinceTs } : {}),
         ...(untilTs !== undefined ? { untilTs } : {}),
         ...(limit !== undefined ? { limit } : {}),
@@ -1117,7 +1067,10 @@ export class MarketHubServer {
         const result = feed.fetchHistoricalBarsWithMeta
           ? await feed.fetchHistoricalBarsWithMeta(inst, timeframe, queryOpts)
           : { bars: await feed.fetchHistoricalBars(inst, timeframe, queryOpts) };
-        const strictBars = result.bars.filter((bar) => bar.instrumentId === instrumentId);
+        const strictBars = result.bars.filter((bar) =>
+          bar.instrumentId === instrumentId && bar.timeframe === timeframe &&
+          (!strictSince || sinceTs === undefined || bar.tsEvent >= sinceTs),
+        );
         const coveredRanges =
           result.coveredRanges ?? deriveCoverageFromBars(strictBars);
         this.collector.recordUpstreamHttpSuccess(venue, `http:bars:${instrumentId}`);
@@ -1130,7 +1083,7 @@ export class MarketHubServer {
           updatedTs: this.now(),
         };
       } catch (err) {
-        this.collector.recordUpstreamHttpFailure(venue, `http:bars:${instrumentId}`, err);
+        const failure = this.collector.recordUpstreamHttpFailure(venue, `http:bars:${instrumentId}`, err);
         const fallback = this.store.queryBufferedClosedBars({
           instrumentId,
           timeframe,
@@ -1148,7 +1101,7 @@ export class MarketHubServer {
             updatedTs: this.now(),
           };
         }
-        throw mapUpstreamErrorToHttp(err, this.now());
+        throw mapUpstreamErrorToHttp(failure, this.now());
       }
     });
   }
@@ -1183,7 +1136,9 @@ export class MarketHubServer {
           ...(limit !== undefined ? { limit } : {}),
           ...(granularity !== undefined ? { granularity } : {}),
         });
-        const strictRows = rows.filter((row) => row.instrumentId === instrumentId);
+        const strictRows = rows.filter((row) =>
+          row.instrumentId === instrumentId && (!sortedKinds.length || sortedKinds.includes(row.kind)),
+        );
         this.collector.recordUpstreamHttpSuccess(venue, `http:derivatives:${instrumentId}`);
         return {
           instrumentId,
@@ -1193,7 +1148,7 @@ export class MarketHubServer {
           updatedTs: this.now(),
         };
       } catch (err) {
-        this.collector.recordUpstreamHttpFailure(venue, `http:derivatives:${instrumentId}`, err);
+        const failure = this.collector.recordUpstreamHttpFailure(venue, `http:derivatives:${instrumentId}`, err);
         const fallback = this.store.queryBufferedDerivatives({
           instrumentId,
           kinds: sortedKinds,
@@ -1210,7 +1165,7 @@ export class MarketHubServer {
             updatedTs: this.now(),
           };
         }
-        throw mapUpstreamErrorToHttp(err, this.now());
+        throw mapUpstreamErrorToHttp(failure, this.now());
       }
     });
   }
@@ -1250,14 +1205,14 @@ export class MarketHubServer {
         const strictTickers: MarketTickerSnapshot[] = fetched.filter(
           (snap) => snap.venue.toLowerCase() === venue,
         );
-        this.collector.recordUpstreamHttpSuccess(venue, "http:tickers");
+        this.collector.recordUpstreamHttpSuccess(venue, `http:tickers:${venue}`);
         return {
           venue,
           tickers: strictTickers,
           updatedTs: this.now(),
         };
       } catch (err) {
-        this.collector.recordUpstreamHttpFailure(venue, "http:tickers", err);
+        const failure = this.collector.recordUpstreamHttpFailure(venue, `http:tickers:${venue}`, err);
         if (latest.tickers.length > 0) {
           return {
             venue,
@@ -1265,7 +1220,7 @@ export class MarketHubServer {
             updatedTs: latest.updatedTs,
           };
         }
-        throw mapUpstreamErrorToHttp(err, this.now());
+        throw mapUpstreamErrorToHttp(failure, this.now());
       }
     });
   }
@@ -1282,14 +1237,7 @@ export class MarketHubServer {
     }
 
     for (const session of [...this.clients]) {
-      if (session.pingTimer) {
-        clearInterval(session.pingTimer);
-        session.pingTimer = null;
-      }
-      if (session.pongTimer) {
-        clearTimeout(session.pongTimer);
-        session.pongTimer = null;
-      }
+      session.keepalive.dispose();
       session.closed = true;
       session.pendingLiveQueue.length = 0;
       try {

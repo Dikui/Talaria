@@ -67,6 +67,7 @@ interface StartedHubLike {
   readonly wsUrl: string;
   readonly hubBootId: string;
   readonly store: {
+    readonly headSeq: number;
     append(event: {
       readonly channel: string;
       readonly venue: string;
@@ -370,25 +371,26 @@ function queryPitBars(
   });
 }
 
+class LocalHubSocket extends EventTarget {
+  readonly sent: string[] = [];
+  send(data: string) { this.sent.push(data); }
+  ping() {}
+  close() { this.dispatchEvent(new Event("close")); }
+  receive(frame: object) {
+    this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }));
+  }
+  welcome() {
+    this.dispatchEvent(new Event("open"));
+    this.receive({ type: "welcome", hubBootId: "same-hub", headSeq: 0 });
+  }
+}
+
 describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
   it("attributes a shared outage to the Hub once, retaining all streams and pausing alerts through replay", async () => {
     // Simulate a tunnel reset lasting longer than both 30s stream watchdogs.
     vi.useFakeTimers({ now: BASE_15M_TS });
     cleanups.push(() => { vi.useRealTimers(); });
-    class Socket extends EventTarget {
-      readonly sent: string[] = [];
-      send(data: string) { this.sent.push(data); }
-      ping() {}
-      close() { this.dispatchEvent(new Event("close")); }
-      receive(frame: object) {
-        this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(frame) }));
-      }
-      welcome() {
-        this.dispatchEvent(new Event("open"));
-        this.receive({ type: "welcome", hubBootId: "same-hub", headSeq: 0 });
-      }
-    }
-    const sockets: Socket[] = [];
+    const sockets: LocalHubSocket[] = [];
     const health = new SystemHealthMonitor();
     cleanups.push(() => health.close());
     const fetch = vi.fn(async () => { throw new Error("Unexpected HTTP backfill"); });
@@ -399,7 +401,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
       fetch,
       reconnectBaseMs: 44_900,
       wsFactory: () => {
-        const socket = new Socket();
+        const socket = new LocalHubSocket();
         sockets.push(socket);
         return socket;
       },
@@ -459,6 +461,70 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     expect(health.listAnomalies().map((a) => a.code)).toEqual(["HUB_CONNECTION_LOST"]);
   });
 
+  it("uses one gap queue for incomplete replay, HTTP failure and later live bars", async () => {
+    const start = BASE_15M_TS;
+    vi.useFakeTimers({ now: start + 3 * ONE_MIN_MS });
+    cleanups.push(() => { vi.useRealTimers(); });
+    const sockets: LocalHubSocket[] = [];
+    const bar = (offset: number) => make1mBar({
+      tsEvent: start + offset * ONE_MIN_MS, open: "91000", high: "91001", low: "91000", close: "91001",
+    });
+    const fetch = vi.fn(async (url: string) => {
+      if (!url.includes("/bars?")) throw new Error(`Unexpected request: ${url}`);
+      if (fetch.mock.calls.length === 1) throw new Error("history unavailable");
+      return { ok: true, status: 200, json: async () => ({ bars: [bar(0), bar(1)], degraded: false }) };
+    });
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: "https://hub.invalid", authToken: TOKEN, fetch, reconnectBaseMs: 25,
+      wsFactory: () => {
+        const socket = new LocalHubSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    const df = new TalariaDataFoundation({
+      dataDir: makeTempDir(), feed, gapRetryBaseMs: 100, gapRetryMaxMs: 100,
+    });
+    cleanups.push(() => df.close());
+    const ac = new AbortController();
+    const channel = formatBarChannel(BINANCE_ID, "1m");
+    const reader = df.subscribeRealtime(BINANCE_ID, "1m", {
+      signal: ac.signal, healPreSubscriptionGap: false,
+    })[Symbol.asyncIterator]();
+    cleanups.push(() => ac.abort());
+    const first = reader.next();
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[0]!.welcome();
+    sockets[0]!.receive({ type: "event", seq: 1, channel, payload: makeTick(bar(0)), tsAvailable: bar(0).tsAvailable });
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await first).value.tsEvent).toBe(start);
+    sockets[0]!.close();
+    await vi.advanceTimersByTimeAsync(25);
+    const resumed = sockets[1]!;
+    resumed.welcome();
+    resumed.receive({
+      type: "replay_start", hubBootId: "same-hub", fromSeq: 2, toSeq: 1, backfillChannels: [channel],
+    });
+    resumed.receive({ type: "replay_complete", hubBootId: "same-hub", headSeq: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(df.getFeedStatuses()[0]?.mode).toBe("STALE");
+    expect(feed.isSharedLinkUnavailable()).toBe(false);
+    const next = reader.next();
+    resumed.receive({ type: "event", seq: 2, channel, payload: makeTick(bar(2)), tsAvailable: bar(2).tsAvailable });
+    await vi.advanceTimersByTimeAsync(20);
+    expect((await next).value.tsEvent).toBe(bar(2).tsEvent);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const query = new URL(fetch.mock.calls[1]![0]).searchParams;
+    expect(query.get("sinceTs")).toBe(String(start));
+    expect(query.get("strictSince")).toBe("true");
+    expect(df.getFeedStatuses()[0]?.mode).toBe("LIVE");
+    expect((await queryPitBars(df, BINANCE_ID, "1m", Date.now())).bars.map((b) => b.tsEvent))
+      .toEqual([bar(0).tsEvent, bar(1).tsEvent, bar(2).tsEvent]);
+  });
+
   it("recovers from forced WSS disconnect and simulated 10-minute laptop sleep via seq replay with zero duplicates, gaps, or HTTP bar fetches", async () => {
     const hubMod = await loadHubModule();
     const WsCtor = loadWsCtor();
@@ -476,12 +542,14 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     });
     cleanups.push(() => hub.close());
 
+    let online = true;
     const sockets: TestWsLike[] = [];
     const stack = await createLocalStack({
       hubUrl: hub.baseUrl,
       authToken: TOKEN,
       now: () => nowTs,
       wsFactory: (url, headers) => {
+        if (!online) throw new Error("laptop offline");
         const ws = new WsCtor(url, { headers });
         sockets.push(ws);
         return ws;
@@ -508,7 +576,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     });
 
     // (a) Forced WSS disconnect -> 2 missed closed bars replayed cleanly with 0 HTTP fetches.
-    const ch = formatBarChannel(BINANCE_ID, "1m");
+    online = false;
     sockets[0]!.terminate();
     await waitForCondition(() => !stack.feed.isConnected);
     for (let i = 1; i <= 2; i += 1) {
@@ -519,15 +587,11 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
         low: "94995.0",
         close: `9501${i}.1`,
       });
-      hub.store.append({
-        channel: ch,
-        venue: "binance",
-        kind: "bar",
-        tsEvent: b.tsEvent,
-        tsAvailable: b.tsAvailable,
-        payload: makeTick(b),
-      });
+      binance.barQueue(BINANCE_ID, "1m").push(makeTick(b));
     }
+    await waitForCondition(() => hub.store.headSeq === 3, 1_000);
+    expect(stack.feed.isConnected).toBe(false);
+    online = true;
     await waitForCondition(async () => {
       const snap = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", nowTs);
       return snap.bars.length === 3 && stack.feed.lastSeq === 3;
@@ -535,6 +599,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
 
     // (b) Simulated 10-minute laptop sleep/wake -> 10 closed 1m bars buffered & caught up <2s.
     const socketBeforeSleep = sockets[sockets.length - 1]!;
+    online = false;
     socketBeforeSleep.terminate();
     await waitForCondition(() => !stack.feed.isConnected);
     const wakeStart = Date.now();
@@ -546,15 +611,11 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
         low: "95000.0",
         close: `${95015 + i}.4`,
       });
-      hub.store.append({
-        channel: ch,
-        venue: "binance",
-        kind: "bar",
-        tsEvent: b.tsEvent,
-        tsAvailable: b.tsAvailable,
-        payload: makeTick(b),
-      });
+      binance.barQueue(BINANCE_ID, "1m").push(makeTick(b));
     }
+    await waitForCondition(() => hub.store.headSeq === 13, 1_000);
+    expect(stack.feed.isConnected).toBe(false);
+    online = true;
 
     await waitForCondition(async () => {
       const snap = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", nowTs);
@@ -673,7 +734,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     });
 
     expect(stack.feed.hubBootId).toBe(hub2.hubBootId);
-    expect(binance.barFetchCalls.length).toBeGreaterThanOrEqual(1);
+    expect(binance.barFetchCalls).toHaveLength(1);
 
     // Earlier Point-in-Time Snapshot MUST still return the original revision of bar1!
     const earlierPit = await queryPitBars(stack.dataFoundation, BINANCE_ID, "1m", bar1InitialAvail);

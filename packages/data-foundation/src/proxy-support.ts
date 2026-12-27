@@ -986,7 +986,6 @@ interface UndiciModuleLike {
   readonly ping?: (ws: unknown, payload?: Buffer) => void;
 }
 
-const undiciManagedSockets = new WeakSet<object>();
 const undiciPongHandlers = new Map<object, () => void>();
 let undiciPongSubscribed = false;
 
@@ -1351,6 +1350,7 @@ export function createProxiedFetch(
 }
 
 export interface ProxiedWebSocketOptions {
+  readonly headers?: Readonly<Record<string, string>>;
   readonly explicitProxy?: string | null;
   readonly env?: NodeJS.ProcessEnv;
   readonly noProxy?: string;
@@ -1408,8 +1408,8 @@ export function attachWebSocketKeepalive(
   const undiciMod = hasNativePing ? null : loadCcxtUndiciModule();
   const isUndiciPingable =
     !hasNativePing &&
-    undiciManagedSockets.has(socket) &&
-    typeof undiciMod?.ping === "function";
+    typeof undiciMod?.ping === "function" &&
+    !!undiciMod.WebSocket && socket instanceof undiciMod.WebSocket;
 
   if (!hasNativePing && !isUndiciPingable) {
     return { start: () => {}, dispose: () => {} };
@@ -1548,37 +1548,22 @@ export function createProxiedWebSocket(
     env,
   });
   const undiciMod = loadCcxtUndiciModule();
-  const WsCtor = undiciMod?.WebSocket ?? WebSocket;
-  const trackSocket = (sock: WebSocket): WebSocket => {
-    if (undiciMod?.WebSocket && WsCtor === undiciMod.WebSocket) {
-      undiciManagedSockets.add(sock);
+  const headers = options.headers;
+  if (!undiciMod?.WebSocket) {
+    if (headers && Object.keys(headers).length > 0) {
+      throw new Error("Cannot send authenticated WebSocket headers without undici");
     }
-    return sock;
-  };
-
-  if (!proxyUrl || shouldBypassProxy(wsUrl, noProxy)) {
-    if (options.explicitProxy === null || shouldBypassProxy(wsUrl, noProxy)) {
-      const directDispatcher = getDirectUndiciDispatcher();
-      if (directDispatcher) {
-        return trackSocket(
-          new (WsCtor as unknown as new (url: string, opts: unknown) => WebSocket)(wsUrl, {
-            dispatcher: directDispatcher,
-          }),
-        );
-      }
-    }
-    return trackSocket(new WsCtor(wsUrl));
+    return new WebSocket(wsUrl);
   }
 
-  const dispatcher = getCachedUndiciProxyDispatcher(proxyUrl);
-  if (dispatcher) {
-    return trackSocket(
-      new (WsCtor as unknown as new (url: string, opts: unknown) => WebSocket)(wsUrl, {
-        dispatcher,
-      }),
-    );
-  }
-  return trackSocket(new WsCtor(wsUrl));
+  const direct = options.explicitProxy === null || shouldBypassProxy(wsUrl, noProxy);
+  const dispatcher = direct
+    ? getDirectUndiciDispatcher()
+    : proxyUrl ? getCachedUndiciProxyDispatcher(proxyUrl) : undefined;
+  return new undiciMod.WebSocket(wsUrl, {
+    ...(dispatcher ? { dispatcher } : {}),
+    ...(headers ? { headers } : {}),
+  });
 }
 
 export function isRestResetOrTimeout(error: unknown): boolean {

@@ -74,6 +74,7 @@ export {
   timeframeToMs,
   utcMonthKey,
 } from "./decimal-normalize.js";
+export { sleepWithAbort } from "./feed-microstructure-helpers.js";
 export {
   DEFAULT_RATE_LIMIT_BACKOFF_MS,
   ExchangeAccessBlockedError,
@@ -155,6 +156,7 @@ export {
   ConnectSocks5ProxyAgent,
   DEFAULT_BATCH_REST_TIMEOUT_MS,
   DEFAULT_UPSTREAM_REST_TIMEOUT_MS,
+  attachWebSocketKeepalive,
   buildCcxtProxyOptions,
   buildDaemonProxyEnv,
   createProxiedFetch,

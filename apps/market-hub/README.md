@@ -88,21 +88,24 @@ hub.example.com {
 
 Caddy 自动签发 TLS 证书并原生透传 HTTP/1.1 WebSocket `Upgrade` 与 `Authorization` 请求头；保持公网防火墙仅放行 `80/443`。
 
-### 选项 C：Mac 本机双路 SSH 转发
+### 选项 C：Mac 经日本 IEPL 的单路 SSH 转发
 
-适用于已有两个本机 HTTP CONNECT 入口，且已确认它们经不同出口到达同一台 VPS 的场景。先核对并保存 VPS 的 SSH 主机密钥，确认指定身份文件可免交互登录。脚本用系统 `ssh` 和 `nc`，跳过个人 SSH 配置并强制校验主机密钥。需要可直接运行 TypeScript 且支持 `import.meta.main` 的 Node（本机验证使用 26.10）。
+本机由 launchd 直接管理一条 OpenSSH 连接。SSH 通过 Clash 的专用 HTTP CONNECT 入口 `127.0.0.1:17987` 访问日本 VPS。日本 IEPL 节点的选择和切换由 Clash 的 `Talaria-Market-Fallback` 组负责。该入口不可用时 SSH 会重试同一入口，无通用代理或裸直连回退。
+
+1. 确认专用入口指向日本 IEPL 组，核验并保存 VPS 主机密钥，确认身份文件可免交互登录。模板忽略个人 SSH 配置，请使用实际主机名或 IP。
+2. 将 [LaunchAgent 模板](deploy/com.talaria.market-hub-tunnel.plist) 复制到本机私有目录。在副本中将 `-i` 后的 `/absolute/path/to/identity` 替换为密钥绝对路径，将 `-l` 后的 `user` 替换为 SSH 用户名，将 `hub.example.com` 替换为 VPS 主机名或 IP。保留 `StrictHostKeyChecking=yes`。Hub Token 只放在下节的本机配置中。
+3. 首次验证可将副本的本地端口改成空闲端口，例如 `127.0.0.1:18787:127.0.0.1:8787`，同时给副本使用独立的 Label。验证后卸载临时任务。更新正式任务时，先在 LaunchAgents 目录外备份原配置，用 `launchctl bootout` 卸载原任务，再安装使用正式端口和原 Label 的配置。
+4. 正式配置放在 `~/Library/LaunchAgents/com.talaria.market-hub-tunnel.plist`，限制为用户读写后加载。
 
 ```bash
-node apps/market-hub/deploy/ssh-tunnel.ts 8787 "$PRIMARY_PROXY_PORT" "$BACKUP_PROXY_PORT" \
-  -i "$SSH_IDENTITY_FILE" "$SSH_USER@$SSH_HOST"
+agent="$HOME/Library/LaunchAgents/com.talaria.market-hub-tunnel.plist"
+chmod 600 "$agent"
+plutil -lint "$agent" && launchctl bootstrap "gui/$(id -u)" "$agent"
 ```
 
-- 将下节的 `url` 设为 `http://127.0.0.1:8787`，保留原有 Token。转发器仅监听回环地址，经私有 Unix 套接字连接两条 SSH 隧道，远端目标固定为 `127.0.0.1:8787`。
-- 两路并行建立。冷启动时优先等待首选出口的首次连接，最多 5 秒。空闲时用不携带凭证的健康请求检查转发，预期收到 Hub 的 `401` 鉴权挑战。该探测仅验证可达性，验收仍需携带凭证检查 `200` 和递增的 `headSeq`。
-- SSH 退出或连续两次探测失败时，关闭受影响的连接。下一次连接可用另一条已就绪的隧道，行情客户端通过 `resume` 补回可回放的事件。恢复首选线路时保留现有连接。两路都不可用时，新连接最多等待 6 秒。两个出口仍可能共用本机网络和代理进程。
-- 由 launchd 管理时，将该单文件复制为用户私有的 `.mts` 文件，备份原任务后用绝对路径更新同一任务的 `ProgramArguments`。先用空闲端口验证，再切换正式端口。回滚时还原原任务配置并重新加载该任务。
+将下节的 `url` 设为 `http://127.0.0.1:8787`。确认本机仅监听回环地址，带凭证访问 `/api/v1/health` 返回 200、`headSeq` 递增且能收到实时行情。SSH 通过 ServerAlive 检测断连，退出后由 launchd 重启。重连期间本地端口可能暂时不可用，行情客户端会重试并通过 `resume` 追平可回放事件。回滚时卸载新任务，恢复备份再加载。
 
-## 6. 本机 Mac 接入与代理退场
+## 6. 本机 Mac 接入与交易所代理退场
 
 在 `~/.talaria/v2-data/market-data-hub.json`（仅本地）写入：
 
@@ -124,11 +127,22 @@ export TALARIA_HUB_TOKEN="<token>"
 - 若需清理旧代理配置，移除 `~/.talaria/v2-data/market-data-proxy.json`（仅本地）中的 Binance 分流规则或整个文件。
 - 未配置 Hub 时，daemon 自动回退为直连 `MultiVenueMarketFeed`。
 
+### 断线恢复和采集范围
+
+- 最后一个客户端意外断线后，Hub 继续采集该客户端订阅的动态 K 线和衍生品频道 15 分钟。重新订阅会取消释放计时。主动退订或以状态码 `1000` 正常关闭时立即释放。常驻配置的频道持续采集，ticker 无需回放。
+- 48 小时是已采集事件的默认保留期。频道停采过或 Hub 重启后，即使全局序号仍可回放，`replay_start.backfillChannels` 也会列出可能缺数据的频道。新客户端可兼容未携带该字段的旧 Hub，按频道识别缺口需要两端都升级。
+- K 线补拉复用本机数据层已有的补洞队列，包含最后一根收盘线以接收修订。实时帧在首次补拉时暂存，失败后的新帧不能提前触发下一次请求。独立使用 `RemoteHubMarketFeed` 时，未完成的补拉会按标的上报 `HUB_BACKFILL_FAILED`，保留缺口起点，在下次恢复连接时重试。
+- 同一标的、同一上游来源的衍生品字段共用采集任务，只转发订阅或常驻配置中的字段。`activeStreams` 统计上游采集任务数。OKX 的指数价独立采集。
+
+### 行情与健康状态
+
 `tickers:<venue>` 以标的为单位推送完整快照。每次新订阅或恢复后，首批按上游原批次发送。后续省略与上一批逐字段相同的行，时间戳变化和同时间戳的修正均会发送。客户端按 `instrumentId` 合并，缺席的标的继续保留原值，整场所快照由 `GET /api/v1/tickers?venue=...` 提供。支持 `permessage-deflate` 的连接会压缩较大的 ticker 帧，K 线、衍生品和控制帧直接发送。
+
+Hub 自身返回 `429 HUB_RATE_LIMITED` 时，同一客户端的 HTTP 接口统一按 `Retry-After` 退避，期间跳过额外的健康查询，WSS 继续收行情。交易所返回的限流或访问异常按场所隔离，并发请求共用一次进行中的健康查询。
 
 健康帧跟随异常的开启、升级和恢复推送。防抖窗口或恢复窗口到期后，即使没有新行情，已连接的客户端也能收到状态变化。仅行情时间或同一错误的发生时间变化时，不重复广播。可通过 `GET /api/v1/health` 查询最新时间。
 
-OKX 指数价使用公共 `index-tickers` 频道，按指数标识订阅，多个标的共享连接。最后一个使用者离开且没有常驻采集配置时，Hub 退订对应标的。交易所明确拒绝的指数列入该场所的 `unsupportedChannels`，不计入活跃流或网络异常。取消全部订阅后重新订阅可再次检查支持情况。由于指数不变时可能每分钟才推送一次，单标的静默阈值为 75 秒，连接存活由独立心跳检查。
+OKX 指数价使用公共 `index-tickers` 频道，按指数标识订阅，多个标的共享连接。交易所明确拒绝的指数列入该场所的 `unsupportedChannels`，不计入活跃流或网络异常。取消全部订阅后重新订阅可再次检查支持情况。由于指数不变时可能每分钟才推送一次，单标的静默阈值为 75 秒，连接存活由独立心跳检查。
 
 ## 7. 本机冷库 Parquet 碎片压缩检查
 

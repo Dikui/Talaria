@@ -954,7 +954,10 @@ describe("RemoteHubMarketFeed", () => {
       stub.emitEvent(ch, ts + 100, makeTick(BINANCE_ID, ts, `9500${seqOffset}.2`, true, ts + 100));
     }
 
-    await waitForCondition(() => received.length === 4 && feed.lastSeq === 4);
+    // The last event advances the cursor before replay_complete clears the link alarm.
+    await waitForCondition(
+      () => received.length === 4 && feed.lastSeq === 4 && feed.isConnected && !feed.isReplaying,
+    );
     expect(received.map((r) => r.bar.close)).toEqual(["95001.1", "95002.2", "95003.2", "95004.2"]);
     expect(stub.httpRequests.filter((p) => p.startsWith(HUB_API_PATHS.bars))).toHaveLength(0);
     expect(health.listActive().some((a) => a.code === "HUB_CONNECTION_LOST")).toBe(false);
@@ -1080,6 +1083,146 @@ describe("RemoteHubMarketFeed", () => {
     await Promise.allSettled([loop]);
   });
 
+  it("keeps a failed standalone repair scoped to its instrument and retries it on resume", async () => {
+    const start = 1_700_000_000_000;
+    const channel = formatBarChannel(BINANCE_ID, "1m");
+    const health = createRecordingHealthReporter();
+    const sockets: ControlledSocket[] = [];
+    let partial = true;
+    const fetch = vi.fn(async (_url: string) => ({
+      ok: true, status: 200,
+      json: async () => ({
+        bars: [
+          makeBar(BINANCE_ID, start, "1.1", true, start + 700),
+          makeBar(BINANCE_ID, start + 60_000, "1.2"),
+          makeBar(BINANCE_ID, start + 120_000, "1.3"),
+        ],
+        degraded: partial,
+      }),
+    }));
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: "http://localhost:8787", authToken: TOKEN, health: health.reporter, fetch,
+      reconnectBaseMs: 25,
+      wsFactory: () => {
+        const socket = new ControlledSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    });
+    cleanups.push(() => feed.close());
+    const received: string[] = [];
+    const loop = (async () => {
+      for await (const tick of feed.streamBars(BINANCE_BTC, "1m")) received.push(tick.bar.close);
+    })();
+    const receive = (frame: HubServerFrame) => sockets.at(-1)!.emit("message", { data: JSON.stringify(frame) });
+    sockets[0]!.welcome();
+    receive({ type: "event", seq: 1, channel, tsAvailable: start + 500, payload: makeTick(BINANCE_ID, start, "1.0") });
+    await waitForCondition(() => received.length === 1);
+    sockets[0]!.terminate();
+    await waitForCondition(() => sockets.length === 2);
+    sockets[1]!.welcome();
+    receive({ type: "resume_reset", hubBootId: "b1", headSeq: 2, reason: "seq_evicted" });
+    receive({ type: "event", seq: 3, channel, tsAvailable: start + 120_500,
+      payload: makeTick(BINANCE_ID, start + 120_000, "1.3") });
+    await waitForCondition(() => received.length === 2);
+    expect(received).toEqual(["1.0", "1.3"]);
+    expect(health.listActive().map((a) => a.code)).toEqual(["HUB_BACKFILL_FAILED"]);
+    expect(isInstrumentAlertsPaused(BINANCE_ID, health.listActive())).toBe(true);
+    expect(isInstrumentAlertsPaused(OKX_ID, health.listActive())).toBe(false);
+    partial = false;
+    sockets[1]!.terminate();
+    await waitForCondition(() => sockets.length === 3);
+    sockets[2]!.welcome();
+    receive({ type: "replay_start", hubBootId: "b1", fromSeq: 4, toSeq: 3 });
+    receive({ type: "replay_complete", hubBootId: "b1", headSeq: 3 });
+    await waitForCondition(() => received.length === 4);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(new URL(fetch.mock.calls[1]![0]).searchParams.get("sinceTs")).toBe(String(start));
+    expect(received).toEqual(["1.0", "1.3", "1.1", "1.2"]);
+    expect(health.listActive()).toEqual([]);
+    await feed.close();
+    await loop;
+  });
+
+  it("cancels obsolete recovery when the last reader unsubscribes", async () => {
+    const socket = new ControlledSocket();
+    const request = Promise.withResolvers<AbortSignal>();
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: "http://localhost:8787", authToken: TOKEN, wsFactory: () => socket,
+      fetch: async (_url, init) => {
+        request.resolve(init!.signal!);
+        return new Promise<never>(() => {});
+      },
+    });
+    cleanups.push(() => feed.close());
+    const ac = new AbortController();
+    const reader = feed.streamBars(BINANCE_BTC, "1m", ac.signal)[Symbol.asyncIterator]();
+    const waiting = reader.next();
+    socket.welcome();
+    socket.emit("message", { data: JSON.stringify({
+      type: "resume_reset", hubBootId: "b2", headSeq: 0, reason: "boot_mismatch",
+    }) });
+    const signal = await request.promise;
+    expect(feed.probeBarConnection(BINANCE_BTC, "1m")).toBe(true);
+    ac.abort();
+    expect((await waiting).done).toBe(true);
+    expect(signal.aborted).toBe(true);
+    expect(feed.probeBarConnection(BINANCE_BTC, "1m")).toBe(false);
+  });
+
+  it("shares the Hub HTTP cooldown across venues without probing health or pausing WSS", async () => {
+    const health = createRecordingHealthReporter();
+    let now = 100_000;
+    const fetch = vi.fn(async () => now < 112_000
+      ? {
+          ok: false, status: 429, headers: new Headers({ "Retry-After": "12" }),
+          text: async () => JSON.stringify({ error: { code: "HUB_RATE_LIMITED", message: "busy" } }),
+          json: async () => ({}),
+        }
+      : { ok: true, status: 200, json: async () => ({ instruments: [] }) });
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: "http://localhost:8787", authToken: TOKEN, health: health.reporter, fetch,
+      now: () => now,
+    });
+    cleanups.push(() => feed.close());
+
+    await expect(feed.fetchHistoricalBars(BINANCE_BTC, "1m")).rejects.toMatchObject({
+      name: "RateLimitCooldownError", venue: "hub", retryUntilTs: 112_000,
+    });
+    now += 11_999;
+    await expect(feed.discoverInstruments("okx")).rejects.toMatchObject({ retryUntilTs: 112_000 });
+    await expect(feed.fetchHubHealth()).rejects.toMatchObject({ retryUntilTs: 112_000 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(health.listActive().map((a) => a.code)).toEqual(["HUB_RATE_LIMITED"]);
+    expect(feed.isSharedLinkUnavailable()).toBe(false);
+
+    now++;
+    await expect(feed.discoverInstruments("okx")).resolves.toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(health.listActive()).toEqual([]);
+  });
+
+  it("coalesces health probes after concurrent upstream errors", async () => {
+    let probes = 0;
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: "http://localhost:8787", authToken: TOKEN,
+      fetch: async (url) => {
+        if (url.endsWith(HUB_API_PATHS.health)) {
+          probes++;
+          return { ok: true, status: 200, json: async () => ({ venues: {} }) };
+        }
+        return { ok: false, status: 451, json: async () => ({}) };
+      },
+    });
+    cleanups.push(() => feed.close());
+    const results = await Promise.allSettled([
+      feed.fetchHistoricalBars(BINANCE_BTC, "1m"),
+      feed.fetchHistoricalBars(BINANCE_BTC, "5m"),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(probes).toBe(1);
+  });
+
   it("isolates single-venue HTTP errors (502 UPSTREAM_ERROR / 451 / 403 / 429) without reporting HUB_CONNECTION_LOST and recovers HTTP link anomalies", async () => {
     let barsMode: "502_upstream" | "451" | "403" | "429" | "500" | "ok" = "502_upstream";
     const stub = createRfc6455StubHub({
@@ -1104,6 +1247,7 @@ describe("RemoteHubMarketFeed", () => {
           }
           if (barsMode === "429") {
             res.statusCode = 429;
+            res.setHeader("retry-after", "19");
             res.end(JSON.stringify({ error: { code: "RATE_LIMIT_EXCEEDED", message: "HTTP 429" } }));
             return;
           }
@@ -1126,16 +1270,28 @@ describe("RemoteHubMarketFeed", () => {
     cleanups.push(() => stub.close());
 
     const health = createRecordingHealthReporter();
+    const nowTs = Date.now();
     const feed = new RemoteHubMarketFeed({
       hubUrl: baseUrl,
       authToken: TOKEN,
+      now: () => nowTs,
       health: health.reporter,
     });
     cleanups.push(() => feed.close());
 
     for (const mode of ["502_upstream", "451", "403", "429"] as const) {
       barsMode = mode;
-      await expect(feed.fetchHistoricalBars(BINANCE_BTC, "1m")).rejects.toThrow(/Hub HTTP/);
+      const request = feed.fetchHistoricalBars(BINANCE_BTC, "1m");
+      await expect(request).rejects.toThrow(/Hub HTTP/);
+      if (mode === "429") {
+        await expect(request).rejects.toMatchObject({
+          name: "RateLimitCooldownError", venue: "binance", retryUntilTs: nowTs + 19_000,
+        });
+      } else if (mode === "403" || mode === "451") {
+        await expect(request).rejects.toMatchObject({
+          name: "ExchangeAccessBlockedError", venue: "binance", status: Number(mode),
+        });
+      }
     }
     await waitForCondition(() =>
       health.listActive().some((a) => a.code === "HUB_VENUE_DEGRADED" && a.venue === "okx"),

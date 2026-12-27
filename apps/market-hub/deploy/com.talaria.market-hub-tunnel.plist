@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.talaria.market-hub-tunnel</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/ssh</string>
+    <string>-F</string>
+    <string>/dev/null</string>
+    <string>-C</string>
+    <string>-N</string>
+    <string>-T</string>
+    <string>-L</string>
+    <string>127.0.0.1:8787:127.0.0.1:8787</string>
+    <string>-o</string>
+    <string>BatchMode=yes</string>
+    <string>-o</string>
+    <string>ExitOnForwardFailure=yes</string>
+    <string>-o</string>
+    <string>IdentitiesOnly=yes</string>
+    <string>-o</string>
+    <string>StrictHostKeyChecking=yes</string>
+    <string>-o</string>
+    <string>UpdateHostKeys=no</string>
+    <string>-o</string>
+    <string>ServerAliveInterval=5</string>
+    <string>-o</string>
+    <string>ServerAliveCountMax=2</string>
+    <string>-o</string>
+    <string>ConnectTimeout=8</string>
+    <string>-o</string>
+    <string>ProxyCommand=/usr/bin/nc -G 8 -X connect -x 127.0.0.1:17987 %h %p</string>
+    <string>-i</string>
+    <string>/absolute/path/to/identity</string>
+    <string>-l</string>
+    <string>user</string>
+    <string>hub.example.com</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+</dict>
+</plist>

@@ -90,6 +90,12 @@ describe("@talaria/data-foundation/feeds subpath and hub protocol", () => {
       }).success,
     ).toBe(false);
 
+    const replay = { type: "replay_start", hubBootId: "boot-123", fromSeq: 43, toSeq: 45 };
+    expect(HubServerFrameSchema.safeParse(replay)).toEqual({ success: true, data: replay });
+    const partial = { ...replay, backfillChannels: [formatBarChannel("OKX:BTC-USDT-PERP", "1m")] };
+    expect(HubServerFrameSchema.safeParse(partial)).toEqual({ success: true, data: partial });
+    expect(HubServerFrameSchema.safeParse({ ...replay, backfillChannels: [false] }).success).toBe(false);
+
     expect(
       HubServerFrameSchema.safeParse({
         type: "resume_reset",

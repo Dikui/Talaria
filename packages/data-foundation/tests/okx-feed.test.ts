@@ -1757,6 +1757,92 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     await feed.close();
   });
 
+  it("does not watch trades when disabled and never infers a close across a missing interval", async () => {
+    const instrument = new FileInstrumentCatalog(makeTempDir()).get("OKX:BTC-USDT-PERP")!;
+    const start = 1_760_000_040_000;
+    const watchTrades = vi.fn(async () => []);
+    let batch = 0;
+    const feed = new CcxtOkxFeed({
+      enableTradeFormingBars: false,
+      wsClient: {
+        watchTrades,
+        async watchOHLCV() {
+          if (batch++ === 0) return [[start, 91, 92, 90, 91, 1]];
+          if (batch === 2) return [[start + 120_000, 92, 93, 90, 93, 1]];
+          return [];
+        },
+      },
+    });
+    const events: MarketTickEvent[] = [];
+    for await (const tick of feed.streamBars(instrument, "1m")) events.push(tick);
+    expect(watchTrades).not.toHaveBeenCalled();
+    expect(events.map(({ tsEvent, isBarClosed }) => [tsEvent, isBarClosed])).toEqual([
+      [start, false], [start + 120_000, false],
+    ]);
+    await feed.close();
+  });
+
+  it("ignores already closed rows in the rolling OHLCV cache before decimal conversion", async () => {
+    const instrument = new FileInstrumentCatalog(makeTempDir()).get("OKX:BTC-USDT-PERP")!;
+    const start = 1_760_000_040_000;
+    const feed = new CcxtOkxFeed({
+      wsClient: {
+        watchOHLCV: vi.fn<CcxtWsLike["watchOHLCV"]>()
+          .mockResolvedValueOnce([[start, 90, 91, 89, 91, 1], [start + 60_000, 91, 92, 91, 91, 2]])
+          .mockResolvedValueOnce([[start, "stale", 91, 89, 90, 1], [start + 60_000, 91, 92, 91, 92, 3]])
+          .mockResolvedValue([]),
+      },
+    });
+    const ticks: MarketTickEvent[] = [];
+    for await (const tick of feed.streamBars(instrument, "1m")) ticks.push(tick);
+    expect(ticks.map((tick) => [tick.isBarClosed, tick.bar.close])).toEqual([
+      [true, "91"], [false, "91"], [false, "92"],
+    ]);
+    await feed.close();
+  });
+
+  it("cancels a queued trade preview when native OHLCV closes the candle", async () => {
+    const instrument = new FileInstrumentCatalog(makeTempDir()).get("OKX:BTC-USDT-PERP")!;
+    const start = 1_760_000_040_000;
+    vi.useFakeTimers({ now: start + 100 });
+    const feed = new CcxtOkxFeed({
+      tradeFormingThrottleMs: 50,
+      wsClient: {
+        watchOHLCV: vi.fn<CcxtWsLike["watchOHLCV"]>()
+          .mockResolvedValueOnce([[start, 91, 92, 90, 91, 1]])
+          .mockImplementationOnce(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 30));
+            return [[start, 91, 95, 90, 94, 2], [start + 60_000, 94, 94, 94, 94, 1]];
+          })
+          .mockImplementation(() => new Promise<never>(() => {})),
+        watchTrades: vi.fn<NonNullable<CcxtWsLike["watchTrades"]>>()
+          .mockImplementationOnce(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            return [{ price: "92.5" }];
+          })
+          .mockImplementationOnce(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            return [{ price: "93.5" }];
+          })
+          .mockImplementation(() => new Promise<never>(() => {})),
+      },
+    });
+    try {
+      const events: MarketTickEvent[] = [];
+      const loop = (async () => {
+        for await (const tick of feed.streamBars(instrument, "1m")) events.push(tick);
+      })();
+      await vi.advanceTimersByTimeAsync(100);
+      await feed.close();
+      await loop;
+      expect(events.map((tick) => [tick.tsEvent, tick.isBarClosed, tick.bar.close])).toEqual([
+        [start, false, "91"], [start, false, "92.5"], [start, true, "94"], [start + 60_000, false, "94"],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("refreshes unclosed forming bars in DecimalStr from OKX watchTrades without failing on transient trade errors", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);

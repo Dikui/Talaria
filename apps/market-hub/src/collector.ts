@@ -1,12 +1,9 @@
 import {
   BINANCE_VENUE,
   DEFAULT_INSTRUMENTS,
-  ExchangeAccessBlockedError,
   MultiVenueMarketFeed,
   OKX_VENUE,
-  RateLimitCooldownError,
   UnsupportedDerivativeChannelError,
-  extractRetryUntilTsFromError,
   extractVenueFromInstrumentId,
   formatBarChannel,
   formatDerivativeChannel,
@@ -14,6 +11,7 @@ import {
   parseExchangeAccessBlockedStatus,
   parseHubChannel,
   parseRateLimitErrorInfo,
+  sleepWithAbort,
   type HubVenueHealth,
   type MarketFeed,
   type ParsedHubChannel,
@@ -64,15 +62,26 @@ export interface HubCollectorOptions {
   readonly now?: () => number;
   readonly reconnectBaseMs?: number;
   readonly reconnectMaxMs?: number;
+  readonly getHeadSeq?: () => number;
+  readonly disconnectGraceMs?: number;
   readonly callbacks: HubCollectorCallbacks;
 }
 
-interface ActiveStreamEntry {
+interface ChannelRef {
   readonly parsed: ParsedHubChannel;
-  readonly abort: AbortController;
-  readonly task: Promise<void>;
-  pinCount: number;
-  subscriberCount: number;
+  /** A resume cursor predating collection cannot prove full coverage. */
+  readonly startedAtSeq: number;
+  pinned: boolean;
+  subscribers: number;
+  expiry?: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveStreamEntry {
+  readonly key: string;
+  readonly venue: string;
+  readonly channels: Map<string, ChannelRef>;
+  abort?: AbortController;
+  task: Promise<void>;
   connected: boolean;
   unsupported?: boolean;
 }
@@ -81,25 +90,30 @@ interface VenueRuntimeState {
   lastEventTs?: number;
   lastError?: string;
   lastErrorTs?: number;
-  rateLimitRetryUntilTs?: number;
-  accessBlocked: boolean;
 }
 
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal.aborted) {
-    return Promise.resolve();
+export interface UpstreamFailure {
+  readonly status: 403 | 451 | 429 | 502;
+  readonly code: string;
+  readonly message: string;
+  readonly retryUntilTs?: number;
+}
+
+// Only group kinds produced by the same upstream source. OKX index-tickers
+// must keep its own lifecycle, including unsupported-symbol handling.
+function sourceKey(parsed: ParsedHubChannel): string {
+  if (parsed.kind !== "derivatives") return parsed.channel;
+  const { venue, instrumentId, derivativeKind: kind } = parsed;
+  if (venue !== BINANCE_VENUE && venue !== OKX_VENUE) return parsed.channel;
+  if (kind === "premium_index" || kind === "funding_rate" ||
+      (kind === "index_price" && venue === BINANCE_VENUE)) {
+    return formatDerivativeChannel(instrumentId, "mark_price");
   }
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+  if (kind === "open_interest_value" && venue === OKX_VENUE) {
+    return formatDerivativeChannel(instrumentId, "open_interest");
+  }
+  if (kind === "taker_sell_volume") return formatDerivativeChannel(instrumentId, "taker_buy_volume");
+  return parsed.channel;
 }
 
 function normalizeVenue(venue: string): string {
@@ -131,6 +145,8 @@ export class MarketHubCollector {
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
   private readonly callbacks: HubCollectorCallbacks;
+  private readonly disconnectGraceMs: number;
+  private readonly getHeadSeq: () => number;
   private readonly unsubscribeHealth: () => void;
 
   private readonly instruments = new Map<string, Instrument>();
@@ -147,6 +163,8 @@ export class MarketHubCollector {
     this.reconnectBaseMs = Math.max(25, options.reconnectBaseMs ?? 1_000);
     this.reconnectMaxMs = Math.max(this.reconnectBaseMs, options.reconnectMaxMs ?? 30_000);
     this.callbacks = options.callbacks;
+    this.disconnectGraceMs = Math.max(0, options.disconnectGraceMs ?? 15 * 60_000);
+    this.getHeadSeq = options.getHeadSeq ?? (() => 0);
     this.collectorConfig = options.collectorConfig ?? {
       bars: [],
       derivatives: [],
@@ -167,9 +185,6 @@ export class MarketHubCollector {
       }
     }
     this.venues = [...venueSet];
-    for (const venue of this.venues) {
-      this.venueStates.set(venue, { accessBlocked: false });
-    }
 
     if (options.feed) {
       this.defaultFeed = options.feed;
@@ -203,7 +218,7 @@ export class MarketHubCollector {
     const key = normalizeVenue(venue);
     let state = this.venueStates.get(key);
     if (!state) {
-      state = { accessBlocked: false };
+      state = {};
       this.venueStates.set(key, state);
     }
     return state;
@@ -287,116 +302,115 @@ export class MarketHubCollector {
   }
 
   startPinnedStreams(): void {
-    for (const barPin of this.collectorConfig.bars) {
-      for (const tf of barPin.timeframes) {
-        const channel = formatBarChannel(barPin.instrumentId, tf);
-        const parsed = parseHubChannel(channel);
-        if (parsed && this.hasVenue(parsed.venue)) {
-          this.ensureStream(parsed, "pin");
-        }
-      }
-    }
-    for (const derivPin of this.collectorConfig.derivatives) {
-      for (const kind of derivPin.kinds) {
-        const channel = formatDerivativeChannel(derivPin.instrumentId, kind);
-        const parsed = parseHubChannel(channel);
-        if (parsed && this.hasVenue(parsed.venue)) {
-          this.ensureStream(parsed, "pin");
-        }
-      }
-    }
-    for (const venue of this.collectorConfig.tickerVenues) {
-      const channel = formatTickersChannel(venue);
+    const pin = (channel: string): void => {
       const parsed = parseHubChannel(channel);
-      if (parsed && this.hasVenue(parsed.venue)) {
-        this.ensureStream(parsed, "pin");
-      }
-    }
-  }
-
-  retainChannel(parsed: ParsedHubChannel): void {
-    if (this.stopped || !this.hasVenue(parsed.venue)) {
-      return;
-    }
-    this.ensureStream(parsed, "subscriber");
-  }
-
-  releaseChannel(channel: string): void {
-    const entry = this.streams.get(channel);
-    if (!entry) {
-      return;
-    }
-    if (entry.subscriberCount > 0) {
-      entry.subscriberCount -= 1;
-    }
-    if (entry.pinCount === 0 && entry.subscriberCount === 0) {
-      entry.abort.abort();
-      this.streams.delete(channel);
-      // A retired stream will never produce a tick to clear its reconnect fault.
-      this.healthMonitor.resolveAnomaly({
-        code: "NET_WS_RECONNECT",
-        venue: entry.parsed.venue,
-        streamKey: channel,
-        immediate: true,
-        reason: "channel_released",
-      });
-      this.emitHealthSnapshot();
-    }
-  }
-
-  private ensureStream(parsed: ParsedHubChannel, mode: "pin" | "subscriber"): void {
-    const existing = this.streams.get(parsed.channel);
-    if (existing) {
-      if (mode === "pin") {
-        existing.pinCount += 1;
-      } else {
-        existing.subscriberCount += 1;
-        if (existing.unsupported) this.emitHealthSnapshot();
-      }
-      return;
-    }
-
-    const abort = new AbortController();
-    const entry: ActiveStreamEntry = {
-      parsed,
-      abort,
-      task: Promise.resolve(),
-      pinCount: mode === "pin" ? 1 : 0,
-      subscriberCount: mode === "subscriber" ? 1 : 0,
-      connected: false,
+      if (parsed && this.hasVenue(parsed.venue)) this.ensureStream(parsed).pinned = true;
     };
-    this.streams.set(parsed.channel, entry);
-    (entry as { task: Promise<void> }).task = this.runStreamLoop(entry);
+    for (const { instrumentId, timeframes } of this.collectorConfig.bars) {
+      for (const tf of timeframes) pin(formatBarChannel(instrumentId, tf));
+    }
+    for (const { instrumentId, kinds } of this.collectorConfig.derivatives) {
+      for (const kind of kinds) pin(formatDerivativeChannel(instrumentId, kind));
+    }
+    for (const venue of this.collectorConfig.tickerVenues) pin(formatTickersChannel(venue));
   }
 
-  private async runStreamLoop(entry: ActiveStreamEntry): Promise<void> {
-    const { parsed, abort } = entry;
-    const venue = parsed.venue;
-    let attempt = 0;
+  /** Returns whether collection covered the requested replay cursor. */
+  retainChannel(parsed: ParsedHubChannel, lastSeq?: number): boolean {
+    if (this.stopped || !this.hasVenue(parsed.venue)) return false;
+    const ref = this.ensureStream(parsed);
+    const retained = ref.expiry !== undefined;
+    clearTimeout(ref.expiry);
+    ref.expiry = undefined;
+    ref.subscribers++;
+    return lastSeq === undefined || parsed.kind === "tickers" ||
+      lastSeq > ref.startedAtSeq || (retained && lastSeq === ref.startedAtSeq);
+  }
 
-    while (!this.stopped && !abort.signal.aborted) {
-      let receivedFirstEvent = false;
+  releaseChannel(channel: string, disconnected = false): void {
+    const parsed = parseHubChannel(channel);
+    const entry = parsed && this.streams.get(sourceKey(parsed));
+    const ref = entry?.channels.get(channel);
+    if (!entry || !ref || !ref.subscribers) return;
+    ref.subscribers--;
+    if (ref.pinned || ref.subscribers) return;
+
+    const retire = (): void => {
+      entry.channels.delete(channel);
+      if (entry.channels.size > 0) {
+        this.restartStream(entry);
+      } else {
+        entry.abort?.abort();
+        this.streams.delete(entry.key);
+        this.resolveReconnect(entry, "channel_released");
+      }
+      this.emitHealthSnapshot();
+    };
+    // Only replayable channels need to keep collecting across a lost socket.
+    if (disconnected && ref.parsed.kind !== "tickers" && !entry.unsupported && this.disconnectGraceMs) {
+      ref.expiry = setTimeout(retire, this.disconnectGraceMs);
+      ref.expiry.unref?.();
+    } else {
+      retire();
+    }
+  }
+
+  private ensureStream(parsed: ParsedHubChannel): ChannelRef {
+    const key = sourceKey(parsed);
+    let entry = this.streams.get(key);
+    if (!entry) {
+      entry = { key, venue: parsed.venue, channels: new Map(), task: Promise.resolve(), connected: false };
+      this.streams.set(key, entry);
+    }
+    const existing = entry.channels.get(parsed.channel);
+    if (existing) {
+      if (entry.unsupported) this.emitHealthSnapshot();
+      return existing;
+    }
+    const ref: ChannelRef = { parsed, startedAtSeq: this.getHeadSeq(), pinned: false, subscribers: 0 };
+    entry.channels.set(parsed.channel, ref);
+    this.restartStream(entry);
+    return ref;
+  }
+
+  private restartStream(entry: ActiveStreamEntry): void {
+    // The feed snapshots its requested kinds. Coalesce changes from one frame
+    // and finish the previous iterator before opening the updated source.
+    entry.abort?.abort();
+    const abort = new AbortController();
+    entry.abort = abort;
+    entry.connected = false;
+    entry.task = entry.task.then(() => this.runStreamLoop(entry, abort.signal));
+  }
+
+  private async runStreamLoop(entry: ActiveStreamEntry, signal: AbortSignal): Promise<void> {
+    const { venue, key, channels } = entry;
+    let attempt = 0;
+    const markReceived = (tsAvailable: number): void => {
+      this.getVenueState(venue).lastEventTs = tsAvailable;
+      if (entry.connected) return;
+      entry.connected = true;
+      attempt = 0;
+      this.recordSuccess(venue, key);
+      this.emitHealthSnapshot();
+    };
+    while (!this.stopped && !signal.aborted) {
+      const { parsed } = channels.values().next().value!;
       try {
         const feed = this.getFeedForVenue(venue);
-        if (parsed.kind === "bars") {
-          const inst = await this.resolveInstrument(parsed.instrumentId);
-          if (!inst) {
-            throw new Error(`Instrument not found for stream: ${parsed.instrumentId}`);
-          }
-          if (abort.signal.aborted || this.stopped) return;
-          for await (const tick of feed.streamBars(inst, parsed.timeframe, abort.signal)) {
-            if (abort.signal.aborted || this.stopped) break;
-            if (tick.instrumentId !== inst.instrumentId || tick.bar.instrumentId !== inst.instrumentId) {
+        const inst = parsed.kind === "tickers" ? null : await this.resolveInstrument(parsed.instrumentId);
+        if (signal.aborted) return;
+        if (parsed.kind !== "tickers" && !inst) {
+          throw new Error(`Instrument not found for stream: ${parsed.instrumentId}`);
+        }
+        if (parsed.kind === "bars" && inst) {
+          for await (const tick of feed.streamBars(inst, parsed.timeframe, signal)) {
+            if (signal.aborted) return;
+            if (tick.instrumentId !== inst.instrumentId || tick.bar.instrumentId !== inst.instrumentId ||
+                tick.timeframe !== parsed.timeframe || tick.bar.timeframe !== parsed.timeframe) {
               continue;
             }
-            if (!receivedFirstEvent) {
-              receivedFirstEvent = true;
-              entry.connected = true;
-              attempt = 0;
-              this.markVenueRecovered(venue, parsed.channel);
-            }
-            const state = this.getVenueState(venue);
-            state.lastEventTs = tick.tsAvailable;
+            markReceived(tick.tsAvailable);
             if (tick.isBarClosed && tick.bar.isClosed) {
               this.callbacks.onPersistableEvent({
                 channel: parsed.channel,
@@ -414,34 +428,18 @@ export class MarketHubCollector {
               });
             }
           }
-        } else if (parsed.kind === "derivatives") {
-          const inst = await this.resolveInstrument(parsed.instrumentId);
-          if (!inst) {
-            throw new Error(`Instrument not found for stream: ${parsed.instrumentId}`);
-          }
-          if (!feed.streamDerivatives) {
-            return;
-          }
-          if (abort.signal.aborted || this.stopped) return;
-          for await (const record of feed.streamDerivatives(
-            inst,
-            [parsed.derivativeKind],
-            abort.signal,
-          )) {
-            if (abort.signal.aborted || this.stopped) break;
-            if (record.instrumentId !== inst.instrumentId || record.kind !== parsed.derivativeKind) {
-              continue;
-            }
-            if (!receivedFirstEvent) {
-              receivedFirstEvent = true;
-              entry.connected = true;
-              attempt = 0;
-              this.markVenueRecovered(venue, parsed.channel);
-            }
-            const state = this.getVenueState(venue);
-            state.lastEventTs = record.tsAvailable;
+        } else if (parsed.kind === "derivatives" && inst) {
+          if (!feed.streamDerivatives) return;
+          const kinds = [...channels.values()].flatMap(({ parsed: ch }) =>
+            ch.kind === "derivatives" ? [ch.derivativeKind] : [],
+          );
+          for await (const record of feed.streamDerivatives(inst, kinds, signal)) {
+            if (signal.aborted) return;
+            const channel = formatDerivativeChannel(record.instrumentId, record.kind);
+            if (!channels.has(channel)) continue;
+            markReceived(record.tsAvailable);
             this.callbacks.onPersistableEvent({
-              channel: formatDerivativeChannel(record.instrumentId, record.kind),
+              channel,
               venue,
               kind: "derivative",
               tsEvent: record.tsEvent,
@@ -453,17 +451,11 @@ export class MarketHubCollector {
           if (!feed.streamMarketTickers) {
             return;
           }
-          for await (const snapshots of feed.streamMarketTickers(venue, abort.signal)) {
-            if (abort.signal.aborted || this.stopped) break;
+          for await (const snapshots of feed.streamMarketTickers(venue, signal)) {
+            if (signal.aborted) return;
             const filtered = snapshots.filter((snap) => normalizeVenue(snap.venue) === venue);
             if (filtered.length === 0) {
               continue;
-            }
-            if (!receivedFirstEvent) {
-              receivedFirstEvent = true;
-              entry.connected = true;
-              attempt = 0;
-              this.markVenueRecovered(venue, parsed.channel);
             }
             let maxEventTs = 0;
             let maxAvailTs = 0;
@@ -471,8 +463,7 @@ export class MarketHubCollector {
               if (snap.tsEvent > maxEventTs) maxEventTs = snap.tsEvent;
               if (snap.tsAvailable > maxAvailTs) maxAvailTs = snap.tsAvailable;
             }
-            const state = this.getVenueState(venue);
-            state.lastEventTs = maxAvailTs;
+            markReceived(maxAvailTs);
             if (this.callbacks.onTickerSnapshots) {
               this.callbacks.onTickerSnapshots({
                 channel: parsed.channel,
@@ -490,108 +481,33 @@ export class MarketHubCollector {
             }
           }
         }
-
+      } catch (error) {
+        if (signal.aborted) return;
         entry.connected = false;
-        if (abort.signal.aborted || this.stopped) {
-          return;
-        }
-        attempt += 1;
-        const delayMs = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * 2 ** (attempt - 1));
-        await sleepWithAbort(delayMs, abort.signal);
-      } catch (err) {
-        entry.connected = false;
-        if (abort.signal.aborted || this.stopped) {
-          return;
-        }
-        if (err instanceof UnsupportedDerivativeChannelError) {
+        if (error instanceof UnsupportedDerivativeChannelError) {
           entry.unsupported = true;
-          this.healthMonitor.resolveAnomaly({
-            code: "NET_WS_RECONNECT",
-            venue,
-            streamKey: parsed.channel,
-            immediate: true,
-            reason: "unsupported_derivative_channel",
-          });
+          this.resolveReconnect(entry, "unsupported_derivative_channel");
           this.emitHealthSnapshot();
           return;
         }
-        const nowTs = this.now();
-        const message = err instanceof Error ? err.message : String(err);
-        const state = this.getVenueState(venue);
-        state.lastError = message;
-        state.lastErrorTs = nowTs;
-
-        const accessStatus = parseExchangeAccessBlockedStatus(err);
-        if (accessStatus !== null || err instanceof ExchangeAccessBlockedError) {
-          state.accessBlocked = true;
-          this.healthMonitor.reportAnomaly({
-            code: accessStatus === 451 ? "EXCHANGE_GEO_BLOCKED" : "EXCHANGE_ACCESS_FORBIDDEN",
-            category: "network",
-            severity: "critical",
-            sourceLayer: "data-foundation",
-            venue,
-            streamKey: parsed.channel,
-            message,
-            ts: nowTs,
-          });
-          this.emitHealthSnapshot();
-          return;
-        }
-
-        const rateInfo = parseRateLimitErrorInfo(err, nowTs);
-        if (rateInfo || err instanceof RateLimitCooldownError) {
-          const retryUntilTs =
-            extractRetryUntilTsFromError(err, nowTs) ??
-            rateInfo?.retryUntilTs ??
-            nowTs + this.reconnectMaxMs;
-          state.rateLimitRetryUntilTs = retryUntilTs;
-          this.healthMonitor.reportAnomaly({
-            code: rateInfo?.code ?? "RATE_LIMIT_EXCEEDED",
-            category: "rate_limit",
-            severity: rateInfo?.isBan ? "critical" : "error",
-            sourceLayer: "data-foundation",
-            venue,
-            streamKey: parsed.channel,
-            message,
-            ts: nowTs,
-          });
-          this.emitHealthSnapshot();
-          await sleepWithAbort(Math.max(this.reconnectBaseMs, retryUntilTs - nowTs), abort.signal);
+        const failure = this.recordFailure(venue, key, error, attempt + 1);
+        if (failure.status === 403 || failure.status === 451) return;
+        if (failure.retryUntilTs !== undefined) {
+          await sleepWithAbort(Math.max(this.reconnectBaseMs, failure.retryUntilTs - this.now()), signal);
           continue;
         }
-
-        attempt += 1;
-        this.healthMonitor.reportAnomaly({
-          code: "NET_WS_RECONNECT",
-          category: "network",
-          severity: attempt >= 3 ? "error" : "warn",
-          sourceLayer: "data-foundation",
-          venue,
-          streamKey: parsed.channel,
-          message,
-          ts: nowTs,
-          transient: attempt < 3,
-        });
-        this.emitHealthSnapshot();
-        const delayMs = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * 2 ** (attempt - 1));
-        await sleepWithAbort(delayMs, abort.signal);
       }
+      if (signal.aborted) return;
+      entry.connected = false;
+      const delayMs = Math.min(this.reconnectMaxMs, this.reconnectBaseMs * 2 ** attempt++);
+      await sleepWithAbort(delayMs, signal);
     }
   }
 
-  private markVenueRecovered(venue: string, streamKey: string): void {
-    const state = this.getVenueState(venue);
-    state.accessBlocked = false;
-    state.rateLimitRetryUntilTs = undefined;
-    this.healthMonitor.recordComponentCheck({
-      componentId: `hub-collector:${venue}:${streamKey}`,
-      sourceLayer: "data-foundation",
-      status: "pass",
-      venue,
-      streamKey,
-      checkedTs: this.now(),
+  private resolveReconnect(entry: ActiveStreamEntry, reason: string): void {
+    this.healthMonitor.resolveAnomaly({
+      code: "NET_WS_RECONNECT", venue: entry.venue, streamKey: entry.key, immediate: true, reason,
     });
-    this.emitHealthSnapshot();
   }
 
   private emitHealthSnapshot(): void {
@@ -604,77 +520,54 @@ export class MarketHubCollector {
     });
   }
 
-  recordUpstreamHttpFailure(venue: string, scope: string, err: unknown): void {
-    const nowTs = this.now();
-    const key = normalizeVenue(venue);
-    const state = this.getVenueState(key);
+  recordUpstreamHttpFailure(venue: string, scope: string, err: unknown): UpstreamFailure {
+    return this.recordFailure(normalizeVenue(venue), scope, err);
+  }
+
+  private recordFailure(venue: string, streamKey: string, err: unknown, attempt?: number): UpstreamFailure {
+    const ts = this.now();
+    const state = this.getVenueState(venue);
     const message = err instanceof Error ? err.message : String(err);
     state.lastError = message;
-    state.lastErrorTs = nowTs;
-
-    const accessStatus = parseExchangeAccessBlockedStatus(err);
-    if (accessStatus !== null || err instanceof ExchangeAccessBlockedError) {
-      state.accessBlocked = true;
-      this.healthMonitor.reportAnomaly({
-        code: accessStatus === 451 ? "EXCHANGE_GEO_BLOCKED" : "EXCHANGE_ACCESS_FORBIDDEN",
-        category: "network",
-        severity: "critical",
-        sourceLayer: "data-foundation",
-        venue: key,
-        streamKey: scope,
-        message,
-        ts: nowTs,
-      });
-      this.emitHealthSnapshot();
-      return;
-    }
-
-    const rateInfo = parseRateLimitErrorInfo(err, nowTs);
-    if (rateInfo || err instanceof RateLimitCooldownError) {
-      const retryUntilTs =
-        extractRetryUntilTsFromError(err, nowTs) ??
-        rateInfo?.retryUntilTs ??
-        nowTs + this.reconnectMaxMs;
-      state.rateLimitRetryUntilTs = retryUntilTs;
-      this.healthMonitor.reportAnomaly({
-        code: rateInfo?.code ?? "RATE_LIMIT_EXCEEDED",
-        category: "rate_limit",
-        severity: rateInfo?.isBan ? "critical" : "error",
-        sourceLayer: "data-foundation",
-        venue: key,
-        streamKey: scope,
-        message,
-        ts: nowTs,
-      });
-      this.emitHealthSnapshot();
-      return;
-    }
-
-    this.healthMonitor.reportAnomaly({
-      code: "NET_REST_ERROR",
-      category: "network",
-      severity: "warn",
-      sourceLayer: "data-foundation",
-      venue: key,
-      streamKey: scope,
-      message,
-      ts: nowTs,
-    });
+    state.lastErrorTs = ts;
+    const common = { venue, streamKey, message, ts, sourceLayer: "data-foundation" as const };
+    const status = parseExchangeAccessBlockedStatus(err);
     this.emitHealthSnapshot();
+    if (status !== null) {
+      const code = status === 451 ? "EXCHANGE_GEO_BLOCKED" : "EXCHANGE_ACCESS_FORBIDDEN";
+      this.healthMonitor.reportAnomaly({ ...common, code, category: "network", severity: "critical" });
+      return { status, code, message };
+    }
+    const rate = parseRateLimitErrorInfo(err, ts);
+    if (rate) {
+      const { code, retryUntilTs } = rate;
+      this.healthMonitor.reportAnomaly({
+        ...common, code, category: "rate_limit", severity: rate.isBan ? "critical" : "error",
+        metadata: { retryUntilTs },
+      });
+      return { status: 429, code, message, retryUntilTs };
+    }
+    this.healthMonitor.reportAnomaly({
+      ...common,
+      code: attempt ? "NET_WS_RECONNECT" : "NET_REST_ERROR",
+      category: "network",
+      severity: attempt && attempt >= 3 ? "error" : "warn",
+      transient: attempt !== undefined && attempt < 3,
+    });
+    return { status: 502, code: "UPSTREAM_ERROR", message };
   }
 
   recordUpstreamHttpSuccess(venue: string, scope: string): void {
-    const key = normalizeVenue(venue);
-    const state = this.getVenueState(key);
-    if (state.rateLimitRetryUntilTs !== undefined && this.now() >= state.rateLimitRetryUntilTs) {
-      state.rateLimitRetryUntilTs = undefined;
-    }
+    this.recordSuccess(normalizeVenue(venue), scope);
+  }
+
+  private recordSuccess(venue: string, streamKey: string): void {
     this.healthMonitor.recordComponentCheck({
-      componentId: `hub-http:${key}:${scope}`,
+      componentId: `hub:${venue}:${streamKey}`,
       sourceLayer: "data-foundation",
       status: "pass",
-      venue: key,
-      streamKey: scope,
+      venue,
+      streamKey,
       checkedTs: this.now(),
     });
   }
@@ -689,9 +582,9 @@ export class MarketHubCollector {
       let connectedStreams = 0;
       const unsupportedChannels: string[] = [];
       for (const entry of this.streams.values()) {
-        if (entry.parsed.venue === venue) {
+        if (entry.venue === venue) {
           if (entry.unsupported) {
-            unsupportedChannels.push(entry.parsed.channel);
+            unsupportedChannels.push(...entry.channels.keys());
             continue;
           }
           activeStreams += 1;
@@ -707,11 +600,16 @@ export class MarketHubCollector {
       let status: HealthState = "healthy";
       let degradedNotice: string | null = null;
 
-      if (state.accessBlocked) {
-        status = "unhealthy";
-      } else if (
-        venueAnomalies.some((a) => a.severity === "critical" || a.severity === "error")
-      ) {
+      const accessBlocked = venueAnomalies.some((a) =>
+        a.code === "EXCHANGE_GEO_BLOCKED" || a.code === "EXCHANGE_ACCESS_FORBIDDEN",
+      );
+      const now = this.now();
+      let retryUntilTs = now;
+      for (const anomaly of venueAnomalies) {
+        const until = anomaly.metadata?.retryUntilTs;
+        if (typeof until === "number") retryUntilTs = Math.max(retryUntilTs, until);
+      }
+      if (venueAnomalies.some((a) => a.severity === "critical" || a.severity === "error")) {
         status = "unhealthy";
       } else if (venueAnomalies.some((a) => a.severity === "warn")) {
         status = "degraded";
@@ -722,14 +620,12 @@ export class MarketHubCollector {
       if (venueAnomalies.length > 0) {
         const top = venueAnomalies[0]!;
         degradedNotice = `[${top.severity.toUpperCase()}] ${top.code}: ${top.message}`;
-      } else if (state.accessBlocked && state.lastError) {
-        degradedNotice = state.lastError;
       }
 
       out[venue] = {
         venue,
         status,
-        connected: activeStreams > 0 ? connectedStreams > 0 : !state.accessBlocked,
+        connected: activeStreams > 0 ? connectedStreams > 0 : !accessBlocked,
         activeStreams,
         ...(unsupportedChannels.length ? { unsupportedChannels } : {}),
         activeAnomalyCount: venueAnomalies.length,
@@ -737,9 +633,7 @@ export class MarketHubCollector {
         ...(state.lastEventTs !== undefined ? { lastEventTs: state.lastEventTs } : {}),
         ...(state.lastError !== undefined ? { lastError: state.lastError } : {}),
         ...(state.lastErrorTs !== undefined ? { lastErrorTs: state.lastErrorTs } : {}),
-        ...(state.rateLimitRetryUntilTs !== undefined
-          ? { rateLimitRetryUntilTs: state.rateLimitRetryUntilTs }
-          : {}),
+        ...(retryUntilTs > now ? { rateLimitRetryUntilTs: retryUntilTs } : {}),
       };
     }
 
@@ -770,7 +664,8 @@ export class MarketHubCollector {
     this.unsubscribeHealth();
     const tasks: Promise<void>[] = [];
     for (const entry of this.streams.values()) {
-      entry.abort.abort();
+      for (const ref of entry.channels.values()) clearTimeout(ref.expiry);
+      entry.abort?.abort();
       tasks.push(entry.task);
     }
     this.streams.clear();

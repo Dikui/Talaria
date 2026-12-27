@@ -5,8 +5,6 @@ import {
   TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
-  maxDec,
-  minDec,
   NOOP_HEALTH_REPORTER,
   type BarRecord,
   type DecimalStr,
@@ -23,6 +21,7 @@ import {
   subDec,
 } from "@talaria/types";
 import { OKX_EXCHANGE_MARKETS, OKX_VENUE } from "./catalog.js";
+import { FormingBarStream } from "./forming-bar.js";
 import { OkxIndexTickers, type OkxIndexTicker } from "./okx-index-tickers.js";
 import {
   DEFAULT_BATCH_REST_TIMEOUT_MS,
@@ -386,17 +385,6 @@ function normalizeOkxOhlcvRow(
     ...(quoteVolume !== undefined ? { quoteVolume } : {}),
     isClosed,
   });
-}
-
-function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
-  return (
-    a.tsEvent === b.tsEvent &&
-    a.open === b.open &&
-    a.high === b.high &&
-    a.low === b.low &&
-    a.close === b.close &&
-    a.volume === b.volume
-  );
 }
 
 /**
@@ -1937,426 +1925,90 @@ export class CcxtOkxFeed implements MarketFeed {
     signal?: AbortSignal,
     _callbacks?: import("./market-feed.js").BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
+    if (signal?.aborted || this.closed) return;
     const ws = this.getWs();
-    const barState: {
-      currentOpenBar: BarRecord | null;
-      nativeOpenBar: BarRecord | null;
-      lastClosedTsEvent: number;
-      dirtyByTrade: boolean;
-    } = {
-      currentOpenBar: null,
-      nativeOpenBar: null,
-      lastClosedTsEvent: -1,
-      dirtyByTrade: false,
-    };
+    const controller = new AbortController();
+    const streamSignal = AbortSignal.any([
+      controller.signal, this.closeController.signal, ...(signal ? [signal] : []),
+    ]);
+    const queue: MarketTickEvent[] = [];
+    let wake: (() => void) | undefined;
+    let done = false;
+    let error: unknown;
+    const bars = new FormingBarStream((tick) => {
+      if (streamSignal.aborted) return;
+      queue.push(tick);
+      wake?.();
+    }, this.now, this.tradeFormingThrottleMs);
 
-    if (!this.enableTradeFormingBars || typeof ws.watchTrades !== "function") {
-      while (!signal?.aborted) {
-        const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), signal);
-        if (raced.aborted) {
-          if (isStaleStreamAbort(signal)) {
-            await this.resetWsClient(ws);
-          }
-          break;
-        }
-        const batch = raced.value;
-        if (signal?.aborted || batch.length === 0) {
-          break;
+    // Request the next batch only after the reader drains the previous one.
+    // Trade previews can wake the reader while watchOHLCV is outstanding.
+    const readBatch = async (): Promise<void> => {
+      try {
+        const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), streamSignal);
+        if (raced.aborted || !raced.value.length) {
+          done = true;
+          return;
         }
         const tsAvailable = this.now();
-        const sorted = [...batch]
-          .filter((row) => typeof row[0] === "number" && Number.isSafeInteger(row[0]))
-          .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
-
-        for (let i = 0; i < sorted.length; i += 1) {
-          const tuple = sorted[i];
-          if (!tuple) continue;
-          const tsOpen = tuple[0]!;
-          const isLastInBatch = i === sorted.length - 1;
-
-          if (
-            barState.currentOpenBar &&
-            tsOpen > barState.currentOpenBar.tsEvent &&
-            barState.currentOpenBar.tsEvent > barState.lastClosedTsEvent
-          ) {
-            const finalizedPrev = sorted.find((row) => row[0] === barState.currentOpenBar?.tsEvent);
-            const closedPrev = finalizedPrev
-              ? normalizeOkxOhlcvRow(instrument, timeframe, finalizedPrev, tsAvailable, true, "ccxt")
-              : { ...barState.currentOpenBar, isClosed: true, tsAvailable };
-            barState.lastClosedTsEvent = closedPrev.tsEvent;
-            barState.currentOpenBar = null;
-            yield {
-              instrumentId: instrument.instrumentId,
-              timeframe,
-              tsEvent: closedPrev.tsEvent,
-              tsAvailable,
-              bar: closedPrev,
-              isBarClosed: true,
-            };
-          }
-
-          if (!isLastInBatch) {
-            if (tsOpen > barState.lastClosedTsEvent) {
-              const closedBar = normalizeOkxOhlcvRow(
-                instrument,
-                timeframe,
-                tuple,
-                tsAvailable,
-                true,
-                "ccxt",
-              );
-              barState.lastClosedTsEvent = closedBar.tsEvent;
-              barState.currentOpenBar = null;
-              yield {
-                instrumentId: instrument.instrumentId,
-                timeframe,
-                tsEvent: closedBar.tsEvent,
-                tsAvailable,
-                bar: closedBar,
-                isBarClosed: true,
-              };
-            }
-            continue;
-          }
-
-          if (tsOpen <= barState.lastClosedTsEvent) {
-            continue;
-          }
-          const candidate = normalizeOkxOhlcvRow(
-            instrument,
-            timeframe,
-            tuple,
-            tsAvailable,
-            false,
-            "ccxt",
-          );
-          if (!barState.currentOpenBar || !sameOhlcvBar(barState.currentOpenBar, candidate)) {
-            barState.currentOpenBar = candidate;
-            yield {
-              instrumentId: instrument.instrumentId,
-              timeframe,
-              tsEvent: candidate.tsEvent,
-              tsAvailable,
-              bar: candidate,
-              isBarClosed: false,
-            };
-          }
-        }
-      }
-      return;
-    }
-
-    const streamController = new AbortController();
-    const streamSignal = streamController.signal;
-    const forwardAbort = (): void => {
-      streamController.abort(signal?.reason);
-    };
-    if (signal?.aborted) {
-      return;
-    }
-    signal?.addEventListener("abort", forwardAbort, { once: true });
-
-    const queue: MarketTickEvent[] = [];
-    let wake: (() => void) | null = null;
-    let streamError: unknown = null;
-    let ohlcvDone = false;
-    let lastTradePreviewEmitTs = 0;
-    let pendingTradeTimer: ReturnType<typeof setTimeout> | null = null;
-    let pendingTradePreview = false;
-    const zeroDec = assertDecimalStr("0");
-    const throttleMs = this.tradeFormingThrottleMs;
-
-    const notifyWake = (): void => {
-      const fn = wake;
-      wake = null;
-      fn?.();
-    };
-    const cancelPendingTradePreview = (): void => {
-      pendingTradePreview = false;
-      if (pendingTradeTimer !== null) {
-        clearTimeout(pendingTradeTimer);
-        pendingTradeTimer = null;
-      }
-    };
-    const flushTradePreview = (): void => {
-      if (pendingTradeTimer !== null) {
-        clearTimeout(pendingTradeTimer);
-        pendingTradeTimer = null;
-      }
-      pendingTradePreview = false;
-      if (
-        !barState.currentOpenBar ||
-        barState.currentOpenBar.isClosed ||
-        barState.currentOpenBar.tsEvent <= barState.lastClosedTsEvent
-      ) {
-        return;
-      }
-      lastTradePreviewEmitTs = this.now();
-      queue.push({
-        instrumentId: instrument.instrumentId,
-        timeframe,
-        tsEvent: barState.currentOpenBar.tsEvent,
-        tsAvailable: barState.currentOpenBar.tsAvailable,
-        bar: barState.currentOpenBar,
-        isBarClosed: false,
-      });
-      notifyWake();
-    };
-
-    const ohlcvTask = (async () => {
-      try {
-        while (!streamSignal.aborted) {
-          const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), streamSignal);
-          if (raced.aborted) {
-            if (isStaleStreamAbort(signal)) {
-              await this.resetWsClient(ws);
-            }
-            break;
-          }
-          const batch = raced.value;
-          if (streamSignal.aborted || batch.length === 0) {
-            break;
-          }
-          const tsAvailable = this.now();
-          const sorted = [...batch]
-            .filter((row) => typeof row[0] === "number" && Number.isSafeInteger(row[0]))
-            .sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0));
-
-          for (let i = 0; i < sorted.length; i += 1) {
-            const tuple = sorted[i];
-            if (!tuple) continue;
-            const tsOpen = tuple[0]!;
-            const isLastInBatch = i === sorted.length - 1;
-
-            if (
-              barState.currentOpenBar &&
-              tsOpen > barState.currentOpenBar.tsEvent &&
-              barState.currentOpenBar.tsEvent > barState.lastClosedTsEvent
-            ) {
-              cancelPendingTradePreview();
-              const finalizedPrev = sorted.find((row) => row[0] === barState.currentOpenBar?.tsEvent);
-              if (finalizedPrev) {
-                const closedPrev = normalizeOkxOhlcvRow(
-                  instrument,
-                  timeframe,
-                  finalizedPrev,
-                  tsAvailable,
-                  true,
-                  "ccxt",
-                );
-                barState.lastClosedTsEvent = closedPrev.tsEvent;
-                barState.currentOpenBar = null;
-                barState.nativeOpenBar = null;
-                barState.dirtyByTrade = false;
-                queue.push({
-                  instrumentId: instrument.instrumentId,
-                  timeframe,
-                  tsEvent: closedPrev.tsEvent,
-                  tsAvailable,
-                  bar: closedPrev,
-                  isBarClosed: true,
-                });
-                notifyWake();
-              } else if (!barState.dirtyByTrade && barState.nativeOpenBar) {
-                const closedPrev: BarRecord = {
-                  ...barState.nativeOpenBar,
-                  isClosed: true,
-                  tsAvailable,
-                };
-                barState.lastClosedTsEvent = closedPrev.tsEvent;
-                barState.currentOpenBar = null;
-                barState.nativeOpenBar = null;
-                barState.dirtyByTrade = false;
-                queue.push({
-                  instrumentId: instrument.instrumentId,
-                  timeframe,
-                  tsEvent: closedPrev.tsEvent,
-                  tsAvailable,
-                  bar: closedPrev,
-                  isBarClosed: true,
-                });
-                notifyWake();
-              } else {
-                // Trade-mutated preview missed its finalized OHLCV row: drop preview so gap heal fetches authoritative closed bar.
-                barState.currentOpenBar = null;
-                barState.nativeOpenBar = null;
-                barState.dirtyByTrade = false;
-              }
-            }
-
-            if (!isLastInBatch) {
-              if (tsOpen > barState.lastClosedTsEvent) {
-                cancelPendingTradePreview();
-                const closedBar = normalizeOkxOhlcvRow(
-                  instrument,
-                  timeframe,
-                  tuple,
-                  tsAvailable,
-                  true,
-                  "ccxt",
-                );
-                barState.lastClosedTsEvent = closedBar.tsEvent;
-                barState.currentOpenBar = null;
-                barState.nativeOpenBar = null;
-                barState.dirtyByTrade = false;
-                queue.push({
-                  instrumentId: instrument.instrumentId,
-                  timeframe,
-                  tsEvent: closedBar.tsEvent,
-                  tsAvailable,
-                  bar: closedBar,
-                  isBarClosed: true,
-                });
-                notifyWake();
-              }
-              continue;
-            }
-
-            if (tsOpen <= barState.lastClosedTsEvent) {
-              continue;
-            }
-            const candidate = normalizeOkxOhlcvRow(
-              instrument,
-              timeframe,
-              tuple,
-              tsAvailable,
-              false,
-              "ccxt",
-            );
-            const wasDirtyByTrade = barState.dirtyByTrade;
-            barState.nativeOpenBar = candidate;
-            barState.dirtyByTrade = false;
-            if (!barState.currentOpenBar || !sameOhlcvBar(barState.currentOpenBar, candidate)) {
-              cancelPendingTradePreview();
-              barState.currentOpenBar = candidate;
-              queue.push({
-                instrumentId: instrument.instrumentId,
-                timeframe,
-                tsEvent: candidate.tsEvent,
-                tsAvailable,
-                bar: candidate,
-                isBarClosed: false,
-              });
-              notifyWake();
-            } else if (wasDirtyByTrade) {
-              cancelPendingTradePreview();
-              barState.currentOpenBar = candidate;
-            }
-          }
+        // A CCXT batch can include its entire rolling cache on every update.
+        const rows = raced.value
+          .filter((row) => Number.isSafeInteger(row[0]) && !bars.hasClosed(row[0]!))
+          .sort((a, b) => a[0]! - b[0]!);
+        for (const [index, tuple] of rows.entries()) {
+          bars.onBar(normalizeOkxOhlcvRow(
+            instrument, timeframe, tuple, tsAvailable, index < rows.length - 1, "ccxt",
+          ));
         }
       } catch (err) {
-        if (!streamSignal.aborted) {
-          streamError = err;
-        }
-      } finally {
-        ohlcvDone = true;
-        cancelPendingTradePreview();
-        streamController.abort();
-        notifyWake();
+        error = err;
+        done = true;
       }
-    })();
+    };
 
-    const watchTradesFn = ws.watchTrades.bind(ws);
-    const tradesTask = (async () => {
+    const watchTrades = this.enableTradeFormingBars ? ws.watchTrades?.bind(ws) : undefined;
+    const readTrades = async (): Promise<void> => {
+      if (!watchTrades) return;
       while (!streamSignal.aborted) {
         try {
-          const raced = await raceWithAbort(watchTradesFn(instrument.symbol), streamSignal);
-          if (raced.aborted) {
-            break;
-          }
-          const trades = raced.value;
-          if (!Array.isArray(trades) || trades.length === 0) {
-            continue;
-          }
-          const openBar = barState.currentOpenBar;
-          if (!openBar || openBar.isClosed || openBar.tsEvent <= barState.lastClosedTsEvent) {
-            continue;
-          }
-          const closeTs = barCloseTs(openBar.tsEvent, timeframe);
-          const tsAvailable = this.now();
-          let nextHigh: DecimalStr = openBar.high;
-          let nextLow: DecimalStr = openBar.low;
-          let nextClose: DecimalStr = openBar.close;
-          let changed = false;
-          for (const trade of trades) {
-            if (!trade || trade.price === undefined || trade.price === null) continue;
-            if (typeof trade.price === "string" && trade.price.trim().length === 0) continue;
-            const tradeTs = typeof trade.timestamp === "number" ? trade.timestamp : tsAvailable;
-            if (tradeTs < openBar.tsEvent || tradeTs >= closeTs) continue;
-            let priceDec: DecimalStr;
-            try {
-              priceDec = normalizeExchangeDecimal(trade.price);
-            } catch {
-              continue;
-            }
-            if (cmpDec(priceDec, zeroDec) <= 0) continue;
-            nextHigh = maxDec(nextHigh, priceDec);
-            nextLow = minDec(nextLow, priceDec);
-            nextClose = priceDec;
-            changed = true;
-          }
-          if (
-            changed &&
-            (nextHigh !== openBar.high || nextLow !== openBar.low || nextClose !== openBar.close)
-          ) {
-            barState.currentOpenBar = {
-              ...openBar,
-              high: nextHigh,
-              low: nextLow,
-              close: nextClose,
-              tsAvailable,
-              isClosed: false,
-            };
-            barState.dirtyByTrade = true;
-            if (throttleMs <= 0 || tsAvailable - lastTradePreviewEmitTs >= throttleMs) {
-              flushTradePreview();
-            } else {
-              pendingTradePreview = true;
-              if (pendingTradeTimer === null) {
-                pendingTradeTimer = setTimeout(() => {
-                  pendingTradeTimer = null;
-                  if (pendingTradePreview && !streamSignal.aborted) {
-                    flushTradePreview();
-                  }
-                }, throttleMs - (tsAvailable - lastTradePreviewEmitTs));
-                pendingTradeTimer.unref?.();
-              }
-            }
-          }
+          const raced = await raceWithAbort(watchTrades(instrument.symbol), streamSignal);
+          if (raced.aborted) return;
+          if (raced.value.length) bars.onTrades(raced.value, this.now());
+          else await sleepWithAbort(1_000, streamSignal);
         } catch {
-          if (streamSignal.aborted) {
-            break;
-          }
-          await sleepWithAbort(1_000, streamSignal);
+          if (!streamSignal.aborted) await sleepWithAbort(1_000, streamSignal);
         }
       }
-    })();
+    };
 
+    const nextBatch = () => readBatch().finally(() => {
+      batch = undefined;
+      wake?.();
+    });
+    let batch: Promise<void> | undefined = nextBatch();
+    const trades = readTrades();
     try {
-      while (!streamSignal.aborted || queue.length > 0) {
-        while (queue.length > 0) {
-          const next = queue.shift()!;
-          yield next;
-          if (signal?.aborted) return;
+      while (!streamSignal.aborted) {
+        const tick = queue.shift();
+        if (tick) {
+          yield tick;
+          continue;
         }
-        if (streamError !== null) {
-          throw streamError;
-        }
-        if (ohlcvDone || streamSignal.aborted) {
-          break;
+        if (done) {
+          if (error !== undefined) throw error;
+          return;
         }
         await new Promise<void>((resolve) => {
           wake = resolve;
+          batch ??= nextBatch();
         });
-      }
-      if (streamError !== null) {
-        throw streamError;
+        wake = undefined;
       }
     } finally {
-      cancelPendingTradePreview();
-      streamController.abort();
-      signal?.removeEventListener("abort", forwardAbort);
-      await Promise.allSettled([ohlcvTask, tradesTask]);
+      bars.reset();
+      controller.abort();
+      await Promise.allSettled([batch, trades]);
+      if (isStaleStreamAbort(signal)) await this.resetWsClient(ws);
     }
   }
 

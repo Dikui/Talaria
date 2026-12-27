@@ -209,6 +209,8 @@ export type HubServerFrame =
       readonly hubBootId: string;
       readonly fromSeq: number;
       readonly toSeq: number;
+      /** These channels were not continuously collected since the requested cursor. */
+      readonly backfillChannels?: readonly string[];
     }
   | {
       readonly type: "event";
@@ -356,7 +358,8 @@ export const HubServerFrameSchema = {
         if (
           !isNonEmptyString(raw.hubBootId) ||
           !isNonNegativeInt(raw.fromSeq) ||
-          !isNonNegativeInt(raw.toSeq)
+          !isNonNegativeInt(raw.toSeq) ||
+          (raw.backfillChannels !== undefined && !isStringArray(raw.backfillChannels, 0))
         ) {
           return fail("Invalid replay_start frame");
         }
@@ -367,6 +370,7 @@ export const HubServerFrameSchema = {
             hubBootId: raw.hubBootId,
             fromSeq: raw.fromSeq,
             toSeq: raw.toSeq,
+            ...(raw.backfillChannels !== undefined ? { backfillChannels: raw.backfillChannels } : {}),
           },
         };
       case "event":

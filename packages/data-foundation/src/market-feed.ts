@@ -6,8 +6,6 @@ import {
   TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
-  maxDec,
-  minDec,
   NOOP_HEALTH_REPORTER,
   type BarRecord,
   type DecimalStr,
@@ -22,6 +20,7 @@ import {
   mulDec,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
+import { FormingBarStream, positivePrice } from "./forming-bar.js";
 import { BinanceCombinedStreamMux, ControlAckTimeoutError } from "./combined-stream-mux.js";
 import {
   DEFAULT_BATCH_REST_TIMEOUT_MS,
@@ -85,6 +84,8 @@ export interface HistoricalBarsFetchResult {
 
 export interface BarStreamCallbacks {
   readonly onReconnected?: () => void;
+  /** Own an incomplete replay using the existing gap queue. Return its closed-bar watermark. */
+  readonly onReplayGap?: (sinceTs: number) => Promise<Pick<BarRecord, "tsEvent" | "tsAvailable"> | undefined>;
 }
 
 export interface MarketFeed {
@@ -603,32 +604,6 @@ function bindManagedNativeWebSocket(params: {
       }
     },
   };
-}
-
-function parsePositiveTradeDecimal(raw: unknown): DecimalStr | null {
-  if (raw === undefined || raw === null) return null;
-  if (typeof raw === "string" && raw.trim().length === 0) return null;
-  if (typeof raw !== "string" && typeof raw !== "number") return null;
-  try {
-    const dec = normalizeExchangeDecimal(raw);
-    return cmpDec(dec, assertDecimalStr("0")) > 0 ? dec : null;
-  } catch {
-    return null;
-  }
-}
-
-function sameOhlcvBar(a: BarRecord, b: BarRecord): boolean {
-  return (
-    a.tsEvent === b.tsEvent &&
-    a.open === b.open &&
-    a.high === b.high &&
-    a.low === b.low &&
-    a.close === b.close &&
-    a.volume === b.volume &&
-    a.quoteVolume === b.quoteVolume &&
-    a.takerBuyVolume === b.takerBuyVolume &&
-    a.takerBuyQuoteVolume === b.takerBuyQuoteVolume
-  );
 }
 
 function positiveDecimalStepFromFilter(rawFilterStep: unknown): DecimalStr | null {
@@ -2946,8 +2921,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     instrument: Instrument,
     timeframe: Timeframe,
     rawSymbol: string,
-    state: { currentOpenBar: BarRecord | null; lastClosedTsEvent: number; dirtyByTrade?: boolean },
-    queue: MarketTickEvent[],
+    bars: FormingBarStream,
   ): boolean {
     if (!parsed || typeof parsed !== "object") return false;
     const envelope = parsed as { k?: unknown };
@@ -2975,7 +2949,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return false;
     }
     const tsOpen = parseSafeInt(k.t);
-    if (tsOpen === null || tsOpen <= state.lastClosedTsEvent) {
+    if (tsOpen === null || bars.hasClosed(tsOpen)) {
       return false;
     }
     const tsAvailable = this.now();
@@ -2993,69 +2967,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       k.V as string | number | undefined,
       k.Q as string | number | undefined,
     ];
-    const candidate = normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, isClosed);
-    let pushed = false;
-
-    if (
-      state.currentOpenBar &&
-      tsOpen > state.currentOpenBar.tsEvent &&
-      state.currentOpenBar.tsEvent > state.lastClosedTsEvent
-    ) {
-      const gapMs = tsOpen - state.currentOpenBar.tsEvent;
-      if (gapMs === timeframeToMs(timeframe) && !state.dirtyByTrade) {
-        const closedPrev: BarRecord = { ...state.currentOpenBar, isClosed: true, tsAvailable };
-        state.lastClosedTsEvent = closedPrev.tsEvent;
-        state.currentOpenBar = null;
-        state.dirtyByTrade = false;
-        queue.push({
-          instrumentId: instrument.instrumentId,
-          timeframe,
-          tsEvent: closedPrev.tsEvent,
-          tsAvailable,
-          bar: closedPrev,
-          isBarClosed: true,
-        });
-        pushed = true;
-      } else {
-        // Skipped across a gap/disconnect or mutated by trade/quote preview: drop unclosed preview instead of fabricating a close.
-        state.currentOpenBar = null;
-        state.dirtyByTrade = false;
-      }
-    }
-
-    if (isClosed) {
-      state.lastClosedTsEvent = candidate.tsEvent;
-      state.currentOpenBar = null;
-      state.dirtyByTrade = false;
-      queue.push({
-        instrumentId: instrument.instrumentId,
-        timeframe,
-        tsEvent: candidate.tsEvent,
-        tsAvailable,
-        bar: candidate,
-        isBarClosed: true,
-      });
-      return true;
-    }
-
-    const wasDirtyByTrade = state.dirtyByTrade === true;
-    state.dirtyByTrade = false;
-    if (!state.currentOpenBar || !sameOhlcvBar(state.currentOpenBar, candidate)) {
-      state.currentOpenBar = candidate;
-      queue.push({
-        instrumentId: instrument.instrumentId,
-        timeframe,
-        tsEvent: candidate.tsEvent,
-        tsAvailable,
-        bar: candidate,
-        isBarClosed: false,
-      });
-      return true;
-    }
-    if (wasDirtyByTrade) {
-      state.currentOpenBar = candidate;
-    }
-    return pushed;
+    return bars.onBar(normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, isClosed));
   }
 
   async *streamBars(
@@ -3100,15 +3012,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const streamName = `${rawSymbol.toLowerCase()}@kline_${timeframe}`;
     const mux = this.getCombinedStreamMux(scope);
     const queue: MarketTickEvent[] = [];
-    const klineState: {
-      currentOpenBar: BarRecord | null;
-      lastClosedTsEvent: number;
-      dirtyByTrade: boolean;
-    } = {
-      currentOpenBar: null,
-      lastClosedTsEvent: -1,
-      dirtyByTrade: false,
-    };
     let wake: (() => void) | null = null;
     let fatalError: ExchangeAccessBlockedError | null = null;
     const notifyWake = (): void => {
@@ -3129,42 +3032,12 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const key = `${scope}:${streamName}`;
     const resets = this.combinedPreviewResets.get(key) ?? new Set<() => void>();
     this.combinedPreviewResets.set(key, resets);
-    let lastTradePreviewEmitTs = 0;
-    let pendingTradePreviewTimer: ReturnType<typeof setTimeout> | null = null;
-    let pendingTradePreviewPending = false;
-    const cancelPendingTradePreview = (): void => {
-      pendingTradePreviewPending = false;
-      if (pendingTradePreviewTimer !== null) {
-        clearTimeout(pendingTradePreviewTimer);
-        pendingTradePreviewTimer = null;
-      }
-    };
-    const flushTradePreview = (): void => {
-      if (pendingTradePreviewTimer !== null) {
-        clearTimeout(pendingTradePreviewTimer);
-        pendingTradePreviewTimer = null;
-      }
-      pendingTradePreviewPending = false;
-      const latest = klineState.currentOpenBar;
-      if (!latest || latest.isClosed || latest.tsEvent <= klineState.lastClosedTsEvent) {
-        return;
-      }
-      lastTradePreviewEmitTs = this.now();
-      queue.push({
-        instrumentId: instrument.instrumentId,
-        timeframe,
-        tsEvent: latest.tsEvent,
-        tsAvailable: latest.tsAvailable,
-        bar: latest,
-        isBarClosed: false,
-      });
+    const bars = new FormingBarStream((tick) => {
+      if (signal?.aborted || this.closed) return;
+      queue.push(tick);
       notifyWake();
-    };
-    const resetPreview = (): void => {
-      cancelPendingTradePreview();
-      klineState.currentOpenBar = null;
-      klineState.dirtyByTrade = false;
-    };
+    }, this.now, this.tradeFormingThrottleMs);
+    const resetPreview = () => bars.reset();
     resets.add(resetPreview);
     const onReconnected = callbacks?.onReconnected;
     const reconnectListeners = onReconnected
@@ -3176,14 +3049,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     }
     const unsubscribe = mux.subscribe(streamName, (data) => {
       try {
-        const beforeLen = queue.length;
-        if (this.processKlineEnvelope(data, instrument, timeframe, rawSymbol, klineState, queue)) {
-          if (klineState.currentOpenBar === null || queue.length > beforeLen) {
-            cancelPendingTradePreview();
-          }
-          notifyWake();
-          return true;
-        }
+        return this.processKlineEnvelope(data, instrument, timeframe, rawSymbol, bars);
       } catch {
         // Ignore malformed frame
       }
@@ -3200,69 +3066,18 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
             ) {
               return false;
             }
-            let priceDec: DecimalStr | null = null;
+            let price = payload.p;
             if (this.realtimeQuoteStream === "bookTicker") {
-              const bid = parsePositiveTradeDecimal(payload.b);
-              const ask = parsePositiveTradeDecimal(payload.a);
-              if (bid !== null && ask !== null) {
-                priceDec = divideExchangeDecimal(
-                  addExchangeDecimal(bid, ask),
-                  assertDecimalStr("2"),
-                );
-              }
-            } else {
-              if (payload.e !== undefined && payload.e !== "aggTrade") {
-                return false;
-              }
-              priceDec = parsePositiveTradeDecimal(payload.p);
-            }
-            if (priceDec === null) {
+              const bid = positivePrice(payload.b);
+              const ask = positivePrice(payload.a);
+              if (bid === null || ask === null) return false;
+              price = divideExchangeDecimal(addExchangeDecimal(bid, ask), assertDecimalStr("2"));
+            } else if (payload.e !== undefined && payload.e !== "aggTrade") {
               return false;
             }
-            const openBar = klineState.currentOpenBar;
-            if (!openBar || openBar.isClosed || openBar.tsEvent <= klineState.lastClosedTsEvent) {
-              return true;
-            }
             const tsAvailable = this.now();
-            const eventTs = parseSafeInt(payload.T) ?? parseSafeInt(payload.E) ?? tsAvailable;
-            if (eventTs < openBar.tsEvent || eventTs >= barCloseTs(openBar.tsEvent, timeframe)) {
-              return true;
-            }
-            const nextHigh = maxDec(openBar.high, priceDec);
-            const nextLow = minDec(openBar.low, priceDec);
-            const nextClose = priceDec;
-            if (
-              nextHigh === openBar.high &&
-              nextLow === openBar.low &&
-              nextClose === openBar.close
-            ) {
-              return true;
-            }
-            klineState.currentOpenBar = {
-              ...openBar,
-              high: nextHigh,
-              low: nextLow,
-              close: nextClose,
-              tsAvailable,
-              isClosed: false,
-            };
-            klineState.dirtyByTrade = true;
-            const throttleMs = this.tradeFormingThrottleMs;
-            if (throttleMs <= 0 || tsAvailable - lastTradePreviewEmitTs >= throttleMs) {
-              flushTradePreview();
-            } else {
-              pendingTradePreviewPending = true;
-              if (pendingTradePreviewTimer === null) {
-                pendingTradePreviewTimer = setTimeout(() => {
-                  pendingTradePreviewTimer = null;
-                  if (pendingTradePreviewPending && !signal?.aborted && !this.closed) {
-                    flushTradePreview();
-                  }
-                }, throttleMs - (tsAvailable - lastTradePreviewEmitTs));
-                pendingTradePreviewTimer.unref?.();
-              }
-            }
-            return true;
+            const timestamp = parseSafeInt(payload.T) ?? parseSafeInt(payload.E) ?? tsAvailable;
+            return bars.onTrades([{ price, timestamp }], tsAvailable);
           } catch {
             return false;
           }
@@ -3289,7 +3104,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
         });
       }
     } finally {
-      cancelPendingTradePreview();
+      bars.reset();
       unsubscribeQuote?.();
       unsubscribe();
       scopeListeners.delete(onFatalError);
@@ -3324,8 +3139,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     const socket = factory(url);
     const queue: MarketTickEvent[] = [];
     let wake: (() => void) | null = null;
-    let currentOpenBar: BarRecord | null = null;
-    let lastClosedTsEvent = -1;
 
     const notifyWake = (): void => {
       const fn = wake;
@@ -3333,103 +3146,15 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       fn?.();
     };
 
+    const bars = new FormingBarStream((tick) => {
+      if (signal?.aborted || this.closed) return;
+      queue.push(tick);
+      notifyWake();
+    }, this.now, this.tradeFormingThrottleMs);
     const onMessage = (event: unknown): void => {
       try {
-        const msgEvent = event as { data?: unknown };
-        const parsed = parseWsMessageJson(msgEvent?.data);
-        if (!parsed || typeof parsed !== "object") return;
-        const envelope = parsed as { k?: unknown };
-        if (!envelope.k || typeof envelope.k !== "object") return;
-        const k = envelope.k as {
-          t?: unknown;
-          T?: unknown;
-          s?: unknown;
-          i?: unknown;
-          o?: unknown;
-          h?: unknown;
-          l?: unknown;
-          c?: unknown;
-          v?: unknown;
-          n?: unknown;
-          x?: unknown;
-          q?: unknown;
-          V?: unknown;
-          Q?: unknown;
-        };
-        if (typeof k.s === "string" && k.s.toUpperCase() !== rawSymbol.toUpperCase()) {
-          return;
-        }
-        if (typeof k.i === "string" && k.i !== timeframe) {
-          return;
-        }
-        const tsOpen = parseSafeInt(k.t);
-        if (tsOpen === null || tsOpen <= lastClosedTsEvent) {
-          return;
-        }
-        const tsAvailable = this.now();
-        const isClosed = k.x === true;
-        const tuple: readonly (number | string | undefined)[] = [
-          tsOpen,
-          k.o as string | number | undefined,
-          k.h as string | number | undefined,
-          k.l as string | number | undefined,
-          k.c as string | number | undefined,
-          k.v as string | number | undefined,
-          k.T as number | string | undefined,
-          k.q as string | number | undefined,
-          k.n as number | string | undefined,
-          k.V as string | number | undefined,
-          k.Q as string | number | undefined,
-        ];
-        const candidate = normalizeOhlcvTuple(instrument, timeframe, tuple, tsAvailable, isClosed);
-
-        if (
-          currentOpenBar &&
-          tsOpen > currentOpenBar.tsEvent &&
-          currentOpenBar.tsEvent > lastClosedTsEvent
-        ) {
-          const closedPrev: BarRecord = { ...currentOpenBar, isClosed: true, tsAvailable };
-          lastClosedTsEvent = closedPrev.tsEvent;
-          currentOpenBar = null;
-          queue.push({
-            instrumentId: instrument.instrumentId,
-            timeframe,
-            tsEvent: closedPrev.tsEvent,
-            tsAvailable,
-            bar: closedPrev,
-            isBarClosed: true,
-          });
-        }
-
-        if (isClosed) {
-          lastClosedTsEvent = candidate.tsEvent;
-          currentOpenBar = null;
-          queue.push({
-            instrumentId: instrument.instrumentId,
-            timeframe,
-            tsEvent: candidate.tsEvent,
-            tsAvailable,
-            bar: candidate,
-            isBarClosed: true,
-          });
-          notifyWake();
-          return;
-        }
-
-        if (!currentOpenBar || !sameOhlcvBar(currentOpenBar, candidate)) {
-          currentOpenBar = candidate;
-          queue.push({
-            instrumentId: instrument.instrumentId,
-            timeframe,
-            tsEvent: candidate.tsEvent,
-            tsAvailable,
-            bar: candidate,
-            isBarClosed: false,
-          });
-          notifyWake();
-        } else if (queue.length > 0) {
-          notifyWake();
-        }
+        const parsed = parseWsMessageJson((event as { data?: unknown })?.data);
+        this.processKlineEnvelope(parsed, instrument, timeframe, rawSymbol, bars);
       } catch {
         // Ignore malformed frame
       }
