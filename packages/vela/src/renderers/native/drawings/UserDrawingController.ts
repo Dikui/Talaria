@@ -1133,7 +1133,7 @@ export class UserDrawingController implements IDrawingsRendererPort {
     /** The drawings shown on the chart's current timeframe. One limited to other timeframes
      *  ("show on") is neither painted nor clickable here, but stays in the model: the object
      *  tree still lists it, and its own visibility flag is untouched. */
-    private onScreen(): Drawing[] {
+    onScreen(): Drawing[] {
         const barMs = this.deps.chartBarMs();
         return this.drawings.filter((d) => shownOnTimeframe(d.showOn, barMs));
     }

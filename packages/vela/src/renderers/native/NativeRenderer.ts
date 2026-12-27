@@ -71,6 +71,7 @@ import type { IRenderBackend } from './backend/IRenderBackend';
 import { ChromeRenderer } from './chrome/ChromeRenderer';
 import { PriceAxisTickSource } from './chrome/priceAxisTicks';
 import { LabelTooltip } from './chrome/LabelTooltip';
+import { lineValueAt } from './chrome/line-hover';
 import { AXIS_MASTER_W, AXIS_MERGED_W } from './chrome/axisLayout';
 import { CrosshairRenderer } from './chrome/CrosshairRenderer';
 import { SettingsDialog } from './chrome/SettingsDialog';
@@ -1693,11 +1694,18 @@ export class NativeRenderer implements IChartRenderer {
         this.plot.addEventListener('pointermove', this.onScrollProximityMove);
         this.plot.addEventListener('pointerleave', this.onScrollProximityLeave);
 
-        // Pine label tooltips: hover a label that carries one and a themed tip opens.
-        // The hit-rects are collected by the slice prepainter (drawings paint there now).
+        // Explicit label and marker tips take priority over live line values.
         this.labelTooltip = new LabelTooltip(this.plot, {
             theme: () => this.chromeTheme(),
             lookup: (x, y) => this.indicatorSlices.labelTooltipAt(x, y) ?? this.chrome.markTooltipAt(x, y, this.markGroupsInUse(), this.i18n) ?? this.chrome.tradeTooltipAt(x, y),
+            lineValue: (x, y) => {
+                const pane = this.paneNodeAtY(y);
+                if (!pane) return null;
+                const hit = lineValueAt(x, y, pane, this.scene, this.coords, this.userDrawings?.onScreen() ?? [], this.drawingProjector());
+                if (!hit) return null;
+                const tick = pane.kind === 'price' && hit.scale === pane.scale ? this.scene.priceMintick : undefined;
+                return formatPriceLabel(hit.scale, pane.bounds.height, hit.value, tick, this.scene.format, 'tooltip');
+            },
         });
         // Timeline-mark popup, plus the chrome repaint a lane icon asks for once it has rasterized.
         this.markPopover = new MarkPopover({
@@ -3825,6 +3833,7 @@ export class NativeRenderer implements IChartRenderer {
         this.chrome.render(this.scene, this.coords, this.theme, this.axisSurface());
         this.trackMarkPopover();
         this.userDrawings?.render(); // L1.5 — above Pine drawings, below the crosshair
+        this.labelTooltip?.refreshLine();
 
         if (easeLive && liveActual) this.bars[li] = liveActual; // restore the true forming bar
         this.paintedData = true; // scales are real from here on — the chrome-only tier may run

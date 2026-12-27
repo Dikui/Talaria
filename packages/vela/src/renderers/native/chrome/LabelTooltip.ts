@@ -1,4 +1,4 @@
-// Hover tooltips for Pine labels (`label.new(..., tooltip=...)`). Labels are canvas
+// Hover tooltips for labels, marks and line values. Labels are canvas
 // pixels, not DOM anchors, so the chrome-tooltip helper doesn't apply: this tracks the
 // pointer on the plot, hit-tests the label rects the chrome layer collected while
 // painting, and shows a themed tip near the cursor after a short hover. The tip carries
@@ -11,6 +11,8 @@ export interface LabelTooltipDeps {
     theme: () => VelaTheme;
     /** Tooltip text under a plot-space point (the chrome layer's label hit-rects). */
     lookup: (x: number, y: number) => string | null;
+    /** Line values follow the cursor immediately, including while the value changes. */
+    lineValue: (x: number, y: number) => string | null;
 }
 
 const HOVER_DELAY_MS = 350;
@@ -20,6 +22,7 @@ export class LabelTooltip {
     private timer: number | null = null;
     /** Text of the currently open OR armed tip — dedupes moves inside one label. */
     private current: string | null = null;
+    private linePoint: { x: number; y: number } | null = null;
 
     constructor(
         private readonly plot: HTMLElement,
@@ -28,23 +31,29 @@ export class LabelTooltip {
         plot.addEventListener('pointermove', this.onMove);
         plot.addEventListener('pointerleave', this.onLeave);
         plot.addEventListener('pointerdown', this.onLeave);
+        plot.addEventListener('pointercancel', this.onLeave);
+        plot.addEventListener('wheel', this.onLeave, { passive: true });
     }
 
     destroy(): void {
         this.plot.removeEventListener('pointermove', this.onMove);
         this.plot.removeEventListener('pointerleave', this.onLeave);
         this.plot.removeEventListener('pointerdown', this.onLeave);
+        this.plot.removeEventListener('pointercancel', this.onLeave);
+        this.plot.removeEventListener('wheel', this.onLeave);
         this.clear();
     }
 
     private readonly onMove = (e: PointerEvent): void => {
-        if (e.pointerType !== 'mouse') return; // a tap has no hover to follow (see chrome-tooltip)
+        if (e.pointerType !== 'mouse' || e.buttons !== 0) return this.clear();
         const rect = this.plot.getBoundingClientRect();
         const x = e.clientX - rect.left;
         const y = e.clientY - rect.top;
         const text = this.deps.lookup(x, y);
         if (!text) {
-            this.clear();
+            if (this.current !== null) this.clear();
+            this.linePoint = { x, y };
+            this.refreshLine();
             return;
         }
         if (text === this.current) return; // still inside the same label
@@ -57,6 +66,17 @@ export class LabelTooltip {
         this.clear();
     };
 
+    /** A redraw can move or remove the hovered line without a pointer event. */
+    refreshLine(): void {
+        if (!this.linePoint) return;
+        const { x, y } = this.linePoint;
+        const value = this.deps.lineValue(x, y);
+        if (!value) return this.clear();
+        if (!this.tip) return this.show(value, x, y);
+        if (this.tip.textContent !== value) this.tip.textContent = value;
+        this.position(this.tip, x, y);
+    }
+
     private show(text: string, x: number, y: number): void {
         const doc = this.plot.ownerDocument;
         const tip = doc.createElement('div');
@@ -68,12 +88,16 @@ export class LabelTooltip {
             'font:var(--vela-font-size-md) var(--vela-font);max-width:260px;';
         applyChromeTokens(tip, this.deps.theme());
         this.plot.appendChild(tip);
+        this.tip = tip;
+        this.position(tip, x, y);
+    }
+
+    private position(tip: HTMLElement, x: number, y: number): void {
         // Below-right of the cursor, clamped so the tip never spills out of the plot.
         const pw = this.plot.clientWidth;
         const ph = this.plot.clientHeight;
         tip.style.left = `${Math.max(0, Math.min(x + 12, pw - tip.offsetWidth - 4))}px`;
         tip.style.top = `${Math.max(0, Math.min(y + 16, ph - tip.offsetHeight - 4))}px`;
-        this.tip = tip;
     }
 
     private clear(): void {
@@ -84,5 +108,6 @@ export class LabelTooltip {
         this.tip?.remove();
         this.tip = null;
         this.current = null;
+        this.linePoint = null;
     }
 }
