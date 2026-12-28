@@ -3009,6 +3009,16 @@ export function VelaWorkbenchHost({
                     : `${snapshotReplayState.pluginWarnings.length} warnings`)}
               </span>
             )}
+            {snapshotReplayState.chartOccluded && snapshotReplayState.recoveryError && (
+              <span
+                className="task-banner-chip is-error snapshot-replay-error-badge"
+                data-testid="vela-snapshot-replay-recovery-error"
+                role="alert"
+                title={snapshotReplayState.recoveryError}
+              >
+                {snapshotReplayState.recoveryError}
+              </span>
+            )}
             <span
               className="task-banner-meta snapshot-replay-meta"
               data-testid="vela-snapshot-replay-lock-status"

@@ -109,7 +109,7 @@ export class CachingDataFeed implements MarketDataFeed {
         // Offline data is already in memory — nothing to cache. Variable-duration series
         // (tick bars) may contain duplicate-millisecond bars and depend on external
         // aggregation state, so they bypass the time-keyed BarStore.
-        if ((cfg.data && cfg.data.length > 0) || isVariableDurationTimeframe(cfg.timeframe ?? '')) return this.inner.load(cfg);
+        if (cfg.data !== undefined || isVariableDurationTimeframe(cfg.timeframe ?? '')) return this.inner.load(cfg);
 
         const symbol = cfg.symbol ?? 'TEST';
         const key = cacheKey(symbol, cfg.timeframe ?? '60', cfg.session);
@@ -159,7 +159,7 @@ export class CachingDataFeed implements MarketDataFeed {
      * feed lacks the capability, so callers may prefer this method unconditionally.
      */
     async loadProgressive(cfg: MarketConfig, onBatch: (bars: OHLCV[]) => void, opts?: { signal?: AbortSignal }): Promise<OHLCV[] | null> {
-        if (cfg.data && cfg.data.length > 0) return this.inner.load(cfg);
+        if (cfg.data !== undefined) return this.inner.load(cfg);
         if (!this.inner.loadProgressive) return null;
         if (isVariableDurationTimeframe(cfg.timeframe ?? '')) return this.inner.loadProgressive(cfg, onBatch, opts);
         const symbol = cfg.symbol ?? 'TEST';
@@ -190,6 +190,12 @@ export class CachingDataFeed implements MarketDataFeed {
      * Falls back to a full `load` when the inner feed has no ranged support.
      */
     async loadRange(cfg: MarketConfig, range: BarRange): Promise<OHLCV[]> {
+        // Offline snapshots share a symbol with live data, never its cached history.
+        if (cfg.data !== undefined) {
+            if (!cfg.data.length || (range.limit != null && range.limit <= 0)) return [];
+            const bars = cfg.data.filter(b => (range.from == null || b.time >= range.from) && (range.to == null || b.time <= range.to));
+            return range.limit == null ? bars : bars.slice(-range.limit);
+        }
         if (!this.inner.loadRange) return this.inner.load(cfg);
         if (isVariableDurationTimeframe(cfg.timeframe ?? '')) return this.inner.loadRange(cfg, range);
         const key = cacheKey(cfg.symbol ?? 'TEST', cfg.timeframe ?? '60', cfg.session);

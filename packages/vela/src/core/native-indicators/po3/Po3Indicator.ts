@@ -124,6 +124,32 @@ function normalizeBars(bars: readonly OHLCV[], latestMainTime?: number): OHLCV[]
     return deduped;
 }
 
+const MONDAY_ANCHOR_MS = -3 * ONE_DAY_MS; // 1969-12-29T00:00:00Z
+
+function parseTfCountUnit(tf: string): { mult: number; letter: string | undefined } | null {
+    const m = /^(\d+)?\s*([a-zA-Z])?$/.exec(tf.trim());
+    if (!m) return null;
+    const raw = m[1] ? parseInt(m[1], 10) : 1;
+    const mult = Number.isFinite(raw) && raw >= 1 ? raw : 1;
+    return { mult, letter: m[2] };
+}
+
+function computeHtfBucket(tsMs: number, tf: string): number {
+    const parsed = parseTfCountUnit(tf);
+    if (parsed?.letter === 'M') {
+        const d = new Date(tsMs);
+        const totalMonths = d.getUTCFullYear() * 12 + d.getUTCMonth();
+        const baseMonth = Math.floor(totalMonths / parsed.mult) * parsed.mult;
+        return Date.UTC(Math.floor(baseMonth / 12), baseMonth % 12, 1);
+    }
+    if (parsed?.letter?.toLowerCase() === 'w') {
+        const spanMs = parsed.mult * ONE_WEEK_MS;
+        return MONDAY_ANCHOR_MS + Math.floor((tsMs - MONDAY_ANCHOR_MS) / spanMs) * spanMs;
+    }
+    const spanMs = timeframeToMs(tf);
+    return Math.floor(tsMs / spanMs) * spanMs;
+}
+
 function toGroupCandles(
     bars: readonly OHLCV[],
     spec: Po3TimeframeSpec,
@@ -135,12 +161,13 @@ function toGroupCandles(
     if (count <= 0) return { candles: [], openLine: null };
     const picked = normalizeBars(bars, latestMainTime).slice(-count);
     if (picked.length === 0) return { candles: [], openLine: null };
-    const tfMs = timeframeToMs(spec.tf);
-    const nowRef = latestMainTime ?? Date.now();
+    const refTime = latestMainTime ?? Date.now();
+    const refBucket = computeHtfBucket(refTime, spec.tf);
     const candles: Po3Candle[] = picked.map((bar, idx) => {
         const offset = picked.length - 1 - idx;
         const isLast = offset === 0;
-        const forming = isLast && (latestMainTime !== undefined ? bar.time + tfMs > latestMainTime : live || bar.time + tfMs > nowRef);
+        const barBucket = computeHtfBucket(bar.time, spec.tf);
+        const forming = isLast && (latestMainTime !== undefined ? barBucket >= refBucket : live || barBucket >= refBucket);
         const label = offset > 0 ? `${spec.label}-${offset}` : forming ? `${spec.label}*` : spec.label;
         return {
             timeframeLabel: spec.label,
@@ -220,32 +247,7 @@ function mergeLiveBar(arr: OHLCV[], bar: OHLCV): void {
     arr.unshift(copy);
 }
 
-const MONDAY_ANCHOR_MS = -3 * ONE_DAY_MS; // 1969-12-29T00:00:00Z
 const RETRY_THROTTLE_MS = 5_000;
-
-function parseTfCountUnit(tf: string): { mult: number; letter: string | undefined } | null {
-    const m = /^(\d+)?\s*([a-zA-Z])?$/.exec(tf.trim());
-    if (!m) return null;
-    const raw = m[1] ? parseInt(m[1], 10) : 1;
-    const mult = Number.isFinite(raw) && raw >= 1 ? raw : 1;
-    return { mult, letter: m[2] };
-}
-
-function computeHtfBucket(tsMs: number, tf: string): number {
-    const parsed = parseTfCountUnit(tf);
-    if (parsed?.letter === 'M') {
-        const d = new Date(tsMs);
-        const totalMonths = d.getUTCFullYear() * 12 + d.getUTCMonth();
-        const baseMonth = Math.floor(totalMonths / parsed.mult) * parsed.mult;
-        return Date.UTC(Math.floor(baseMonth / 12), baseMonth % 12, 1);
-    }
-    if (parsed?.letter?.toLowerCase() === 'w') {
-        const spanMs = parsed.mult * ONE_WEEK_MS;
-        return MONDAY_ANCHOR_MS + Math.floor((tsMs - MONDAY_ANCHOR_MS) / spanMs) * spanMs;
-    }
-    const spanMs = timeframeToMs(tf);
-    return Math.floor(tsMs / spanMs) * spanMs;
-}
 
 function htfRangeStepMs(tf: string): number {
     const tfMs = timeframeToMs(tf);

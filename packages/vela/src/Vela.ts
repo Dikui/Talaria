@@ -63,6 +63,7 @@ export interface VelaDeps {
  * `registerEngine` (no engine ⇒ candles only).
  */
 export class Vela {
+    readonly container: HTMLElement;
     private readonly orchestrator: EngineOrchestrator;
     private readonly rendererControl: RendererControl;
     private readonly panesControl: PanesControl;
@@ -80,6 +81,7 @@ export class Vela {
         registerPo3();
         registerClassicIndicators();
         const element = resolveElement(container);
+        this.container = element;
         const theme = resolveTheme(options.theme);
         const display = {
             currentPriceLine: options.currentPriceLine ?? true,

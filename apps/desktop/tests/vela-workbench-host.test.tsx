@@ -466,6 +466,8 @@ describe("VelaWorkbenchHost", () => {
       false,
       undefined,
       expect.any(AbortSignal),
+      undefined,
+      { awaitTailCatchup: true, includeForming: true },
     );
 
     // Theme & locale live sync

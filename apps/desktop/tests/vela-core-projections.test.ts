@@ -2014,3 +2014,239 @@ it("R3 #9 & #10: keeps empty snapshot overlay filter strict (0 boxes) and re-reg
   controller.destroy();
   harness.chart.destroy();
 });
+
+it("R4 #5a: requests spot bars spanning missing intermediate perp bar gaps against tail-slicing queryBars", async () => {
+  const t0 = BASE_TS;
+  const t1 = BASE_TS + STEP_MS;
+  const t2 = BASE_TS + 2 * STEP_MS;
+  const perpInst: Instrument = {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    venue: "BINANCE",
+    symbol: "BTCUSDT",
+    baseAsset: "BTC",
+    quoteAsset: "USDT",
+    contractType: "perpetual",
+    priceTick: assertDecimalStr("0.1"),
+    qtyStep: assertDecimalStr("0.001"),
+    priceScale: 1,
+    qtyScale: 3,
+    active: true,
+  };
+  const spotInst: Instrument = {
+    ...perpInst,
+    instrumentId: "BINANCE:BTC-USDT-SPOT",
+    symbol: "BTCUSDT-SPOT",
+    contractType: "spot",
+  };
+
+  // Perp has 2 bars [t0, t2] missing t1: deltas +600, +200 -> cumulative [600, 800]
+  const perpBars: BarRecord[] = [
+    {
+      instrumentId: perpInst.instrumentId,
+      timeframe: "1h",
+      tsEvent: t0,
+      tsAvailable: t1,
+      open: assertDecimalStr("100"),
+      high: assertDecimalStr("100"),
+      low: assertDecimalStr("100"),
+      close: assertDecimalStr("100"),
+      volume: assertDecimalStr("100"),
+      takerBuyVolume: assertDecimalStr("53"),
+      isClosed: true,
+    },
+    {
+      instrumentId: perpInst.instrumentId,
+      timeframe: "1h",
+      tsEvent: t2,
+      tsAvailable: t2 + STEP_MS,
+      open: assertDecimalStr("100"),
+      high: assertDecimalStr("100"),
+      low: assertDecimalStr("100"),
+      close: assertDecimalStr("100"),
+      volume: assertDecimalStr("100"),
+      takerBuyVolume: assertDecimalStr("51"),
+      isClosed: true,
+    },
+  ];
+  // Spot has all 3 bars [t0, t1, t2]: deltas +400, +200, +200 -> at [t0, t2] cumulative [400, 800]
+  const spotBars: BarRecord[] = [52, 51, 51].map((buyVol, idx) => ({
+    instrumentId: spotInst.instrumentId,
+    timeframe: "1h",
+    tsEvent: BASE_TS + idx * STEP_MS,
+    tsAvailable: BASE_TS + (idx + 1) * STEP_MS,
+    open: assertDecimalStr("100"),
+    high: assertDecimalStr("100"),
+    low: assertDecimalStr("100"),
+    close: assertDecimalStr("100"),
+    volume: assertDecimalStr("100"),
+    takerBuyVolume: assertDecimalStr(String(buyVol)),
+    isClosed: true,
+  }));
+
+  const seenLimits: number[] = [];
+  const queryBars = vi.fn(
+    async (
+      _inst: string,
+      timeframe: "1h",
+      cutoffTs = t2 + STEP_MS,
+      limitBars = 2,
+    ) => {
+      seenLimits.push(limitBars);
+      return {
+        instrument: spotInst,
+        timeframe,
+        cutoffTs,
+        bars: spotBars.slice(-limitBars),
+        derivatives: [],
+      };
+    },
+  );
+
+  const harness = createHeadlessVelaChart(
+    perpInst.instrumentId,
+    "60",
+    perpBars.map((b) => ({ time: b.tsEvent, open: 100, high: 100, low: 100, close: 100, volume: 100 })),
+  );
+  await harness.chart.ready();
+  const controller = new VelaCoreProjectionController({
+    instruments: [perpInst, spotInst],
+    gatewayClient: makeFakeGatewayClient({ queryBars }),
+  });
+  controller.bindChart("c-gap-spot", harness.chart, {
+    instrumentId: perpInst.instrumentId,
+    timeframe: "1h",
+    enabledMarketSubpanes: ["cvd-usd"],
+  });
+  controller.syncMarketData("c-gap-spot", {
+    bars: perpBars,
+    timeframe: "1h",
+    contractType: "perpetual",
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  expect(seenLimits[0] ?? 0).toBeGreaterThanOrEqual(3);
+  const cvdHandle = harness.chart
+    .indicators()
+    .find((h) => h.nativeType === marketSubpaneToNativeType("cvd-usd"))!;
+  const series = harness.getLatestModel(cvdHandle.id)?.series ?? [];
+  expect(series).toHaveLength(2);
+  const spotLine = series.find((s) => s.id.includes("spot"));
+  const perpLine = series.find((s) => s.id.includes("perp"));
+  expect(spotLine?.kind === "line" ? spotLine.points.map((p) => p.value) : null).toEqual([400, 800]);
+  expect(perpLine?.kind === "line" ? perpLine.points.map((p) => p.value) : null).toEqual([600, 800]);
+
+  controller.destroy();
+  harness.chart.destroy();
+});
+
+it("R4 #10: tracks dual charts both assigned native-1 by NativeIndicatorContext reference and rebinds A without pushing to B", async () => {
+  const instruments: Instrument[] = [
+    {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "BINANCE",
+      symbol: "BTCUSDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    },
+  ];
+  const ohlcv2 = makeSampleOhlcvBars(2);
+  const harnessA = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", ohlcv2);
+  const harnessB = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", ohlcv2);
+  await Promise.all([harnessA.chart.ready(), harnessB.chart.ready()]);
+
+  const controller = new VelaCoreProjectionController({ instruments });
+  controller.bindChart("A", harnessA.chart, {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    enabledMarketSubpanes: ["cvd-usd"],
+  });
+  controller.bindChart("B", harnessB.chart, {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    enabledMarketSubpanes: ["cvd-usd"],
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  const handleA = harnessA.chart
+    .indicators()
+    .find((h) => h.nativeType === marketSubpaneToNativeType("cvd-usd"))!;
+  const handleB = harnessB.chart
+    .indicators()
+    .find((h) => h.nativeType === marketSubpaneToNativeType("cvd-usd"))!;
+  expect(handleA.id).toBe(handleB.id);
+
+  // Sync B to [+600, +1200]
+  const barsB: BarRecord[] = ohlcv2.map((b) => ({
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    tsEvent: b.time,
+    tsAvailable: b.time + STEP_MS,
+    open: assertDecimalStr("100"),
+    high: assertDecimalStr("100"),
+    low: assertDecimalStr("100"),
+    close: assertDecimalStr("100"),
+    volume: assertDecimalStr("100"),
+    takerBuyVolume: assertDecimalStr("53"),
+    isClosed: true,
+  }));
+  controller.syncMarketData("B", { bars: barsB, timeframe: "1h", contractType: "perpetual" });
+  const bInitial = harnessB.getLatestModel(handleB.id)?.series[0];
+  expect(bInitial?.kind === "line" ? bInitial.points.map((p) => p.value) : null).toEqual([600, 1200]);
+
+  // Unbind and rebind A, then sync A to [-800, -1600] -> A updates immediately, B untouched
+  controller.unbindChart("A");
+  controller.bindChart("A", harnessA.chart, {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    enabledMarketSubpanes: ["cvd-usd"],
+  });
+  const barsA: BarRecord[] = ohlcv2.map((b) => ({
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    tsEvent: b.time,
+    tsAvailable: b.time + STEP_MS,
+    open: assertDecimalStr("100"),
+    high: assertDecimalStr("100"),
+    low: assertDecimalStr("100"),
+    close: assertDecimalStr("100"),
+    volume: assertDecimalStr("100"),
+    takerBuyVolume: assertDecimalStr("46"),
+    isClosed: true,
+  }));
+  controller.syncMarketData("A", { bars: barsA, timeframe: "1h", contractType: "perpetual" });
+  const aAfter = harnessA.getLatestModel(handleA.id)?.series[0];
+  const bAfter = harnessB.getLatestModel(handleB.id)?.series[0];
+  expect(aAfter?.kind === "line" ? aAfter.points.map((p) => p.value) : null).toEqual([-800, -1600]);
+  expect(bAfter?.kind === "line" ? bAfter.points.map((p) => p.value) : null).toEqual([600, 1200]);
+
+  controller.destroy();
+  harnessA.chart.destroy();
+  harnessB.chart.destroy();
+});
+
+it("R4 empty-axis marker: returns no marker series when bars is empty", () => {
+  const out = projectCorePluginOutput({
+    pluginId: "signal.bos-pullback",
+    bars: [],
+    seriesByPlugin: {},
+    signals: [
+      {
+        pluginId: "signal.bos-pullback",
+        signal: {
+          signalName: "future_sig",
+          tsEvent: BASE_TS + STEP_MS,
+          direction: "bullish",
+          price: assertDecimalStr("100"),
+        },
+      },
+    ],
+    barReplayCursorTs: null,
+  });
+  expect((out.series ?? []).some((s) => s.kind === "markers")).toBe(false);
+});

@@ -166,7 +166,7 @@ export class MultiProviderFeed implements MarketDataFeed {
     // ── MarketDataFeed ─────────────────────────────────────────────────────
 
     async load(cfg: MarketConfig): Promise<OHLCV[]> {
-        if (cfg.data && cfg.data.length > 0) return cfg.data;
+        if (cfg.data !== undefined) return cfg.data;
         const resolved = await this.registry.whenResolvable(rawSymbol(cfg), { default: this.primaryProvider });
         // The chart's provider FOLLOWS its market: after a switch to another venue, bare
         // secondary symbols and the metadata/capability probes must default to the venue now on
@@ -180,7 +180,7 @@ export class MultiProviderFeed implements MarketDataFeed {
 
     /** Progressive twin of {@link load} — same resolution, the cache streams the batches. */
     async loadProgressive(cfg: MarketConfig, onBatch: (bars: OHLCV[]) => void, opts?: { signal?: AbortSignal }): Promise<OHLCV[] | null> {
-        if (cfg.data && cfg.data.length > 0) return cfg.data;
+        if (cfg.data !== undefined) return cfg.data;
         const resolved = await this.registry.whenResolvable(rawSymbol(cfg), { default: this.primaryProvider });
         this.primaryProvider = resolved.provider;
         this.prefetchSymbolInfo(resolved);
@@ -193,7 +193,7 @@ export class MultiProviderFeed implements MarketDataFeed {
      * fallback) and real thereafter — the MarketDataFeed port is synchronous by contract.
      */
     symbolInfo(cfg: MarketConfig): SymbolInfo | undefined {
-        if (cfg.data && cfg.data.length > 0) return undefined;
+        if (cfg.data !== undefined) return undefined;
         const resolved = this.registry.resolve(rawSymbol(cfg), { default: this.primaryProvider });
         // Whatever its age: this is the SYNC door (Pine `syminfo.*`, the price scale's tick
         // size), and the last known answer always beats none while a refresh is in flight.
@@ -205,7 +205,7 @@ export class MultiProviderFeed implements MarketDataFeed {
     }
 
     async loadRange(cfg: MarketConfig, range: BarRange): Promise<OHLCV[]> {
-        if (cfg.data && cfg.data.length > 0) return this.cache.loadRange(cfg, range);
+        if (cfg.data !== undefined) return this.cache.loadRange(cfg, range);
         // Secondary series (request.security): resolve its OWN prefix, with the chart
         // provider as the bare default. Unresolvable ⇒ empty (the engine degrades).
         const resolved = this.registry.resolve(rawSymbol(cfg), { default: this.primaryProvider });
@@ -216,7 +216,7 @@ export class MultiProviderFeed implements MarketDataFeed {
     /** Offline `data` has no source of ticks: the caller's bars are shown exactly as given,
      *  and live updates need a registered provider that implements `subscribe`. */
     subscribe(cfg: MarketConfig, onBar: (bar: OHLCV) => void): Unsubscribe {
-        if (cfg.data && cfg.data.length > 0) return () => {};
+        if (cfg.data !== undefined) return () => {};
         const resolved = this.registry.resolve(rawSymbol(cfg), { default: this.primaryProvider });
         if (!resolved) return () => {};
         return this.cache.subscribe(canonical(cfg, resolved), onBar);

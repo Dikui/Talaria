@@ -69,6 +69,18 @@ function setup(count: number): { feed: FakeFeed; store: BarStore; cf: CachingDat
 }
 
 describe('CachingDataFeed', () => {
+    it('an explicit empty offline range never reads a warm live cache or falls through to the provider', async () => {
+        const { cf, feed } = setup(600);
+        const live = await cf.load(CFG);
+        const range = { to: live[5]!.time, limit: 2 };
+        expect(await cf.loadRange(CFG, range)).toHaveLength(2);
+        expect(await cf.loadRange({ ...CFG, data: [] }, range)).toEqual([]);
+        expect(await cf.loadRange({ ...CFG, data: [] }, { from: live[0]!.time })).toEqual([]);
+        const snapshot = live.slice(0, 8).map(b => ({ ...b, close: 123 }));
+        expect(await cf.loadRange({ ...CFG, data: snapshot }, range)).toEqual(snapshot.slice(4, 6));
+        expect(feed.rangeCalls).toBe(0);
+    });
+
     it('cold load fetches in full, caches the closed bars, and excludes the forming bar', async () => {
         const { feed, store, cf } = setup(600);
         const r1 = await cf.load(CFG);

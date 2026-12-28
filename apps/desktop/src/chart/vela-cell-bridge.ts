@@ -86,9 +86,54 @@ import {
   collectPluginInstancesFromChart,
   projectOverlaysForBarReplayCursor,
   isReplayInstanceNativeType,
+  isSyntheticGapSlotOhlcv,
   resolveContractTypeForSymbol,
   type MarketDataProjectionInput,
 } from "./vela-core-projections.js";
+
+const NO_CLOSED_REPLAY_BAR_TS = Number.MIN_SAFE_INTEGER;
+
+function deriveClosedReplayCursorFromChart(
+  chart: Vela,
+  timeframe: Timeframe,
+  maxCutoffTs?: number | null,
+): number {
+  const st = chart.replay?.state;
+  if (!st?.active) {
+    return NO_CLOSED_REPLAY_BAR_TS;
+  }
+  const cutoff =
+    maxCutoffTs !== undefined && maxCutoffTs !== null && Number.isFinite(maxCutoffTs)
+      ? maxCutoffTs
+      : null;
+  const pickLastClosedBar = (upperOpenExclusive: number): number => {
+    const chartBars = chart.bars?.() ?? [];
+    for (let i = chartBars.length - 1; i >= 0; i -= 1) {
+      const bar = chartBars[i]!;
+      if (isSyntheticGapSlotOhlcv(bar)) continue;
+      if (!Number.isFinite(bar.time)) continue;
+      if (bar.time >= upperOpenExclusive) continue;
+      if (cutoff !== null && expectedBarCloseTs(bar.time, timeframe) > cutoff) {
+        continue;
+      }
+      return bar.time;
+    }
+    return NO_CLOSED_REPLAY_BAR_TS;
+  };
+  const hasFiniteCursor =
+    st.cursorTime !== undefined && st.cursorTime !== null && Number.isFinite(st.cursorTime);
+  const nextOpenTs =
+    st.nextTime !== undefined && st.nextTime !== null && Number.isFinite(st.nextTime)
+      ? st.nextTime
+      : null;
+  if (hasFiniteCursor && (nextOpenTs === null || st.cursorTime! < nextOpenTs)) {
+    if (cutoff !== null && expectedBarCloseTs(st.cursorTime!, timeframe) > cutoff) {
+      return pickLastClosedBar(Number.POSITIVE_INFINITY);
+    }
+    return st.cursorTime!;
+  }
+  return pickLastClosedBar(nextOpenTs ?? Number.POSITIVE_INFINITY);
+}
 
 export const TALARIA_CREATE_STRUCTURE_ALERT_ACTION_ID =
   "talaria.drawing.create-structure-alert" as const;
@@ -182,6 +227,29 @@ export interface SnapshotReplayState {
   readonly triggerLabel: string | null;
   readonly locked: boolean;
   readonly previousContext: SnapshotReplayPreviousContext | null;
+  readonly chartOccluded?: boolean;
+  readonly recoveryError?: string | null;
+}
+
+function withoutSnapshotOcclusion(state: SnapshotReplayState): SnapshotReplayState {
+  const { chartOccluded: _occluded, recoveryError: _error, ...rest } = state;
+  return rest;
+}
+
+function withSnapshotOcclusion(
+  state: SnapshotReplayState,
+  errorMessage: string,
+): SnapshotReplayState {
+  return {
+    ...state,
+    active: true,
+    phase: "active",
+    chartOccluded: true,
+    recoveryError: errorMessage,
+    pluginWarnings: state.pluginWarnings.includes(errorMessage)
+      ? state.pluginWarnings
+      : [...state.pluginWarnings, errorMessage],
+  };
 }
 
 export interface EnterSnapshotReplayOptions {
@@ -533,6 +601,13 @@ function lastChartBarTime(chart: Vela): number | undefined {
   return chart.bars?.().at(-1)?.time;
 }
 
+interface SnapshotProjection {
+  readonly payload: SnapshotReplayPayload | null;
+  readonly overlays: readonly ChartOverlay[];
+  readonly trigger: ChartOverlay | null;
+  readonly highlight: { readonly from: number; readonly to: number } | null;
+}
+
 interface CellBindingRecord {
   readonly cell: VelaWorkspaceCellLike;
   readonly drawingBridge: DrawingBridge;
@@ -543,6 +618,7 @@ interface CellBindingRecord {
   readOnly: boolean;
   barReplayActive: boolean;
   barReplayCursorTs: number | null;
+  barReplayCutoffTs: number | null;
   marketGen: number;
   syncInFlight: Promise<void> | null;
   syncInFlightGen: number;
@@ -572,6 +648,7 @@ interface CellBindingRecord {
   hadOwnApplyRange?: boolean;
   hadOwnAddNativeIndicator?: boolean;
   applyingSnapshotMarket?: boolean;
+  occludedMaskEl?: HTMLElement | null;
 }
 
 export interface VelaCellBridgeCoordinatorOptions {
@@ -672,12 +749,23 @@ export class VelaCellBridgeCoordinator {
   private restoreReplayStartFn: (() => void) | null = null;
 
   private snapshotReplayState: SnapshotReplayState = INITIAL_SNAPSHOT_REPLAY_STATE;
+  private lastStableSnapshotState: SnapshotReplayState = INITIAL_SNAPSHOT_REPLAY_STATE;
   private snapshotReplayEpoch = 0;
   private pendingSnapshotReplay: {
     readonly epoch: number;
     readonly cellId: string;
     readonly snapshotId: string;
   } | null = null;
+  private readonly inFlightEnterCleanups = new Map<
+    string,
+    {
+      readonly epoch: number;
+      readonly cellId: string;
+      readonly promise: Promise<void>;
+    }
+  >();
+  private readonly cellTakeoverEpochs = new Map<string, number>();
+  private readonly exitingCellEpochs = new Map<string, number>();
   private activeExitReplay: {
     readonly epoch: number;
     readonly promise: Promise<SnapshotReplayState>;
@@ -686,6 +774,8 @@ export class VelaCellBridgeCoordinator {
   private backtestReplayReport: BacktestReport | null = null;
   private activeSnapshotTriggerOverlay: ChartOverlay | null = null;
   private activeSnapshotOverlays: readonly ChartOverlay[] = [];
+  private activeSnapshotPayload: SnapshotReplayPayload | null = null;
+  private activeSnapshotHighlightRange: { readonly from: number; readonly to: number } | null = null;
   private wakeupSelection: ChartWakeupSelection | null = null;
   private wakeupPickMode: WakeupPickMode = "off";
   private rangePickAnchorTs: number | null = null;
@@ -1029,6 +1119,7 @@ export class VelaCellBridgeCoordinator {
     return (
       this.snapshotReplayState.active ||
       this.pendingSnapshotReplay !== null ||
+      this.inFlightEnterCleanups.size > 0 ||
       this.activeExitReplay !== null ||
       this.snapshotReplayState.phase === "entering" ||
       this.snapshotReplayState.phase === "exiting"
@@ -1228,6 +1319,266 @@ export class VelaCellBridgeCoordinator {
     this.activeGhostSetupDrawingId = addedId;
   }
 
+  private captureSnapshotProjection(): SnapshotProjection {
+    return {
+      payload: this.activeSnapshotPayload,
+      overlays: this.activeSnapshotOverlays,
+      trigger: this.activeSnapshotTriggerOverlay,
+      highlight: this.activeSnapshotHighlightRange,
+    };
+  }
+
+  private resolveCellHostElement(record: CellBindingRecord): HTMLElement | null {
+    return (
+      record.cell.host ??
+      (record.cell.chart as { readonly container?: HTMLElement } | undefined)?.container ??
+      null
+    );
+  }
+
+  private setCellChartOcclusion(record: CellBindingRecord, reason: string | null): void {
+    const host = this.resolveCellHostElement(record);
+    if (reason === null) {
+      if (record.occludedMaskEl) {
+        record.occludedMaskEl.remove();
+        record.occludedMaskEl = null;
+      }
+      if (host) {
+        host.removeAttribute("data-snapshot-occluded");
+        host.removeAttribute("data-snapshot-occlusion-error");
+        for (const el of Array.from(
+          host.querySelectorAll('[data-snapshot-hidden-by-occlusion="true"]'),
+        )) {
+          const prevVisibility = el.getAttribute("data-prev-visibility") ?? "";
+          (el as HTMLElement).style.visibility = prevVisibility;
+          el.removeAttribute("data-prev-visibility");
+          el.removeAttribute("data-snapshot-hidden-by-occlusion");
+        }
+        for (const mask of Array.from(
+          host.querySelectorAll('[data-testid="vela-snapshot-occlusion-mask"]'),
+        )) {
+          mask.remove();
+        }
+      }
+      return;
+    }
+
+    if (!host || typeof document === "undefined") {
+      return;
+    }
+
+    host.setAttribute("data-snapshot-occluded", "true");
+    host.setAttribute("data-snapshot-occlusion-error", reason);
+    if (!host.style.position) {
+      host.style.position = "relative";
+    }
+
+    for (const child of Array.from(host.children)) {
+      if (
+        child === record.occludedMaskEl ||
+        child.getAttribute("data-testid") === "vela-snapshot-occlusion-mask"
+      ) {
+        continue;
+      }
+      if (child.getAttribute("data-snapshot-hidden-by-occlusion") !== "true") {
+        const htmlChild = child as HTMLElement;
+        htmlChild.setAttribute("data-prev-visibility", htmlChild.style?.visibility ?? "");
+        htmlChild.setAttribute("data-snapshot-hidden-by-occlusion", "true");
+        if (htmlChild.style) {
+          htmlChild.style.visibility = "hidden";
+        }
+      }
+    }
+
+    let mask = record.occludedMaskEl;
+    if (!mask) {
+      const existing = host.querySelector('[data-testid="vela-snapshot-occlusion-mask"]');
+      mask = existing instanceof HTMLElement ? existing : document.createElement("div");
+      mask.setAttribute("data-testid", "vela-snapshot-occlusion-mask");
+      mask.setAttribute("role", "alert");
+      mask.className = "vela-snapshot-occlusion-mask";
+      mask.style.cssText =
+        "position: absolute; inset: 0; z-index: 50; display: flex; align-items: center; justify-content: center; padding: 16px; text-align: center; background: var(--vela-surface, #0b0e14); color: var(--vela-fg, #e2e8f0); font-size: 12px; line-height: 1.5; pointer-events: auto;";
+      record.occludedMaskEl = mask;
+    }
+    mask.textContent = reason;
+    if (mask.parentElement !== host) {
+      host.appendChild(mask);
+    }
+  }
+
+  private reportSnapshotOcclusionError(message: string, cause?: unknown): void {
+    const err = new Error(message);
+    if (cause !== undefined) {
+      (err as Error & { cause?: unknown }).cause = cause;
+    }
+    if (this.onError) {
+      this.reportError(err);
+    } else {
+      this.ws.toast?.(message, "error");
+    }
+  }
+
+  // Both a failed snapshot switch and a failed live exit can leave Vela on a
+  // different market. Reinstate the committed offline data (or seal/occlude) before publishing active.
+  private async restoreOfflineSnapshot(
+    binding: CellBindingRecord,
+    state: SnapshotReplayState,
+    saved: SnapshotProjection,
+    ownsCell: () => boolean,
+  ): Promise<{
+    readonly status: "restored" | "sealed" | "occluded" | "aborted";
+    readonly errorMessage?: string;
+  }> {
+    const { id, chart } = binding.cell;
+    const current = () => !this.destroyed && this.cellBindings.get(id) === binding && ownsCell();
+    if (!current()) return { status: "aborted" };
+
+    const snapshotId = saved.payload?.snapshot.snapshotId ?? state.snapshotId ?? null;
+    const instrumentId = saved.payload?.snapshot.instrumentId ?? binding.instrumentId;
+    const timeframe = saved.payload?.snapshot.timeframe ?? binding.timeframe;
+    const market = {
+      symbol: instrumentId,
+      timeframe: toWorkspaceTimeframe(timeframe),
+      force: true,
+    };
+    const sortedBars = saved.payload
+      ? [...saved.payload.bars].sort((a, b) => a.tsEvent - b.tsEvent)
+      : [];
+    let sealed = saved.payload === null;
+    let sealFailed = false;
+    let sealErr: unknown = undefined;
+    const prevApplying = Boolean(binding.applyingSnapshotMarket);
+    binding.applyingSnapshotMarket = true;
+    try {
+      if (saved.payload !== null) {
+        try {
+          await chart.setMarket?.({ ...market, data: normalizeOhlcvBars(sortedBars) });
+        } catch {
+          if (!current()) return { status: "aborted" };
+          sealed = true;
+        }
+      }
+      if (sealed) {
+        // Never let an empty recovery request fall through to the live provider.
+        try {
+          await chart.setMarket?.({ ...market, data: [] });
+        } catch (err) {
+          sealFailed = true;
+          sealErr = err;
+        }
+      }
+    } finally {
+      binding.applyingSnapshotMarket = prevApplying;
+    }
+    if (!current()) return { status: "aborted" };
+
+    if (!sealed && saved.payload !== null) {
+      this.setCellChartOcclusion(binding, null);
+      binding.instrumentId = instrumentId;
+      binding.timeframe = timeframe;
+      binding.bars = sortedBars;
+      binding.fallbackEndTs = sortedBars[sortedBars.length - 1]?.tsEvent;
+      binding.derivatives = saved.payload.derivatives ?? [];
+      binding.projectedOverlays = [];
+      binding.readOnly = true;
+      binding.drawingBridge.setReadOnly(true);
+      this.lockCellNavigation(binding);
+      this.activeSnapshotTriggerOverlay = saved.trigger;
+      this.activeSnapshotOverlays = saved.overlays;
+      this.activeSnapshotPayload = saved.payload;
+      this.activeSnapshotHighlightRange = saved.highlight;
+      this.projectionController.setChartReadOnly(id, true, this.activeSnapshotHighlightRange);
+      this.projectionController.syncChartState(
+        id,
+        {
+          ...saved.payload,
+          overlays: capDormantBoxOverlays(
+            filterChartOverlays(this.activeSnapshotOverlays, this.overlayFilter, timeframe),
+          ),
+        },
+        { overlaysFiltered: true },
+      );
+      this.projectionController.syncMarketData(id, {
+        bars: sortedBars,
+        spotBars: undefined,
+        timeframe,
+        contractType: resolveContractTypeForSymbol(instrumentId, this.instruments),
+        derivatives: binding.derivatives,
+      });
+      this.syncBindingOverlays(binding);
+      if (!saved.trigger) this.clearTriggerTimelineMark(chart, saved.payload.snapshot.snapshotId);
+      else {
+        this.applyTriggerTimelineMark(
+          chart,
+          saved.payload.snapshot.snapshotId,
+          state.triggerBarTs,
+          state.triggerLabel,
+        );
+      }
+      return { status: "restored" };
+    }
+
+    const emptyPayload: SnapshotReplayPayload | null = saved.payload
+      ? {
+          ...saved.payload,
+          bars: [],
+          derivatives: [],
+          seriesByPlugin: {},
+          seriesMetaByPlugin: {},
+          overlays: [],
+          signals: [],
+          instances: [],
+          seriesByInstance: {},
+        }
+      : null;
+    binding.instrumentId = instrumentId;
+    binding.timeframe = timeframe;
+    binding.bars = [];
+    binding.fallbackEndTs = undefined;
+    binding.derivatives = [];
+    binding.projectedOverlays = [];
+    binding.readOnly = true;
+    binding.drawingBridge.setReadOnly(true);
+    this.lockCellNavigation(binding);
+    this.activeSnapshotTriggerOverlay = null;
+    this.activeSnapshotOverlays = [];
+    this.activeSnapshotPayload = emptyPayload;
+    this.activeSnapshotHighlightRange = null;
+    this.projectionController.setChartReadOnly(id, true, null);
+    if (emptyPayload) {
+      this.projectionController.syncChartState(
+        id,
+        { ...emptyPayload, overlays: [] },
+        { overlaysFiltered: true },
+      );
+    }
+    this.projectionController.syncMarketData(id, {
+      bars: [],
+      spotBars: undefined,
+      timeframe,
+      contractType: resolveContractTypeForSymbol(instrumentId, this.instruments),
+      derivatives: [],
+    });
+    this.syncBindingOverlays(binding, []);
+    this.clearTriggerTimelineMark(chart, snapshotId);
+
+    if (!sealFailed) {
+      this.setCellChartOcclusion(binding, null);
+      return { status: "sealed" };
+    }
+
+    const detail = sealErr instanceof Error ? sealErr.message : String(sealErr ?? "unknown error");
+    const targetLabel = snapshotId ?? state.snapshotId ?? binding.instrumentId;
+    const errorMessage =
+      this.locale === "zh-CN"
+        ? `快照 ${targetLabel} 恢复失败且离线空封闭失败，已遮蔽图表以防展示过期数据：${detail}`
+        : `Snapshot ${targetLabel} recovery and empty offline seal failed; chart occluded to prevent stale display: ${detail}`;
+    this.setCellChartOcclusion(binding, errorMessage);
+    this.reportSnapshotOcclusionError(errorMessage, sealErr);
+    return { status: "occluded", errorMessage };
+  }
+
   async enterSnapshotReplay(
     snapshotId: string,
     options: EnterSnapshotReplayOptions = {},
@@ -1258,10 +1609,18 @@ export class VelaCellBridgeCoordinator {
     }
 
     const epoch = ++this.snapshotReplayEpoch;
-    const stateBeforeEnter = this.snapshotReplayState;
+    const rollbackBaseState =
+      this.lastStableSnapshotState.active &&
+      this.lastStableSnapshotState.cellId !== null &&
+      this.cellBindings.has(this.lastStableSnapshotState.cellId)
+        ? this.lastStableSnapshotState
+        : INITIAL_SNAPSHOT_REPLAY_STATE;
+    if (!rollbackBaseState.active && this.lastStableSnapshotState.active) {
+      this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
+    }
     this.pendingSnapshotReplay = { epoch, cellId: targetCell.id, snapshotId };
     this.updateSnapshotReplayState({
-      ...(stateBeforeEnter.active ? stateBeforeEnter : INITIAL_SNAPSHOT_REPLAY_STATE),
+      ...(rollbackBaseState.active ? rollbackBaseState : INITIAL_SNAPSHOT_REPLAY_STATE),
       phase: "entering",
     });
 
@@ -1270,10 +1629,20 @@ export class VelaCellBridgeCoordinator {
       try {
         payload = await this.gatewayClient.replaySnapshot(snapshotId);
       } catch (error) {
+        const priorCleanup = this.inFlightEnterCleanups.get(targetCell.id);
+        if (priorCleanup && priorCleanup.epoch < epoch) {
+          await priorCleanup.promise;
+        }
         if (!this.destroyed && this.snapshotReplayEpoch === epoch) {
-          this.updateSnapshotReplayState(stateBeforeEnter);
+          this.lastStableSnapshotState = rollbackBaseState;
+          this.updateSnapshotReplayState(rollbackBaseState);
         }
         throw error;
+      }
+
+      const priorCleanup = this.inFlightEnterCleanups.get(targetCell.id);
+      if (priorCleanup && priorCleanup.epoch < epoch) {
+        await priorCleanup.promise;
       }
 
       if (
@@ -1286,7 +1655,14 @@ export class VelaCellBridgeCoordinator {
 
       if (this.ws.replay.state.active) {
         if (options.ifBarReplayActive === "reject") {
-          this.updateSnapshotReplayState(stateBeforeEnter);
+          const remainingCleanup = this.inFlightEnterCleanups.get(targetCell.id);
+          if (remainingCleanup && remainingCleanup.epoch < epoch) {
+            await remainingCleanup.promise;
+          }
+          if (!this.destroyed && this.snapshotReplayEpoch === epoch) {
+            this.lastStableSnapshotState = rollbackBaseState;
+            this.updateSnapshotReplayState(rollbackBaseState);
+          }
           throw new Error(
             "Workspace bar replay is active; exit bar replay before entering Snapshot Chart Replay",
           );
@@ -1296,7 +1672,7 @@ export class VelaCellBridgeCoordinator {
 
       this.clearLiveSyncTimer(binding);
 
-      let rollbackBaseState = stateBeforeEnter;
+      let activeRollbackBaseState = rollbackBaseState;
       // If switching directly from one snapshot to another on the same cell, keep original live context.
       // If moving from cell A's snapshot to cell B's snapshot, exit cell A first without bumping epoch.
       if (this.snapshotReplayState.active && this.snapshotReplayState.cellId !== targetCell.id) {
@@ -1308,13 +1684,13 @@ export class VelaCellBridgeCoordinator {
         ) {
           return this.snapshotReplayState;
         }
-        rollbackBaseState = INITIAL_SNAPSHOT_REPLAY_STATE;
+        activeRollbackBaseState = INITIAL_SNAPSHOT_REPLAY_STATE;
+        this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
       }
 
       const preservingExistingSnapshotCell =
-        this.snapshotReplayState.active && this.snapshotReplayState.cellId === targetCell.id;
-      const prevTriggerOverlay = this.activeSnapshotTriggerOverlay;
-      const prevSnapshotOverlays = this.activeSnapshotOverlays;
+        activeRollbackBaseState.active && activeRollbackBaseState.cellId === targetCell.id;
+      const previousProjection = this.captureSnapshotProjection();
       const prevReadOnly = binding.readOnly;
       const prevInstrumentId = binding.instrumentId;
       const prevTimeframe = binding.timeframe;
@@ -1325,10 +1701,11 @@ export class VelaCellBridgeCoordinator {
       const prevDerivatives = binding.derivatives;
       const prevBarReplayActive = binding.barReplayActive;
       const prevBarReplayCursorTs = binding.barReplayCursorTs;
+      const prevBarReplayCutoffTs = binding.barReplayCutoffTs;
 
       const previousContext: SnapshotReplayPreviousContext =
-        preservingExistingSnapshotCell && this.snapshotReplayState.previousContext
-          ? this.snapshotReplayState.previousContext
+        preservingExistingSnapshotCell && activeRollbackBaseState.previousContext
+          ? activeRollbackBaseState.previousContext
           : {
               cellId: targetCell.id,
               symbol: prevSymbol,
@@ -1353,15 +1730,50 @@ export class VelaCellBridgeCoordinator {
       let marketTouched = false;
       let rolledBack = false;
 
+      let resolveEnterCleanup: (() => void) | null = null;
+      const enterCleanupPromise = new Promise<void>((resolve) => {
+        resolveEnterCleanup = resolve;
+      });
+      const enterCleanupToken = {
+        epoch,
+        cellId: targetCell.id,
+        promise: enterCleanupPromise,
+      };
+      this.cellTakeoverEpochs.set(targetCell.id, epoch);
+      this.inFlightEnterCleanups.set(targetCell.id, enterCleanupToken);
+      const releaseEnterCleanup = (): void => {
+        if (this.inFlightEnterCleanups.get(targetCell.id) === enterCleanupToken) {
+          this.inFlightEnterCleanups.delete(targetCell.id);
+        }
+        if (resolveEnterCleanup) {
+          const fn = resolveEnterCleanup;
+          resolveEnterCleanup = null;
+          fn();
+        }
+      };
+
       const rollbackEnterAttempt = async (restoreState: boolean): Promise<void> => {
         if (rolledBack) return;
         rolledBack = true;
         binding.applyingSnapshotMarket = false;
 
+        if (
+          !restoreState &&
+          preservingExistingSnapshotCell &&
+          (this.exitingCellEpochs.get(targetCell.id) ?? 0) > epoch
+        ) {
+          this.clearTriggerTimelineMark(binding.cell.chart, payload.snapshot.snapshotId);
+          return;
+        }
+
         const sameCellTakenOver =
           !restoreState &&
-          (this.pendingSnapshotReplay?.cellId === targetCell.id ||
-            (this.snapshotReplayState.active && this.snapshotReplayState.cellId === targetCell.id));
+          ((this.cellTakeoverEpochs.get(targetCell.id) ?? 0) > epoch ||
+            (this.snapshotReplayState.active &&
+              this.snapshotReplayState.phase === "active" &&
+              this.snapshotReplayState.cellId === targetCell.id &&
+              this.snapshotReplayEpoch > epoch &&
+              !this.exitingCellEpochs.has(targetCell.id)));
         if (sameCellTakenOver || this.cellBindings.get(targetCell.id) !== binding) {
           return;
         }
@@ -1393,6 +1805,7 @@ export class VelaCellBridgeCoordinator {
           binding.derivatives = prevDerivatives;
           binding.barReplayActive = prevBarReplayActive;
           binding.barReplayCursorTs = prevBarReplayCursorTs;
+          binding.barReplayCutoffTs = prevBarReplayCutoffTs;
           if (enteredSavedIndicators) {
             this.projectionController.runWithSyncGuard(targetCell.id, () => {
               this.restoreLiveIndicators(binding);
@@ -1410,35 +1823,39 @@ export class VelaCellBridgeCoordinator {
           }
           this.projectionController.setChartBarReplayCursor(targetCell.id, prevBarReplayCursorTs);
         } else {
-          if (marketTouched && !this.destroyed && typeof targetCell.chart.setMarket === "function") {
-            binding.applyingSnapshotMarket = true;
-            try {
-              await targetCell.chart.setMarket({
-                symbol: prevSymbol,
-                timeframe: prevVelaTf,
-                force: true,
-              });
-            } catch {
-              // Best-effort market rollback
-            } finally {
-              binding.applyingSnapshotMarket = false;
-            }
+          this.clearTriggerTimelineMark(binding.cell.chart, payload.snapshot.snapshotId);
+          const outcome = await this.restoreOfflineSnapshot(
+            binding, activeRollbackBaseState, previousProjection,
+            () => this.cellTakeoverEpochs.get(targetCell.id) === epoch,
+          );
+          if (outcome.status === "aborted") return;
+          if (restoreState && !this.destroyed && this.snapshotReplayEpoch === epoch) {
+            const restoredState =
+              outcome.status === "occluded" && outcome.errorMessage
+                ? withSnapshotOcclusion(activeRollbackBaseState, outcome.errorMessage)
+                : withoutSnapshotOcclusion({
+                    ...activeRollbackBaseState,
+                    active: true,
+                    phase: "active" as const,
+                  });
+            this.lastStableSnapshotState = restoredState;
+            this.updateSnapshotReplayState(restoredState);
           }
-          binding.instrumentId = prevInstrumentId;
-          binding.timeframe = prevTimeframe;
-          binding.bars = prevBars;
-          binding.fallbackEndTs = prevFallbackEndTs;
-          binding.derivatives = prevDerivatives;
+          return;
         }
 
         if (restoreState && !this.destroyed && this.snapshotReplayEpoch === epoch) {
-          this.activeSnapshotTriggerOverlay = prevTriggerOverlay;
-          this.activeSnapshotOverlays = prevSnapshotOverlays;
-          this.updateSnapshotReplayState(
-            preservingExistingSnapshotCell
-              ? { ...rollbackBaseState, active: true, phase: "active" }
-              : rollbackBaseState,
-          );
+          if (!preservingExistingSnapshotCell) {
+            this.activeSnapshotTriggerOverlay = previousProjection.trigger;
+            this.activeSnapshotOverlays = previousProjection.overlays;
+            this.activeSnapshotPayload = previousProjection.payload;
+            this.activeSnapshotHighlightRange = previousProjection.highlight;
+          }
+          const restoredState = preservingExistingSnapshotCell
+            ? { ...activeRollbackBaseState, active: true, phase: "active" as const }
+            : activeRollbackBaseState;
+          this.lastStableSnapshotState = restoredState;
+          this.updateSnapshotReplayState(restoredState);
         }
       };
 
@@ -1447,6 +1864,7 @@ export class VelaCellBridgeCoordinator {
         binding.readOnly = true;
         binding.barReplayActive = false;
         binding.barReplayCursorTs = null;
+        binding.barReplayCutoffTs = null;
         binding.drawingBridge.setReadOnly(true);
         this.lockCellNavigation(binding);
         navLocked = true;
@@ -1469,11 +1887,6 @@ export class VelaCellBridgeCoordinator {
           }
           enteredSavedIndicators = true;
         }
-
-        this.activeSnapshotTriggerOverlay = triggerInfo.overlay;
-        this.activeSnapshotOverlays = triggerInfo.overlay
-          ? [...payload.overlays, triggerInfo.overlay]
-          : [...payload.overlays];
 
         const snapshotVelaTf = toWorkspaceTimeframe(payload.snapshot.timeframe);
         const snapshotOhlcv = normalizeOhlcvBars(sortedBars);
@@ -1502,6 +1915,10 @@ export class VelaCellBridgeCoordinator {
           return this.snapshotReplayState;
         }
 
+        if (marketTouched) {
+          this.setCellChartOcclusion(binding, null);
+        }
+
         if (this.ws.replay.state.active) {
           if (options.ifBarReplayActive === "reject") {
             throw new Error(
@@ -1510,6 +1927,11 @@ export class VelaCellBridgeCoordinator {
           }
           this.ws.replay.stop();
         }
+
+        const nextTriggerOverlay = triggerInfo.overlay;
+        const nextSnapshotOverlays = triggerInfo.overlay
+          ? [...payload.overlays, triggerInfo.overlay]
+          : [...payload.overlays];
 
         binding.instrumentId = payload.snapshot.instrumentId;
         binding.timeframe = payload.snapshot.timeframe;
@@ -1522,7 +1944,7 @@ export class VelaCellBridgeCoordinator {
           {
             ...payload,
             overlays: capDormantBoxOverlays(
-              filterChartOverlays(this.activeSnapshotOverlays, this.overlayFilter, binding.timeframe),
+              filterChartOverlays(nextSnapshotOverlays, this.overlayFilter, binding.timeframe),
             ),
           },
           { overlaysFiltered: true },
@@ -1535,7 +1957,7 @@ export class VelaCellBridgeCoordinator {
           derivatives: binding.derivatives,
         });
 
-        this.syncBindingOverlays(binding);
+        this.syncBindingOverlays(binding, nextSnapshotOverlays);
 
         if (
           this.destroyed ||
@@ -1546,7 +1968,11 @@ export class VelaCellBridgeCoordinator {
           return this.snapshotReplayState;
         }
 
-        this.updateSnapshotReplayState({
+        if (marketTouched) {
+          this.setCellChartOcclusion(binding, null);
+        }
+
+        const nextActiveState: SnapshotReplayState = {
           active: true,
           phase: "active",
           cellId: targetCell.id,
@@ -1560,7 +1986,13 @@ export class VelaCellBridgeCoordinator {
           triggerLabel: triggerInfo.triggerLabel,
           locked: true,
           previousContext,
-        });
+        };
+        this.activeSnapshotTriggerOverlay = nextTriggerOverlay;
+        this.activeSnapshotOverlays = nextSnapshotOverlays;
+        this.activeSnapshotPayload = payload;
+        this.activeSnapshotHighlightRange = highlightBarRange;
+        this.lastStableSnapshotState = nextActiveState;
+        this.updateSnapshotReplayState(nextActiveState);
 
         this.centerViewportOnTriggerBar(
           targetCell.chart,
@@ -1575,10 +2007,12 @@ export class VelaCellBridgeCoordinator {
           triggerInfo.triggerLabel,
         );
       } catch (error) {
-        if (!this.destroyed && this.snapshotReplayEpoch === epoch) {
-          await rollbackEnterAttempt(true);
+        if (!this.destroyed) {
+          await rollbackEnterAttempt(!this.destroyed && this.snapshotReplayEpoch === epoch);
         }
         throw error;
+      } finally {
+        releaseEnterCleanup();
       }
 
       const isZh = this.locale === "zh-CN";
@@ -1609,6 +2043,26 @@ export class VelaCellBridgeCoordinator {
     return this.exitSnapshotReplayInternal(false);
   }
 
+  private healResidualReadOnlyBindings(): void {
+    for (const binding of this.cellBindings.values()) {
+      if (!binding.readOnly) continue;
+      this.unlockCellNavigation(binding);
+      this.clearTriggerTimelineMark(
+        binding.cell.chart,
+        this.snapshotReplayState.snapshotId ?? this.lastStableSnapshotState.snapshotId,
+      );
+      this.resetCellSyncState(binding);
+      this.projectionController.runWithSyncGuard(binding.cell.id, () => {
+        this.restoreLiveIndicators(binding);
+        this.restorePo3ForCell(binding);
+      });
+      binding.readOnly = false;
+      binding.drawingBridge.setReadOnly(false);
+      this.projectionController.setChartReadOnly(binding.cell.id, false, null);
+      this.syncBindingOverlays(binding);
+    }
+  }
+
   private exitSnapshotReplayInternal(preserveEpoch: boolean): Promise<SnapshotReplayState> {
     // Case A: idempotent shared exit while an exit for the same epoch is already running.
     if (
@@ -1619,18 +2073,76 @@ export class VelaCellBridgeCoordinator {
       return this.activeExitReplay.promise;
     }
 
-    // Case B: not currently active (either cancel pending enter or no-op idle).
+    // Case B: not currently active (either cancel pending enter, await enter cleanup, heal leftover readOnly, or no-op idle).
     if (!this.snapshotReplayState.active) {
-      if (this.pendingSnapshotReplay !== null) {
+      if (this.pendingSnapshotReplay !== null || this.inFlightEnterCleanups.size > 0) {
+        const pendingCleanups = Array.from(this.inFlightEnterCleanups.values());
         if (!preserveEpoch) {
-          this.snapshotReplayEpoch += 1;
+          const cancelEpoch = ++this.snapshotReplayEpoch;
           this.pendingSnapshotReplay = null;
+          if (pendingCleanups.length > 0) {
+            for (const c of pendingCleanups) {
+              this.exitingCellEpochs.set(c.cellId, cancelEpoch);
+            }
+            this.updateSnapshotReplayState({
+              ...INITIAL_SNAPSHOT_REPLAY_STATE,
+              phase: "exiting",
+            });
+            let cancelPromise!: Promise<SnapshotReplayState>;
+            cancelPromise = Promise.all(pendingCleanups.map((c) => c.promise))
+              .then(() => {
+                if (
+                  !this.destroyed &&
+                  this.snapshotReplayEpoch === cancelEpoch &&
+                  this.pendingSnapshotReplay === null &&
+                  !this.snapshotReplayState.active
+                ) {
+                  this.healResidualReadOnlyBindings();
+                  this.activeSnapshotTriggerOverlay = null;
+                  this.activeSnapshotOverlays = [];
+                  this.activeSnapshotPayload = null;
+                  this.activeSnapshotHighlightRange = null;
+                  this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
+                  this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
+                }
+                return this.snapshotReplayState;
+              })
+              .finally(() => {
+                for (const c of pendingCleanups) {
+                  if (this.exitingCellEpochs.get(c.cellId) === cancelEpoch) {
+                    this.exitingCellEpochs.delete(c.cellId);
+                  }
+                }
+                if (this.activeExitReplay?.promise === cancelPromise) {
+                  this.activeExitReplay = null;
+                }
+              });
+            this.activeExitReplay = { epoch: cancelEpoch, promise: cancelPromise };
+            return cancelPromise;
+          }
+          this.activeSnapshotTriggerOverlay = null;
+          this.activeSnapshotOverlays = [];
+          this.activeSnapshotPayload = null;
+          this.activeSnapshotHighlightRange = null;
+          this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
+          if (this.snapshotReplayState.phase !== "idle") {
+            this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
+          }
+        } else if (this.snapshotReplayState.phase !== "idle") {
+          this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
         }
+        return Promise.resolve(this.snapshotReplayState);
+      }
+      if (!preserveEpoch) {
+        this.healResidualReadOnlyBindings();
+        this.activeSnapshotTriggerOverlay = null;
+        this.activeSnapshotOverlays = [];
+        this.activeSnapshotPayload = null;
+        this.activeSnapshotHighlightRange = null;
+        this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
         if (this.snapshotReplayState.phase !== "idle") {
           this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
         }
-      } else if (!preserveEpoch && this.snapshotReplayState.phase !== "idle") {
-        this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
       }
       return Promise.resolve(this.snapshotReplayState);
     }
@@ -1642,11 +2154,15 @@ export class VelaCellBridgeCoordinator {
     }
 
     const prevState = this.snapshotReplayState;
-    const prevTriggerOverlay = this.activeSnapshotTriggerOverlay;
-    const prevSnapshotOverlays = this.activeSnapshotOverlays;
+    const previousProjection = this.captureSnapshotProjection();
     const cellId = prevState.cellId;
     const prevCtx = prevState.previousContext;
     const binding = cellId ? this.cellBindings.get(cellId) : undefined;
+    const pendingCleanups = Array.from(this.inFlightEnterCleanups.values());
+
+    if (cellId) {
+      this.exitingCellEpochs.set(cellId, epoch);
+    }
 
     this.updateSnapshotReplayState({
       ...prevState,
@@ -1656,7 +2172,16 @@ export class VelaCellBridgeCoordinator {
 
     let exitPromise!: Promise<SnapshotReplayState>;
     exitPromise = (async (): Promise<SnapshotReplayState> => {
+      if (pendingCleanups.length > 0) {
+        await Promise.all(pendingCleanups.map((c) => c.promise));
+      }
+      if (this.destroyed || this.snapshotReplayEpoch !== epoch) {
+        return this.snapshotReplayState;
+      }
       if (binding) {
+        if (this.cellBindings.get(binding.cell.id) !== binding) {
+          return this.snapshotReplayState;
+        }
         this.clearLiveSyncTimer(binding);
 
         if (prevCtx) {
@@ -1672,14 +2197,24 @@ export class VelaCellBridgeCoordinator {
               });
             }
           } catch (error) {
-            if (!this.destroyed && this.snapshotReplayEpoch === epoch) {
-              this.activeSnapshotTriggerOverlay = prevTriggerOverlay;
-              this.activeSnapshotOverlays = prevSnapshotOverlays;
-              this.updateSnapshotReplayState({
-                ...prevState,
-                active: true,
-                phase: "active",
-              });
+            const ownsCell = (): boolean =>
+              !this.destroyed &&
+              this.snapshotReplayEpoch === epoch &&
+              this.cellBindings.get(binding.cell.id) === binding;
+            const outcome = await this.restoreOfflineSnapshot(
+              binding, prevState, previousProjection, () => this.snapshotReplayEpoch === epoch,
+            );
+            if (outcome.status !== "aborted" && ownsCell()) {
+              const restoredActive =
+                outcome.status === "occluded" && outcome.errorMessage
+                  ? withSnapshotOcclusion(prevState, outcome.errorMessage)
+                  : withoutSnapshotOcclusion({
+                      ...prevState,
+                      active: true,
+                      phase: "active" as const,
+                    });
+              this.lastStableSnapshotState = restoredActive;
+              this.updateSnapshotReplayState(restoredActive);
             }
             if (this.activeExitReplay?.promise === exitPromise) {
               this.activeExitReplay = null;
@@ -1695,6 +2230,7 @@ export class VelaCellBridgeCoordinator {
           ) {
             return this.snapshotReplayState;
           }
+          this.setCellChartOcclusion(binding, null);
           this.unlockCellNavigation(binding);
           this.clearTriggerTimelineMark(binding.cell.chart, prevState.snapshotId);
           this.resetCellSyncState(binding);
@@ -1704,6 +2240,7 @@ export class VelaCellBridgeCoordinator {
           binding.fallbackEndTs = lastChartBarTime(binding.cell.chart);
           binding.barReplayActive = false;
           binding.barReplayCursorTs = null;
+          binding.barReplayCutoffTs = null;
           binding.drawingBridge.onInstrumentChanged(prevCtx.instrumentId);
           this.projectionController.setChartMarket(
             binding.cell.id,
@@ -1721,6 +2258,9 @@ export class VelaCellBridgeCoordinator {
           this.projectionController.setChartReadOnly(binding.cell.id, false, null);
           this.activeSnapshotTriggerOverlay = null;
           this.activeSnapshotOverlays = [];
+          this.activeSnapshotPayload = null;
+          this.activeSnapshotHighlightRange = null;
+          this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
           this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
           await this.syncCell(binding.cell.id);
         } else {
@@ -1736,17 +2276,26 @@ export class VelaCellBridgeCoordinator {
           this.projectionController.setChartReadOnly(binding.cell.id, false, null);
           this.activeSnapshotTriggerOverlay = null;
           this.activeSnapshotOverlays = [];
+          this.activeSnapshotPayload = null;
+          this.activeSnapshotHighlightRange = null;
+          this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
           this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
           this.syncBindingOverlays(binding);
         }
       } else {
         this.activeSnapshotTriggerOverlay = null;
         this.activeSnapshotOverlays = [];
+        this.activeSnapshotPayload = null;
+        this.activeSnapshotHighlightRange = null;
+        this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
         this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
       }
 
       return this.snapshotReplayState;
     })().finally(() => {
+      if (cellId && this.exitingCellEpochs.get(cellId) === epoch) {
+        this.exitingCellEpochs.delete(cellId);
+      }
       if (this.activeExitReplay?.promise === exitPromise) {
         this.activeExitReplay = null;
       }
@@ -1988,12 +2537,15 @@ export class VelaCellBridgeCoordinator {
   private async syncCellForBarReplay(
     record: CellBindingRecord,
     cursorTime: number,
+    explicitCutoffTs?: number,
   ): Promise<void> {
     if (
       this.destroyed ||
       record.readOnly ||
       !record.barReplayActive ||
       record.barReplayCursorTs !== cursorTime ||
+      !Number.isFinite(cursorTime) ||
+      cursorTime <= NO_CLOSED_REPLAY_BAR_TS ||
       typeof this.gatewayClient.computeChartState !== "function"
     ) {
       return;
@@ -2001,7 +2553,10 @@ export class VelaCellBridgeCoordinator {
     const reqMarketGen = record.marketGen;
     const reqReplayEpoch = this.snapshotReplayEpoch;
     const { instrumentId, timeframe } = record;
-    const cutoffTs = expectedBarCloseTs(cursorTime, timeframe);
+    const cutoffTs =
+      explicitCutoffTs !== undefined && Number.isFinite(explicitCutoffTs)
+        ? explicitCutoffTs
+        : expectedBarCloseTs(cursorTime, timeframe);
     try {
       const chartState = await this.gatewayClient.computeChartState(
         instrumentId,
@@ -2035,7 +2590,8 @@ export class VelaCellBridgeCoordinator {
       !binding ||
       binding.readOnly ||
       binding.barReplayActive ||
-      binding.barReplayCursorTs !== null
+      binding.barReplayCursorTs !== null ||
+      Boolean(binding.cell.chart.replay?.state.active)
     ) {
       return Promise.resolve();
     }
@@ -2079,6 +2635,7 @@ export class VelaCellBridgeCoordinator {
               binding.readOnly ||
               binding.barReplayActive ||
               binding.barReplayCursorTs !== null ||
+              Boolean(binding.cell.chart.replay?.state.active) ||
               this.cellBindings.get(cellId) !== binding ||
               binding.marketGen !== reqMarketGen ||
               binding.instrumentId !== instrumentId ||
@@ -2106,6 +2663,7 @@ export class VelaCellBridgeCoordinator {
             binding.readOnly ||
             binding.barReplayActive ||
             binding.barReplayCursorTs !== null ||
+            Boolean(binding.cell.chart.replay?.state.active) ||
             this.cellBindings.get(cellId) !== binding ||
             binding.marketGen !== reqMarketGen ||
             this.snapshotReplayEpoch !== reqReplayEpoch
@@ -2156,7 +2714,13 @@ export class VelaCellBridgeCoordinator {
     this.destroyed = true;
     this.snapshotReplayEpoch += 1;
     this.pendingSnapshotReplay = null;
+    this.inFlightEnterCleanups.clear();
+    this.cellTakeoverEpochs.clear();
+    this.exitingCellEpochs.clear();
     this.activeExitReplay = null;
+    this.activeSnapshotPayload = null;
+    this.activeSnapshotHighlightRange = null;
+    this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
 
     this.setWakeupPickMode("off");
     this.removeActiveGhostSetupDrawing();
@@ -2223,14 +2787,71 @@ export class VelaCellBridgeCoordinator {
         }
       }),
       this.ws.on("cell:destroyed", ({ id }) => {
-        if (this.snapshotReplayState.active && this.snapshotReplayState.cellId === id) {
+        const isActiveOrStableCell =
+          (this.snapshotReplayState.active && this.snapshotReplayState.cellId === id) ||
+          (this.lastStableSnapshotState.active && this.lastStableSnapshotState.cellId === id);
+        const isPendingOrCleaningCell =
+          this.pendingSnapshotReplay?.cellId === id ||
+          this.inFlightEnterCleanups.has(id);
+
+        if (isActiveOrStableCell) {
+          this.snapshotReplayEpoch += 1;
+          this.pendingSnapshotReplay = null;
+          this.inFlightEnterCleanups.delete(id);
+          this.cellTakeoverEpochs.delete(id);
+          this.exitingCellEpochs.delete(id);
           const prevBinding = this.cellBindings.get(id);
           if (prevBinding) {
             this.unlockCellNavigation(prevBinding);
           }
           this.activeSnapshotTriggerOverlay = null;
           this.activeSnapshotOverlays = [];
+          this.activeSnapshotPayload = null;
+          this.activeSnapshotHighlightRange = null;
+          this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
           this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
+        } else if (isPendingOrCleaningCell) {
+          // A cross-cell switch may already be restoring the source market.
+          // Cancel only the missing destination. The source exit still owns its
+          // epoch and must finish (or roll back offline) before publishing state.
+          const sourceId = this.lastStableSnapshotState.cellId;
+          const sourceExiting = sourceId !== null && sourceId !== id &&
+            this.exitingCellEpochs.get(sourceId) === this.snapshotReplayEpoch;
+          if (!sourceExiting) this.snapshotReplayEpoch += 1;
+          if (this.pendingSnapshotReplay?.cellId === id) {
+            this.pendingSnapshotReplay = null;
+          }
+          this.inFlightEnterCleanups.delete(id);
+          this.cellTakeoverEpochs.delete(id);
+          this.exitingCellEpochs.delete(id);
+          const prevBinding = this.cellBindings.get(id);
+          if (prevBinding) {
+            this.unlockCellNavigation(prevBinding);
+          }
+          if (sourceExiting) {
+            this.unbindCell(id);
+            return;
+          }
+          const stableCellId = this.lastStableSnapshotState.cellId;
+          if (
+            this.lastStableSnapshotState.active &&
+            stableCellId !== null &&
+            stableCellId !== id &&
+            this.cellBindings.has(stableCellId)
+          ) {
+            this.updateSnapshotReplayState({
+              ...this.lastStableSnapshotState,
+              active: true,
+              phase: "active",
+            });
+          } else {
+            this.activeSnapshotTriggerOverlay = null;
+            this.activeSnapshotOverlays = [];
+            this.activeSnapshotPayload = null;
+            this.activeSnapshotHighlightRange = null;
+            this.lastStableSnapshotState = INITIAL_SNAPSHOT_REPLAY_STATE;
+            this.updateSnapshotReplayState(INITIAL_SNAPSHOT_REPLAY_STATE);
+          }
         }
         this.unbindCell(id);
       }),
@@ -2301,12 +2922,14 @@ export class VelaCellBridgeCoordinator {
 
     const drawingBridge = new DrawingBridge(context);
     const initialReplayActive = Boolean(cell.chart.replay?.state.active);
-    const initialStateCursor = initialReplayActive ? cell.chart.replay?.state.cursorTime : null;
-    const initialCursorTs =
-      initialStateCursor !== undefined &&
-      initialStateCursor !== null &&
-      Number.isFinite(initialStateCursor)
-        ? initialStateCursor
+    const initialCursorTs = initialReplayActive
+      ? deriveClosedReplayCursorFromChart(cell.chart, timeframe)
+      : null;
+    const initialCutoffTs =
+      initialReplayActive &&
+      initialCursorTs !== null &&
+      initialCursorTs > NO_CLOSED_REPLAY_BAR_TS
+        ? expectedBarCloseTs(initialCursorTs, timeframe)
         : null;
     const record: CellBindingRecord = {
       cell,
@@ -2318,6 +2941,7 @@ export class VelaCellBridgeCoordinator {
       readOnly: false,
       barReplayActive: initialReplayActive,
       barReplayCursorTs: initialCursorTs,
+      barReplayCutoffTs: initialCutoffTs,
       marketGen: 0,
       syncInFlight: null,
       syncInFlightGen: 0,
@@ -2419,19 +3043,24 @@ export class VelaCellBridgeCoordinator {
           if (record.readOnly) return;
           if (record.barReplayActive || record.cell.chart.replay?.state.active) {
             record.barReplayActive = true;
+            this.clearLiveSyncTimer(record);
             // Never advance barReplayCursorTs from forming intrabar ticks.
-            // If bound mid-replay without a cursor yet, read only replay.state.cursorTime.
+            // Derive only the latest closed bar when a cursor is missing.
             if (record.barReplayCursorTs === null) {
-              const stateCursor = record.cell.chart.replay?.state.cursorTime;
+              const derivedCursor = deriveClosedReplayCursorFromChart(
+                record.cell.chart,
+                record.timeframe,
+                record.barReplayCutoffTs,
+              );
+              record.barReplayCursorTs = derivedCursor;
               if (
-                stateCursor !== undefined &&
-                stateCursor !== null &&
-                Number.isFinite(stateCursor)
+                record.barReplayCutoffTs === null &&
+                derivedCursor > NO_CLOSED_REPLAY_BAR_TS
               ) {
-                record.barReplayCursorTs = stateCursor;
-                this.projectionController.setChartBarReplayCursor(cell.id, stateCursor);
-                this.syncBindingOverlays(record);
+                record.barReplayCutoffTs = expectedBarCloseTs(derivedCursor, record.timeframe);
               }
+              this.projectionController.setChartBarReplayCursor(cell.id, derivedCursor);
+              this.syncBindingOverlays(record);
             }
             return;
           }
@@ -2446,20 +3075,107 @@ export class VelaCellBridgeCoordinator {
         cell.chart.on("replay:start", ({ cursorTime }) => {
           if (record.readOnly) return;
           this.clearLiveSyncTimer(record);
+          const wasInBarReplay = record.barReplayActive || record.barReplayCursorTs !== null;
+          const nextInstrumentId = this.resolveCellInstrumentId(record.cell);
+          const nextTimeframe = this.resolveCellTimeframe(record.cell);
+          const instrumentChanged = nextInstrumentId !== record.instrumentId;
+          const timeframeChanged = nextTimeframe !== record.timeframe;
+          const prevCutoffTs =
+            !instrumentChanged && timeframeChanged && wasInBarReplay
+              ? record.barReplayCutoffTs
+              : null;
+          if (instrumentChanged || timeframeChanged) {
+            this.resetCellSyncState(record);
+            record.instrumentId = nextInstrumentId;
+            record.timeframe = nextTimeframe;
+            record.bars = [];
+            record.projectedOverlays = [];
+            record.lastLiveBarOpenTs = undefined;
+            record.fallbackEndTs = lastChartBarTime(record.cell.chart);
+            if (this.rangePickAnchorCellId === record.cell.id) {
+              this.rangePickAnchorTs = null;
+              this.rangePickAnchorCellId = null;
+            }
+            if (this.wakeupSelection?.cellId === record.cell.id) {
+              this.clearWakeupSelection();
+            }
+            if (instrumentChanged) {
+              record.persistedOverlays = [];
+              record.derivatives = [];
+              record.drawingBridge.onInstrumentChanged(nextInstrumentId);
+            }
+          }
+          const hasBarsAccessor = typeof record.cell.chart.bars === "function";
+          let effectiveCursorTs: number;
+          if (hasBarsAccessor) {
+            const rawChartBars = record.cell.chart
+              .bars()
+              .filter((b) => !isSyntheticGapSlotOhlcv(b));
+            if (rawChartBars.length === 0) {
+              effectiveCursorTs = NO_CLOSED_REPLAY_BAR_TS;
+            } else {
+              effectiveCursorTs =
+                Number.isFinite(cursorTime) && cursorTime > NO_CLOSED_REPLAY_BAR_TS
+                  ? cursorTime
+                  : NO_CLOSED_REPLAY_BAR_TS;
+              if (
+                prevCutoffTs !== null &&
+                effectiveCursorTs > NO_CLOSED_REPLAY_BAR_TS &&
+                expectedBarCloseTs(effectiveCursorTs, record.timeframe) > prevCutoffTs
+              ) {
+                let clamped = NO_CLOSED_REPLAY_BAR_TS;
+                for (let i = rawChartBars.length - 1; i >= 0; i -= 1) {
+                  const bar = rawChartBars[i]!;
+                  if (!Number.isFinite(bar.time)) continue;
+                  if (expectedBarCloseTs(bar.time, record.timeframe) <= prevCutoffTs) {
+                    clamped = bar.time;
+                    break;
+                  }
+                }
+                effectiveCursorTs = clamped;
+              }
+            }
+          } else {
+            effectiveCursorTs =
+              Number.isFinite(cursorTime) && cursorTime > NO_CLOSED_REPLAY_BAR_TS
+                ? cursorTime
+                : NO_CLOSED_REPLAY_BAR_TS;
+          }
+          const nextCutoffTs =
+            effectiveCursorTs > NO_CLOSED_REPLAY_BAR_TS
+              ? prevCutoffTs !== null
+                ? Math.min(prevCutoffTs, expectedBarCloseTs(effectiveCursorTs, record.timeframe))
+                : expectedBarCloseTs(effectiveCursorTs, record.timeframe)
+              : prevCutoffTs;
           record.barReplayActive = true;
-          record.barReplayCursorTs = cursorTime;
-          this.projectionController.setChartBarReplayCursor(cell.id, cursorTime);
-          this.syncZoneEnd(record, cursorTime);
-          this.syncBindingOverlays(record);
-          void this.syncCellForBarReplay(record, cursorTime);
+          record.barReplayCursorTs = effectiveCursorTs;
+          record.barReplayCutoffTs = nextCutoffTs;
+          this.projectionController.setChartBarReplayCursor(cell.id, effectiveCursorTs);
+          if (instrumentChanged || timeframeChanged) {
+            this.projectionController.setChartMarket(cell.id, nextInstrumentId, nextTimeframe);
+          }
+          if (effectiveCursorTs > NO_CLOSED_REPLAY_BAR_TS) {
+            this.syncZoneEnd(record, effectiveCursorTs);
+            this.syncBindingOverlays(record);
+            void this.syncCellForBarReplay(record, effectiveCursorTs, nextCutoffTs ?? undefined);
+          } else {
+            record.projectedOverlays = [];
+            this.syncBindingOverlays(record);
+          }
         }),
         cell.chart.on("replay:step", ({ cursorTime }) => {
           if (record.readOnly) return;
           this.clearLiveSyncTimer(record);
           record.barReplayActive = true;
           record.barReplayCursorTs = cursorTime;
+          record.barReplayCutoffTs =
+            Number.isFinite(cursorTime) && cursorTime > NO_CLOSED_REPLAY_BAR_TS
+              ? expectedBarCloseTs(cursorTime, record.timeframe)
+              : null;
           this.projectionController.setChartBarReplayCursor(cell.id, cursorTime);
-          this.syncZoneEnd(record, cursorTime);
+          if (cursorTime > NO_CLOSED_REPLAY_BAR_TS) {
+            this.syncZoneEnd(record, cursorTime);
+          }
           this.syncBindingOverlays(record);
           void this.syncCellForBarReplay(record, cursorTime);
         }),
@@ -2467,6 +3183,7 @@ export class VelaCellBridgeCoordinator {
           const wasInBarReplay = record.barReplayActive || record.barReplayCursorTs !== null;
           record.barReplayActive = false;
           record.barReplayCursorTs = null;
+          record.barReplayCutoffTs = null;
           this.projectionController.setChartBarReplayCursor(cell.id, null);
           this.syncZoneEnd(record, lastChartBarTime(cell.chart));
           if (wasInBarReplay && !record.readOnly) {
@@ -2552,6 +3269,7 @@ export class VelaCellBridgeCoordinator {
     }
     this.resetCellSyncState(record);
     this.clearLiveSyncTimer(record);
+    this.setCellChartOcclusion(record, null);
     this.unlockCellNavigation(record);
     for (const off of record.unsubs) {
       try {
@@ -2607,7 +3325,51 @@ export class VelaCellBridgeCoordinator {
     const nextTimeframe = this.resolveCellTimeframe(record.cell);
     const instrumentChanged = nextInstrumentId !== record.instrumentId;
     const timeframeChanged = nextTimeframe !== record.timeframe;
+    const stillInReplay = Boolean(record.cell.chart.replay?.state.active);
     if (!instrumentChanged && !timeframeChanged) {
+      return;
+    }
+
+    if (stillInReplay) {
+      const prevCutoff = instrumentChanged ? null : record.barReplayCutoffTs;
+      this.resetCellSyncState(record);
+      this.clearLiveSyncTimer(record);
+      record.instrumentId = nextInstrumentId;
+      record.timeframe = nextTimeframe;
+      record.bars = [];
+      record.projectedOverlays = [];
+      record.lastLiveBarOpenTs = undefined;
+      record.fallbackEndTs = lastChartBarTime(record.cell.chart);
+      if (this.rangePickAnchorCellId === record.cell.id) {
+        this.rangePickAnchorTs = null;
+        this.rangePickAnchorCellId = null;
+      }
+      if (this.wakeupSelection?.cellId === record.cell.id) {
+        this.clearWakeupSelection();
+      }
+      if (instrumentChanged) {
+        record.persistedOverlays = [];
+        record.projectedOverlays = [];
+        record.derivatives = [];
+        record.drawingBridge.onInstrumentChanged(nextInstrumentId);
+      }
+      const nextCursorTs = deriveClosedReplayCursorFromChart(
+        record.cell.chart,
+        nextTimeframe,
+        prevCutoff,
+      );
+      record.barReplayActive = true;
+      record.barReplayCursorTs = nextCursorTs;
+      record.barReplayCutoffTs =
+        nextCursorTs > NO_CLOSED_REPLAY_BAR_TS
+          ? expectedBarCloseTs(nextCursorTs, nextTimeframe)
+          : prevCutoff;
+      this.projectionController.setChartBarReplayCursor(record.cell.id, nextCursorTs);
+      this.projectionController.setChartMarket(record.cell.id, nextInstrumentId, nextTimeframe);
+      this.syncBindingOverlays(record);
+      if (nextCursorTs > NO_CLOSED_REPLAY_BAR_TS) {
+        void this.syncCellForBarReplay(record, nextCursorTs);
+      }
       return;
     }
 
@@ -2619,6 +3381,7 @@ export class VelaCellBridgeCoordinator {
     record.projectedOverlays = [];
     record.barReplayActive = false;
     record.barReplayCursorTs = null;
+    record.barReplayCutoffTs = null;
     record.lastLiveBarOpenTs = undefined;
     record.fallbackEndTs = lastChartBarTime(record.cell.chart);
     this.projectionController.setChartBarReplayCursor(record.cell.id, null);
@@ -2737,6 +3500,7 @@ export class VelaCellBridgeCoordinator {
   }
 
   private unlockCellNavigation(record: CellBindingRecord): void {
+    this.setCellChartOcclusion(record, null);
     const cell = record.cell;
     if (record.lockedSetSymbol) {
       try {
@@ -3069,7 +3833,10 @@ export class VelaCellBridgeCoordinator {
     }
   }
 
-  private syncBindingOverlays(record: CellBindingRecord): void {
+  private syncBindingOverlays(
+    record: CellBindingRecord,
+    snapshotOverlaysOverride?: readonly ChartOverlay[],
+  ): void {
     const context = this.buildDrawingContext(
       record.instrumentId,
       record.fallbackEndTs,
@@ -3078,7 +3845,7 @@ export class VelaCellBridgeCoordinator {
     if (record.readOnly) {
       const filteredSnapshot = capDormantBoxOverlays(
         filterChartOverlays(
-          this.activeSnapshotOverlays,
+          snapshotOverlaysOverride ?? this.activeSnapshotOverlays,
           this.overlayFilter,
           record.timeframe,
         ),
@@ -3125,14 +3892,25 @@ export class VelaCellBridgeCoordinator {
   }
 
   private collectClosedBarTimes(record: CellBindingRecord, cursorTs: number): number[] {
+    if (!Number.isFinite(cursorTs) || cursorTs <= NO_CLOSED_REPLAY_BAR_TS) {
+      return [];
+    }
     const times = new Set<number>();
+    if (record.bars.length > 0) {
+      const pitCutoffTs = expectedBarCloseTs(cursorTs, record.timeframe);
+      for (const bar of record.bars) {
+        if (!bar.isClosed) continue;
+        if (bar.tsEvent > cursorTs) continue;
+        const avail = bar.tsAvailable ?? expectedBarCloseTs(bar.tsEvent, record.timeframe);
+        if (avail > pitCutoffTs) continue;
+        times.add(bar.tsEvent);
+      }
+      return Array.from(times).sort((a, b) => a - b);
+    }
     const chartBars = record.cell.chart.bars?.() ?? [];
     for (const bar of chartBars) {
-      if (bar.time <= cursorTs) times.add(bar.time);
-    }
-    if (times.size === 0) {
-      for (const bar of record.bars) {
-        if (bar.tsEvent <= cursorTs) times.add(bar.tsEvent);
+      if (bar.time <= cursorTs && !isSyntheticGapSlotOhlcv(bar)) {
+        times.add(bar.time);
       }
     }
     return Array.from(times).sort((a, b) => a - b);

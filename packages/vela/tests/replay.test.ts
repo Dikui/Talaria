@@ -2,7 +2,7 @@
 // memory. Revealed bars travel the live-bar path; live updates pause meanwhile; stopping
 // (or revealing the last bar) restores the full history and resumes them.
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { Vela } from '../src/index';
+import { BarStore, MultiProviderFeed, Vela } from '../src/index';
 import type {
     IChartRenderer,
     RendererCapabilities,
@@ -560,6 +560,309 @@ describe('chart.replay', () => {
         expect(feed.rangeCalls.length).toBeGreaterThan(0); // deepened
         expect(chart.replay.state.cursorTime).toBe(cursor - HOUR);
         expect(ends).toEqual([]);
+    });
+
+    it.each(['resume', 'stop'] as const)('keeps the incoming tape private until a carried replay can %s', async (action) => {
+        const feed = new MultiProviderFeed(new BarStore());
+        const renderer = new FakeRenderer();
+        const subscribe = vi.fn(() => () => {});
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let waiting = false;
+        await feed.registerProvider('TEST', {
+            subscribe,
+            getBars: async (_, tf, range) => {
+                if (tf === '120' && range.to != null) {
+                    waiting = true;
+                    await gate;
+                    return [];
+                }
+                return universe(12).map((b, i) => ({ ...b, time: T0 + i * HOUR * (tf === '120' ? 2 : 1) }));
+            },
+        });
+        const chart = new Vela(EL, { symbol: 'TEST:AAA', timeframe: '60', bars: 12, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+        charts.push(chart);
+        await chart.ready();
+        await chart.replay.start({ from: T0 });
+        renderer.setBarsCalls.length = 0;
+        subscribe.mockClear();
+        try {
+            await chart.setMarket({ timeframe: '120' });
+            await vi.waitFor(() => expect(waiting).toBe(true));
+            await flush();
+            expect(chart.replay.state.active).toBe(true);
+            expect(renderer.setBarsCalls.every(({ n }) => n === 0)).toBe(true);
+            expect(chart.bars()).toEqual([]);
+            expect(subscribe).not.toHaveBeenCalled();
+            if (action === 'stop') chart.replay.stop();
+        } finally {
+            release();
+        }
+        if (action === 'stop') {
+            await vi.waitFor(() => expect(renderer.bars).toHaveLength(12));
+            expect(chart.replay.state.active).toBe(false);
+            expect(subscribe).toHaveBeenCalledTimes(1);
+        } else {
+            await vi.waitFor(() => expect(chart.replay.state.nextTime).toBe(T0));
+            expect(renderer.bars).toEqual([]);
+            expect(subscribe).not.toHaveBeenCalled();
+            expect(chart.replay.step()).toBe(true);
+            expect(renderer.bars.map(b => b.time)).toEqual([T0]);
+        }
+    });
+
+    it('ends a carried replay as market and restores bars and live when all new bars closed by revealedEnd', async () => {
+        const h1 = universe(12);
+        const h2 = universe(4).map((b, i) => ({ ...b, time: T0 + i * 2 * HOUR })); // [t0..t6], all closed by t8
+        const feed = new MultiProviderFeed(new BarStore());
+        const subscribe = vi.fn(() => () => {});
+        await feed.registerProvider('TEST', {
+            subscribe,
+            getBars: async (_, tf) => (tf === '120' ? h2 : h1),
+        });
+        const renderer = new FakeRenderer();
+        const chart = new Vela(EL, { symbol: 'TEST:AAA', timeframe: '60', bars: 12, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+        charts.push(chart);
+        await chart.ready();
+        await chart.replay.start({ from: h1[7]!.time }); // revealedEnd = t8
+        const ends: string[] = [];
+        chart.on('replay:end', (e) => ends.push(e.reason));
+        subscribe.mockClear();
+
+        await chart.setMarket({ timeframe: '120' });
+        await vi.waitFor(() => expect(ends).toEqual(['market']));
+
+        expect(chart.replay.state.active).toBe(false);
+        expect(renderer.bars.map((b) => b.time)).toEqual(h2.map((b) => b.time));
+        expect(subscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it('stopping inside replay:start after carried deepening does not duplicate bars or replay:end', async () => {
+        const feed = new MultiProviderFeed(new BarStore());
+        const subscribe = vi.fn(() => () => {});
+        await feed.registerProvider('TEST', {
+            subscribe,
+            getBars: async (_, tf, range) => {
+                if (tf === '120' && range.to != null) return [];
+                return universe(12).map((b, i) => ({ ...b, time: T0 + i * HOUR * (tf === '120' ? 2 : 1) }));
+            },
+        });
+        const renderer = new FakeRenderer();
+        const chart = new Vela(EL, { symbol: 'TEST:AAA', timeframe: '60', bars: 12, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+        charts.push(chart);
+        await chart.ready();
+        await chart.replay.start({ from: T0 });
+        const ends: string[] = [];
+        chart.on('replay:end', (e) => ends.push(e.reason));
+        chart.on('replay:start', () => chart.replay.stop());
+        subscribe.mockClear();
+
+        await chart.setMarket({ timeframe: '120' });
+        await vi.waitFor(() => expect(ends.length).toBeGreaterThan(0));
+        await flush();
+
+        expect(ends).toEqual(['stopped']);
+        expect(chart.replay.state.active).toBe(false);
+        expect(renderer.bars).toHaveLength(12);
+        expect(subscribe).toHaveBeenCalledTimes(1);
+    });
+
+    it('stopping synchronously inside replay:start on carryNow does not leak duplicate live subscriptions or future bars', async () => {
+        const feed = new MultiProviderFeed(new BarStore());
+        let activeSubs = 0;
+        const activeListeners = new Set<(bar: OHLCV) => void>();
+        const subscribe = vi.fn((_symbol: string, _tf: string, onBar: (bar: OHLCV) => void) => {
+            let open = true;
+            activeSubs += 1;
+            const deliver = (bar: OHLCV) => {
+                if (open) onBar(bar);
+            };
+            activeListeners.add(deliver);
+            return () => {
+                if (!open) return;
+                open = false;
+                activeSubs -= 1;
+                activeListeners.delete(deliver);
+            };
+        });
+        await feed.registerProvider('TEST', {
+            subscribe,
+            getBars: async (_, tf, range) => {
+                if (tf === '120' && range.to != null) return [];
+                return universe(12).map((b, i) => ({ ...b, time: T0 + i * HOUR * (tf === '120' ? 2 : 1) }));
+            },
+        });
+        const renderer = new FakeRenderer();
+        const chart = new Vela(EL, { symbol: 'TEST:AAA', timeframe: '60', bars: 12, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+        charts.push(chart);
+        await chart.ready();
+        await chart.replay.start({ from: T0 + 3 * HOUR }); // revealedEnd = T0 + 4h, inside '120' loaded range (carryNow)
+
+        const off = chart.on('replay:start', () => chart.replay.stop());
+        subscribe.mockClear();
+
+        await chart.setMarket({ timeframe: '120' });
+        await flush();
+
+        expect(subscribe).toHaveBeenCalledTimes(1);
+        expect(activeSubs).toBe(1);
+        expect(chart.replay.state.active).toBe(false);
+        expect(renderer.bars).toHaveLength(12);
+
+        off();
+        await chart.replay.start({ from: T0 });
+        expect(activeSubs).toBe(0);
+        expect(chart.bars().map((b) => b.time)).toEqual([T0]);
+        expect(renderer.bars.map((b) => b.time)).toEqual([T0]);
+
+        const futureBar: OHLCV = { time: T0 + 2 * HOUR, open: 23300, high: 23500, low: 23200, close: 23400, volume: 10 };
+        for (const deliver of activeListeners) deliver(futureBar);
+        expect(chart.bars().map((b) => b.time)).toEqual([T0]);
+        expect(renderer.bars.map((b) => b.time)).toEqual([T0]);
+
+        chart.destroy();
+        expect(activeSubs).toBe(0);
+    });
+
+    it('destroying while a carried replay waits on loadRange cancels restoration cleanly', async () => {
+        const feed = new MultiProviderFeed(new BarStore());
+        const subscribe = vi.fn(() => () => {});
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => { release = resolve; });
+        let waiting = false;
+        await feed.registerProvider('TEST', {
+            subscribe,
+            getBars: async (_, tf, range) => {
+                if (tf === '120' && range.to != null) {
+                    waiting = true;
+                    await gate;
+                    return [];
+                }
+                return universe(12).map((b, i) => ({ ...b, time: T0 + i * HOUR * (tf === '120' ? 2 : 1) }));
+            },
+        });
+        const renderer = new FakeRenderer();
+        const chart = new Vela(EL, { symbol: 'TEST:AAA', timeframe: '60', bars: 12, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+        charts.push(chart);
+        await chart.ready();
+        await chart.replay.start({ from: T0 });
+        await chart.setMarket({ timeframe: '120' });
+        await vi.waitFor(() => expect(waiting).toBe(true));
+
+        renderer.setBarsCalls.length = 0;
+        subscribe.mockClear();
+        chart.destroy();
+        release();
+        await flush();
+
+        expect(renderer.setBarsCalls).toEqual([]);
+        expect(subscribe).not.toHaveBeenCalled();
+    });
+
+    it('a second timeframe switch discards the first switch’s parked history', async () => {
+        const { chart, feed, renderer } = make({ bars: 100, total: 300 });
+        await chart.ready();
+        const cursor = renderer.bars[0]!.time;
+        await chart.replay.start({ from: cursor });
+        let release!: () => void;
+        feed.gate = new Promise<void>((resolve) => { release = resolve; });
+        const subs = feed.subs;
+        await chart.setMarket({ timeframe: '120' });
+        await vi.waitFor(() => expect(feed.rangeCalls.length).toBeGreaterThan(0));
+        expect(chart.bars()).toEqual([]);
+        await chart.setMarket({ timeframe: '30' });
+        release();
+        await flush();
+        expect(chart.market.timeframe).toBe('30');
+        expect(chart.replay.state).toMatchObject({ active: true, cursorTime: cursor });
+        expect(renderer.bars.map(b => b.time)).toEqual([cursor]);
+        expect(feed.subs).toBe(subs);
+    });
+
+    it('switching to a coarser timeframe ignores a forming bar when computing revealedEnd and round-trips losslessly', async () => {
+        const h1 = universe(12);
+        const h2: OHLCV[] = [];
+        for (let i = 0; i + 1 < h1.length; i += 2) {
+            const a = h1[i]!;
+            const b = h1[i + 1]!;
+            h2.push({ time: a.time, open: a.open, high: Math.max(a.high, b.high), low: Math.min(a.low, b.low), close: b.close, volume: (a.volume ?? 0) + (b.volume ?? 0) });
+        }
+        const seriesFor = (tf?: string): OHLCV[] => (tf === '120' ? h2 : h1);
+        const feed: MarketDataFeed = {
+            async load(cfg) {
+                if (cfg.data !== undefined) return cfg.data;
+                return seriesFor(cfg.timeframe).slice(-(cfg.bars ?? 500));
+            },
+            async loadRange(cfg, range) {
+                let out = seriesFor(cfg.timeframe).filter((b) => (range.from == null || b.time >= range.from) && (range.to == null || b.time <= range.to));
+                if (range.limit != null && out.length > range.limit) out = out.slice(-range.limit);
+                return out;
+            },
+            subscribe: () => () => {},
+        };
+        const renderer = new FakeRenderer();
+        const chart = new Vela(EL, { symbol: 'AAA', timeframe: '60', bars: 12, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+        charts.push(chart);
+        await chart.ready();
+
+        await chart.replay.start({ from: h1[2]!.time });
+        chart.replay.setTicks((bar) => [{ price: bar.close + 0.25 }, { price: bar.close }]);
+        expect(chart.replay.stepUpdate()).toBe(true); // opens forming bar at t3; only [t0, t1, t2] are closed
+
+        await chart.setMarket({ timeframe: '120' });
+        await flush();
+
+        expect(renderer.bars.map((b) => b.time)).toEqual([h1[0]!.time]); // 2h [t2, t4) must stay hidden
+        expect(chart.replay.state).toMatchObject({ active: true, cursorTime: h1[0]!.time, nextTime: h1[2]!.time });
+
+        await chart.setMarket({ timeframe: '60' });
+        await flush();
+        expect(renderer.bars.map((b) => b.time)).toEqual([h1[0]!.time, h1[1]!.time, h1[2]!.time]);
+        expect(chart.replay.state).toMatchObject({ active: true, cursorTime: h1[2]!.time, nextTime: h1[3]!.time });
+    });
+
+    it('switching to a coarser timeframe before its first bar closes yields cut === 0 and preserves replay state', async () => {
+        const h1 = universe(12);
+        const h2: OHLCV[] = [];
+        for (let i = 0; i + 1 < h1.length; i += 2) {
+            const a = h1[i]!;
+            const b = h1[i + 1]!;
+            h2.push({ time: a.time, open: a.open, high: Math.max(a.high, b.high), low: Math.min(a.low, b.low), close: b.close, volume: (a.volume ?? 0) + (b.volume ?? 0) });
+        }
+        const seriesFor = (tf?: string): OHLCV[] => (tf === '120' ? h2 : h1);
+        const feed: MarketDataFeed = {
+            async load(cfg) {
+                if (cfg.data !== undefined) return cfg.data;
+                return seriesFor(cfg.timeframe).slice(-(cfg.bars ?? 500));
+            },
+            async loadRange(cfg, range) {
+                let out = seriesFor(cfg.timeframe).filter((b) => (range.from == null || b.time >= range.from) && (range.to == null || b.time <= range.to));
+                if (range.limit != null && out.length > range.limit) out = out.slice(-range.limit);
+                return out;
+            },
+            subscribe: () => () => {},
+        };
+        const renderer = new FakeRenderer();
+        const chart = new Vela(EL, { symbol: 'AAA', timeframe: '60', bars: 12, live: true, volume: false }, { renderer, engines: [], dataFeed: feed });
+        charts.push(chart);
+        await chart.ready();
+
+        await chart.replay.start({ from: h1[0]!.time }); // only t0 closed (cutoff = t1)
+        await chart.setMarket({ timeframe: '120' });
+        await vi.waitFor(() => expect(chart.replay.state.nextTime).toBe(h1[0]!.time));
+
+        expect(renderer.bars).toEqual([]);
+        expect(chart.replay.state).toMatchObject({ active: true, cursorTime: null, nextTime: h1[0]!.time });
+
+        await chart.setMarket({ timeframe: '60' });
+        await flush();
+        expect(renderer.bars.map((b) => b.time)).toEqual([h1[0]!.time]);
+        expect(chart.replay.state).toMatchObject({ active: true, cursorTime: h1[0]!.time, nextTime: h1[1]!.time });
+
+        await chart.setMarket({ timeframe: '120' });
+        await vi.waitFor(() => expect(chart.replay.state.nextTime).toBe(h1[0]!.time));
+        expect(chart.replay.step()).toBe(true);
+        expect(renderer.bars).toEqual([h2[0]!]);
     });
 
     it('native indicators restart without live data, and live again on stop and on finish', async () => {

@@ -145,6 +145,41 @@ const DORMANT_BOX_BORDER_COLOR = "rgba(148, 163, 184, 0.36)" as const;
 const DORMANT_BOX_TEXT_COLOR = "#7c8494" as const;
 export const MAX_DORMANT_BOXES_PER_PLUGIN = 5;
 const MAX_SPOT_CACHE_ENTRIES = 32;
+const FIXED_TIMEFRAME_MS: Readonly<Record<Exclude<Timeframe, "1M">, number>> = {
+  "1m": 60_000,
+  "3m": 180_000,
+  "5m": 300_000,
+  "15m": 900_000,
+  "30m": 1_800_000,
+  "1h": 3_600_000,
+  "2h": 7_200_000,
+  "4h": 14_400_000,
+  "6h": 21_600_000,
+  "8h": 28_800_000,
+  "12h": 43_200_000,
+  "1d": 86_400_000,
+  "3d": 259_200_000,
+  "1w": 604_800_000,
+};
+
+function safeReplayCutoffTs(cursorTs: number, timeframe: Timeframe): number {
+  return cursorTs <= Number.MIN_SAFE_INTEGER
+    ? Number.NEGATIVE_INFINITY
+    : expectedBarCloseTs(cursorTs, timeframe);
+}
+
+/**
+ * Identifies invisible whitespace slots inserted by `expandOhlcvGapSlots` so replay
+ * causality checks never treat synthetic gap padding as real closed bars.
+ */
+export function isSyntheticGapSlotOhlcv(bar: OHLCV): boolean {
+  return (
+    bar.volume === undefined &&
+    bar.open === bar.high &&
+    bar.high === bar.low &&
+    bar.low === bar.close
+  );
+}
 const USD_STABLE_QUOTES: ReadonlySet<string> = new Set([
   "USDT",
   "USDC",
@@ -923,7 +958,7 @@ function projectSignalsToMarkerSeries(
   signals: ReadonlyArray<{ readonly pluginId: string; readonly signal: unknown }>,
   barTimes: readonly number[],
 ): MarkerSeries | null {
-  if (signals.length === 0) {
+  if (signals.length === 0 || barTimes.length === 0) {
     return null;
   }
   const minTime = barTimes[0];
@@ -1198,7 +1233,7 @@ export function projectAggregatedSignalsToPrimitives(
   }
   const pitCutoffTs =
     cursorTs !== null && input.timeframe !== undefined
-      ? expectedBarCloseTs(cursorTs, input.timeframe)
+      ? safeReplayCutoffTs(cursorTs, input.timeframe)
       : null;
   const barRecordByTime =
     cursorTs !== null && input.hasBarRecords && input.barRecords && input.timeframe
@@ -1568,21 +1603,23 @@ function resolveOverlayConfirmTs(
   if (isFvgOverlay(overlay)) {
     const keyMatch = /:(\d+)$/.exec(overlay.overlayId);
     const b1Ts = keyMatch ? Number(keyMatch[1]) : null;
-    if (closedBarTimes && closedBarTimes.length > 0 && closedIndexByTs) {
-      if (startTs !== null) {
-        const idx0 = closedIndexByTs.get(startTs);
-        if (idx0 !== undefined) {
-          return idx0 + 2 < closedBarTimes.length
-            ? closedBarTimes[idx0 + 2]!
-            : Number.POSITIVE_INFINITY;
+    if (closedBarTimes !== undefined) {
+      if (closedIndexByTs) {
+        if (startTs !== null) {
+          const idx0 = closedIndexByTs.get(startTs);
+          if (idx0 !== undefined) {
+            return idx0 + 2 < closedBarTimes.length
+              ? closedBarTimes[idx0 + 2]!
+              : Number.POSITIVE_INFINITY;
+          }
         }
-      }
-      if (b1Ts !== null && Number.isFinite(b1Ts)) {
-        const idx1 = closedIndexByTs.get(b1Ts);
-        if (idx1 !== undefined) {
-          return idx1 + 1 < closedBarTimes.length
-            ? closedBarTimes[idx1 + 1]!
-            : Number.POSITIVE_INFINITY;
+        if (b1Ts !== null && Number.isFinite(b1Ts)) {
+          const idx1 = closedIndexByTs.get(b1Ts);
+          if (idx1 !== undefined) {
+            return idx1 + 1 < closedBarTimes.length
+              ? closedBarTimes[idx1 + 1]!
+              : Number.POSITIVE_INFINITY;
+          }
         }
       }
       return Number.POSITIVE_INFINITY;
@@ -1603,6 +1640,11 @@ function resolveOverlayConfirmTs(
   if (nisonWindowMatch) {
     const confirmTs = Number(nisonWindowMatch[1]);
     if (Number.isFinite(confirmTs)) {
+      if (closedBarTimes !== undefined) {
+        return closedIndexByTs?.has(confirmTs)
+          ? confirmTs
+          : Number.POSITIVE_INFINITY;
+      }
       return confirmTs;
     }
   }
@@ -2000,6 +2042,7 @@ export interface ProjectCorePluginInput {
   readonly pluginId: string;
   readonly title?: string;
   readonly bars: readonly OHLCV[];
+  readonly marketBars?: readonly BarRecord[];
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly seriesMetaByPlugin?: Readonly<
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
@@ -2061,13 +2104,42 @@ export function projectCorePluginOutput(input: ProjectCorePluginInput): NativeIn
     series.push(markerSeries);
   }
 
+  let replayClosedBarTimes: number[] | undefined;
+  if (cursorTs !== null) {
+    if (cursorTs <= Number.MIN_SAFE_INTEGER) {
+      replayClosedBarTimes = [];
+    } else if (input.marketBars && input.marketBars.length > 0) {
+      const tf = input.timeframe;
+      const pitCutoffTs = tf ? safeReplayCutoffTs(cursorTs, tf) : null;
+      const times = new Set<number>();
+      for (const bar of input.marketBars) {
+        if (!bar.isClosed) continue;
+        if (bar.tsEvent > cursorTs) continue;
+        if (pitCutoffTs !== null && tf) {
+          const avail = bar.tsAvailable ?? expectedBarCloseTs(bar.tsEvent, tf);
+          if (avail > pitCutoffTs) continue;
+        }
+        times.add(bar.tsEvent);
+      }
+      replayClosedBarTimes = Array.from(times).sort((a, b) => a - b);
+    } else {
+      const times = new Set<number>();
+      for (const bar of effectiveBars) {
+        if (!isSyntheticGapSlotOhlcv(bar)) {
+          times.add(bar.time);
+        }
+      }
+      replayClosedBarTimes = Array.from(times).sort((a, b) => a - b);
+    }
+  }
+
   const replayAdjustedOverlays = projectOverlaysForBarReplayCursor(
     input.overlays ?? [],
     cursorTs,
     cursorTs !== null
       ? {
           ...(input.timeframe ? { timeframe: input.timeframe } : {}),
-          closedBarTimes: barTimes.filter((t) => t <= cursorTs),
+          closedBarTimes: replayClosedBarTimes,
         }
       : undefined,
   );
@@ -2288,7 +2360,7 @@ export function projectMarketSubpaneOutput(
       ? input.barReplayCursorTs
       : null;
   const timeframe = input.marketData.timeframe ?? "1h";
-  const pitCutoffTs = cursorTs !== null ? expectedBarCloseTs(cursorTs, timeframe) : null;
+  const pitCutoffTs = cursorTs !== null ? safeReplayCutoffTs(cursorTs, timeframe) : null;
   const barTimes = input.chartBars.map((b) => b.time);
   const prealignedRaw = input.marketData.prealignedSeriesByPlugin?.[spec.seriesPluginKey];
   const prealigned =
@@ -2444,9 +2516,14 @@ interface ChartProjectionEntry {
   onMarketSubpaneToggle?: (key: MarketDataSubpaneKey, visible: boolean) => void;
 }
 
+interface LiveNativeRecord {
+  readonly inst: ActiveNativeInstance;
+  ownerChart: Vela | null;
+}
+
 class VelaCoreProjectionRegistry {
   readonly charts = new Map<string, ChartProjectionEntry>();
-  readonly liveInstances = new Map<string, ActiveNativeInstance>();
+  readonly liveInstances = new Map<NativeIndicatorContext, LiveNativeRecord>();
   readonly pluginDescriptors = new Map<string, PluginDescriptor>();
   readonly registeredNativeTypes = new Set<string>();
   readonly instruments: Instrument[] = [];
@@ -2467,32 +2544,74 @@ class VelaCoreProjectionRegistry {
     }
   }
 
-  findEntryForNativeContext(ctx: NativeIndicatorContext): ChartProjectionEntry | null {
+  canMatchMockFallback(entry: ChartProjectionEntry, ctx: NativeIndicatorContext): boolean {
+    let handles: ReturnType<Vela["indicators"]>;
+    try {
+      handles = entry.chart.indicators();
+    } catch {
+      return false;
+    }
+    if (!handles.some((h) => h.id === ctx.id)) {
+      return false;
+    }
+    const existingInst = entry.instances.get(ctx.id);
+    if (existingInst && existingInst.ctx !== ctx) {
+      return false;
+    }
+    for (const [otherCtx, otherRec] of this.liveInstances.entries()) {
+      if (
+        otherCtx !== ctx &&
+        otherRec.ownerChart === entry.chart &&
+        otherRec.inst.ctx.id === ctx.id
+      ) {
+        return false;
+      }
+    }
+    const normalizedTf = velaTimeframeToTalaria(ctx.timeframe);
+    const symbolMatches =
+      entry.instrumentId === ctx.symbol ||
+      entry.chart.market?.symbol === ctx.symbol;
+    const tfMatches = !normalizedTf || entry.timeframe === normalizedTf;
+    return symbolMatches && tfMatches;
+  }
+
+  private lockOwnerChart(ctx: NativeIndicatorContext, chart: Vela): void {
+    const tracked = this.liveInstances.get(ctx);
+    if (tracked && tracked.ownerChart === null) {
+      tracked.ownerChart = chart;
+    }
+  }
+
+  findEntryByChart(chart: Vela): ChartProjectionEntry | null {
     for (const entry of this.charts.values()) {
-      if (entry.chart.data === ctx.data) {
+      if (entry.chart === chart) {
         return entry;
       }
     }
+    return null;
+  }
 
-    for (const entry of this.charts.values()) {
-      try {
-        const handles = entry.chart.indicators();
-        if (handles.some((h) => h.id === ctx.id)) {
+  findEntryForNativeContext(ctx: NativeIndicatorContext): ChartProjectionEntry | null {
+    const tracked = this.liveInstances.get(ctx);
+    if (tracked && tracked.ownerChart !== null) {
+      return this.findEntryByChart(tracked.ownerChart);
+    }
+
+    if (ctx.data != null) {
+      for (const entry of this.charts.values()) {
+        if (entry.chart.data != null && entry.chart.data === ctx.data) {
+          this.lockOwnerChart(ctx, entry.chart);
           return entry;
         }
-      } catch {
-        // Ignore mock chart differences and fall back to market matching
       }
     }
 
-    const normalizedTf = velaTimeframeToTalaria(ctx.timeframe);
     for (const entry of this.charts.values()) {
-      const symbolMatches =
-        entry.instrumentId === ctx.symbol ||
-        entry.chart.market?.symbol === ctx.symbol;
-      const tfMatches = !normalizedTf || entry.timeframe === normalizedTf;
-      if (symbolMatches && tfMatches) {
-        return entry;
+      if (entry.chart.data == null || ctx.data == null) {
+        if (this.canMatchMockFallback(entry, ctx)) {
+          this.lockOwnerChart(ctx, entry.chart);
+          return entry;
+        }
       }
     }
 
@@ -2560,6 +2679,7 @@ function buildCoreNativeDescriptor(
           pluginId,
           title: displayName,
           bars,
+          marketBars: entry.marketData.bars,
           seriesByPlugin: entry.seriesByPlugin,
           seriesMetaByPlugin: entry.seriesMetaByPlugin,
           overlays: entry.overlays,
@@ -2619,8 +2739,11 @@ function buildCoreNativeDescriptor(
             suspended: false,
             emitLatest: emitNow,
           };
-          projectionRegistry.liveInstances.set(nextCtx.id, inst);
           const entry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          projectionRegistry.liveInstances.set(nextCtx, {
+            inst,
+            ownerChart: entry?.chart ?? null,
+          });
           if (entry) {
             entry.recentlyStoppedInstances.delete(nextCtx.id);
             entry.instances.set(nextCtx.id, inst);
@@ -2636,14 +2759,14 @@ function buildCoreNativeDescriptor(
         },
         setInputs(nextInputs) {
           inputs = { ...nextInputs };
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) {
             liveRec.inputs = inputs;
           }
           const entry = ctx ? projectionRegistry.findEntryForNativeContext(ctx) : null;
           if (entry && ctx) {
             const rec = entry.instances.get(ctx.id);
-            if (rec) {
+            if (rec && rec.ctx === ctx) {
               rec.inputs = inputs;
             }
             if (entry.syncDepth === 0 && !entry.readOnly) {
@@ -2658,39 +2781,46 @@ function buildCoreNativeDescriptor(
         },
         suspend() {
           suspended = true;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = true;
           const entry = ctx ? projectionRegistry.findEntryForNativeContext(ctx) : null;
           if (entry && ctx) {
             const rec = entry.instances.get(ctx.id);
-            if (rec) rec.suspended = true;
+            if (rec && rec.ctx === ctx) rec.suspended = true;
           }
         },
         resume() {
           suspended = false;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = false;
           const entry = ctx ? projectionRegistry.findEntryForNativeContext(ctx) : null;
           if (entry && ctx) {
             const rec = entry.instances.get(ctx.id);
-            if (rec) rec.suspended = false;
+            if (rec && rec.ctx === ctx) rec.suspended = false;
           }
           emitNow();
         },
         stop() {
           if (ctx) {
-            projectionRegistry.liveInstances.delete(ctx.id);
-            const entry = projectionRegistry.findEntryForNativeContext(ctx);
+            const tracked = projectionRegistry.liveInstances.get(ctx);
+            projectionRegistry.liveInstances.delete(ctx);
+            const entry = tracked?.ownerChart
+              ? projectionRegistry.findEntryByChart(tracked.ownerChart)
+              : projectionRegistry.findEntryForNativeContext(ctx);
             if (entry) {
               const prev = entry.instances.get(ctx.id);
-              entry.recentlyStoppedInstances.set(ctx.id, {
-                nativeType,
-                inputs: prev ? { ...prev.inputs } : { ...inputs },
-              });
-              entry.instances.delete(ctx.id);
+              if (prev?.ctx === ctx) {
+                entry.recentlyStoppedInstances.set(ctx.id, {
+                  nativeType,
+                  inputs: { ...prev.inputs },
+                });
+                entry.instances.delete(ctx.id);
+              }
             } else {
               for (const chartEntry of projectionRegistry.charts.values()) {
-                chartEntry.instances.delete(ctx.id);
+                if (chartEntry.instances.get(ctx.id)?.ctx === ctx) {
+                  chartEntry.instances.delete(ctx.id);
+                }
               }
             }
           }
@@ -2755,8 +2885,11 @@ function buildSnapshotReplayNativeDescriptor(): NativeIndicatorDescriptor {
             suspended: false,
             emitLatest: emitNow,
           };
-          projectionRegistry.liveInstances.set(nextCtx.id, inst);
           const entry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          projectionRegistry.liveInstances.set(nextCtx, {
+            inst,
+            ownerChart: entry?.chart ?? null,
+          });
           if (entry) {
             entry.instances.set(nextCtx.id, inst);
           }
@@ -2772,24 +2905,31 @@ function buildSnapshotReplayNativeDescriptor(): NativeIndicatorDescriptor {
         },
         suspend() {
           suspended = true;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = true;
         },
         resume() {
           suspended = false;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = false;
           emitNow();
         },
         stop() {
           if (ctx) {
-            projectionRegistry.liveInstances.delete(ctx.id);
-            const entry = projectionRegistry.findEntryForNativeContext(ctx);
+            const tracked = projectionRegistry.liveInstances.get(ctx);
+            projectionRegistry.liveInstances.delete(ctx);
+            const entry = tracked?.ownerChart
+              ? projectionRegistry.findEntryByChart(tracked.ownerChart)
+              : projectionRegistry.findEntryForNativeContext(ctx);
             if (entry) {
-              entry.instances.delete(ctx.id);
+              if (entry.instances.get(ctx.id)?.ctx === ctx) {
+                entry.instances.delete(ctx.id);
+              }
             } else {
               for (const chartEntry of projectionRegistry.charts.values()) {
-                chartEntry.instances.delete(ctx.id);
+                if (chartEntry.instances.get(ctx.id)?.ctx === ctx) {
+                  chartEntry.instances.delete(ctx.id);
+                }
               }
             }
           }
@@ -2849,8 +2989,11 @@ function buildBacktestTradesNativeDescriptor(): NativeIndicatorDescriptor {
             suspended: false,
             emitLatest: emitNow,
           };
-          projectionRegistry.liveInstances.set(nextCtx.id, inst);
           const entry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          projectionRegistry.liveInstances.set(nextCtx, {
+            inst,
+            ownerChart: entry?.chart ?? null,
+          });
           if (entry) {
             entry.instances.set(nextCtx.id, inst);
           }
@@ -2866,24 +3009,31 @@ function buildBacktestTradesNativeDescriptor(): NativeIndicatorDescriptor {
         },
         suspend() {
           suspended = true;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = true;
         },
         resume() {
           suspended = false;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = false;
           emitNow();
         },
         stop() {
           if (ctx) {
-            projectionRegistry.liveInstances.delete(ctx.id);
-            const entry = projectionRegistry.findEntryForNativeContext(ctx);
+            const tracked = projectionRegistry.liveInstances.get(ctx);
+            projectionRegistry.liveInstances.delete(ctx);
+            const entry = tracked?.ownerChart
+              ? projectionRegistry.findEntryByChart(tracked.ownerChart)
+              : projectionRegistry.findEntryForNativeContext(ctx);
             if (entry) {
-              entry.instances.delete(ctx.id);
+              if (entry.instances.get(ctx.id)?.ctx === ctx) {
+                entry.instances.delete(ctx.id);
+              }
             } else {
               for (const chartEntry of projectionRegistry.charts.values()) {
-                chartEntry.instances.delete(ctx.id);
+                if (chartEntry.instances.get(ctx.id)?.ctx === ctx) {
+                  chartEntry.instances.delete(ctx.id);
+                }
               }
             }
           }
@@ -2934,8 +3084,11 @@ function buildAgentTrajectoryOverlayNativeDescriptor(): NativeIndicatorDescripto
             suspended: false,
             emitLatest: emitNow,
           };
-          projectionRegistry.liveInstances.set(nextCtx.id, inst);
           const entry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          projectionRegistry.liveInstances.set(nextCtx, {
+            inst,
+            ownerChart: entry?.chart ?? null,
+          });
           if (entry) {
             entry.instances.set(nextCtx.id, inst);
           }
@@ -2951,24 +3104,31 @@ function buildAgentTrajectoryOverlayNativeDescriptor(): NativeIndicatorDescripto
         },
         suspend() {
           suspended = true;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = true;
         },
         resume() {
           suspended = false;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = false;
           emitNow();
         },
         stop() {
           if (ctx) {
-            projectionRegistry.liveInstances.delete(ctx.id);
-            const entry = projectionRegistry.findEntryForNativeContext(ctx);
+            const tracked = projectionRegistry.liveInstances.get(ctx);
+            projectionRegistry.liveInstances.delete(ctx);
+            const entry = tracked?.ownerChart
+              ? projectionRegistry.findEntryByChart(tracked.ownerChart)
+              : projectionRegistry.findEntryForNativeContext(ctx);
             if (entry) {
-              entry.instances.delete(ctx.id);
+              if (entry.instances.get(ctx.id)?.ctx === ctx) {
+                entry.instances.delete(ctx.id);
+              }
             } else {
               for (const chartEntry of projectionRegistry.charts.values()) {
-                chartEntry.instances.delete(ctx.id);
+                if (chartEntry.instances.get(ctx.id)?.ctx === ctx) {
+                  chartEntry.instances.delete(ctx.id);
+                }
               }
             }
           }
@@ -3012,7 +3172,7 @@ function buildAggregatedSignalsNativeDescriptor(): NativeIndicatorDescriptor {
         const cursorTs = entry.barReplayCursorTs;
         const pitCutoffTs =
           cursorTs !== null && Number.isFinite(cursorTs)
-            ? expectedBarCloseTs(cursorTs, timeframe)
+            ? safeReplayCutoffTs(cursorTs, timeframe)
             : null;
         const closedBarTimes = hasBarRecords
           ? new Set(
@@ -3059,8 +3219,11 @@ function buildAggregatedSignalsNativeDescriptor(): NativeIndicatorDescriptor {
             suspended: false,
             emitLatest: emitNow,
           };
-          projectionRegistry.liveInstances.set(nextCtx.id, inst);
           const entry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          projectionRegistry.liveInstances.set(nextCtx, {
+            inst,
+            ownerChart: entry?.chart ?? null,
+          });
           if (entry) {
             entry.instances.set(nextCtx.id, inst);
           }
@@ -3076,24 +3239,31 @@ function buildAggregatedSignalsNativeDescriptor(): NativeIndicatorDescriptor {
         },
         suspend() {
           suspended = true;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = true;
         },
         resume() {
           suspended = false;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = false;
           emitNow();
         },
         stop() {
           if (ctx) {
-            projectionRegistry.liveInstances.delete(ctx.id);
-            const entry = projectionRegistry.findEntryForNativeContext(ctx);
+            const tracked = projectionRegistry.liveInstances.get(ctx);
+            projectionRegistry.liveInstances.delete(ctx);
+            const entry = tracked?.ownerChart
+              ? projectionRegistry.findEntryByChart(tracked.ownerChart)
+              : projectionRegistry.findEntryForNativeContext(ctx);
             if (entry) {
-              entry.instances.delete(ctx.id);
+              if (entry.instances.get(ctx.id)?.ctx === ctx) {
+                entry.instances.delete(ctx.id);
+              }
             } else {
               for (const chartEntry of projectionRegistry.charts.values()) {
-                chartEntry.instances.delete(ctx.id);
+                if (chartEntry.instances.get(ctx.id)?.ctx === ctx) {
+                  chartEntry.instances.delete(ctx.id);
+                }
               }
             }
           }
@@ -3193,8 +3363,11 @@ function buildMarketNativeDescriptor(spec: RawMarketSubpaneSpec): NativeIndicato
             suspended: false,
             emitLatest: emitNow,
           };
-          projectionRegistry.liveInstances.set(nextCtx.id, inst);
           const entry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          projectionRegistry.liveInstances.set(nextCtx, {
+            inst,
+            ownerChart: entry?.chart ?? null,
+          });
           if (entry) {
             entry.recentlyStoppedInstances.delete(nextCtx.id);
             entry.instances.set(nextCtx.id, inst);
@@ -3213,38 +3386,45 @@ function buildMarketNativeDescriptor(spec: RawMarketSubpaneSpec): NativeIndicato
         },
         suspend() {
           suspended = true;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = true;
           const entry = ctx ? projectionRegistry.findEntryForNativeContext(ctx) : null;
           if (entry && ctx) {
             const rec = entry.instances.get(ctx.id);
-            if (rec) rec.suspended = true;
+            if (rec && rec.ctx === ctx) rec.suspended = true;
           }
         },
         resume() {
           suspended = false;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = false;
           const entry = ctx ? projectionRegistry.findEntryForNativeContext(ctx) : null;
           if (entry && ctx) {
             const rec = entry.instances.get(ctx.id);
-            if (rec) rec.suspended = false;
+            if (rec && rec.ctx === ctx) rec.suspended = false;
           }
           emitNow();
         },
         stop() {
           if (ctx) {
-            projectionRegistry.liveInstances.delete(ctx.id);
-            const entry = projectionRegistry.findEntryForNativeContext(ctx);
+            const tracked = projectionRegistry.liveInstances.get(ctx);
+            projectionRegistry.liveInstances.delete(ctx);
+            const entry = tracked?.ownerChart
+              ? projectionRegistry.findEntryByChart(tracked.ownerChart)
+              : projectionRegistry.findEntryForNativeContext(ctx);
             if (entry) {
-              entry.recentlyStoppedInstances.set(ctx.id, {
-                nativeType,
-                inputs: {},
-              });
-              entry.instances.delete(ctx.id);
+              if (entry.instances.get(ctx.id)?.ctx === ctx) {
+                entry.recentlyStoppedInstances.set(ctx.id, {
+                  nativeType,
+                  inputs: {},
+                });
+                entry.instances.delete(ctx.id);
+              }
             } else {
               for (const chartEntry of projectionRegistry.charts.values()) {
-                chartEntry.instances.delete(ctx.id);
+                if (chartEntry.instances.get(ctx.id)?.ctx === ctx) {
+                  chartEntry.instances.delete(ctx.id);
+                }
               }
             }
           }
@@ -3606,8 +3786,11 @@ function buildReplayInstanceNativeDescriptor(
             suspended: false,
             emitLatest: emitNow,
           };
-          projectionRegistry.liveInstances.set(nextCtx.id, replayInst);
           const entry = projectionRegistry.findEntryForNativeContext(nextCtx);
+          projectionRegistry.liveInstances.set(nextCtx, {
+            inst: replayInst,
+            ownerChart: entry?.chart ?? null,
+          });
           if (entry) {
             entry.instances.set(nextCtx.id, replayInst);
           }
@@ -3623,24 +3806,31 @@ function buildReplayInstanceNativeDescriptor(
         },
         suspend() {
           suspended = true;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = true;
         },
         resume() {
           suspended = false;
-          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx.id) : undefined;
+          const liveRec = ctx ? projectionRegistry.liveInstances.get(ctx)?.inst : undefined;
           if (liveRec) liveRec.suspended = false;
           emitNow();
         },
         stop() {
           if (ctx) {
-            projectionRegistry.liveInstances.delete(ctx.id);
-            const entry = projectionRegistry.findEntryForNativeContext(ctx);
+            const tracked = projectionRegistry.liveInstances.get(ctx);
+            projectionRegistry.liveInstances.delete(ctx);
+            const entry = tracked?.ownerChart
+              ? projectionRegistry.findEntryByChart(tracked.ownerChart)
+              : projectionRegistry.findEntryForNativeContext(ctx);
             if (entry) {
-              entry.instances.delete(ctx.id);
+              if (entry.instances.get(ctx.id)?.ctx === ctx) {
+                entry.instances.delete(ctx.id);
+              }
             } else {
               for (const chartEntry of projectionRegistry.charts.values()) {
-                chartEntry.instances.delete(ctx.id);
+                if (chartEntry.instances.get(ctx.id)?.ctx === ctx) {
+                  chartEntry.instances.delete(ctx.id);
+                }
               }
             }
           }
@@ -3855,18 +4045,22 @@ export class VelaCoreProjectionController {
     this.chartUnsubs.set(chartId, unsubs);
 
     const adoptLiveInstances = () => {
-      let handleIds: Set<string> | null = null;
-      try {
-        handleIds = new Set(chart.indicators().map((h) => h.id));
-      } catch {
-        handleIds = null;
-      }
-      for (const inst of projectionRegistry.liveInstances.values()) {
-        if (
-          (handleIds !== null && handleIds.has(inst.ctx.id)) ||
-          projectionRegistry.findEntryForNativeContext(inst.ctx) === entry
-        ) {
+      for (const rec of projectionRegistry.liveInstances.values()) {
+        const { inst } = rec;
+        if (rec.ownerChart === entry.chart) {
           entry.instances.set(inst.ctx.id, inst);
+        } else if (rec.ownerChart === null) {
+          const matchesData =
+            entry.chart.data != null &&
+            inst.ctx.data != null &&
+            entry.chart.data === inst.ctx.data;
+          const matchesMock =
+            (entry.chart.data == null || inst.ctx.data == null) &&
+            projectionRegistry.canMatchMockFallback(entry, inst.ctx);
+          if (matchesData || matchesMock) {
+            rec.ownerChart = entry.chart;
+            entry.instances.set(inst.ctx.id, inst);
+          }
         }
       }
     };
@@ -4290,19 +4484,27 @@ export class VelaCoreProjectionController {
     readonly lastBarTs: number;
     readonly lastBarCloseTs: number;
     readonly length: number;
+    readonly queryLimit: number;
   } | null {
     if (bars.length === 0) return null;
     const sorted = ensureSortedBars(bars);
     const firstBar = sorted[0]!;
     const lastBar = sorted[sorted.length - 1]!;
     const lastBarCloseTs = expectedBarCloseTs(lastBar.tsEvent, timeframe);
+    const tfStepMs = timeframe === "1M" ? 28 * 86_400_000 : FIXED_TIMEFRAME_MS[timeframe];
+    const spanBars =
+      tfStepMs > 0 && lastBarCloseTs >= firstBar.tsEvent
+        ? Math.ceil((lastBarCloseTs - firstBar.tsEvent) / tfStepMs) + 2
+        : sorted.length;
+    const queryLimit = Math.min(5_000, Math.max(sorted.length, spanBars));
     const lastBarSig = `${lastBar.revision ?? 0}:${lastBar.isClosed ? 1 : 0}:${lastBar.close}:${lastBar.volume}:${lastBar.takerBuyVolume ?? ""}:${lastBar.takerBuyQuoteVolume ?? ""}:${lastBar.quoteVolume ?? ""}`;
     return {
-      cacheKey: `${spotInstrumentId}|${timeframe}|${firstBar.tsEvent}|${lastBar.tsEvent}|${sorted.length}|${lastBarCloseTs}|${lastBarSig}`,
+      cacheKey: `${spotInstrumentId}|${timeframe}|${firstBar.tsEvent}|${lastBar.tsEvent}|${sorted.length}|${queryLimit}|${lastBarCloseTs}|${lastBarSig}`,
       firstBarTs: firstBar.tsEvent,
       lastBarTs: lastBar.tsEvent,
       lastBarCloseTs,
       length: sorted.length,
+      queryLimit,
     };
   }
 
@@ -4386,7 +4588,7 @@ export class VelaCoreProjectionController {
           reqSpotInstrumentId,
           reqTimeframe,
           meta.lastBarCloseTs,
-          meta.length,
+          meta.queryLimit,
           false,
           undefined,
           undefined,

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  BarStore,
+  MultiProviderFeed,
   Vela,
   type IChartRenderer,
   type IndicatorModel,
@@ -26,11 +28,14 @@ import {
   OVERHEAT_ALERT_COLOR,
   RESONANCE_GOLD_COLOR,
   RESONANCE_GOLD_TEXT_COLOR,
+  SNAPSHOT_REPLAY_NATIVE_TYPE,
   SOURCE_COLORS,
   VelaCoreProjectionController,
   WHIPSAW_ALERT_COLOR,
   capDormantBoxOverlays,
+  corePluginToNativeType,
   isExemptChartIndicatorNativeType,
+  isSyntheticGapSlotOhlcv,
   marketSubpaneToNativeType,
   projectAggregatedSignalsToPrimitives,
   projectCorePluginOutput,
@@ -40,6 +45,7 @@ import {
   unregisterTalariaNativeIndicators,
   withColorAlpha,
 } from "../src/chart/vela-core-projections.js";
+import { expandOhlcvGapSlots } from "../src/chart/talaria-data-provider.js";
 import { attachVelaCoreBridge, type SnapshotReplayPhase, type SnapshotReplayState } from "../src/chart/vela-cell-bridge.js";
 import type {
   ChartStateResponse,
@@ -129,7 +135,7 @@ function makeBars(
   }));
 }
 
-function createHeadlessChart(symbol: string, timeframe: string, bars: OHLCV[]) {
+function createHeadlessChart(symbol: string, timeframe: string, bars: OHLCV[], feed?: MarketDataFeed) {
   const mountedModels = new Map<string, IndicatorModel>();
   let visibleRange: VisibleRange = {
     from: bars[0]?.time ?? BASE_TS,
@@ -214,7 +220,7 @@ function createHeadlessChart(symbol: string, timeframe: string, bars: OHLCV[]) {
     },
     {
       renderer,
-      dataFeed,
+      dataFeed: feed ?? dataFeed,
     },
   );
   return {
@@ -759,7 +765,7 @@ describe("vela-ui-projections-upgrade", () => {
       "BINANCE:BTC-USDT-SPOT",
       "1h",
       perpBars[2]!.tsEvent + STEP_MS,
-      3,
+      5,
       false,
       undefined,
       undefined,
@@ -1308,7 +1314,7 @@ describe("vela-ui-projections-upgrade", () => {
       "BINANCE:SOL-USDC-SPOT",
       "1h",
       perpSol[2]!.tsEvent + STEP_MS,
-      3,
+      5,
       false,
       undefined,
       undefined,
@@ -1347,8 +1353,8 @@ describe("vela-ui-projections-upgrade", () => {
 
     // M2: Out-of-order left-prepend response is discarded without overwriting newer window
     let resolveOldWindow!: (val: Awaited<ReturnType<TalariaGatewayClient["queryBars"]>>) => void;
-    const leftPrependQuery = vi.fn((instrumentId: string, timeframe: "1h", cutoffTs = Date.now(), limitBars = 4) => {
-      if (limitBars === 4) {
+    const leftPrependQuery = vi.fn((instrumentId: string, timeframe: "1h", cutoffTs = Date.now(), limitBars = 6) => {
+      if (limitBars === 6) {
         return new Promise<Awaited<ReturnType<TalariaGatewayClient["queryBars"]>>>((resolve) => {
           resolveOldWindow = resolve;
         });
@@ -1952,10 +1958,11 @@ describe("vela-ui-projections-upgrade", () => {
     resolveSnapPayload(makePayload("snap-gated"));
     await new Promise((r) => setTimeout(r, 10));
     expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "entering" });
-    await bridge.exitSnapshotReplay();
-    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "idle" });
+    const exitGated = bridge.exitSnapshotReplay();
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "exiting" });
+    expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({ started: false, blockedReason: "snapshot_replay_active" });
     setMarketGate.resolve?.();
-    await enterGated;
+    await Promise.all([exitGated, enterGated]);
     expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "idle" });
     // After rollback, bar replay is unblocked again
     expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({ started: true });
@@ -2179,5 +2186,2015 @@ describe("vela-ui-projections-upgrade", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("R4 #1: keeps bar replay active across 1h->2h switch (replay:start before market:changed and deepening) without forming cursorTime or un-cutoff syncCell", async () => {
+    const t0 = BASE_TS;
+    const t1 = BASE_TS + STEP_MS;
+    const t2 = BASE_TS + 2 * STEP_MS;
+    const bar1h0: OHLCV = { time: t0, open: 100, high: 102, low: 99, close: 101, volume: 10 };
+    const bar1h1: OHLCV = { time: t1, open: 101, high: 103, low: 100, close: 102, volume: 12 };
+    const bar2h0: OHLCV = { time: t0, open: 100, high: 103, low: 99, close: 102, volume: 22 };
+    const bar2hForming: OHLCV = { time: t2, open: 102, high: 105, low: 101, close: 104, volume: 5 };
+
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", [bar1h0, bar1h1]);
+    await h.chart.ready();
+
+    const listeners = new Map<string, Set<(p: unknown) => void>>();
+    const origOn = h.chart.on.bind(h.chart);
+    let activeBars: OHLCV[] = [bar1h0, bar1h1];
+    const replayState = {
+      active: false,
+      playing: false,
+      cursorTime: null as number | null,
+      remaining: 0,
+      nextTime: null as number | null,
+      intervalMs: 1000,
+    };
+    const cell = {
+      id: "c-tf-switch",
+      chart: null as unknown as Vela,
+      symbol: "BINANCE:BTC-USDT-PERP",
+      timeframe: "60",
+    };
+    const wrappedChart = Object.create(h.chart, {
+      replay: { get: () => ({ state: replayState }) },
+      bars: { value: () => activeBars },
+      market: { get: () => ({ symbol: cell.symbol, timeframe: cell.timeframe }) },
+      on: {
+        value: (ev: string, fn: (p: unknown) => void) => {
+          let s = listeners.get(ev);
+          if (!s) {
+            s = new Set();
+            listeners.set(ev, s);
+          }
+          s.add(fn);
+          const off = origOn(ev as never, fn as never);
+          return () => {
+            s!.delete(fn);
+            off();
+          };
+        },
+      },
+    }) as Vela;
+    cell.chart = wrappedChart;
+    const emitChart = (ev: string, payload: unknown) => {
+      for (const fn of listeners.get(ev) ?? []) fn(payload);
+    };
+
+    const fakeWs = {
+      replay: {
+        state: replayState,
+        start: async () => {},
+        stop: () => {},
+        on: () => () => {},
+      },
+      cells: () => [cell],
+      active: cell,
+      chart: wrappedChart,
+      on: () => () => {},
+    };
+
+    const computeCalls: Array<{ timeframe: string; cutoffTs?: number }> = [];
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        computeChartState: vi.fn(async (instrumentId, timeframe, cutoffTs) => {
+          computeCalls.push({ timeframe, cutoffTs });
+          return {
+            instrumentId,
+            timeframe,
+            cutoffTs: cutoffTs ?? t2 + 2 * STEP_MS,
+            seriesByPlugin: {},
+            seriesMetaByPlugin: {},
+            overlays:
+              cutoffTs !== undefined && cutoffTs < t2 + 2 * STEP_MS
+                ? [makeZoneOverlay(`ov-closed-${timeframe}`, { source: "HUMAN", pluginId: "human.zone", startTs: t0 })]
+                : [
+                    makeZoneOverlay(`ov-closed-${timeframe}`, { source: "HUMAN", pluginId: "human.zone", startTs: t0 }),
+                    makeZoneOverlay(`ov-future-t2`, { source: "HUMAN", pluginId: "human.zone", startTs: t2 }),
+                  ],
+            signals: [],
+            activePlugins: [],
+          };
+        }),
+      }),
+    });
+
+    // Start replay on 1h at t1 (both t0 and t1 closed; cutoff = t0 + 2h, matching bar2h0 close)
+    replayState.active = true;
+    replayState.cursorTime = t1;
+    replayState.nextTime = t2;
+    emitChart("replay:start", { cursorTime: t1, remaining: 1 });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(computeCalls).toEqual([{ timeframe: "1h", cutoffTs: t0 + 2 * STEP_MS }]);
+
+    // Normal 1h -> 2h switch: engine emits replay:start first, then market:changed; bar2hForming has cursorTime === nextTime
+    cell.timeframe = "120";
+    activeBars = [bar2h0, bar2hForming];
+    replayState.cursorTime = t2;
+    replayState.nextTime = t2;
+    emitChart("replay:start", { cursorTime: t0, remaining: 1 });
+    emitChart("market:changed", {});
+    emitChart("bar", bar2hForming);
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(computeCalls.filter((c) => c.cutoffTs === undefined)).toHaveLength(0);
+    expect(computeCalls).toEqual([
+      { timeframe: "1h", cutoffTs: t0 + 2 * STEP_MS },
+      { timeframe: "2h", cutoffTs: t0 + 2 * STEP_MS },
+    ]);
+    const snapIds = bridge.getCellOverlaySnapshot(cell.id)?.overlays.map((o) => o.overlayId) ?? [];
+    expect(snapIds).not.toContain("ov-future-t2");
+    expect(snapIds).toContain("ov-closed-2h");
+
+    // Deepening path: switch 2h -> 4h while replayCarrying (active=true, cursorTime=t2 === nextTime=t2)
+    cell.timeframe = "240";
+    replayState.active = true;
+    replayState.cursorTime = t2;
+    replayState.nextTime = t2;
+    activeBars = [bar2h0, bar2hForming];
+    const callsBeforeDeepen = computeCalls.length;
+    emitChart("market:changed", {});
+    emitChart("bar", bar2hForming);
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Prev 2h cutoff = t0 + 2h < t0 + 4h, so NO closed 4h bar exists yet -> 0 un-cutoff calls, 0 future leak
+    expect(computeCalls.length).toBe(callsBeforeDeepen);
+    expect(computeCalls.filter((c) => c.cutoffTs === undefined)).toHaveLength(0);
+    const deepenIds = bridge.getCellOverlaySnapshot(cell.id)?.overlays.map((o) => o.overlayId) ?? [];
+    expect(deepenIds).not.toContain("ov-future-t2");
+
+    bridge.detach();
+    h.dispose();
+  });
+
+  it("R4 #2: excludes expandOhlcvGapSlots synthetic gap slots from FVG confirmation in visibleEditableOverlays and native boxes", async () => {
+    const t0 = BASE_TS;
+    const t1 = BASE_TS + STEP_MS;
+    const t2 = BASE_TS + 2 * STEP_MS;
+    const t3 = BASE_TS + 3 * STEP_MS;
+    const realBars: OHLCV[] = [
+      { time: t0, open: 100, high: 102, low: 99, close: 101, volume: 10 },
+      { time: t1, open: 101, high: 106, low: 100, close: 105, volume: 15 },
+      { time: t3, open: 105, high: 108, low: 104, close: 107, volume: 12 },
+    ];
+    const expanded = expandOhlcvGapSlots(realBars, "1h");
+    expect(expanded).toHaveLength(4);
+    expect(expanded[2]!.time).toBe(t2);
+    expect(isSyntheticGapSlotOhlcv(expanded[2]!)).toBe(true);
+    expect(isSyntheticGapSlotOhlcv(expanded[0]!)).toBe(false);
+
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", expanded);
+    await h.chart.ready();
+
+    const listeners = new Map<string, Set<(p: unknown) => void>>();
+    const origOn = h.chart.on.bind(h.chart);
+    let visibleBars: OHLCV[] = expanded.slice(0, 3);
+    const replayState = {
+      active: true,
+      playing: false,
+      cursorTime: t2 as number | null,
+      remaining: 1,
+      nextTime: t3 as number | null,
+      intervalMs: 1000,
+    };
+    const wrappedChart = Object.create(h.chart, {
+      replay: { get: () => ({ state: replayState }) },
+      bars: { value: () => visibleBars },
+      on: {
+        value: (ev: string, fn: (p: unknown) => void) => {
+          let s = listeners.get(ev);
+          if (!s) {
+            s = new Set();
+            listeners.set(ev, s);
+          }
+          s.add(fn);
+          const off = origOn(ev as never, fn as never);
+          return () => {
+            s!.delete(fn);
+            off();
+          };
+        },
+      },
+    }) as Vela;
+    const emitChart = (ev: string, payload: unknown) => {
+      for (const fn of listeners.get(ev) ?? []) fn(payload);
+    };
+
+    const editableFvg = makeZoneOverlay(`fvg-bullish:${t1}`, {
+      source: "HUMAN",
+      pluginId: "structure.fvg",
+      startTs: t0,
+    });
+    const scriptFvg = makeZoneOverlay(`structure.fvg:fvg-bullish:${t1}`, {
+      source: "SCRIPT",
+      pluginId: "structure.fvg",
+      startTs: t0,
+    });
+
+    const cell = { id: "c-gap", chart: wrappedChart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const fakeWs = {
+      replay: { state: replayState, start: async () => {}, stop: () => {}, on: () => () => {} },
+      cells: () => [cell],
+      active: cell,
+      chart: wrappedChart,
+      on: () => () => {},
+    };
+
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        computeChartState: vi.fn(async (instrumentId, timeframe, cutoffTs = t3 + STEP_MS) => ({
+          instrumentId,
+          timeframe,
+          cutoffTs,
+          seriesByPlugin: {},
+          seriesMetaByPlugin: {},
+          overlays: [editableFvg, scriptFvg],
+          signals: [],
+          activePlugins: [
+            {
+              manifest: {
+                id: "structure.fvg",
+                version: "0.1.0",
+                displayName: "FVG",
+                kind: "structure" as const,
+                paramsSchema: {},
+              },
+              config: { pluginId: "structure.fvg", enabled: true, params: {}, updatedTs: t0 },
+            },
+          ],
+        })),
+      }),
+    });
+
+    // At gap slot t2, only t0 & t1 are real closed bars -> 0 FVG in visibleEditableOverlays and native boxes
+    emitChart("replay:start", { cursorTime: t2, remaining: 1 });
+    await new Promise((r) => setTimeout(r, 10));
+    const snapAtT2 = bridge.getCellOverlaySnapshot(cell.id);
+    expect(snapAtT2?.overlays.filter((o) => o.overlayId.includes("fvg"))).toHaveLength(0);
+    const nativeAtT2 = projectCorePluginOutput({
+      pluginId: "structure.fvg",
+      bars: visibleBars,
+      seriesByPlugin: {},
+      overlays: [scriptFvg],
+      includeEditableOverlays: true,
+      barReplayCursorTs: t2,
+      timeframe: "1h",
+    });
+    expect(nativeAtT2.boxes ?? []).toHaveLength(0);
+
+    // Advance to real bar t3 -> FVG becomes confirmed in both visibleEditableOverlays and native boxes
+    visibleBars = expanded;
+    replayState.cursorTime = t3;
+    replayState.nextTime = null;
+    emitChart("replay:step", { cursorTime: t3, remaining: 0 });
+    await new Promise((r) => setTimeout(r, 10));
+    const snapAtT3 = bridge.getCellOverlaySnapshot(cell.id);
+    expect(snapAtT3?.overlays.map((o) => o.overlayId)).toContain(editableFvg.overlayId);
+    const nativeAtT3 = projectCorePluginOutput({
+      pluginId: "structure.fvg",
+      bars: visibleBars,
+      seriesByPlugin: {},
+      overlays: [scriptFvg],
+      includeEditableOverlays: true,
+      barReplayCursorTs: t3,
+      timeframe: "1h",
+    });
+    expect(nativeAtT3.boxes ?? []).toHaveLength(1);
+
+    bridge.detach();
+    h.dispose();
+  });
+
+  it("R4 #3: rolls back B replaySnapshot failure to idle (not stuck entering from pending A) and resets pending enter on cell:destroyed", async () => {
+    const bars3 = makeOhlcv(3);
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", bars3);
+    await h.chart.ready();
+
+    const wsListeners = new Map<string, Set<(p: unknown) => void>>();
+    const replayState = { active: false, playing: false, cursorTime: null as number | null, remaining: 0, nextTime: null as number | null, intervalMs: 1000 };
+    let cells = [{ id: "c-r4-3", chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" }];
+    const fakeWs = {
+      replay: { state: replayState, start: async () => {}, stop: () => {}, on: () => () => {} },
+      cells: () => cells,
+      active: cells[0]!,
+      chart: h.chart,
+      on: (ev: string, fn: (p: unknown) => void) => {
+        let s = wsListeners.get(ev);
+        if (!s) {
+          s = new Set();
+          wsListeners.set(ev, s);
+        }
+        s.add(fn);
+        return () => s!.delete(fn);
+      },
+    };
+    const emitWs = (ev: string, payload: unknown) => {
+      for (const fn of wsListeners.get(ev) ?? []) fn(payload);
+    };
+
+    let rejectB!: (err: Error) => void;
+    let resolveA!: (p: SnapshotReplayPayload) => void;
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        replaySnapshot: vi.fn((id: string) => {
+          if (id === "snap-a") {
+            return new Promise<SnapshotReplayPayload>((resolve) => {
+              resolveA = resolve;
+            });
+          }
+          return new Promise<SnapshotReplayPayload>((_resolve, reject) => {
+            rejectB = reject;
+          });
+        }),
+      }),
+    });
+
+    // A pending -> B fails -> must roll back to idle (NOT stuck in A's entering phase)
+    const pA = bridge.enterSnapshotReplay("snap-a");
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "entering" });
+    const pB = bridge.enterSnapshotReplay("snap-b");
+    rejectB(new Error("B failed"));
+    await expect(pB).rejects.toThrow("B failed");
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "idle" });
+    expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({ started: true });
+    replayState.active = false;
+    resolveA({
+      snapshot: {
+        snapshotId: "snap-a",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: bars3[2]!.time,
+        reason: "MANUAL_VIEW",
+        sha256: "a".repeat(64),
+        createdTs: bars3[2]!.time,
+        barCount: 3,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: makeBars("BINANCE:BTC-USDT-PERP", [60, 50, 70]),
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    });
+    await pA;
+
+    // Pending enter cleared to idle on cell:destroyed
+    let resolveDestroyPending!: (p: SnapshotReplayPayload) => void;
+    const prevReplayImpl = vi.fn((id: string) => {
+      void id;
+      return new Promise<SnapshotReplayPayload>((resolve) => {
+        resolveDestroyPending = resolve;
+      });
+    });
+    let cells2 = [{ id: "c-r4-3b", chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" }];
+    const fakeWs2 = {
+      ...fakeWs,
+      cells: () => cells2,
+      active: cells2[0]!,
+    };
+    const bridge2 = attachVelaCoreBridge(fakeWs2 as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({ replaySnapshot: prevReplayImpl }),
+    });
+    const pPendingDestroy = bridge2.enterSnapshotReplay("snap-a");
+    expect(bridge2.getSnapshotReplayState()).toMatchObject({ active: false, phase: "entering" });
+    cells2 = [];
+    emitWs("cell:destroyed", { id: "c-r4-3b" });
+    expect(bridge2.getSnapshotReplayState()).toMatchObject({ active: false, phase: "idle", cellId: null });
+    expect(await bridge2.startBarReplay({ from: BASE_TS })).toEqual({ started: true });
+    resolveDestroyPending({
+      snapshot: {
+        snapshotId: "snap-a",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: bars3[2]!.time,
+        reason: "MANUAL_VIEW",
+        sha256: "a".repeat(64),
+        createdTs: bars3[2]!.time,
+        barCount: 3,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: makeBars("BINANCE:BTC-USDT-PERP", [60, 50, 70]),
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    });
+    await pPendingDestroy;
+    expect(bridge2.getSnapshotReplayState()).toMatchObject({ active: false, phase: "idle", cellId: null });
+
+    bridge2.detach();
+    bridge.detach();
+    h.dispose();
+  });
+
+  it("R4 #4a: late setMarket rejection after exitSnapshotReplay cancel still rolls back readOnly, removes snapshot handle, restores live indicators, and stays busy until rollback completes", async () => {
+    const bars3 = makeOhlcv(3);
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", bars3);
+    await h.chart.ready();
+    h.chart.addNativeIndicator("sma");
+    const liveIndCountBefore = h.chart.indicators().filter((i) => i.nativeType === "sma").length;
+    expect(liveIndCountBefore).toBe(1);
+
+    const origSetMarket = h.chart.setMarket.bind(h.chart);
+    let rejectGated!: (err: Error) => void;
+    let gateNext = true;
+    vi.spyOn(h.chart, "setMarket").mockImplementation(async (opts) => {
+      if (gateNext) {
+        gateNext = false;
+        await new Promise<void>((_resolve, reject) => {
+          rejectGated = reject;
+        });
+      }
+      return origSetMarket(opts);
+    });
+
+    const replayState = { active: false, playing: false, cursorTime: null as number | null, remaining: 0, nextTime: null as number | null, intervalMs: 1000 };
+    const cell = { id: "c-cancel-reject", chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const fakeWs = {
+      replay: { state: replayState, start: async () => {}, stop: () => {}, on: () => () => {} },
+      cells: () => [cell],
+      active: cell,
+      chart: h.chart,
+      on: () => () => {},
+    };
+
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        replaySnapshot: vi.fn(async (id: string) => ({
+          snapshot: {
+            snapshotId: id,
+            instrumentId: "BINANCE:BTC-USDT-PERP",
+            timeframe: "1h" as const,
+            cutoffTs: bars3[2]!.time,
+            reason: "MANUAL_VIEW" as const,
+            sha256: "b".repeat(64),
+            createdTs: bars3[2]!.time,
+            barCount: 3,
+            derivativeCount: 0,
+          },
+          parameterSource: "CURRENT_CONFIG_FALLBACK" as const,
+          bars: makeBars("BINANCE:BTC-USDT-PERP", [60, 50, 70]),
+          derivatives: [],
+          seriesByPlugin: {},
+          seriesMetaByPlugin: {},
+          overlays: [],
+          signals: [],
+        })),
+      }),
+    });
+
+    const pEnter = bridge.enterSnapshotReplay("snap-cancel-reject");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.chart.indicators().some((i) => i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(true);
+
+    const pExit = bridge.exitSnapshotReplay();
+    // Until rollback finishes, lifecycle remains busy (exiting)
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "exiting" });
+    expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({
+      started: false,
+      blockedReason: "snapshot_replay_active",
+    });
+
+    // Late rejection after cancellation MUST still execute rollback
+    rejectGated(new Error("late setMarket failure"));
+    await expect(pEnter).rejects.toThrow("late setMarket failure");
+    const exitResult = await pExit;
+    expect(exitResult).toMatchObject({ active: false, phase: "idle" });
+    expect(h.chart.indicators().some((i) => i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(false);
+    expect(h.chart.indicators().filter((i) => i.nativeType === "sma")).toHaveLength(1);
+    expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({ started: true });
+
+    bridge.detach();
+    h.dispose();
+  });
+
+  it("R4 #4b: same-cell A->B setMarket failure rolls back with snapshot A offline data bars and restores A full projection without falling back to live bars", async () => {
+    const liveBars = makeOhlcv(3);
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", liveBars);
+    await h.chart.ready();
+
+    const snapABar = makeBars("BINANCE:BTC-USDT-PERP", [77]).map((b) => ({
+      ...b,
+      open: assertDecimalStr("12345"),
+      high: assertDecimalStr("12400"),
+      low: assertDecimalStr("12300"),
+      close: assertDecimalStr("12380"),
+    }));
+    const snapAOverlay = makeZoneOverlay("ov-snap-a", { source: "SCRIPT", startTs: snapABar[0]!.tsEvent });
+    const snapAPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-a-offline",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: snapABar[0]!.tsEvent,
+        reason: "MANUAL_VIEW",
+        sha256: "c".repeat(64),
+        createdTs: snapABar[0]!.tsEvent,
+        barCount: 1,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: snapABar,
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [snapAOverlay],
+      signals: [],
+    };
+    const snapBPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-b-fail",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        cutoffTs: liveBars[2]!.time,
+        reason: "MANUAL_VIEW",
+        sha256: "d".repeat(64),
+        createdTs: liveBars[2]!.time,
+        barCount: 3,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: makeBars("BINANCE:BTC-USDT-PERP", [50, 60, 70]),
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [makeZoneOverlay("ov-snap-b", { source: "SCRIPT", startTs: liveBars[0]!.time })],
+      signals: [],
+    };
+
+    const setMarketCalls: Array<{ symbol?: string; timeframe?: string; data?: readonly OHLCV[] }> = [];
+    const origSetMarket = h.chart.setMarket.bind(h.chart);
+    let failBSetMarket = false;
+    vi.spyOn(h.chart, "setMarket").mockImplementation(async (opts) => {
+      setMarketCalls.push({ symbol: opts.symbol, timeframe: opts.timeframe, data: opts.data });
+      if (failBSetMarket) {
+        failBSetMarket = false;
+        throw new Error("B setMarket rejected");
+      }
+      return origSetMarket(opts);
+    });
+
+    const cell = { id: "c-ab", chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const fakeWs = {
+      replay: {
+        state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+        start: async () => {},
+        stop: () => {},
+        on: () => () => {},
+      },
+      cells: () => [cell],
+      active: cell,
+      chart: h.chart,
+      on: () => () => {},
+    };
+
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        replaySnapshot: vi.fn(async (id: string) => (id === "snap-a-offline" ? snapAPayload : snapBPayload)),
+      }),
+    });
+
+    // Enter snapshot A (1 offline bar)
+    const stateA = await bridge.enterSnapshotReplay("snap-a-offline");
+    expect(stateA).toMatchObject({ active: true, phase: "active", snapshotId: "snap-a-offline" });
+
+    // Switch same cell A -> B where B's setMarket fails
+    failBSetMarket = true;
+    await expect(bridge.enterSnapshotReplay("snap-b-fail")).rejects.toThrow("B setMarket rejected");
+
+    // Rollback setMarket MUST carry snapshot A's 1 offline bar (not undefined/live bars)
+    const rollbackCall = setMarketCalls[setMarketCalls.length - 1]!;
+    expect(rollbackCall.symbol).toBe("BINANCE:BTC-USDT-PERP");
+    expect(rollbackCall.data).toHaveLength(1);
+    expect(rollbackCall.data?.[0]?.close).toBe(12380);
+    expect(bridge.getSnapshotReplayState()).toMatchObject({
+      active: true,
+      phase: "active",
+      snapshotId: "snap-a-offline",
+    });
+    const fvgSnapHandle = h.chart
+      .indicators()
+      .find((i) => i.nativeType === corePluginToNativeType("structure.fvg"));
+    expect(fvgSnapHandle).toBeDefined();
+    const restoredBoxes = (h.getLatestModel(fvgSnapHandle!.id)?.boxes ?? []).map((b) => b.id);
+    expect(restoredBoxes.some((id) => id.includes("ov-snap-a"))).toBe(true);
+    expect(restoredBoxes.some((id) => id.includes("ov-snap-b"))).toBe(false);
+
+    bridge.detach();
+    h.dispose();
+  });
+
+  it("R5 #1: keeps barReplayCutoffTs bound across real Vela 1h->2h switch (forming tick t3 & cut===0)", async () => {
+    const T0 = Date.UTC(2024, 0, 1, 0, 0, 0);
+    const H = 3_600_000;
+    const bars1h: OHLCV[] = [0, 1, 2, 3, 4, 5].map((i) => ({
+      time: T0 + i * H,
+      open: 50_000 + i * 100,
+      high: 50_200 + i * 100,
+      low: 49_900 + i * 100,
+      close: 50_100 + i * 100,
+      volume: 100,
+    }));
+    const bars2h: OHLCV[] = [0, 2, 4].map((i) => ({
+      time: T0 + i * H,
+      open: 50_000 + i * 100,
+      high: 50_300 + i * 100,
+      low: 49_900 + i * 100,
+      close: 50_200 + i * 100,
+      volume: 200,
+    }));
+
+    const makeRealChart = () => {
+      const mountedModels = new Map<string, IndicatorModel>();
+      let visibleRange: VisibleRange = { from: T0, to: T0 + 5 * H };
+      const renderer: IChartRenderer = {
+        capabilities: {
+          panes: true,
+          paneManagement: true,
+          fills: "native",
+          bgcolor: "native",
+          hline: "native",
+          markers: true,
+          barcolor: "native",
+          perPointColor: true,
+          drawings: true,
+          userDrawings: true,
+          tables: false,
+          inputsUI: false,
+        },
+        name: "headless-r5-1",
+        features: [],
+        applyFeature: vi.fn(),
+        readFeature: vi.fn(() => undefined),
+        mount: vi.fn(),
+        setTheme: vi.fn(),
+        resize: vi.fn(),
+        destroy: vi.fn(),
+        setBars: vi.fn(),
+        updateBar: vi.fn(),
+        ensurePane: vi.fn(),
+        removePane: vi.fn(),
+        mountIndicator: (model: IndicatorModel): IndicatorRenderHandle => {
+          mountedModels.set(model.id, model);
+          return { id: model.id };
+        },
+        updateIndicator: (handle: IndicatorRenderHandle, patch: ScenePatch) => {
+          const prev = mountedModels.get(handle.id);
+          if (!prev) return;
+          if (patch.kind === "schema") {
+            mountedModels.set(handle.id, {
+              ...prev,
+              series: prev.series.filter((s) => !patch.removed.includes(s.id)).concat(patch.added),
+            });
+            return;
+          }
+          mountedModels.set(handle.id, {
+            ...prev,
+            ...(patch.fills ? { fills: patch.fills } : {}),
+            ...(patch.backgrounds ? { backgrounds: patch.backgrounds } : {}),
+            ...(patch.labels ? { labels: patch.labels } : {}),
+            ...(patch.boxes ? { boxes: patch.boxes } : {}),
+          });
+        },
+        removeIndicator: (handle: IndicatorRenderHandle) => {
+          mountedModels.delete(handle.id);
+        },
+        setIndicatorInputs: vi.fn(),
+        onInputChange: () => () => {},
+        onRemoveIndicator: () => () => {},
+        onCrosshairMove: () => () => {},
+        onClick: () => () => {},
+        getVisibleRange: () => visibleRange,
+        setVisibleRange: (r: VisibleRange) => {
+          visibleRange = { ...r };
+        },
+        onViewportChange: () => () => {},
+      };
+      const dataFeed: MarketDataFeed = {
+        load: async (cfg) => (cfg.timeframe === "120" ? bars2h : bars1h).map((b) => ({ ...b })),
+        subscribe: () => () => {},
+      };
+      const host = document.createElement("div");
+      document.body.appendChild(host);
+      const chart = new Vela(
+        host,
+        { symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60", volume: false, bars: 6 },
+        { renderer, dataFeed },
+      );
+      return {
+        chart,
+        getLatestModel: (id: string) => mountedModels.get(id),
+        dispose: () => {
+          chart.destroy();
+          host.remove();
+        },
+      };
+    };
+
+    // Case 1a: 1h closed through t2 (cutoff t3), t3 forming tick (volume 0) -> switch to 2h
+    const h1 = makeRealChart();
+    await h1.chart.ready();
+    const computeCalls1: Array<{ tf: string; cutoffTs: number }> = [];
+    const cell1 = { id: "c-r5-1a", chart: h1.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const fakeWs1 = {
+      replay: { state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 }, start: async () => {}, stop: () => {}, on: () => () => {} },
+      cells: () => [cell1],
+      active: cell1,
+      chart: h1.chart,
+      on: () => () => {},
+    };
+    const bridge1 = attachVelaCoreBridge(fakeWs1 as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        computeChartState: vi.fn(async (instrumentId, timeframe, cutoffTs = 0) => {
+          computeCalls1.push({ tf: timeframe, cutoffTs });
+          return {
+            instrumentId,
+            timeframe,
+            cutoffTs,
+            seriesByPlugin: {},
+            seriesMetaByPlugin: {},
+            overlays: [],
+            signals:
+              cutoffTs >= T0 + 4 * H
+                ? [{ pluginId: "signal.h2", signal: { tsEvent: T0 + 2 * H, direction: "LONG" as const, reason: "H2", strength: 1 } }]
+                : [],
+            activePlugins: [],
+          };
+        }),
+      }),
+    });
+
+    await h1.chart.replay.start({ from: T0 + 2 * H });
+    h1.chart.replay.setTicks((bar) => [
+      { price: bar.open, volume: 0 },
+      { price: bar.close, volume: bar.volume },
+    ]);
+    h1.chart.replay.stepUpdate(); // t3 forming bar with volume 0
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h1.chart.bars()).toHaveLength(4);
+    expect(h1.chart.bars()[3]!.volume).toBe(0);
+
+    computeCalls1.length = 0;
+    cell1.timeframe = "120";
+    await h1.chart.setMarket({ timeframe: "120" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    const calls2h = computeCalls1.filter((c) => c.tf === "2h");
+    expect(calls2h.length).toBeGreaterThan(0);
+    for (const c of calls2h) {
+      expect(c.cutoffTs).toBe(T0 + 2 * H);
+      expect(c.cutoffTs).toBeLessThanOrEqual(T0 + 3 * H);
+      expect(c.cutoffTs).not.toBe(T0 + 4 * H);
+    }
+    const sigHandle1 = h1.chart.indicators().find((i) => i.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
+    expect(sigHandle1 ? (h1.getLatestModel(sigHandle1.id)?.labels ?? []) : []).toHaveLength(0);
+
+    bridge1.detach();
+    h1.dispose();
+
+    // Case 1b: only first 1h bar t0 closed (cutoff t1) -> switch to 2h gives cut === 0
+    const h2 = makeRealChart();
+    await h2.chart.ready();
+    const computeCalls2: Array<{ tf: string; cutoffTs: number }> = [];
+    const cell2 = { id: "c-r5-1b", chart: h2.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const fakeWs2 = {
+      replay: { state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 }, start: async () => {}, stop: () => {}, on: () => () => {} },
+      cells: () => [cell2],
+      active: cell2,
+      chart: h2.chart,
+      on: () => () => {},
+    };
+    const bridge2 = attachVelaCoreBridge(fakeWs2 as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        computeChartState: vi.fn(async (instrumentId, timeframe, cutoffTs = 0) => {
+          computeCalls2.push({ tf: timeframe, cutoffTs });
+          return {
+            instrumentId,
+            timeframe,
+            cutoffTs,
+            seriesByPlugin: {},
+            seriesMetaByPlugin: {},
+            overlays: [],
+            signals:
+              cutoffTs >= T0 + 2 * H
+                ? [{ pluginId: "signal.h2", signal: { tsEvent: T0, direction: "LONG" as const, reason: "H2", strength: 1 } }]
+                : [],
+            activePlugins: [],
+          };
+        }),
+      }),
+    });
+
+    await h2.chart.replay.start({ from: T0 });
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h2.chart.bars()).toHaveLength(1);
+
+    computeCalls2.length = 0;
+    cell2.timeframe = "120";
+    await h2.chart.setMarket({ timeframe: "120" });
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(h2.chart.bars()).toHaveLength(0);
+    expect(computeCalls2.filter((c) => c.tf === "2h")).toHaveLength(0);
+    const sigHandle2 = h2.chart.indicators().find((i) => i.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
+    expect(sigHandle2 ? (h2.getLatestModel(sigHandle2.id)?.labels ?? []) : []).toHaveLength(0);
+
+    bridge2.detach();
+    h2.dispose();
+  });
+
+  it("R5 #3a: same-cell A stuck in setMarket then B fails in replaySnapshot rolls back cleanly to idle and writable", async () => {
+    const bars3 = makeOhlcv(3);
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", bars3);
+    await h.chart.ready();
+
+    const origSetMarket = h.chart.setMarket.bind(h.chart);
+    let resolveASetMarket!: () => void;
+    let gateFirstSetMarket = true;
+    vi.spyOn(h.chart, "setMarket").mockImplementation(async (opts) => {
+      if (gateFirstSetMarket) {
+        gateFirstSetMarket = false;
+        await new Promise<void>((resolve) => {
+          resolveASetMarket = resolve;
+        });
+      }
+      return origSetMarket(opts);
+    });
+
+    let rejectBReplay!: (err: Error) => void;
+    const snapAPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-a-gate",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: bars3[2]!.time,
+        reason: "MANUAL_VIEW",
+        sha256: "1".repeat(64),
+        createdTs: bars3[2]!.time,
+        barCount: 3,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: makeBars("BINANCE:BTC-USDT-PERP", [60, 50, 70]),
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    };
+
+    const cell = { id: "c-r5-3a", chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const fakeWs = {
+      replay: { state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 }, start: async () => {}, stop: () => {}, on: () => () => {} },
+      cells: () => [cell],
+      active: cell,
+      chart: h.chart,
+      on: () => () => {},
+    };
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        replaySnapshot: vi.fn((id: string) => {
+          if (id === "snap-a-gate") return Promise.resolve(snapAPayload);
+          return new Promise<SnapshotReplayPayload>((_resolve, reject) => {
+            rejectBReplay = reject;
+          });
+        }),
+      }),
+    });
+
+    const pA = bridge.enterSnapshotReplay("snap-a-gate");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.chart.indicators().some((i) => i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(true);
+
+    const pB = bridge.enterSnapshotReplay("snap-b-pending-fail");
+    // Release A first so A rolls back before B rejects
+    resolveASetMarket();
+    await pA;
+    await new Promise((r) => setTimeout(r, 10));
+
+    rejectBReplay(new Error("B replaySnapshot failed"));
+    await expect(pB).rejects.toThrow("B replaySnapshot failed");
+
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "idle" });
+    expect(h.chart.indicators().some((i) => i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(false);
+    expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({ started: true });
+
+    bridge.detach();
+    h.dispose();
+  });
+
+  it.each(["fetching B", "exiting A"] as const)("destroying the cross-cell target while %s keeps the source market consistent", async (phase) => {
+    const bars3 = makeOhlcv(3);
+    const feed = new MultiProviderFeed(new BarStore());
+    let release!: () => void;
+    let park = false;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    await feed.registerProvider("BINANCE", {
+      getBars: async () => {
+        if (park) await gate;
+        return bars3;
+      },
+    });
+    const hA = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", bars3, feed);
+    const hB = createHeadlessChart("BINANCE:SOL-USDT-PERP", "60", bars3);
+    await Promise.all([hA.chart.ready(), hB.chart.ready()]);
+
+    const cellA = { id: "A", chart: hA.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const cellB = { id: "B", chart: hB.chart, symbol: "BINANCE:SOL-USDT-PERP", timeframe: "60" };
+    let cells = [cellA, cellB];
+    const wsListeners = new Map<string, Set<(p: unknown) => void>>();
+    const fakeWs = {
+      replay: { state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 }, start: async () => {}, stop: () => {}, on: () => () => {} },
+      cells: () => cells,
+      active: cellA,
+      chart: hA.chart,
+      on: (ev: string, fn: (p: unknown) => void) => {
+        let s = wsListeners.get(ev);
+        if (!s) {
+          s = new Set();
+          wsListeners.set(ev, s);
+        }
+        s.add(fn);
+        return () => s!.delete(fn);
+      },
+    };
+    const emitWs = (ev: string, payload: unknown) => {
+      for (const fn of wsListeners.get(ev) ?? []) fn(payload);
+    };
+
+    const snapAPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-a-stable",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: bars3[2]!.time,
+        reason: "MANUAL_VIEW",
+        sha256: "2".repeat(64),
+        createdTs: bars3[2]!.time,
+        barCount: 3,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: makeBars("BINANCE:BTC-USDT-PERP", [60, 50, 70]),
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+    };
+    let resolveB!: (p: SnapshotReplayPayload) => void;
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        replaySnapshot: vi.fn((id: string) => {
+          if (id === "snap-a-stable") return Promise.resolve(snapAPayload);
+          return new Promise<SnapshotReplayPayload>((resolve) => {
+            resolveB = resolve;
+          });
+        }),
+      }),
+    });
+
+    await bridge.enterSnapshotReplay("snap-a-stable", { cellId: "A" });
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: true, phase: "active", cellId: "A" });
+
+    const pB = bridge.enterSnapshotReplay("snap-b-cross", { cellId: "B" });
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: true, phase: "entering", cellId: "A" });
+
+    if (phase === "exiting A") {
+      park = true;
+      resolveB(snapAPayload);
+      await vi.waitFor(() => expect(bridge.getSnapshotReplayState().phase).toBe("exiting"));
+    }
+    cells = [cellA];
+    emitWs("cell:destroyed", { id: "B" });
+    if (phase === "exiting A") {
+      expect(bridge.getSnapshotReplayState().phase).toBe("exiting");
+      expect(bridge.getSnapshotReplayState().phase).not.toBe("active");
+    }
+    release();
+    resolveB(snapAPayload);
+    await pB;
+
+    if (phase === "fetching B") {
+      expect(bridge.getSnapshotReplayState()).toMatchObject({
+        active: true,
+        phase: "active",
+        cellId: "A",
+        snapshotId: "snap-a-stable",
+      });
+      expect(hA.chart.market.offline).toBe(true);
+      expect(hA.chart.indicators().some((i) => i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(true);
+      expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({
+        started: false,
+        blockedReason: "snapshot_replay_active",
+      });
+      await bridge.exitSnapshotReplay();
+    }
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: false, phase: "idle" });
+    expect(hA.chart.market.offline).toBe(false);
+    expect(hA.chart.bars()).toEqual(bars3);
+    expect(hA.chart.indicators().some((i) => i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(false);
+    expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({ started: true });
+
+    bridge.detach();
+    hA.dispose();
+    hB.dispose();
+  });
+
+  it("R5 #4b: double setMarket failure seals cell offline with empty bars and 0 provider calls via real MultiProviderFeed", async () => {
+    const liveBars = makeOhlcv(3);
+    const spyGetBars = vi.fn(async () => liveBars.map((b) => ({ ...b })));
+    const feed = new MultiProviderFeed(new BarStore());
+    const renderer: IChartRenderer = {
+      capabilities: {
+        panes: true,
+        paneManagement: true,
+        fills: "native",
+        bgcolor: "native",
+        hline: "native",
+        markers: true,
+        barcolor: "native",
+        perPointColor: true,
+        drawings: true,
+        userDrawings: true,
+        tables: false,
+        inputsUI: false,
+      },
+      name: "headless-r5-4b",
+      features: [],
+      applyFeature: vi.fn(),
+      readFeature: vi.fn(() => undefined),
+      mount: vi.fn(),
+      setTheme: vi.fn(),
+      resize: vi.fn(),
+      destroy: vi.fn(),
+      setBars: vi.fn(),
+      updateBar: vi.fn(),
+      ensurePane: vi.fn(),
+      removePane: vi.fn(),
+      mountIndicator: (model: IndicatorModel): IndicatorRenderHandle => ({ id: model.id }),
+      updateIndicator: vi.fn(),
+      removeIndicator: vi.fn(),
+      setIndicatorInputs: vi.fn(),
+      onInputChange: () => () => {},
+      onRemoveIndicator: () => () => {},
+      onCrosshairMove: () => () => {},
+      onClick: () => () => {},
+      getVisibleRange: () => ({ from: liveBars[0]!.time, to: liveBars[2]!.time }),
+      setVisibleRange: vi.fn(),
+      onViewportChange: () => () => {},
+    };
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const chart = new Vela(
+      host,
+      { symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60", volume: false, bars: 3 },
+      { renderer, dataFeed: feed },
+    );
+    await chart.data.registerProvider("BINANCE", { getBars: spyGetBars });
+    await chart.ready();
+    expect(chart.bars()).toHaveLength(3);
+
+    const snapABar = makeBars("BINANCE:BTC-USDT-PERP", [77]).map((b) => ({
+      ...b,
+      open: assertDecimalStr("12345"),
+      high: assertDecimalStr("12400"),
+      low: assertDecimalStr("12300"),
+      close: assertDecimalStr("12380"),
+    }));
+    const snapAPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-a-seal",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: snapABar[0]!.tsEvent,
+        reason: "MANUAL_VIEW",
+        sha256: "3".repeat(64),
+        createdTs: snapABar[0]!.tsEvent,
+        barCount: 1,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: snapABar,
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [makeZoneOverlay("ov-seal-a", { source: "SCRIPT", startTs: snapABar[0]!.tsEvent })],
+      signals: [],
+    };
+    const snapBPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "snap-b-double-fail",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        cutoffTs: liveBars[2]!.time,
+        reason: "MANUAL_VIEW",
+        sha256: "4".repeat(64),
+        createdTs: liveBars[2]!.time,
+        barCount: 3,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: makeBars("BINANCE:BTC-USDT-PERP", [50, 60, 70]),
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [makeZoneOverlay("ov-seal-b", { source: "SCRIPT", startTs: liveBars[0]!.time })],
+      signals: [],
+    };
+
+    const cell = { id: "c-r5-4b", chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const fakeWs = {
+      replay: { state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 }, start: async () => {}, stop: () => {}, on: () => () => {} },
+      cells: () => [cell],
+      active: cell,
+      chart,
+      on: () => () => {},
+    };
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        replaySnapshot: vi.fn(async (id: string) => (id === "snap-a-seal" ? snapAPayload : snapBPayload)),
+      }),
+    });
+
+    await bridge.enterSnapshotReplay("snap-a-seal");
+    expect(chart.bars()).toHaveLength(1);
+    expect(chart.bars()[0]!.close).toBe(12380);
+
+    const origSetMarket = chart.setMarket.bind(chart);
+    let failCount = 2;
+    vi.spyOn(chart, "setMarket").mockImplementation(async (opts) => {
+      if (failCount > 0) {
+        failCount -= 1;
+        throw new Error(`forced failure #${2 - failCount}`);
+      }
+      return origSetMarket(opts);
+    });
+    spyGetBars.mockClear();
+
+    await expect(bridge.enterSnapshotReplay("snap-b-double-fail")).rejects.toThrow("forced failure #1");
+
+    expect(spyGetBars).toHaveBeenCalledTimes(0);
+    expect(chart.bars()).toHaveLength(0);
+    expect(chart.market.offline).toBe(true);
+    expect(chart.indicators().some((i) => i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(true);
+    expect(bridge.getCellOverlaySnapshot(cell.id)?.overlays ?? []).toHaveLength(0);
+    expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({
+      started: false,
+      blockedReason: "snapshot_replay_active",
+    });
+
+    bridge.detach();
+    chart.destroy();
+    host.remove();
+  });
+
+  it.each(["resolve", "reject", "failed exit", "feed rejection", "failed restore"] as const)(
+    "same-cell exit during B loading keeps the stable snapshot and the displayed market consistent (%s)", async (mode) => {
+      const liveBars = makeOhlcv(3);
+      const feed = new MultiProviderFeed(new BarStore());
+      await feed.registerProvider("BINANCE", { getBars: async () => liveBars });
+      let rejectLiveLoad = false;
+      const failingFeed: MarketDataFeed = {
+        load: async (cfg) => {
+          if (rejectLiveLoad && cfg.data === undefined) {
+            rejectLiveLoad = false;
+            throw new Error("live restore failed");
+          }
+          return feed.load(cfg);
+        },
+        subscribe: (cfg, cb) => feed.subscribe(cfg, cb),
+      };
+      const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", liveBars, mode === "feed rejection" ? failingFeed : feed);
+      await h.chart.ready();
+
+      const snapABar = makeBars("BINANCE:BTC-USDT-PERP", [77]).map((b) => ({
+        ...b,
+        open: assertDecimalStr("12345"),
+        high: assertDecimalStr("12400"),
+        low: assertDecimalStr("12300"),
+        close: assertDecimalStr("12380"),
+      }));
+      const snapAPayload: SnapshotReplayPayload = {
+        snapshot: {
+          snapshotId: "snap-a-casec",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          cutoffTs: snapABar[0]!.tsEvent,
+          reason: "MANUAL_VIEW",
+          sha256: "5".repeat(64),
+          createdTs: snapABar[0]!.tsEvent,
+          barCount: 1,
+          derivativeCount: 0,
+        },
+        parameterSource: "CURRENT_CONFIG_FALLBACK",
+        bars: snapABar,
+        derivatives: [],
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [makeZoneOverlay("ov-casec-a", { source: "SCRIPT", startTs: snapABar[0]!.tsEvent })],
+        signals: [],
+      };
+      const snapBPayload: SnapshotReplayPayload = {
+        snapshot: {
+          snapshotId: "snap-b-casec",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "4h",
+          cutoffTs: liveBars[2]!.time,
+          reason: "MANUAL_VIEW",
+          sha256: "6".repeat(64),
+          createdTs: liveBars[2]!.time,
+          barCount: 3,
+          derivativeCount: 0,
+        },
+        parameterSource: "CURRENT_CONFIG_FALLBACK",
+        bars: makeBars("BINANCE:BTC-USDT-PERP", [50, 60, 70]),
+        derivatives: [],
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [makeZoneOverlay("ov-casec-b", { source: "SCRIPT" })],
+        signals: [],
+      };
+
+      const cell = { id: `c-r5-casec-${mode}`, chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+      const fakeWs = {
+        replay: { state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 }, start: async () => {}, stop: () => {}, on: () => () => {} },
+        cells: () => [cell],
+        active: cell,
+        chart: h.chart,
+        on: () => () => {},
+      };
+      const bridge = attachVelaCoreBridge(fakeWs as never, {
+        instruments: INSTRUMENTS,
+        gatewayClient: makeGateway({
+          replaySnapshot: vi.fn(async (id: string) => (id === "snap-a-casec" ? snapAPayload : snapBPayload)),
+        }),
+      });
+
+      await bridge.enterSnapshotReplay("snap-a-casec");
+      rejectLiveLoad = mode === "feed rejection";
+
+      const setMarketCalls: Array<{ symbol?: string; timeframe?: string; data?: readonly OHLCV[] }> = [];
+      const origSetMarket = h.chart.setMarket.bind(h.chart);
+      let resolveB!: () => void;
+      let rejectB!: (err: Error) => void;
+      let gateB = true;
+      let failExit = mode === "failed exit" || mode === "failed restore";
+      vi.spyOn(h.chart, "setMarket").mockImplementation(async (opts) => {
+        setMarketCalls.push({ symbol: opts.symbol, timeframe: opts.timeframe, data: opts.data });
+        if (gateB) {
+          gateB = false;
+          await new Promise<void>((resolve, reject) => {
+            resolveB = resolve;
+            rejectB = reject;
+          });
+        }
+        if (failExit && opts.data === undefined) {
+          failExit = false;
+          throw new Error("live restore failed");
+        }
+        if (mode === "failed restore" && opts.data?.[0]?.close === 12380) {
+          throw new Error("snapshot restore failed");
+        }
+        return origSetMarket(opts);
+      });
+
+      const pB = bridge.enterSnapshotReplay("snap-b-casec");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(setMarketCalls).toHaveLength(1);
+
+      const pExit = bridge.exitSnapshotReplay();
+      expect(bridge.getSnapshotReplayState()).toMatchObject({ active: true, phase: "exiting" });
+      await new Promise((r) => setTimeout(r, 15));
+      // Exit must wait for B's in-flight setMarket before issuing live setMarket
+      expect(setMarketCalls).toHaveLength(1);
+
+      if (mode !== "reject") {
+        resolveB();
+        await pB;
+      } else {
+        rejectB(new Error("B late reject"));
+        await expect(pB).rejects.toThrow("B late reject");
+      }
+
+      const failed = mode === "failed exit" || mode === "feed rejection" || mode === "failed restore";
+      if (failed) {
+        await expect(pExit).rejects.toThrow("live restore failed");
+        expect(bridge.getSnapshotReplayState()).toMatchObject({ phase: "active", snapshotId: "snap-a-casec", locked: true });
+        expect(h.chart.market).toMatchObject({ offline: true, timeframe: "60" });
+        expect(h.chart.bars().map(b => b.close)).toEqual(mode === "failed restore" ? [] : [12380]);
+        const boxIds = Array.from(h.mountedModels.values()).flatMap(m => (m.boxes ?? []).map(b => b.id));
+        expect(boxIds.some(id => id.includes("ov-casec-a"))).toBe(mode !== "failed restore");
+        expect(boxIds.some(id => id.includes("ov-casec-b"))).toBe(false);
+      }
+      const exitState = await (failed ? bridge.exitSnapshotReplay() : pExit);
+      expect(exitState).toMatchObject({ active: false, phase: "idle" });
+      expect(h.chart.indicators().some((i) => i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(false);
+      // Only a failed live exit should reapply A's offline data.
+      expect(setMarketCalls.some((c) => c.data?.length === 1 && c.data[0]?.close === 12380)).toBe(failed);
+      expect(h.chart.bars()).toHaveLength(liveBars.length);
+      expect(h.chart.bars()[0]?.close).toBe(liveBars[0]!.close);
+      expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({ started: true });
+
+      bridge.detach();
+      h.dispose();
+    },
+  );
+
+  it("R6 #1: real Vela + MultiProviderFeed pauses 2h loadRange without flashing future bars, 120 subscribe, or 2h computeChartState", async () => {
+    const T0 = Date.UTC(2024, 0, 1, 0, 0, 0);
+    const H = 3_600_000;
+    const feed = new MultiProviderFeed(new BarStore());
+    const subscribeTfs: string[] = [];
+    const setBarsCounts: number[] = [];
+    let waiting = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    await feed.registerProvider("BINANCE", {
+      subscribe: (_sym, tf) => {
+        subscribeTfs.push(tf);
+        return () => {};
+      },
+      getBars: async (_sym, tf, range) => {
+        if (tf === "120" && range.to != null) {
+          waiting = true;
+          await gate;
+          return [];
+        }
+        const step = H * (tf === "120" ? 2 : 1);
+        return Array.from({ length: 12 }, (_, i) => ({
+          time: T0 + i * step,
+          open: 50_000 + i * 100,
+          high: 50_200 + i * 100,
+          low: 49_900 + i * 100,
+          close: 50_100 + i * 100,
+          volume: 100,
+        }));
+      },
+    });
+
+    const mountedModels = new Map<string, IndicatorModel>();
+    const renderer: IChartRenderer = {
+      capabilities: {
+        panes: true,
+        paneManagement: true,
+        fills: "native",
+        bgcolor: "native",
+        hline: "native",
+        markers: true,
+        barcolor: "native",
+        perPointColor: true,
+        drawings: true,
+        userDrawings: true,
+        tables: false,
+        inputsUI: false,
+      },
+      name: "headless-r6-1",
+      features: [],
+      applyFeature: vi.fn(),
+      readFeature: vi.fn(() => undefined),
+      mount: vi.fn(),
+      setTheme: vi.fn(),
+      resize: vi.fn(),
+      destroy: vi.fn(),
+      setBars: (bars) => {
+        setBarsCounts.push(bars.length);
+      },
+      updateBar: vi.fn(),
+      ensurePane: vi.fn(),
+      removePane: vi.fn(),
+      mountIndicator: (model: IndicatorModel): IndicatorRenderHandle => {
+        mountedModels.set(model.id, model);
+        return { id: model.id };
+      },
+      updateIndicator: (handle: IndicatorRenderHandle, patch: ScenePatch) => {
+        const prev = mountedModels.get(handle.id);
+        if (!prev) return;
+        mountedModels.set(handle.id, {
+          ...prev,
+          ...(patch.kind === "value" && patch.labels ? { labels: patch.labels } : {}),
+          ...(patch.kind === "value" && patch.boxes ? { boxes: patch.boxes } : {}),
+        });
+      },
+      removeIndicator: (handle: IndicatorRenderHandle) => {
+        mountedModels.delete(handle.id);
+      },
+      setIndicatorInputs: vi.fn(),
+      onInputChange: () => () => {},
+      onRemoveIndicator: () => () => {},
+      onCrosshairMove: () => () => {},
+      onClick: () => () => {},
+      getVisibleRange: () => ({ from: T0, to: T0 + 11 * H }),
+      setVisibleRange: vi.fn(),
+      onViewportChange: () => () => {},
+    };
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const chart = new Vela(
+      host,
+      { symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60", volume: false, bars: 12, live: true },
+      { renderer, dataFeed: feed },
+    );
+    await chart.ready();
+
+    const computeCalls: Array<{ tf: string; cutoffTs: number }> = [];
+    const cell = { id: "c-r6-1", chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const fakeWs = {
+      replay: {
+        state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+        start: async () => {},
+        stop: () => {},
+        on: () => () => {},
+      },
+      cells: () => [cell],
+      active: cell,
+      chart,
+      on: () => () => {},
+    };
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        computeChartState: vi.fn(async (instrumentId, timeframe, cutoffTs = 0) => {
+          computeCalls.push({ tf: timeframe, cutoffTs });
+          return {
+            instrumentId,
+            timeframe,
+            cutoffTs,
+            seriesByPlugin: {},
+            seriesMetaByPlugin: {},
+            overlays: [],
+            signals:
+              cutoffTs >= T0 + 2 * H
+                ? [{ pluginId: "signal.h2", signal: { tsEvent: T0, direction: "LONG" as const, reason: "H2", strength: 1 } }]
+                : [],
+            activePlugins: [],
+          };
+        }),
+      }),
+    });
+
+    try {
+      await chart.replay.start({ from: T0 });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(chart.bars()).toHaveLength(1);
+      expect(subscribeTfs).toEqual(["60"]);
+
+      setBarsCounts.length = 0;
+      computeCalls.length = 0;
+      cell.timeframe = "120";
+      await chart.setMarket({ timeframe: "120" });
+      await vi.waitFor(() => expect(waiting).toBe(true));
+      await new Promise((r) => setTimeout(r, 60));
+
+      expect(setBarsCounts.every((n) => n === 0)).toBe(true);
+      expect(chart.bars()).toEqual([]);
+      expect(subscribeTfs).toEqual(["60"]);
+      expect(computeCalls.filter((c) => c.tf === "2h")).toHaveLength(0);
+    } finally {
+      release();
+    }
+
+    await vi.waitFor(() => expect(chart.replay.state.nextTime).toBe(T0));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(chart.bars()).toEqual([]);
+    expect(subscribeTfs).toEqual(["60"]);
+    expect(computeCalls.filter((c) => c.tf === "2h")).toHaveLength(0);
+    const sigHandle = chart.indicators().find((i) => i.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
+    expect(sigHandle ? (mountedModels.get(sigHandle.id)?.labels ?? []) : []).toHaveLength(0);
+
+    bridge.detach();
+    chart.destroy();
+    host.remove();
+  });
+
+  it.each(["real feed error", "sync throw without data"] as const)(
+    "R6 Case C: restores active A (1h 12380 + [ov-A, replay-trigger:A]) after B wrote 4h 23400 (%s)",
+    async (mode) => {
+      const liveBars = makeOhlcv(12);
+      const barStore = new BarStore();
+      const baseFeed = new MultiProviderFeed(barStore);
+      await baseFeed.registerProvider("BINANCE", {
+        getBars: async () => liveBars.map((b) => ({ ...b })),
+      });
+      let failLiveProvider = false;
+      const feed: MarketDataFeed = {
+        load: async (cfg) => {
+          if (failLiveProvider && cfg.data === undefined) {
+            throw new Error("live feed rejected");
+          }
+          return baseFeed.load(cfg);
+        },
+        subscribe: (cfg, cb) => baseFeed.subscribe(cfg, cb),
+      };
+      const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", liveBars, feed);
+      await h.chart.ready();
+
+      const snapABar = makeBars("BINANCE:BTC-USDT-PERP", [77]).map((b) => ({
+        ...b,
+        open: assertDecimalStr("12345"),
+        high: assertDecimalStr("12400"),
+        low: assertDecimalStr("12300"),
+        close: assertDecimalStr("12380"),
+      }));
+      const snapBBar = makeBars("BINANCE:BTC-USDT-PERP", [88]).map((b) => ({
+        ...b,
+        open: assertDecimalStr("23300"),
+        high: assertDecimalStr("23500"),
+        low: assertDecimalStr("23200"),
+        close: assertDecimalStr("23400"),
+      }));
+      const snapAPayload: SnapshotReplayPayload = {
+        snapshot: {
+          snapshotId: "A",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "1h",
+          cutoffTs: snapABar[0]!.tsEvent,
+          reason: "MANUAL_VIEW",
+          sha256: "7".repeat(64),
+          createdTs: snapABar[0]!.tsEvent,
+          barCount: 1,
+          derivativeCount: 0,
+        },
+        parameterSource: "CURRENT_CONFIG_FALLBACK",
+        bars: snapABar,
+        derivatives: [],
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [makeZoneOverlay("ov-A", { source: "SCRIPT", startTs: snapABar[0]!.tsEvent })],
+        signals: [],
+      };
+      const snapBPayload: SnapshotReplayPayload = {
+        snapshot: {
+          snapshotId: "B",
+          instrumentId: "BINANCE:BTC-USDT-PERP",
+          timeframe: "4h",
+          cutoffTs: snapBBar[0]!.tsEvent,
+          reason: "MANUAL_VIEW",
+          sha256: "8".repeat(64),
+          createdTs: snapBBar[0]!.tsEvent,
+          barCount: 1,
+          derivativeCount: 0,
+        },
+        parameterSource: "CURRENT_CONFIG_FALLBACK",
+        bars: snapBBar,
+        derivatives: [],
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        overlays: [makeZoneOverlay("ov-B", { source: "SCRIPT", startTs: snapBBar[0]!.tsEvent })],
+        signals: [],
+      };
+
+      const cell = { id: `c-r6-casec-${mode}`, chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+      const fakeWs = {
+        replay: {
+          state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+          start: async () => {},
+          stop: () => {},
+          on: () => () => {},
+        },
+        cells: () => [cell],
+        active: cell,
+        chart: h.chart,
+        on: () => () => {},
+      };
+      const syncOverlaysSpy = vi.spyOn(VelaCoreProjectionController.prototype, "syncOverlays");
+      const bridge = attachVelaCoreBridge(fakeWs as never, {
+        instruments: INSTRUMENTS,
+        gatewayClient: makeGateway({
+          replaySnapshot: vi.fn(async (id: string) => (id === "A" ? snapAPayload : snapBPayload)),
+        }),
+      });
+
+      await bridge.enterSnapshotReplay("A", {
+        triggerMeta: {
+          triggerTs: snapABar[0]!.tsEvent,
+          triggerPrice: assertDecimalStr("12380"),
+          triggerLabel: "Trigger A",
+        },
+      });
+      expect(bridge.getSnapshotReplayState()).toMatchObject({ active: true, phase: "active", snapshotId: "A" });
+      expect(h.chart.bars().map((b) => b.close)).toEqual([12380]);
+
+      const origSetMarket = h.chart.setMarket.bind(h.chart);
+      let releaseB!: () => void;
+      const bDone = new Promise<void>((resolve) => {
+        releaseB = resolve;
+      });
+      let syncThrowOnce = mode === "sync throw without data";
+      if (mode === "real feed error") {
+        failLiveProvider = true;
+        barStore.clear();
+      }
+      vi.spyOn(h.chart, "setMarket").mockImplementation((opts) => {
+        if (opts.data?.[0]?.close === 23400) {
+          return origSetMarket(opts).then(() => bDone);
+        }
+        if (syncThrowOnce && opts.data === undefined) {
+          syncThrowOnce = false;
+          throw new Error("sync live restore failed");
+        }
+        return origSetMarket(opts);
+      });
+
+      const pB = bridge.enterSnapshotReplay("B", {
+        triggerMeta: {
+          triggerTs: snapBBar[0]!.tsEvent,
+          triggerPrice: assertDecimalStr("23400"),
+          triggerLabel: "Trigger B",
+        },
+      });
+      await vi.waitFor(() => {
+        expect(h.chart.market.timeframe).toBe("240");
+        expect(h.chart.bars().map((b) => b.close)).toEqual([23400]);
+      });
+
+      syncOverlaysSpy.mockClear();
+      const pExit = bridge.exitSnapshotReplay();
+      expect(bridge.getSnapshotReplayState()).toMatchObject({ active: true, phase: "exiting" });
+
+      releaseB();
+      await pB;
+
+      await expect(pExit).rejects.toThrow(
+        mode === "real feed error" ? "live feed rejected" : "sync live restore failed",
+      );
+      expect(bridge.getSnapshotReplayState()).toMatchObject({
+        active: true,
+        phase: "active",
+        snapshotId: "A",
+        locked: true,
+      });
+      expect(h.chart.market).toMatchObject({ offline: true, timeframe: "60" });
+      expect(h.chart.bars().map((b) => b.close)).toEqual([12380]);
+
+      const lastOverlaysCall = syncOverlaysSpy.mock.calls.filter(([id]) => id === cell.id).at(-1);
+      const restoredOverlayIds = (lastOverlaysCall?.[1] ?? []).map((o) => o.overlayId);
+      expect(restoredOverlayIds).toEqual(["ov-A", "replay-trigger:A"]);
+      expect(restoredOverlayIds).not.toContain("ov-B");
+      expect(restoredOverlayIds).not.toContain("replay-trigger:B");
+
+      const boxIds = Array.from(h.mountedModels.values()).flatMap((m) => (m.boxes ?? []).map((b) => b.id));
+      expect(boxIds.some((id) => id.includes("ov-A"))).toBe(true);
+      expect(boxIds.some((id) => id.includes("ov-B"))).toBe(false);
+
+      failLiveProvider = false;
+      const retryExit = await bridge.exitSnapshotReplay();
+      expect(retryExit).toMatchObject({ active: false, phase: "idle" });
+      expect(h.chart.market.offline).toBe(false);
+      expect(h.chart.bars()).toHaveLength(12);
+      expect(h.chart.bars()[0]?.close).toBe(liveBars[0]!.close);
+      expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({ started: true });
+
+      syncOverlaysSpy.mockRestore();
+      bridge.detach();
+      h.dispose();
+    },
+  );
+
+  it("R7 Case C extreme degradation: occludes stale B chart and reports explicit error when live exit, A restore, and empty data:[] seal all reject, then clears occlusion on successful retry", async () => {
+    const liveBars = makeOhlcv(12);
+    const barStore = new BarStore();
+    const baseFeed = new MultiProviderFeed(barStore);
+    await baseFeed.registerProvider("BINANCE", {
+      getBars: async () => liveBars.map((b) => ({ ...b })),
+    });
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", liveBars, baseFeed);
+    await h.chart.ready();
+    const chartChild = document.createElement("div");
+    chartChild.className = "mock-chart-surface";
+    chartChild.style.visibility = "visible";
+    h.chart.container.appendChild(chartChild);
+
+    const snapABar = makeBars("BINANCE:BTC-USDT-PERP", [77]).map((b) => ({
+      ...b,
+      open: assertDecimalStr("12345"),
+      high: assertDecimalStr("12400"),
+      low: assertDecimalStr("12300"),
+      close: assertDecimalStr("12380"),
+    }));
+    const snapBBar = makeBars("BINANCE:BTC-USDT-PERP", [88]).map((b) => ({
+      ...b,
+      open: assertDecimalStr("23300"),
+      high: assertDecimalStr("23500"),
+      low: assertDecimalStr("23200"),
+      close: assertDecimalStr("23400"),
+    }));
+    const snapAPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "A",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: snapABar[0]!.tsEvent,
+        reason: "MANUAL_VIEW",
+        sha256: "7".repeat(64),
+        createdTs: snapABar[0]!.tsEvent,
+        barCount: 1,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: snapABar,
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [makeZoneOverlay("ov-A", { source: "SCRIPT", startTs: snapABar[0]!.tsEvent })],
+      signals: [],
+    };
+    const snapBPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "B",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        cutoffTs: snapBBar[0]!.tsEvent,
+        reason: "MANUAL_VIEW",
+        sha256: "8".repeat(64),
+        createdTs: snapBBar[0]!.tsEvent,
+        barCount: 1,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: snapBBar,
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [makeZoneOverlay("ov-B", { source: "SCRIPT", startTs: snapBBar[0]!.tsEvent })],
+      signals: [],
+    };
+
+    const cell = { id: "c-r7-casec-occlude", chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const toastSpy = vi.fn();
+    const fakeWs = {
+      replay: {
+        state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+        start: async () => {},
+        stop: () => {},
+        on: () => () => {},
+      },
+      cells: () => [cell],
+      active: cell,
+      chart: h.chart,
+      on: () => () => {},
+      toast: toastSpy,
+    };
+    const onErrorSpy = vi.fn();
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      onError: onErrorSpy,
+      gatewayClient: makeGateway({
+        replaySnapshot: vi.fn(async (id: string) => (id === "A" ? snapAPayload : snapBPayload)),
+      }),
+    });
+
+    await bridge.enterSnapshotReplay("A", {
+      triggerMeta: {
+        triggerTs: snapABar[0]!.tsEvent,
+        triggerPrice: assertDecimalStr("12380"),
+        triggerLabel: "Trigger A",
+      },
+    });
+    expect(h.chart.bars().map((b) => b.close)).toEqual([12380]);
+    toastSpy.mockClear();
+
+    const origSetMarket = h.chart.setMarket.bind(h.chart);
+    let releaseB!: () => void;
+    const bDone = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+    const setMarketSpy = vi.spyOn(h.chart, "setMarket").mockImplementation((opts) => {
+      if (opts.data?.[0]?.close === 23400) {
+        return origSetMarket(opts).then(() => bDone);
+      }
+      if (opts.data === undefined) {
+        return Promise.reject(new Error("live restore failed"));
+      }
+      if (opts.data?.[0]?.close === 12380) {
+        return Promise.reject(new Error("snapshot A restore failed"));
+      }
+      if (opts.data?.length === 0) {
+        return Promise.reject(new Error("empty seal failed"));
+      }
+      return origSetMarket(opts);
+    });
+
+    const pB = bridge.enterSnapshotReplay("B", {
+      triggerMeta: {
+        triggerTs: snapBBar[0]!.tsEvent,
+        triggerPrice: assertDecimalStr("23400"),
+        triggerLabel: "Trigger B",
+      },
+    });
+    await vi.waitFor(() => {
+      expect(h.chart.market.timeframe).toBe("240");
+      expect(h.chart.bars().map((b) => b.close)).toEqual([23400]);
+    });
+
+    const pExit = bridge.exitSnapshotReplay();
+    expect(bridge.getSnapshotReplayState()).toMatchObject({ active: true, phase: "exiting" });
+    releaseB();
+    await pB;
+
+    await expect(pExit).rejects.toThrow("live restore failed");
+
+    const occludedState = bridge.getSnapshotReplayState();
+    expect(occludedState).toMatchObject({
+      active: true,
+      phase: "active",
+      snapshotId: "A",
+      locked: true,
+      chartOccluded: true,
+      recoveryError: expect.stringContaining("A"),
+    });
+    expect(occludedState.pluginWarnings).toContain(occludedState.recoveryError);
+    expect(onErrorSpy).toHaveBeenCalledTimes(1);
+    expect(onErrorSpy.mock.calls[0]?.[0]?.message).toBe(occludedState.recoveryError);
+    expect(toastSpy).not.toHaveBeenCalled();
+
+    expect(h.chart.container.getAttribute("data-snapshot-occluded")).toBe("true");
+    const mask = h.chart.container.querySelector('[data-testid="vela-snapshot-occlusion-mask"]');
+    expect(mask).not.toBeNull();
+    expect(mask?.getAttribute("role")).toBe("alert");
+    expect(mask?.textContent).toBe(occludedState.recoveryError);
+    expect(chartChild.style.visibility).toBe("hidden");
+
+    const boxIds = Array.from(h.mountedModels.values()).flatMap((m) => (m.boxes ?? []).map((b) => b.id));
+    expect(boxIds).toHaveLength(0);
+    expect(await bridge.startBarReplay({ from: BASE_TS })).toEqual({
+      started: false,
+      blockedReason: "snapshot_replay_active",
+    });
+
+    setMarketSpy.mockImplementation(origSetMarket);
+    const retryExit = await bridge.exitSnapshotReplay();
+    expect(retryExit).toMatchObject({ active: false, phase: "idle" });
+    expect("chartOccluded" in retryExit).toBe(false);
+    expect("recoveryError" in retryExit).toBe(false);
+    expect(h.chart.container.querySelector('[data-testid="vela-snapshot-occlusion-mask"]')).toBeNull();
+    expect(h.chart.container.getAttribute("data-snapshot-occluded")).toBeNull();
+    expect(chartChild.style.visibility).toBe("visible");
+    expect(h.chart.bars()).toHaveLength(12);
+    expect(h.chart.bars()[0]?.close).toBe(liveBars[0]!.close);
+
+    bridge.detach();
+    h.dispose();
+  });
+
+  it("R7 same-cell enter rollback extreme degradation: occludes chart and falls back to ws.toast when onError is absent, then clears on exit", async () => {
+    const liveBars = makeOhlcv(12);
+    const barStore = new BarStore();
+    const baseFeed = new MultiProviderFeed(barStore);
+    await baseFeed.registerProvider("BINANCE", {
+      getBars: async () => liveBars.map((b) => ({ ...b })),
+    });
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", liveBars, baseFeed);
+    await h.chart.ready();
+    const chartChild = document.createElement("div");
+    h.chart.container.appendChild(chartChild);
+
+    const snapABar = makeBars("BINANCE:BTC-USDT-PERP", [77]).map((b) => ({
+      ...b,
+      open: assertDecimalStr("12345"),
+      high: assertDecimalStr("12400"),
+      low: assertDecimalStr("12300"),
+      close: assertDecimalStr("12380"),
+    }));
+    const snapBBar = makeBars("BINANCE:BTC-USDT-PERP", [88]).map((b) => ({
+      ...b,
+      open: assertDecimalStr("23300"),
+      high: assertDecimalStr("23500"),
+      low: assertDecimalStr("23200"),
+      close: assertDecimalStr("23400"),
+    }));
+    const snapAPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "A",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "1h",
+        cutoffTs: snapABar[0]!.tsEvent,
+        reason: "MANUAL_VIEW",
+        sha256: "7".repeat(64),
+        createdTs: snapABar[0]!.tsEvent,
+        barCount: 1,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: snapABar,
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [makeZoneOverlay("ov-A", { source: "SCRIPT", startTs: snapABar[0]!.tsEvent })],
+      signals: [],
+    };
+    const snapBPayload: SnapshotReplayPayload = {
+      snapshot: {
+        snapshotId: "B",
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        timeframe: "4h",
+        cutoffTs: snapBBar[0]!.tsEvent,
+        reason: "MANUAL_VIEW",
+        sha256: "8".repeat(64),
+        createdTs: snapBBar[0]!.tsEvent,
+        barCount: 1,
+        derivativeCount: 0,
+      },
+      parameterSource: "CURRENT_CONFIG_FALLBACK",
+      bars: snapBBar,
+      derivatives: [],
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [makeZoneOverlay("ov-B", { source: "SCRIPT", startTs: snapBBar[0]!.tsEvent })],
+      signals: [],
+    };
+
+    const cell = { id: "c-r7-enter-occlude", chart: h.chart, symbol: "BINANCE:BTC-USDT-PERP", timeframe: "60" };
+    const toastSpy = vi.fn();
+    const fakeWs = {
+      replay: {
+        state: { active: false, playing: false, cursorTime: null, remaining: 0, nextTime: null, intervalMs: 1000 },
+        start: async () => {},
+        stop: () => {},
+        on: () => () => {},
+      },
+      cells: () => [cell],
+      active: cell,
+      chart: h.chart,
+      on: () => () => {},
+      toast: toastSpy,
+    };
+    const bridge = attachVelaCoreBridge(fakeWs as never, {
+      instruments: INSTRUMENTS,
+      gatewayClient: makeGateway({
+        replaySnapshot: vi.fn(async (id: string) => (id === "A" ? snapAPayload : snapBPayload)),
+      }),
+    });
+
+    await bridge.enterSnapshotReplay("A");
+    expect(h.chart.bars().map((b) => b.close)).toEqual([12380]);
+    toastSpy.mockClear();
+
+    const origSetMarket = h.chart.setMarket.bind(h.chart);
+    const setMarketSpy = vi.spyOn(h.chart, "setMarket").mockImplementation((opts) => {
+      if (opts.data?.[0]?.close === 23400) {
+        return Promise.reject(new Error("enter B failed"));
+      }
+      if (opts.data?.[0]?.close === 12380) {
+        return Promise.reject(new Error("restore A failed"));
+      }
+      if (opts.data?.length === 0) {
+        return Promise.reject(new Error("empty seal failed"));
+      }
+      return origSetMarket(opts);
+    });
+
+    await expect(bridge.enterSnapshotReplay("B")).rejects.toThrow("enter B failed");
+
+    const occludedState = bridge.getSnapshotReplayState();
+    expect(occludedState).toMatchObject({
+      active: true,
+      phase: "active",
+      snapshotId: "A",
+      locked: true,
+      chartOccluded: true,
+      recoveryError: expect.stringContaining("A"),
+    });
+    expect(occludedState.pluginWarnings).toContain(occludedState.recoveryError);
+    expect(toastSpy).toHaveBeenCalledTimes(1);
+    expect(toastSpy).toHaveBeenCalledWith(occludedState.recoveryError, "error");
+    expect(h.chart.container.getAttribute("data-snapshot-occluded")).toBe("true");
+    expect(h.chart.container.querySelector('[data-testid="vela-snapshot-occlusion-mask"]')?.getAttribute("role")).toBe("alert");
+    expect(chartChild.style.visibility).toBe("hidden");
+    expect(Array.from(h.mountedModels.values()).flatMap((m) => (m.boxes ?? []).map((b) => b.id))).toHaveLength(0);
+
+    setMarketSpy.mockImplementation(origSetMarket);
+    const exitState = await bridge.exitSnapshotReplay();
+    expect(exitState).toMatchObject({ active: false, phase: "idle" });
+    expect("chartOccluded" in exitState).toBe(false);
+    expect("recoveryError" in exitState).toBe(false);
+    expect(h.chart.container.querySelector('[data-testid="vela-snapshot-occlusion-mask"]')).toBeNull();
+    expect(h.chart.container.getAttribute("data-snapshot-occluded")).toBeNull();
+    expect(chartChild.style.visibility).toBe("");
+    expect(h.chart.bars()).toHaveLength(12);
+    expect(h.chart.bars()[0]?.close).toBe(liveBars[0]!.close);
+
+    bridge.detach();
+    h.dispose();
   });
 });

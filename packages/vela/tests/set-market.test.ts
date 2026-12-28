@@ -2,7 +2,7 @@
 // reload through the shared pipeline, Pine sessions re-execute over the new market,
 // native indicators restart with a fresh context, the active chart-type data engine is
 // rebuilt, the live subscription re-targets, and history tracking re-arms per load.
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { Vela } from '../src/index';
 import type {
     IChartRenderer,
@@ -34,6 +34,10 @@ import type { VelaTheme } from '../src/core/options';
 import type { Unsubscribe } from '../src/core/util/types';
 import { registerNativeIndicator, unregisterNativeIndicator, type NativeIndicatorDescriptor, type NativeIndicatorContext } from '../src/core/native-indicators/NativeIndicator';
 import { registerChartType, unregisterChartType, type SeriesDataEngineHost } from '../src/chart-types/registry';
+import { MultiProviderFeed } from '../src/data/MultiProviderFeed';
+import { CachingDataFeed } from '../src/data/CachingDataFeed';
+import { BarStore } from '../src/data/BarStore';
+import type { DataProvider } from '../src/core/ports/DataProvider';
 
 const flush = async (): Promise<void> => {
     for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
@@ -925,6 +929,52 @@ describe('setMarket — in-place market switch', () => {
 
         await chart.setMarket({ symbol: 'CCC' }); // back to the provider path
         expect(renderer.bars[0]?.close).toBe(PRICE.CCC);
+    });
+
+    it('keeps explicit empty offline data: [] offline without calling live providers or caching feeds', async () => {
+        const getBars = vi.fn(async () => makeBars(10, 999));
+        const getSymbolInfo = vi.fn(async (ticker: string) => ({ ticker, mintick: 0.01 }));
+        const subscribe = vi.fn(() => () => {});
+        const spyProvider: DataProvider = {
+            getBars,
+            getSymbolInfo,
+            subscribe,
+            listSymbols: async () => [{ ticker: 'AAA' }],
+        };
+        const feed = new MultiProviderFeed(new BarStore());
+        await feed.registerProvider('TEST', spyProvider);
+        const renderer = new FakeRenderer();
+        const chart = make(
+            { data: makeBars(5, 100), timeframe: '60', live: true, volume: false },
+            { renderer, engines: [], dataFeed: feed },
+        );
+        await chart.ready();
+        await flush();
+        vi.clearAllMocks();
+
+        await chart.setMarket({ symbol: 'TEST:AAA', timeframe: '60', data: [] });
+        await flush();
+
+        expect(chart.market.offline).toBe(true);
+        expect(renderer.bars).toEqual([]);
+        expect(getBars).not.toHaveBeenCalled();
+        expect(getSymbolInfo).not.toHaveBeenCalled();
+        expect(subscribe).not.toHaveBeenCalled();
+
+        const innerLoad = vi.fn(async (cfg: MarketConfig) => cfg.data ?? makeBars(3, 555));
+        const innerLoadProgressive = vi.fn(async () => makeBars(3, 555));
+        const innerLoadRange = vi.fn(async () => makeBars(3, 555));
+        const store = new BarStore();
+        const caching = new CachingDataFeed(
+            { load: innerLoad, loadProgressive: innerLoadProgressive, loadRange: innerLoadRange, subscribe: () => () => {} },
+            store,
+        );
+        expect(await caching.load({ symbol: 'TEST:AAA', timeframe: '60', data: [] })).toEqual([]);
+        expect(await caching.loadProgressive({ symbol: 'TEST:AAA', timeframe: '60', data: [] }, () => {})).toEqual([]);
+        expect(innerLoad).toHaveBeenCalledTimes(2);
+        expect(innerLoadProgressive).not.toHaveBeenCalled();
+        expect(innerLoadRange).not.toHaveBeenCalled();
+        expect(store.get('TEST|AAA|60')).toBeUndefined();
     });
 
     it('a switch mid-backfill abandons the old backfill loop', async () => {

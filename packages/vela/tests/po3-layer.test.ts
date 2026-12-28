@@ -169,6 +169,83 @@ describe('buildPo3LayerData', () => {
         expect(data.candles).toHaveLength(1);
         expect(data.openLines).toEqual([]);
     });
+
+    it('uses calendar month buckets for 1M forming state across 31-day month boundaries', () => {
+        const dec01 = Date.UTC(2026, 11, 1); // 2026-12-01T00:00:00Z
+        const dec31 = Date.UTC(2026, 11, 31); // 2026-12-31T00:00:00Z
+        const jan01 = Date.UTC(2027, 0, 1); // 2027-01-01T00:00:00Z
+        const decBar = bar(dec01, 95, 108, 94, 104);
+        const janBar = bar(jan01, 104, 110, 103, 109);
+
+        const atDec31 = buildPo3LayerData({
+            htf1Spec: { tf: '1W', label: '1W' },
+            htf1Bars: [],
+            htf2Spec: { tf: '1M', label: '1M' },
+            htf2Bars: [decBar],
+            config: { countHtf1: 1, countHtf2: 1, showOpenLines: true },
+            latestMainTime: dec31,
+            live: true,
+        });
+        expect(atDec31.candles.map((c) => ({ label: c.label, forming: c.forming }))).toEqual([
+            { label: '1M*', forming: true },
+        ]);
+
+        const atJan01WithoutNewMonth = buildPo3LayerData({
+            htf1Spec: { tf: '1W', label: '1W' },
+            htf1Bars: [],
+            htf2Spec: { tf: '1M', label: '1M' },
+            htf2Bars: [decBar],
+            config: { countHtf1: 1, countHtf2: 1, showOpenLines: true },
+            latestMainTime: jan01,
+            live: true,
+        });
+        expect(atJan01WithoutNewMonth.candles.map((c) => ({ label: c.label, forming: c.forming }))).toEqual([
+            { label: '1M', forming: false },
+        ]);
+
+        const atJan01WithNewMonth = buildPo3LayerData({
+            htf1Spec: { tf: '1W', label: '1W' },
+            htf1Bars: [],
+            htf2Spec: { tf: '1M', label: '1M' },
+            htf2Bars: [decBar, janBar],
+            config: { countHtf1: 1, countHtf2: 2, showOpenLines: true },
+            latestMainTime: jan01,
+            live: true,
+        });
+        expect(atJan01WithNewMonth.candles.map((c) => ({ label: c.label, forming: c.forming }))).toEqual([
+            { label: '1M-1', forming: false },
+            { label: '1M*', forming: true },
+        ]);
+
+        vi.useFakeTimers();
+        try {
+            vi.setSystemTime(dec31);
+            const fallbackDec31 = buildPo3LayerData({
+                htf1Spec: { tf: '1W', label: '1W' },
+                htf1Bars: [],
+                htf2Spec: { tf: '1M', label: '1M' },
+                htf2Bars: [decBar],
+                config: { countHtf1: 1, countHtf2: 1, showOpenLines: false },
+            });
+            expect(fallbackDec31.candles.map((c) => ({ label: c.label, forming: c.forming }))).toEqual([
+                { label: '1M*', forming: true },
+            ]);
+
+            vi.setSystemTime(jan01);
+            const fallbackJan01 = buildPo3LayerData({
+                htf1Spec: { tf: '1W', label: '1W' },
+                htf1Bars: [],
+                htf2Spec: { tf: '1M', label: '1M' },
+                htf2Bars: [decBar],
+                config: { countHtf1: 1, countHtf2: 1, showOpenLines: false },
+            });
+            expect(fallbackJan01.candles.map((c) => ({ label: c.label, forming: c.forming }))).toEqual([
+                { label: '1M', forming: false },
+            ]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
 });
 
 describe('computePo3Layout & VPVR avoidance', () => {
@@ -702,6 +779,7 @@ describe('Po3Indicator lifecycle', () => {
 
         const fetchCalls: Array<{ tf: string; from: number | undefined; to: number | undefined }> = [];
         const liveCbs = new Map<string, (b: OHLCV) => void>();
+        const pushed: unknown[] = [];
         let mainBars = [bar(sun, 100, 105, 99, 104)];
 
         const fetchSeries = vi.fn(async (_sym: string, tf: string, range: { from?: number; to?: number }) => {
@@ -724,7 +802,7 @@ describe('Po3Indicator lifecycle', () => {
             fetchSeries,
             subscribeSeries,
             emit: vi.fn(),
-            pushData: vi.fn(),
+            pushData: (d) => pushed.push(d),
             setStatus: vi.fn(),
         };
 
@@ -747,11 +825,15 @@ describe('Po3Indicator lifecycle', () => {
         ind.onBars();
         await new Promise<void>((r) => setTimeout(r, 0));
         expect(fetchCalls.slice(3).map((c) => c.tf)).toEqual([]);
+        const dec31Month = (pushed[pushed.length - 1] as Po3LayerData).candles.find((c) => c.group === 2)!;
+        expect(dec31Month).toMatchObject({ time: Date.UTC(2026, 11, 1), label: '1M*', forming: true });
 
         mainBars = [...mainBars, bar(jan01, 108, 110, 107, 109)];
         ind.onBars();
         await new Promise<void>((r) => setTimeout(r, 0));
         expect(fetchCalls.slice(3).map((c) => c.tf)).toEqual(['1M']);
+        const jan01Month = (pushed[pushed.length - 1] as Po3LayerData).candles.find((c) => c.group === 2)!;
+        expect(jan01Month).toMatchObject({ time: Date.UTC(2026, 11, 1), label: '1M', forming: false });
 
         // Live 1W bar aligned to Monday 2027-01-04 advances liveBucketByTf and prevents duplicate refetch.
         liveCbs.get('1W')?.(bar(jan04, 109, 112, 108, 111));
