@@ -13,6 +13,7 @@ export const PLUGIN_FVG_ID = "structure.fvg" as const;
 export interface FvgParams {
   readonly minGapPct?: DecimalStr;
   readonly onlyUnfilled?: boolean;
+  readonly maxDormantZones?: number;
 }
 
 const FinDecimal = Decimal.clone({
@@ -22,7 +23,10 @@ const FinDecimal = Decimal.clone({
 
 const DEFAULT_MIN_GAP_PCT = assertDecimalStr("0");
 const MAX_GAP_PCT = assertDecimalStr("100");
-const DEFAULT_ONLY_UNFILLED = true;
+const DEFAULT_ONLY_UNFILLED = false;
+const DEFAULT_MAX_DORMANT_ZONES = 4;
+const MIN_MAX_DORMANT_ZONES = 0;
+const MAX_DORMANT_ZONES = 50;
 
 export const FVG_MANIFEST: PluginManifest = {
   id: PLUGIN_FVG_ID,
@@ -44,6 +48,14 @@ export const FVG_MANIFEST: PluginManifest = {
       label: "Only Unfilled",
       description: "When true, excludes fair value gaps completely filled by subsequent closed bars.",
       defaultValue: DEFAULT_ONLY_UNFILLED,
+    },
+    maxDormantZones: {
+      type: "integer",
+      label: "Max Dormant Zones",
+      description: "Maximum number of most recent filled fair value gaps kept as dormant context.",
+      defaultValue: DEFAULT_MAX_DORMANT_ZONES,
+      min: MIN_MAX_DORMANT_ZONES,
+      max: MAX_DORMANT_ZONES,
     },
   },
   dataRequirements: {},
@@ -72,13 +84,28 @@ export const fvgPlugin: TalariaPlugin<FvgParams, PluginComputedResult> = {
       throw new RangeError(`minGapPct must be between 0 and 100, got: ${minGapPctStr}`);
     }
     const onlyUnfilled = params.onlyUnfilled ?? DEFAULT_ONLY_UNFILLED;
+    const maxDormantZones = params.maxDormantZones ?? DEFAULT_MAX_DORMANT_ZONES;
+    if (
+      !Number.isInteger(maxDormantZones) ||
+      maxDormantZones < MIN_MAX_DORMANT_ZONES ||
+      maxDormantZones > MAX_DORMANT_ZONES
+    ) {
+      throw new RangeError(
+        `maxDormantZones must be an integer between ${MIN_MAX_DORMANT_ZONES} and ${MAX_DORMANT_ZONES}, got: ${maxDormantZones}`,
+      );
+    }
 
     const bars = ctx.bars
       .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 
-    const overlays: ChartOverlayPrimitive[] = [];
+    const activeOverlays: ChartOverlayPrimitive[] = [];
+    const dormantEntries: {
+      readonly filledTs: number;
+      readonly originTs: number;
+      readonly overlay: ChartOverlayPrimitive;
+    }[] = [];
 
     for (let i = 2; i < bars.length; i += 1) {
       const b0 = bars[i - 2]!;
@@ -102,8 +129,8 @@ export const fvgPlugin: TalariaPlugin<FvgParams, PluginComputedResult> = {
               break;
             }
           }
-          if (!onlyUnfilled || filledTs === undefined) {
-            overlays.push({
+          if (filledTs === undefined) {
+            activeOverlays.push({
               key: `fvg-bullish:${ctx.instrument.instrumentId}:${ctx.timeframe}:${b1.tsEvent}`,
               kind: "zone",
               title: `Bullish FVG (${lowerPrice}-${upperPrice})`,
@@ -113,7 +140,36 @@ export const fvgPlugin: TalariaPlugin<FvgParams, PluginComputedResult> = {
                 lowerPrice,
                 upperPrice,
                 startTs: b0.tsEvent,
-                ...(filledTs !== undefined ? { endTs: filledTs } : {}),
+              },
+            });
+          } else if (!onlyUnfilled && maxDormantZones > 0) {
+            dormantEntries.push({
+              filledTs,
+              originTs: b1.tsEvent,
+              overlay: {
+                key: `fvg-bullish:${ctx.instrument.instrumentId}:${ctx.timeframe}:${b1.tsEvent}`,
+                kind: "zone",
+                title: `Bullish FVG (${lowerPrice}-${upperPrice})`,
+                timeframe: ctx.timeframe,
+                geometry: {
+                  kind: "zone",
+                  lowerPrice,
+                  upperPrice,
+                  startTs: b0.tsEvent,
+                  endTs: filledTs,
+                },
+                lifecycle: {
+                  level: ctx.timeframe,
+                  role: "fvg",
+                  status: "dormant",
+                  reason: "Filled by closed bar",
+                  purposes: [
+                    {
+                      kind: "observation",
+                      description: "Historical filled FVG context",
+                    },
+                  ],
+                },
               },
             });
           }
@@ -130,8 +186,8 @@ export const fvgPlugin: TalariaPlugin<FvgParams, PluginComputedResult> = {
               break;
             }
           }
-          if (!onlyUnfilled || filledTs === undefined) {
-            overlays.push({
+          if (filledTs === undefined) {
+            activeOverlays.push({
               key: `fvg-bearish:${ctx.instrument.instrumentId}:${ctx.timeframe}:${b1.tsEvent}`,
               kind: "zone",
               title: `Bearish FVG (${lowerPrice}-${upperPrice})`,
@@ -141,13 +197,53 @@ export const fvgPlugin: TalariaPlugin<FvgParams, PluginComputedResult> = {
                 lowerPrice,
                 upperPrice,
                 startTs: b0.tsEvent,
-                ...(filledTs !== undefined ? { endTs: filledTs } : {}),
+              },
+            });
+          } else if (!onlyUnfilled && maxDormantZones > 0) {
+            dormantEntries.push({
+              filledTs,
+              originTs: b1.tsEvent,
+              overlay: {
+                key: `fvg-bearish:${ctx.instrument.instrumentId}:${ctx.timeframe}:${b1.tsEvent}`,
+                kind: "zone",
+                title: `Bearish FVG (${lowerPrice}-${upperPrice})`,
+                timeframe: ctx.timeframe,
+                geometry: {
+                  kind: "zone",
+                  lowerPrice,
+                  upperPrice,
+                  startTs: b0.tsEvent,
+                  endTs: filledTs,
+                },
+                lifecycle: {
+                  level: ctx.timeframe,
+                  role: "fvg",
+                  status: "dormant",
+                  reason: "Filled by closed bar",
+                  purposes: [
+                    {
+                      kind: "observation",
+                      description: "Historical filled FVG context",
+                    },
+                  ],
+                },
               },
             });
           }
         }
       }
     }
+
+    dormantEntries.sort((a, b) => a.filledTs - b.filledTs || a.originTs - b.originTs);
+    const keptDormant =
+      dormantEntries.length > maxDormantZones
+        ? dormantEntries.slice(dormantEntries.length - maxDormantZones)
+        : dormantEntries;
+
+    const overlays: ChartOverlayPrimitive[] = [
+      ...activeOverlays,
+      ...keptDormant.map((entry) => entry.overlay),
+    ];
 
     return { overlays };
   },

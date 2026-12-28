@@ -1,6 +1,7 @@
 import type { OHLCV } from '../../../core/model/ohlcv';
 
 import type { VolumeLayerData, VpvrLayerData } from '../../../core/model/volume-layers';
+import type { Po3LayerData } from '../../../core/native-indicators/po3/Po3Indicator';
 import type { PaneKind } from '../../../core/model/scene';
 import type { IndicatorModel, PaneAxisBand } from '../../../core/model/indicator';
 import type { PriceStyle } from '../../../core/options';
@@ -142,6 +143,8 @@ export class SceneGraph {
     readonly nativePending = new Map<string, ReadonlyArray<readonly [number, number]>>();
     /** VPVR-layer config pushed by the VPVR native indicator (null ⇒ layer off). Ephemeral. */
     vpvrLayer: VpvrLayerData | null = null;
+    /** PO3 HTF candles payload pushed by the PO3 native indicator (null ⇒ layer off). Ephemeral. */
+    po3Layer: Po3LayerData | null = null;
     crosshair: { x: number; y: number } | null = null;
     /** Runtime override of the crosshair's lines and style (the `crosshairOverride` feature). Ephemeral. */
     crosshairOverride: CrosshairOverride | null = null;

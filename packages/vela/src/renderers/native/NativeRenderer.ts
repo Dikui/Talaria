@@ -32,6 +32,7 @@ import type { FormatSurface } from '../../core/format/types';
 import { isSameBar, isNewerBar, type OHLCV } from '../../core/model/ohlcv';
 import type { Millis } from '../../core/model/time';
 import type { VolumeLayerData, VpvrLayerData } from '../../core/model/volume-layers';
+import type { Po3LayerData } from '../../core/native-indicators/po3/Po3Indicator';
 import type { Pane } from '../../core/model/scene';
 import type { IndicatorModel, PaneAxisBand } from '../../core/model/indicator';
 import type { ScenePatch } from '../../core/model/patch';
@@ -104,10 +105,11 @@ import { rasterizeOverlay } from '../shared/dom-raster';
 import type { HostSettingsSection } from './chrome/SettingsDialog';
 import { settingsIdCatalog } from './chrome/settings-visibility';
 import { VpvrRenderer } from './vpvr/VpvrRenderer';
+import { Po3Renderer } from './po3/Po3Renderer';
+import { computeVpvrReserveWidth } from './po3/paintPo3';
 import { DARK_THEME, LIGHT_THEME, registeredThemeIdOf } from '../../core/theme';
 import { isDarkColor } from '../../core/color';
 import { iconAt } from '../../core/icons';
-import { BEARISH, BULLISH } from '../../core/palette';
 import { applyChromeTokens } from '../shared/theme-tokens';
 
 /** A vertically-scalable window: a pane's master scale or a merged indicator's own scale.
@@ -214,6 +216,7 @@ export class NativeRenderer implements IChartRenderer {
     private dataCanvas!: HTMLCanvasElement;
     private volumeCanvas!: HTMLCanvasElement; // bottom-anchored volume columns above grid/candles
     private vpvrCanvas!: HTMLCanvasElement; // visible-range volume profile (above candles, right edge)
+    private po3Canvas!: HTMLCanvasElement; // PO3 higher-timeframe candles (above candles, left of VPVR)
     private chromeCanvas!: HTMLCanvasElement;
     private drawingsCanvas!: HTMLCanvasElement;
     private cursorCanvas!: HTMLCanvasElement;
@@ -247,6 +250,7 @@ export class NativeRenderer implements IChartRenderer {
     /** Host-supplied mark shown INSTEAD of the built-in one (`attribution: '<html>'`). */
     private attributionHtml: string | null = null;
     private readonly vpvrRenderer = new VpvrRenderer();
+    private readonly po3Renderer = new Po3Renderer();
     private resizeObserver: ResizeObserver | null = null;
     private dprMedia: MediaQueryList | null = null;
     /** Plot size in INTEGER device px, as last reported by the resize observer's
@@ -310,9 +314,9 @@ export class NativeRenderer implements IChartRenderer {
     private readonly animScroll = new EaseSetting(SCROLL_EASE_DEFAULT_MS); // scroll-to-latest / panBy glide
     private readonly animAutoscale = new EaseSetting(AUTOSCALE_EASE_DEFAULT_MS); // autoscale glide during zoom/fling
     private readonly animLiveBar = new EaseSetting(LIVE_BAR_EASE_DEFAULT_MS, 0); // forming-bar OHLC glide; ships off
-    // Brand default candles.
-    private candleUp = BULLISH;
-    private candleDown = BEARISH;
+    // Default candles follow the built-in dark theme.
+    private candleUp = DARK_THEME.upColor;
+    private candleDown = DARK_THEME.downColor;
     // ── intro reveal (plays once when candles first appear) ──
     private intro: IntroAnimation = { style: 'settle', duration: INTRO_DURATION_DEFAULT_MS };
     private introOnStyle: IntroStyle = 'settle'; // the style the config's on/off switch restores
@@ -345,6 +349,8 @@ export class NativeRenderer implements IChartRenderer {
     private volumeHidden = false; // …but hidden via its legend eye (config kept)
     private vpvrActive = false; // a VPVR native indicator is mounted
     private vpvrHidden = false; // …but hidden via its legend eye (config kept)
+    private po3Active = false; // a PO3 native indicator is mounted
+    private po3Hidden = false; // …but hidden via its legend eye (config kept)
 
     // ── live (forming) bar easing: the last bar's high/low/close glide toward each tick instead of snapping ──
     private liveEaseTime = 0; // open-time of the bar currently being eased (0 = none)
@@ -754,6 +760,9 @@ export class NativeRenderer implements IChartRenderer {
             this.scheduler?.invalidate(InvalidateLevel.Light);
         } else if (type === 'vpvr') {
             this.scene.vpvrLayer = (data as VpvrLayerData | undefined) ?? null;
+            this.scheduler?.invalidate(InvalidateLevel.Light);
+        } else if (type === 'po3') {
+            this.scene.po3Layer = (data as Po3LayerData | undefined) ?? null;
             this.scheduler?.invalidate(InvalidateLevel.Light);
         } else if (type.endsWith('-pending')) {
             // The loading protocol of an SDK layer channel: `<id>-pending` = ranges still on their way.
@@ -1572,6 +1581,9 @@ export class NativeRenderer implements IChartRenderer {
         // the candles (it reads over them, translucent) but below the chrome/axes.
         this.vpvrCanvas = this.createPlotCanvas();
 
+        // L0.65 PO3: right-anchored higher-timeframe candles, shifting left of VPVR when visible.
+        this.po3Canvas = this.createPlotCanvas();
+
         // L1 chrome (canvas2d): Pine drawings + axes + current-price line. Transparent,
         // above the geometry layer (so the GL backend never has to rasterize text).
         this.chromeCanvas = this.createPlotCanvas();
@@ -1609,7 +1621,7 @@ export class NativeRenderer implements IChartRenderer {
         this.extLayers = rendererLayers().map((def) => ({ def, instance: def.create(), canvas: this.createPlotCanvas(), channel: def.id, owner: null }));
         const below = this.extLayers.filter((l) => l.def.placement === 'below-data').map((l) => l.canvas);
         const above = this.extLayers.filter((l) => l.def.placement !== 'below-data').map((l) => l.canvas);
-        this.plot.append(this.backdropCanvas, ...below, this.dataCanvas, this.volumeCanvas, this.vpvrCanvas, ...above, this.chromeCanvas, this.drawingsCanvas, this.shadeRightEl, this.cursorCanvas, this.overlayRoot);
+        this.plot.append(this.backdropCanvas, ...below, this.dataCanvas, this.volumeCanvas, this.vpvrCanvas, this.po3Canvas, ...above, this.chromeCanvas, this.drawingsCanvas, this.shadeRightEl, this.cursorCanvas, this.overlayRoot);
         this.layerOrderSig = ''; // recomputed on the first data frame (owned layers follow their indicator's z)
         this.wrapper.appendChild(this.plot);
         this.factoryConfig = this.getConfig();
@@ -1625,6 +1637,7 @@ export class NativeRenderer implements IChartRenderer {
         this.backdropRenderer.mount(this.backdropCanvas);
         this.volumeRenderer.mount(this.volumeCanvas);
         this.vpvrRenderer.mount(this.vpvrCanvas);
+        this.po3Renderer.mount(this.po3Canvas);
         for (const l of this.extLayers) l.instance.mount(l.canvas);
         // Indicators mounted before the renderer (a re-mount) bring their dedicated layers back.
         for (const m of this.scene.indicators.values()) this.ensureInstanceLayer(m);
@@ -2116,6 +2129,7 @@ export class NativeRenderer implements IChartRenderer {
         this.backdropRenderer.destroy();
         this.volumeRenderer.destroy();
         this.vpvrRenderer.destroy();
+        this.po3Renderer.destroy();
         this.backend.destroy();
         this.chrome.destroy();
         this.crosshairLayer.destroy();
@@ -2453,6 +2467,9 @@ export class NativeRenderer implements IChartRenderer {
         } else if (model.native?.type === 'vpvr') {
             this.vpvrActive = true; // the VPVR layer follows the indicator's presence
             this.vpvrHidden = false;
+        } else if (model.native?.type === 'po3') {
+            this.po3Active = true; // the PO3 layer follows the indicator's presence
+            this.po3Hidden = false;
         }
         if (model.ownScale) this.refreshAxisWidth();
         this.syncLegendOrder();
@@ -2487,6 +2504,10 @@ export class NativeRenderer implements IChartRenderer {
             this.vpvrActive = false; // tear down the VPVR layer with the indicator
             this.vpvrHidden = false;
             this.scene.vpvrLayer = null;
+        } else if (nativeType === 'po3') {
+            this.po3Active = false; // tear down the PO3 layer with the indicator
+            this.po3Hidden = false;
+            this.scene.po3Layer = null;
         }
         this.scene.indicators.delete(handle.id);
         this.dropInstanceLayer(handle.id);
@@ -2542,9 +2563,10 @@ export class NativeRenderer implements IChartRenderer {
         // Layer-drawn natives have no series in the scene — suppress/restore their layer instead of
         // dropping the model (kept so the layer stays identifiable + its data survives the hide).
         const nativeType = this.scene.indicators.get(handle.id)?.native?.type;
-        if (nativeType === 'volume' || nativeType === 'vpvr') {
+        if (nativeType === 'volume' || nativeType === 'vpvr' || nativeType === 'po3') {
             if (nativeType === 'volume') this.volumeHidden = !visible;
-            else this.vpvrHidden = !visible;
+            else if (nativeType === 'vpvr') this.vpvrHidden = !visible;
+            else this.po3Hidden = !visible;
             this.inputsUI.setVisible(handle.id, visible);
             this.scheduler.invalidate(InvalidateLevel.Full);
             return;
@@ -3773,14 +3795,29 @@ export class NativeRenderer implements IChartRenderer {
                 bounds: volumePane.bounds,
                 fillPane: volumePane.kind !== 'price',
             });
+            const vpvrVisible = this.vpvrActive && !this.vpvrHidden;
             this.vpvrRenderer.render({
                 bars: this.scene.bars,
                 data: this.scene.vpvrLayer,
-                visible: this.vpvrActive && !this.vpvrHidden,
+                visible: vpvrVisible,
                 coords: this.coords,
                 scale: pane.scale,
                 bounds: pane.bounds,
                 theme: this.theme,
+            });
+            const vpvrReserveWidth = computeVpvrReserveWidth(
+                this.coords.width,
+                this.scene.vpvrLayer?.widthFrac,
+                vpvrVisible && this.scene.vpvrLayer !== null && this.scene.bars.length > 0,
+            );
+            this.po3Renderer.render({
+                data: this.scene.po3Layer,
+                visible: this.po3Active && !this.po3Hidden,
+                coords: this.coords,
+                scale: pane.scale,
+                bounds: pane.bounds,
+                theme: this.theme,
+                vpvrReserveWidth,
             });
             // SDK renderer layers: shared paint cycle, own channel data, own canvas. Each
             // paints on its OWNING indicator's pane (the volume layer's rule, generalized) —
@@ -4203,8 +4240,8 @@ export class NativeRenderer implements IChartRenderer {
         for (const cb of this.configChangedCbs) cb();
     }
 
-    /** The pane a bespoke-layer native indicator (volume/vpvr) currently lives in (null = not mounted). */
-    private nativeLayerPane(type: 'volume' | 'vpvr'): PaneNode | null {
+    /** The pane a bespoke-layer native indicator (volume/vpvr/po3) currently lives in (null = not mounted). */
+    private nativeLayerPane(type: 'volume' | 'vpvr' | 'po3'): PaneNode | null {
         for (const m of this.scene.indicators.values()) {
             if (m.native?.type === type) return this.scene.panes.get(m.paneId ?? PRICE_PANE_ID) ?? null;
         }
@@ -4299,11 +4336,11 @@ export class NativeRenderer implements IChartRenderer {
         return { below: below.map((id) => byId.get(id)!), above: above.map((id) => byId.get(id)!) };
     }
 
-    /** The full canvas pile in paint order (backdrop + layers + data/volume/vpvr) — what
+    /** The full canvas pile in paint order (backdrop + layers + data/volume/vpvr/po3) — what
      *  the DOM stacking and the screenshot compositor must both follow. */
     private canvasPile(): HTMLCanvasElement[] {
         const { below, above } = this.orderedLayerCanvases();
-        return [this.backdropCanvas, ...below, this.dataCanvas, this.volumeCanvas, this.vpvrCanvas, ...above];
+        return [this.backdropCanvas, ...below, this.dataCanvas, this.volumeCanvas, this.vpvrCanvas, this.po3Canvas, ...above];
     }
 
     /** Re-slot the SDK layer canvases in the plot when the computed order changed (a z
@@ -4707,6 +4744,7 @@ export class NativeRenderer implements IChartRenderer {
         size(this.volumeCanvas);
         for (const l of this.extLayers) size(l.canvas);
         size(this.vpvrCanvas);
+        size(this.po3Canvas);
         size(this.chromeCanvas);
         size(this.drawingsCanvas);
         size(this.cursorCanvas);

@@ -283,7 +283,7 @@ describe("DrawingBridge", () => {
     expect(updatedDrawings).toHaveLength(1);
     expect(updatedDrawings[0]!.id).toBe(originalDrawingId);
     expect(updatedDrawings[0]!.style.lineStyle).toBe("solid");
-    expect(updatedDrawings[0]!.style.lineColor).toBe("#f59e0b");
+    expect(updatedDrawings[0]!.style.lineColor).toBe("#c87a3b");
     expect(bridge.getOverlayIdForDrawing(originalDrawingId)).toBe("ov-human-det-lvl-1");
   });
 
@@ -746,7 +746,7 @@ describe("DrawingBridge", () => {
         createdAt: 1_700_000_000_000,
       },
     });
-    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#f59e0b");
+    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#c87a3b");
     await bridge.getPendingMutations();
     bridge.syncOverlays(serverOverlays, ctx);
     expect(bridge.getToolbarState().canUndo).toBe(true);
@@ -764,7 +764,7 @@ describe("DrawingBridge", () => {
     // 3. Redo create in ONE step -> restores amber style & calls onRestoreOverlay
     bridge.redo();
     expect(chart.drawings.all()).toHaveLength(1);
-    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#f59e0b");
+    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#c87a3b");
     expect(bridge.getToolbarState().canRedo).toBe(false);
     expect(bridge.getToolbarState().canUndo).toBe(true);
     await bridge.getPendingMutations();

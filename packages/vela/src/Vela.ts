@@ -26,6 +26,7 @@ import { MultiProviderFeed } from './data/MultiProviderFeed';
 import { registerBuiltinChartTypes } from './chart-types/builtins';
 import { registerVolume } from './core/native-indicators/volume';
 import { registerVpvr } from './core/native-indicators/vpvr';
+import { registerPo3 } from './core/native-indicators/po3';
 import { registerClassicIndicators } from './core/native-indicators/classics';
 import { LocaleState, pickLocalization } from './core/i18n/translator';
 import type { LocalizationOptions, Translator } from './core/i18n/types';
@@ -76,6 +77,7 @@ export class Vela {
         registerBuiltinChartTypes(); // built-in chart types through the public SDK registry (idempotent)
         registerVolume(); // register the built-in native indicators (idempotent)
         registerVpvr();
+        registerPo3();
         registerClassicIndicators();
         const element = resolveElement(container);
         const theme = resolveTheme(options.theme);

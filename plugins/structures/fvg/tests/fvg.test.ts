@@ -4,7 +4,12 @@
  * Scale: small | Kind: spec
  */
 import { describe, expect, it } from "vitest";
-import { assertDecimalStr, type BarRecord, type PointInTimeView } from "@talaria/types";
+import {
+  assertDecimalStr,
+  OverlayLifecycleSchema,
+  type BarRecord,
+  type PointInTimeView,
+} from "@talaria/types";
 import { createPluginReadonlyContext } from "@talaria/plugin-sdk";
 import { fvgPlugin, PLUGIN_FVG_ID } from "../src/index.js";
 
@@ -50,11 +55,17 @@ function makeView(
 }
 
 describe("@talaria/plugin-fvg", () => {
-  it("exposes valid manifest with minGapPct '0' and onlyUnfilled true", () => {
+  it("exposes valid manifest with minGapPct '0', onlyUnfilled false, and maxDormantZones 4", () => {
     expect(fvgPlugin.manifest.id).toBe(PLUGIN_FVG_ID);
     expect(fvgPlugin.manifest.kind).toBe("structure");
     expect(fvgPlugin.manifest.paramsSchema.minGapPct?.defaultValue).toBe("0");
-    expect(fvgPlugin.manifest.paramsSchema.onlyUnfilled?.defaultValue).toBe(true);
+    expect(fvgPlugin.manifest.paramsSchema.onlyUnfilled?.defaultValue).toBe(false);
+    expect(fvgPlugin.manifest.paramsSchema.maxDormantZones?.defaultValue).toBe(4);
+    expect(fvgPlugin.manifest.paramsSchema.maxDormantZones).toMatchObject({
+      type: "integer",
+      min: 0,
+      max: 50,
+    });
   });
 
   it("detects bullish and bearish 3-bar fair value gaps and filters by minGapPct", () => {
@@ -96,7 +107,7 @@ describe("@talaria/plugin-fvg", () => {
     expect(filteredRes.overlays?.[0]?.key).toContain("fvg-bullish");
   });
 
-  it("excludes filled FVGs when onlyUnfilled is true and includes them with endTs when false", () => {
+  it("keeps filled FVGs as dormant by default, honors onlyUnfilled: true and maxDormantZones: 0", () => {
     // Bullish FVG [100, 105] on bars 0..2, filled on bar 3 (low=99 <= 100)
     const view = makeView([
       ["98", "100", "95", "99"],
@@ -106,18 +117,99 @@ describe("@talaria/plugin-fvg", () => {
     ]);
 
     const ctx = createPluginReadonlyContext(view);
-    const unfilledRes = fvgPlugin.compute(ctx, { onlyUnfilled: true });
-    expect(unfilledRes.overlays).toEqual([]);
-
-    const allRes = fvgPlugin.compute(ctx, { onlyUnfilled: false });
-    expect(allRes.overlays).toHaveLength(1);
-    expect(allRes.overlays?.[0]?.geometry).toEqual({
+    const defaultRes = fvgPlugin.compute(ctx, {});
+    expect(defaultRes.overlays).toHaveLength(1);
+    const dormant = defaultRes.overlays?.[0];
+    expect(dormant?.geometry).toEqual({
       kind: "zone",
       lowerPrice: "100",
       upperPrice: "105",
       startTs: 1_700_000_000_000,
       endTs: 1_700_000_000_000 + 3 * 900_000,
     });
+    expect(OverlayLifecycleSchema.parse(dormant?.lifecycle)).toEqual({
+      level: "15m",
+      role: "fvg",
+      status: "dormant",
+      reason: "Filled by closed bar",
+      purposes: [
+        {
+          kind: "observation",
+          description: "Historical filled FVG context",
+        },
+      ],
+    });
+
+    const unfilledRes = fvgPlugin.compute(ctx, { onlyUnfilled: true });
+    expect(unfilledRes.overlays).toEqual([]);
+
+    const zeroDormantRes = fvgPlugin.compute(ctx, { maxDormantZones: 0 });
+    expect(zeroDormantRes.overlays).toEqual([]);
+  });
+
+  it("retains only the most recent maxDormantZones filled FVGs ordered by filledTs then originTs", () => {
+    // 6 sequentially filled bullish FVGs across bars 0..29 (5 bars each; bar 4 bridges overlaps cleanly)
+    const candles: [string, string, string, string][] = [];
+    for (let i = 0; i < 6; i += 1) {
+      candles.push(
+        ["98", "100", "95", "99"],
+        ["99", "108", "99", "107"],
+        ["107", "112", "105", "110"],
+        ["110", "110", "99", "101"],
+        ["101", "105", "99", "99"],
+      );
+    }
+    const ctx = createPluginReadonlyContext(makeView(candles));
+
+    const defaultRes = fvgPlugin.compute(ctx, {});
+    expect(defaultRes.overlays).toHaveLength(4);
+    expect(
+      defaultRes.overlays?.map((o) => (o.geometry.kind === "zone" ? o.geometry.endTs : undefined)),
+    ).toEqual([
+      1_700_000_000_000 + 13 * 900_000,
+      1_700_000_000_000 + 18 * 900_000,
+      1_700_000_000_000 + 23 * 900_000,
+      1_700_000_000_000 + 28 * 900_000,
+    ]);
+    for (const overlay of defaultRes.overlays ?? []) {
+      const parsed = OverlayLifecycleSchema.parse(overlay.lifecycle);
+      expect(parsed.status).toBe("dormant");
+      expect(parsed.purposes.length).toBeGreaterThan(0);
+    }
+
+    const cappedRes = fvgPlugin.compute(ctx, { maxDormantZones: 2 });
+    expect(cappedRes.overlays).toHaveLength(2);
+    expect(
+      cappedRes.overlays?.map((o) => (o.geometry.kind === "zone" ? o.geometry.endTs : undefined)),
+    ).toEqual([
+      1_700_000_000_000 + 23 * 900_000,
+      1_700_000_000_000 + 28 * 900_000,
+    ]);
+
+    // Tie-break on identical filledTs by b1.tsEvent:
+    // Bullish FVG #1: b0=[98,100,95,99], b1=[99,108,99,107], b2=[107,112,105,110] -> [100,105]
+    // Bullish FVG #2: b3=[108,118,108,116], b4=[116,120,115,119] -> [112,115]
+    // Bar 5 crashes to low=99, filling BOTH on bar 5!
+    const tieCtx = createPluginReadonlyContext(
+      makeView([
+        ["98", "100", "95", "99"],
+        ["99", "108", "99", "107"],
+        ["107", "112", "105", "110"],
+        ["108", "118", "108", "116"],
+        ["116", "120", "115", "119"],
+        ["119", "119", "99", "100"],
+      ]),
+    );
+    const tieRes = fvgPlugin.compute(tieCtx, { maxDormantZones: 1 });
+    expect(tieRes.overlays).toHaveLength(1);
+    expect(tieRes.overlays?.[0]?.key).toContain(String(1_700_000_000_000 + 3 * 900_000));
+    expect(tieRes.overlays?.[0]?.geometry).toMatchObject({
+      endTs: 1_700_000_000_000 + 5 * 900_000,
+    });
+
+    expect(() => fvgPlugin.compute(ctx, { maxDormantZones: -1 })).toThrow(RangeError);
+    expect(() => fvgPlugin.compute(ctx, { maxDormantZones: 51 })).toThrow(RangeError);
+    expect(() => fvgPlugin.compute(ctx, { maxDormantZones: 1.5 })).toThrow(RangeError);
   });
 
   it("respects cutoffTs and never peeks at bars after cutoffTs", () => {

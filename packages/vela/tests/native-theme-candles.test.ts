@@ -4,7 +4,6 @@
 // stays. Real charts on the native renderer, painting into the canvas stand-in.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { DARK_THEME, Vela } from '../src/index';
-import { BEARISH, BULLISH } from '../src/core/palette';
 import type { OHLCV } from '../src/core/model/ohlcv';
 import type { ChartConfig } from '../src/renderers/native/core/chartConfig';
 import { installCanvasStandIn } from './support/canvas-stand-in';
@@ -45,7 +44,7 @@ const candles = (c: Vela) => config(c).candles;
 describe('a theme’s candle colors', () => {
     it('color the candles of a chart that names no candle colors', () => {
         expect(candles(chart({ theme: OCEAN }))).toMatchObject({ upColor: '#00aaff', downColor: '#ff00aa', wickUpColor: '#00aaff' });
-        expect(candles(chart({}))).toMatchObject({ upColor: BULLISH, downColor: BEARISH });
+        expect(candles(chart({}))).toMatchObject({ upColor: DARK_THEME.upColor, downColor: DARK_THEME.downColor });
     });
 
     it('give way to the upColor and downColor options', () => {
@@ -60,7 +59,7 @@ describe('a theme’s candle colors', () => {
         expect([upColor, borderUpColor, downColor, wickDownColor]).toEqual(['#00aaff', '#00aaff', '#ff00aa', '#ff00aa']);
         expect(config(c).bars).toEqual({ upColor: '#00aaff', downColor: '#ff00aa' });
         c.setTheme('dark');
-        expect(candles(c)).toMatchObject({ upColor: BULLISH, downColor: BEARISH });
+        expect(candles(c)).toMatchObject({ upColor: DARK_THEME.upColor, downColor: DARK_THEME.downColor });
     });
 
     it('leave a candle color someone chose', () => {
@@ -69,6 +68,6 @@ describe('a theme’s candle colors', () => {
         c.setTheme(OCEAN);
         expect(candles(c)).toMatchObject({ upColor: '#123456', downColor: '#ff00aa' });
         c.setTheme('dark');
-        expect(candles(c)).toMatchObject({ upColor: '#123456', downColor: BEARISH });
+        expect(candles(c)).toMatchObject({ upColor: '#123456', downColor: DARK_THEME.downColor });
     });
 });

@@ -1658,6 +1658,11 @@ export interface VelaCoreMessageCatalog {
     'indicator.pivotPoints.supportColor': string;
     'indicator.pivotPoints.supportColor.tooltip': string;
     'indicator.pivotPoints.title': string;
+    'indicator.po3.countHtf1': string;
+    'indicator.po3.countHtf2': string;
+    'indicator.po3.shortTitle': string;
+    'indicator.po3.showOpenLines': string;
+    'indicator.po3.title': string;
     'indicator.positiveVolumeIndex.base': string;
     'indicator.positiveVolumeIndex.base.tooltip': string;
     'indicator.positiveVolumeIndex.shortTitle': string;

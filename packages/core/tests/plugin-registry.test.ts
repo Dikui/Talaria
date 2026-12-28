@@ -80,7 +80,8 @@ describe("PluginRegistry", () => {
     });
     expect(registry.validateParams("structure.fvg", {})).toEqual({
       minGapPct: "0",
-      onlyUnfilled: true,
+      onlyUnfilled: false,
+      maxDormantZones: 4,
     });
 
     expect(registry.validateParams("structure.bos-choch", {})).toEqual({

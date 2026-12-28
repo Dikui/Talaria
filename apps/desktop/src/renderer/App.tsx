@@ -1,6 +1,6 @@
 import { matchesOverlayView, type OverlayView } from "../chart/overlay-lifecycle.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Bell, Languages, Moon, RefreshCw, Settings, Sun } from "lucide-react";
+import { Bell, Languages, Monitor, Moon, RefreshCw, Settings, Sun } from "lucide-react";
 import {
   DEFAULT_DESKTOP_NOTIFICATION_CONFIG,
   NOOP_HEALTH_READER,
@@ -679,10 +679,72 @@ const RECOVER_MARKET_MIN_INTERVAL_MS = 5_000;
 const FEED_RECOVERED_RECHECK_DELAY_MS = 1_000;
 const AUTO_HEAL_DELAYS_MS = [3_000, 15_000, 45_000] as const;
 
+export type ThemePreference = "system" | "dark" | "light";
+
+export const THEME_PREFERENCE_STORAGE_KEY = "talaria.workbench.themePreference";
+
+export function resolveSystemTheme(): WorkbenchTheme {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return "dark";
+  }
+  try {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  } catch {
+    return "dark";
+  }
+}
+
+export function resolveInitialThemePreference(
+  explicitTheme?: WorkbenchTheme,
+): ThemePreference {
+  if (explicitTheme === "dark" || explicitTheme === "light") {
+    return explicitTheme;
+  }
+  try {
+    const stored = globalThis.window?.localStorage?.getItem(THEME_PREFERENCE_STORAGE_KEY);
+    if (stored === "system" || stored === "dark" || stored === "light") {
+      return stored;
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+  return "system";
+}
+
+export function resolveEffectiveTheme(
+  preference: ThemePreference,
+  systemTheme: WorkbenchTheme,
+): WorkbenchTheme {
+  return preference === "system" ? systemTheme : preference;
+}
+
+export function nextThemePreference(
+  prev: ThemePreference,
+  systemTheme: WorkbenchTheme = resolveSystemTheme(),
+): ThemePreference {
+  if (systemTheme === "dark") {
+    if (prev === "system") return "light";
+    if (prev === "light") return "dark";
+    return "system";
+  }
+  if (prev === "system") return "dark";
+  if (prev === "dark") return "light";
+  return "system";
+}
+
+export function persistThemePreference(preference: ThemePreference): void {
+  try {
+    globalThis.window?.localStorage?.setItem(THEME_PREFERENCE_STORAGE_KEY, preference);
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
+
 export interface AppProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly initialKeepDaemonOnClose?: boolean;
   readonly initialLocale?: WorkbenchLocale;
+  readonly initialTheme?: WorkbenchTheme;
   readonly canMountWorkspace?: VelaWorkbenchHostProps["canMountWorkspace"];
   readonly createWorkspace?: VelaWorkbenchHostProps["createWorkspace"];
 }
@@ -691,6 +753,7 @@ export function App({
   gatewayClient,
   initialKeepDaemonOnClose = true,
   initialLocale,
+  initialTheme,
   canMountWorkspace,
   createWorkspace,
 }: AppProps) {
@@ -703,7 +766,11 @@ export function App({
   const [downloadPreselectInstrument, setDownloadPreselectInstrument] = useState<Instrument | null>(
     null,
   );
-  const [theme, setTheme] = useState<WorkbenchTheme>("dark");
+  const [themePreference, setThemePreference] = useState<ThemePreference>(() =>
+    resolveInitialThemePreference(initialTheme),
+  );
+  const [systemTheme, setSystemTheme] = useState<WorkbenchTheme>(() => resolveSystemTheme());
+  const theme: WorkbenchTheme = resolveEffectiveTheme(themePreference, systemTheme);
   const hasMacosTitleBarInset =
     typeof window !== "undefined" && Boolean(window.talariaBridge?.macosTitleBarInset);
   const [isWindowFullScreen, setIsWindowFullScreen] = useState<boolean>(false);
@@ -712,7 +779,11 @@ export function App({
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return false;
     }
-    return window.matchMedia("(max-width: 639px)").matches;
+    try {
+      return window.matchMedia("(max-width: 639px)").matches;
+    } catch {
+      return false;
+    }
   });
   const [alertsUnreadCount, setAlertsUnreadCount] = useState<number>(0);
   const [locale, setLocaleState] = useState<WorkbenchLocale>(() =>
@@ -2539,9 +2610,40 @@ export function App({
     }
   }, [locale, messages.documentTitle]);
 
-  const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    try {
+      const mql = window.matchMedia("(prefers-color-scheme: dark)");
+      const sync = (matches: boolean) => {
+        setSystemTheme(matches ? "dark" : "light");
+      };
+      sync(mql.matches);
+      const onChange = (event: MediaQueryListEvent) => {
+        sync(event.matches);
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onChange);
+        return () => mql.removeEventListener("change", onChange);
+      }
+      if (typeof mql.addListener === "function") {
+        mql.addListener(onChange);
+        return () => mql.removeListener(onChange);
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
   }, []);
+
+  const toggleTheme = useCallback(() => {
+    setThemePreference((prev) => {
+      const next = nextThemePreference(prev, systemTheme);
+      persistThemePreference(next);
+      return next;
+    });
+  }, [systemTheme]);
 
   useEffect(() => {
     if (typeof document !== "undefined") {
@@ -4467,17 +4569,21 @@ export function App({
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
       return;
     }
-    const mql = window.matchMedia("(max-width: 639px)");
-    const onChange = (event: MediaQueryListEvent) => {
-      setIsNarrowViewport(event.matches);
-    };
-    setIsNarrowViewport(mql.matches);
-    if (typeof mql.addEventListener === "function") {
-      mql.addEventListener("change", onChange);
-      return () => mql.removeEventListener("change", onChange);
+    try {
+      const mql = window.matchMedia("(max-width: 639px)");
+      const onChange = (event: MediaQueryListEvent) => {
+        setIsNarrowViewport(event.matches);
+      };
+      setIsNarrowViewport(mql.matches);
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onChange);
+        return () => mql.removeEventListener("change", onChange);
+      }
+      mql.addListener(onChange);
+      return () => mql.removeListener(onChange);
+    } catch {
+      return undefined;
     }
-    mql.addListener(onChange);
-    return () => mql.removeListener(onChange);
   }, []);
 
   const handleNotificationNavigation = useCallback(
@@ -5621,6 +5727,7 @@ export function App({
       <div
         className={`workbench-shell theme-${theme}${hasMacosTitleBarInset ? " has-macos-titlebar-inset" : ""}${isWindowFullScreen ? " is-window-fullscreen" : ""}`}
         data-workbench-theme={theme}
+        data-theme-preference={themePreference}
         data-workbench-locale={locale}
         data-workspace-mode={activeWorkspaceMode}
       >
@@ -5851,18 +5958,59 @@ export function App({
                     type="button"
                     className="settings-menu-action"
                     data-testid="settings-theme-btn"
+                    data-theme-preference={themePreference}
+                    aria-label={(() => {
+                      const next = nextThemePreference(themePreference, systemTheme);
+                      if (locale === "zh-CN") {
+                        const currentLabel =
+                          themePreference === "system"
+                            ? `跟随系统（当前${theme === "dark" ? "深色" : "浅色"}）`
+                            : themePreference === "dark"
+                              ? "深色"
+                              : "浅色";
+                        const nextLabel =
+                          next === "light" ? "浅色" : next === "dark" ? "深色" : "跟随系统";
+                        return `外观主题：${currentLabel}，点击切换为${nextLabel}`;
+                      }
+                      const currentLabel =
+                        themePreference === "system"
+                          ? `System (${theme === "dark" ? "Dark" : "Light"})`
+                          : themePreference === "dark"
+                            ? "Dark"
+                            : "Light";
+                      const nextLabel =
+                        next === "light" ? "Light" : next === "dark" ? "Dark" : "System";
+                      return `Theme: ${currentLabel}, click to switch to ${nextLabel}`;
+                    })()}
+                    title={
+                      locale === "zh-CN"
+                        ? systemTheme === "dark"
+                          ? "循环切换：跟随系统 → 浅色 → 深色"
+                          : "循环切换：跟随系统 → 深色 → 浅色"
+                        : systemTheme === "dark"
+                          ? "Cycle theme: System → Light → Dark"
+                          : "Cycle theme: System → Dark → Light"
+                    }
                     onClick={toggleTheme}
                   >
                     <span className="settings-menu-action-label">
-                      {theme === "dark" ? (
-                        <Sun size={13} aria-hidden="true" />
-                      ) : (
+                      {themePreference === "system" ? (
+                        <Monitor size={13} aria-hidden="true" />
+                      ) : themePreference === "dark" ? (
                         <Moon size={13} aria-hidden="true" />
+                      ) : (
+                        <Sun size={13} aria-hidden="true" />
                       )}
                       <span>{messages.settingsThemeLabel}</span>
                     </span>
                     <span className="settings-menu-action-value">
-                      {theme === "dark" ? messages.lightMode : messages.darkMode}
+                      {themePreference === "system"
+                        ? locale === "zh-CN"
+                          ? `跟随系统 · ${theme === "dark" ? "深色" : "浅色"}`
+                          : `System · ${theme === "dark" ? "Dark" : "Light"}`
+                        : themePreference === "dark"
+                          ? messages.darkMode
+                          : messages.lightMode}
                     </span>
                   </button>
                   <button

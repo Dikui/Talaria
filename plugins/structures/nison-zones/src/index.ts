@@ -25,6 +25,7 @@ export interface NisonZonesParams {
   readonly minWindowPct?: DecimalStr;
   readonly onlyActive?: boolean;
   readonly maxActiveZones?: number;
+  readonly maxDormantZones?: number;
 }
 
 const FinDecimal = Decimal.clone({
@@ -45,8 +46,9 @@ const DEFAULT_MIN_BODY_RANGE_RATIO = assertDecimalStr("0.65");
 const DEFAULT_MIN_ATR_MULT = assertDecimalStr("0.8");
 const DEFAULT_ATR_LENGTH = 14;
 const DEFAULT_MIN_WINDOW_PCT = assertDecimalStr("0.1");
-const DEFAULT_ONLY_ACTIVE = true;
+const DEFAULT_ONLY_ACTIVE = false;
 const DEFAULT_MAX_ACTIVE_ZONES = 12;
+const DEFAULT_MAX_DORMANT_ZONES = 4;
 
 interface ResolvedNisonZonesParams {
   readonly marketMode: NisonMarketMode;
@@ -60,6 +62,7 @@ interface ResolvedNisonZonesParams {
   readonly minWindowPct: InstanceType<typeof FinDecimal>;
   readonly onlyActive: boolean;
   readonly maxActiveZones: number;
+  readonly maxDormantZones: number;
 }
 
 interface ZoneEntry {
@@ -106,10 +109,12 @@ function resolveParams(params: NisonZonesParams = {}): ResolvedNisonZonesParams 
   const atrLength = params.atrLength ?? DEFAULT_ATR_LENGTH;
   const onlyActive = params.onlyActive ?? DEFAULT_ONLY_ACTIVE;
   const maxActiveZones = params.maxActiveZones ?? DEFAULT_MAX_ACTIVE_ZONES;
+  const maxDormantZones = params.maxDormantZones ?? DEFAULT_MAX_DORMANT_ZONES;
 
   validateInt("bodyLookback", bodyLookback, 5, 100);
   validateInt("atrLength", atrLength, 5, 50);
   validateInt("maxActiveZones", maxActiveZones, 1, 50);
+  validateInt("maxDormantZones", maxDormantZones, 0, 50);
 
   const longBodyMult = validateDec(
     "longBodyMult",
@@ -148,6 +153,7 @@ function resolveParams(params: NisonZonesParams = {}): ResolvedNisonZonesParams 
     minWindowPct,
     onlyActive,
     maxActiveZones,
+    maxDormantZones,
   };
 }
 
@@ -291,6 +297,14 @@ export const NISON_ZONES_MANIFEST: PluginManifest = {
       description: "Maximum number of most recent active zones kept on the chart.",
       defaultValue: DEFAULT_MAX_ACTIVE_ZONES,
       min: 1,
+      max: 50,
+    },
+    maxDormantZones: {
+      type: "integer",
+      label: "Max Dormant Zones",
+      description: "Maximum number of most recent invalidated zones kept as dormant historical context.",
+      defaultValue: DEFAULT_MAX_DORMANT_ZONES,
+      min: 0,
       max: 50,
     },
   },
@@ -596,14 +610,31 @@ export const nisonZonesPlugin: TalariaPlugin<NisonZonesParams, PluginComputedRes
       }
     }
 
-    const filteredZones = resolved.onlyActive
-      ? allZones.filter((z) => z.endTs === undefined)
-      : allZones;
+    const activeZones = allZones.filter((z) => z.endTs === undefined);
+    const boundedActiveZones =
+      activeZones.length > resolved.maxActiveZones
+        ? activeZones.slice(activeZones.length - resolved.maxActiveZones)
+        : activeZones;
 
-    const boundedZones =
-      filteredZones.length > resolved.maxActiveZones
-        ? filteredZones.slice(filteredZones.length - resolved.maxActiveZones)
-        : filteredZones;
+    const dormantZones =
+      resolved.onlyActive || resolved.maxDormantZones === 0
+        ? []
+        : allZones
+            .filter((z) => z.endTs !== undefined)
+            .slice()
+            .sort(
+              (a, b) =>
+                a.endTs! - b.endTs! ||
+                a.originIndex - b.originIndex ||
+                a.startTs - b.startTs,
+            );
+
+    const boundedDormantZones =
+      dormantZones.length > resolved.maxDormantZones
+        ? dormantZones.slice(dormantZones.length - resolved.maxDormantZones)
+        : dormantZones;
+
+    const boundedZones = [...boundedActiveZones, ...boundedDormantZones];
 
     const overlays: ChartOverlayPrimitive[] = boundedZones.map((zone) => {
       const titlePrefix =
@@ -629,6 +660,22 @@ export const nisonZonesPlugin: TalariaPlugin<NisonZonesParams, PluginComputedRes
           startTs: zone.startTs,
           ...(zone.endTs !== undefined ? { endTs: zone.endTs } : {}),
         },
+        ...(zone.endTs !== undefined
+          ? {
+              lifecycle: {
+                level: ctx.timeframe,
+                role: "nison-zone",
+                status: "dormant" as const,
+                reason: "Invalidated by closed bar",
+                purposes: [
+                  {
+                    kind: "observation" as const,
+                    description: "Historical broken zone context",
+                  },
+                ],
+              },
+            }
+          : {}),
       };
     });
 

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { css, defineComponent } from '@talaria/vela-ui';
 import { applyTheme, checkTheme, createTheme, DARK_CHART, LIGHT_CHART, themeCss, TOKEN_NAMES } from '@talaria/vela-ui/theme';
 import { STATIC_TOKENS, themeTokens } from '../src/core/tokens';
-import { DARK_THEME, LIGHT_THEME, registeredThemeIdOf, registeredThemes, registerTheme, resolveTheme } from '../src/core/theme';
+import { CLASSIC_DARK_THEME, DARK_THEME, LIGHT_THEME, registeredThemeIdOf, registeredThemes, registerTheme, resolveTheme } from '../src/core/theme';
 
 const themeSheets = () => [...document.head.querySelectorAll('style')].filter((s) => s.id.startsWith('vela-theme-'));
 
@@ -251,14 +251,40 @@ describe('registerTheme', () => {
     it('offers a theme by id until it is unregistered', () => {
         const midnight = createTheme({ colors: { background: '#0f1117', text: '#c9d1d9', accent: '#7c3aed' } });
         const off = registerTheme({ id: 'midnight', label: 'Midnight', theme: midnight });
-        expect(registeredThemes().map((t) => t.id)).toEqual(['midnight']);
+        expect(registeredThemes().map((t) => t.id)).toEqual(['classic-dark', 'midnight']);
         expect(resolveTheme('midnight')).toBe(resolveTheme(midnight));
         expect(registeredThemeIdOf(resolveTheme(midnight))).toBe('midnight');
         expect(registeredThemeIdOf({ ...resolveTheme(midnight) })).toBe('midnight');
         expect(registeredThemeIdOf(DARK_THEME)).toBeNull();
+        expect(registeredThemeIdOf(CLASSIC_DARK_THEME)).toBe('classic-dark');
         off();
-        expect(registeredThemes()).toEqual([]);
+        expect(registeredThemes().map((t) => t.id)).toEqual(['classic-dark']);
         expect(resolveTheme('midnight')).toBe(DARK_THEME);
+    });
+
+    it('keeps Obsidian dark, low-noise light, and classic-dark contrast-compliant', () => {
+        expect(DARK_CHART).toEqual({
+            background: '#090b0f',
+            textColor: '#8e95a5',
+            gridColor: '#12151d',
+            borderColor: '#1c202b',
+            upColor: '#1d8a78',
+            downColor: '#ad4350',
+            fontFamily: 'sans-serif',
+        });
+        expect(LIGHT_CHART).toEqual({
+            background: '#f9fbfd',
+            textColor: '#1e293b',
+            gridColor: '#e6ebf2',
+            borderColor: '#d5dce6',
+            upColor: '#0d9488',
+            downColor: '#c93748',
+            fontFamily: 'sans-serif',
+        });
+        expect(resolveTheme('classic-dark')).toBe(CLASSIC_DARK_THEME);
+        expect(checkTheme({ base: DARK_CHART })).toEqual([]);
+        expect(checkTheme({ base: LIGHT_CHART })).toEqual([]);
+        expect(checkTheme({ base: CLASSIC_DARK_THEME })).toEqual([]);
     });
 
     it('keeps the built-in ids', () => {

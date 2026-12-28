@@ -2292,11 +2292,13 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     oi: "OI/持仓量",
     rates: "FR/费率基差",
     ratio: "LS/大户多空比",
+    "cvd-usd": "CVD/现货永续净差",
   },
   marketDataOptionTooltips: {
     oi: "显示交易所未平仓合约名义价值 (USDT) 历史副图",
     rates: "显示资金费率与基差 (bps) 历史副图",
     ratio: "显示大户持仓多空比历史副图",
+    "cvd-usd": "显示同 USD 量纲现货 vs 永续累计主动成交差副图",
   },
   ohlc: {
     open: "开",
@@ -4658,11 +4660,13 @@ const EN_MESSAGES: WorkbenchMessages = {
     oi: "OI",
     rates: "Funding / Basis",
     ratio: "Top L/S",
+    "cvd-usd": "Spot/Perp CVD",
   },
   marketDataOptionTooltips: {
     oi: "Show historical Open Interest (USDT) subpane",
     rates: "Show Funding Rate & Basis (bps) subpane",
     ratio: "Show Top Trader Long/Short Ratio subpane",
+    "cvd-usd": "Show unified USD Spot vs Perp Cumulative Volume Delta subpane",
   },
   ohlc: {
     open: "O",

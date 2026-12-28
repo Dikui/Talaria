@@ -422,11 +422,11 @@ describe('EngineOrchestrator', () => {
         const seen: string[] = [];
         chart.on('theme:changed', (t) => seen.push(t.background));
         chart.setTheme('light');
-        expect(renderer.themes.map((t) => t.background)).toEqual(['#ffffff']);
-        expect(seen).toEqual(['#ffffff']);
-        // Candle hues are shared across themes — a theme swap never recolors the series.
-        expect(renderer.themes[0]!.upColor).toBe(BULLISH);
-        expect(renderer.themes[0]!.downColor).toBe(BEARISH);
+        expect(renderer.themes.map((t) => t.background)).toEqual(['#f9fbfd']);
+        expect(seen).toEqual(['#f9fbfd']);
+        // Light theme uses its tuned candle hues.
+        expect(renderer.themes[0]!.upColor).toBe('#0d9488');
+        expect(renderer.themes[0]!.downColor).toBe('#c93748');
         chart.setTheme('light'); // already active → no re-skin, no event (breaks host echo loops)
         expect(renderer.themes).toHaveLength(1);
         expect(seen).toHaveLength(1);

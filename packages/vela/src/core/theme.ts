@@ -7,6 +7,17 @@ export const DARK_THEME: VelaTheme = DARK_CHART;
 
 export const LIGHT_THEME: VelaTheme = LIGHT_CHART;
 
+/** Legacy classic dark palette retained as an optional registered theme (`'classic-dark'`). */
+export const CLASSIC_DARK_THEME: VelaTheme = {
+    background: '#151619', // palette-exempt: legacy classic-dark theme
+    textColor: '#b2b5be', // palette-exempt: legacy classic-dark theme
+    gridColor: '#20222c', // palette-exempt: legacy classic-dark theme
+    borderColor: '#2a2b30', // palette-exempt: legacy classic-dark theme
+    upColor: '#089981', // palette-exempt: legacy classic-dark theme
+    downColor: '#f23645', // palette-exempt: legacy classic-dark theme
+    fontFamily: 'sans-serif',
+};
+
 /** A theme offered by id, next to Dark and Light, in the chart settings' theme choice. */
 export interface RegisteredTheme {
     id: string;
@@ -24,6 +35,10 @@ export function registerTheme(entry: RegisteredTheme): () => void {
     return () => {
         if (registry.get(entry.id) === entry) registry.delete(entry.id);
     };
+}
+
+if (!registry.has('classic-dark')) {
+    registerTheme({ id: 'classic-dark', label: 'Classic Dark', theme: CLASSIC_DARK_THEME });
 }
 
 /** The registered themes, in registration order. */

@@ -860,12 +860,15 @@ describe("vela-workspace-chrome & Ticket 04 UI integration", () => {
     expect(sigTab.textContent).toContain("交易信号");
 
     await waitFor(() => {
-      // Market Data has 3 raw subpanes + 1 native volume = 4 (no duplicated talaria.market.* rows!)
+      // Market Data has 4 raw subpanes (oi, rates, ratio, cvd-usd) + 1 native volume = 5 (no duplicated talaria.market.* rows!)
       expect(within(dialog).getByTestId("talaria-native-row-volume")).toBeTruthy();
       expect(within(dialog).getByTestId("talaria-raw-subpane-row-oi")).toBeTruthy();
+      expect(within(dialog).getByTestId("talaria-raw-subpane-row-rates")).toBeTruthy();
+      expect(within(dialog).getByTestId("talaria-raw-subpane-row-ratio")).toBeTruthy();
+      expect(within(dialog).getByTestId("talaria-raw-subpane-row-cvd-usd")).toBeTruthy();
     });
     expect(within(dialog).queryByTestId("talaria-market-native-row-talaria.market.oi")).toBeNull();
-    expect(marketTab.textContent).toContain("4");
+    expect(marketTab.textContent).toContain("5");
     const volumeRowZh = within(dialog).getByTestId("talaria-native-row-volume");
     expect(volumeRowZh.textContent).toContain("内置");
     expect(volumeRowZh.textContent).not.toContain("仅看盘");

@@ -110,6 +110,7 @@ import {
   AgentTrajectoryOverlayBadges,
 } from "./AgentTrajectoryInspector.js";
 import { AnnotationLabelOverlay } from "./AnnotationLabelOverlay.js";
+import { MultiTfClimateHudOverlay } from "./MultiTfClimateHudOverlay.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
 import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
 import { ExecutionTerminalDock } from "./ExecutionTerminalDock.js";
@@ -133,7 +134,7 @@ import {
   type WakeupFeedback,
 } from "./WakeupComposer.js";
 import { WatchlistPanel } from "./WatchlistPanel.js";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Sparkles } from "lucide-react";
 
 export type HostLocale = "zh-CN" | "en";
 export type HostTheme = "dark" | "light";
@@ -432,7 +433,17 @@ export function VelaWorkbenchHost({
   const activeBacktestReplay = workbenchCtx?.activeBacktestReplay ?? null;
 
   const [activeCellId, setActiveCellId] = useState<string>("c1");
-  const [, setCellTopologyVersion] = useState(0);
+  const [cleanSignalMode, setCleanSignalMode] = useState<boolean>(false);
+  const handleToggleCleanSignalMode = useCallback(() => {
+    setCleanSignalMode((prev) => {
+      const next = !prev;
+      (
+        bridgeRef.current as { setCleanSignalMode?: (clean: boolean) => void } | null
+      )?.setCleanSignalMode?.(next);
+      return next;
+    });
+  }, []);
+  const [cellTopologyVersion, setCellTopologyVersion] = useState(0);
   const [enabledSubpanesByCell, setEnabledSubpanesByCell] = useState<
     Readonly<Record<string, readonly MarketDataSubpaneKey[]>>
   >({});
@@ -2146,13 +2157,24 @@ export function VelaWorkbenchHost({
 
   // Sync live bars & Category 1 derivatives feeds from WorkbenchContext into raw market-data subpanes.
   useEffect(() => {
-    if (!workbenchCtx || workbenchCtx.focusedReplay || snapshotReplayState.active) return;
+    if (
+      !workbenchCtx ||
+      workbenchCtx.focusedReplay ||
+      replayState.active ||
+      snapshotReplayState.active ||
+      snapshotReplayState.phase === "entering" ||
+      snapshotReplayState.phase === "exiting"
+    ) {
+      return;
+    }
     bridgeRef.current?.syncMarketData(workbenchCtx.instrumentId, workbenchCtx.timeframe, {
       bars: workbenchCtx.bars,
       ...(workbenchCtx.derivatives ? { derivatives: workbenchCtx.derivatives } : {}),
     });
   }, [
+    replayState.active,
     snapshotReplayState.active,
+    snapshotReplayState.phase,
     workbenchCtx,
     workbenchCtx?.bars,
     workbenchCtx?.derivatives,
@@ -2169,6 +2191,11 @@ export function VelaWorkbenchHost({
 
     if (effectiveSnapshotId) {
       const current = bridge.getSnapshotReplayState();
+      if (current.phase === "entering" && current.snapshotId === effectiveSnapshotId) {
+        return () => {
+          cancelled = true;
+        };
+      }
       if (!current.active || current.snapshotId !== effectiveSnapshotId) {
         void bridge
           .enterSnapshotReplay(effectiveSnapshotId, {
@@ -2184,14 +2211,29 @@ export function VelaWorkbenchHost({
             }
           });
       }
-    } else if (bridge.getSnapshotReplayState().active) {
-      void bridge.exitSnapshotReplay().catch(() => {});
+    } else {
+      const current = bridge.getSnapshotReplayState();
+      if (
+        current.active ||
+        current.phase === "entering" ||
+        current.phase === "exiting" ||
+        current.snapshotId !== null
+      ) {
+        void bridge.exitSnapshotReplay().catch(() => {});
+      }
     }
 
     return () => {
       cancelled = true;
     };
   }, [effectiveSnapshotId, effectiveTriggerMeta]);
+
+  useEffect(() => {
+    if (!cleanSignalMode) return;
+    (
+      bridgeRef.current as { setCleanSignalMode?: (clean: boolean) => void } | null
+    )?.setCleanSignalMode?.(true);
+  }, [bridgeVersion, cleanSignalMode]);
 
   useEffect(() => {
     const bridge = bridgeRef.current;
@@ -3375,6 +3417,83 @@ export function VelaWorkbenchHost({
               locale={locale}
             />
           ))}
+
+        {mountedMode === "vela" && !replayState.active && (() => {
+          if (
+            snapshotReplayState.phase === "entering" ||
+            snapshotReplayState.phase === "exiting" ||
+            Boolean(effectiveSnapshotId) !== snapshotReplayState.active ||
+            (Boolean(effectiveSnapshotId) &&
+              snapshotReplayState.snapshotId !== effectiveSnapshotId)
+          ) {
+            return null;
+          }
+          const cells = workspaceRef.current?.cells() ?? [];
+          const snapshotTargetCell =
+            snapshotReplayState.active && snapshotReplayState.cellId
+              ? (cells.find((cell) => cell.id === snapshotReplayState.cellId) ?? null)
+              : null;
+          if (snapshotReplayState.active && snapshotReplayState.cellId && !snapshotTargetCell) {
+            return null;
+          }
+          const hudCell =
+            snapshotTargetCell ??
+            workspaceRef.current?.active ??
+            cells.find((cell) => cell.id === activeCellId) ??
+            cells[0] ??
+            null;
+          if (!hudCell) return null;
+          const hudInstrumentId = snapshotReplayState.active
+            ? (snapshotReplayState.snapshot?.instrumentId ?? "")
+            : activeInstrumentId;
+          const hudCutoffTs = snapshotReplayState.active
+            ? (snapshotReplayState.snapshot?.cutoffTs ?? null)
+            : null;
+          if (snapshotReplayState.active && (!hudInstrumentId || hudCutoffTs === null)) {
+            return null;
+          }
+          const regimePlugin = effectivePlugins.find(
+            (plugin) => plugin.manifest.id === "indicator.market-regime",
+          );
+          const pluginConfigVersion = regimePlugin
+            ? `${regimePlugin.manifest.version}:${regimePlugin.config?.enabled !== false ? 1 : 0}:${JSON.stringify(regimePlugin.config?.params ?? {})}`
+            : "none";
+          return (
+            <MultiTfClimateHudOverlay
+              gatewayClient={gatewayClient}
+              cell={hudCell}
+              cellId={hudCell.id}
+              instrumentId={hudInstrumentId}
+              instruments={instruments}
+              locale={locale}
+              theme={theme}
+              cutoffTs={hudCutoffTs}
+              pluginConfigVersion={pluginConfigVersion}
+            />
+          );
+        })()}
+
+        {mountedMode === "vela" && (
+          <button
+            type="button"
+            className={`clean-signal-mode-btn${cleanSignalMode ? " is-active" : ""}`}
+            data-testid="clean-signal-mode-toggle"
+            aria-pressed={cleanSignalMode}
+            title={
+              isZh
+                ? cleanSignalMode
+                  ? "当前净屏模式：隐藏 Tier-1 淡灰微点信号（点击恢复全量）"
+                  : "开启净屏模式：隐藏 Tier-1 淡灰微点信号"
+                : cleanSignalMode
+                  ? "Clean Signal Mode on: hiding Tier-1 micro dots (click to show all)"
+                  : "Enable Clean Signal Mode: hide Tier-1 micro dots"
+            }
+            onClick={handleToggleCleanSignalMode}
+          >
+            <Sparkles size={11} aria-hidden="true" />
+            <span>{isZh ? (cleanSignalMode ? "净屏" : "全量") : cleanSignalMode ? "Clean" : "All"}</span>
+          </button>
+        )}
 
         {trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.modeBands && (
           <AgentTrajectoryModeBandLabels bands={projectedModeBands} locale={locale} />

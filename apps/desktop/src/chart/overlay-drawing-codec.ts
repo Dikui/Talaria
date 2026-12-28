@@ -11,6 +11,7 @@ import {
   maxDec,
   minDec,
   normalizeDecimalStr,
+  overlayStatus,
   roundToTick,
   subDec,
   type ChartOverlay,
@@ -115,25 +116,25 @@ const DEFAULT_PRICE_SCALE = 8;
 
 const SOURCE_STYLE_MAP: Readonly<Record<OutputSource, DrawingStyle>> = {
   HUMAN: {
-    lineColor: "#f59e0b",
+    lineColor: "#c87a3b",
     lineWidth: 2,
     lineStyle: "solid",
-    fillColor: "#f59e0b26",
-    fillOpacity: 0.15,
+    fillColor: "rgba(200, 122, 59, 0.12)",
+    fillOpacity: 0.12,
   },
   SCRIPT: {
     lineColor: "#06b6d4",
     lineWidth: 1.5,
     lineStyle: "dashed",
-    fillColor: "#06b6d424",
-    fillOpacity: 0.14,
+    fillColor: "rgba(6, 182, 212, 0.10)",
+    fillOpacity: 0.10,
   },
   AI: {
     lineColor: "#a855f7",
     lineWidth: 1.5,
     lineStyle: "dashed",
-    fillColor: "#a855f724",
-    fillOpacity: 0.14,
+    fillColor: "rgba(168, 85, 247, 0.10)",
+    fillOpacity: 0.10,
   },
 };
 
@@ -257,6 +258,9 @@ export function isBosFollowThrough(overlay: ChartOverlay): boolean {
  */
 export function isEditableDrawingOverlay(overlay: ChartOverlay): boolean {
   if (!overlay.active) {
+    return false;
+  }
+  if (overlay.source === "SCRIPT" && overlayStatus(overlay) === "dormant") {
     return false;
   }
   if (overlay.kind === "confluence_band" || isBosFollowThrough(overlay)) {

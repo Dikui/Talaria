@@ -47,32 +47,28 @@ import { contrastRatio, isDarkColor, mix, parseRgb } from './color';
 import { KIT_COMPONENTS } from './component-index';
 import { acceptCss, injectLayerOrder, isWrittenCss } from './css';
 import { declaredComponents, type ComponentDef, type DeclaredComponent } from './define';
-import { BEARISH, BULLISH } from './palette';
 import { injectStyles } from './styles';
 import { STATIC_TOKENS, themeTokens, type ChartTheme } from './tokens';
 
-/** The built-in dark chart theme. */
+/** The built-in dark chart theme (Obsidian near-monochrome). */
 export const DARK_CHART: ChartTheme = {
-    background: '#151619',
-    textColor: '#b2b5be',
-    gridColor: '#20222c',
-    borderColor: '#2a2b30',
-    upColor: BULLISH,
-    downColor: BEARISH,
+    background: '#090b0f',
+    textColor: '#8e95a5',
+    gridColor: '#12151d',
+    borderColor: '#1c202b',
+    upColor: '#1d8a78',
+    downColor: '#ad4350',
     fontFamily: 'sans-serif',
 };
 
-/** The built-in light chart theme. Candle hues are shared across themes: switching themes
- *  recolors surfaces and text, never the series. */
+/** The built-in light chart theme (low-noise light surface). */
 export const LIGHT_CHART: ChartTheme = {
-    background: '#ffffff',
+    background: '#f9fbfd',
     textColor: '#1e293b',
-    // Soft chrome on white: grid is a neutral wash; pane separator / axis border sit a
-    // step darker so stacked panes stay distinct.
-    gridColor: '#cccccc',
-    borderColor: '#d4dae3',
-    upColor: BULLISH,
-    downColor: BEARISH,
+    gridColor: '#e6ebf2',
+    borderColor: '#d5dce6',
+    upColor: '#0d9488',
+    downColor: '#c93748',
     fontFamily: 'sans-serif',
 };
 

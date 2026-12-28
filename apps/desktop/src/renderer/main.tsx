@@ -1,7 +1,12 @@
 import "./styles.css";
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { App } from "./App.js";
+import {
+  App,
+  resolveEffectiveTheme,
+  resolveInitialThemePreference,
+  resolveSystemTheme,
+} from "./App.js";
 import { resolveConnectionConfig } from "./lib/connection.js";
 import { HttpGatewayClient, type TalariaGatewayClient } from "./lib/gateway-client.js";
 import { getWorkbenchMessages, resolveInitialLocale } from "./lib/i18n.js";
@@ -13,6 +18,10 @@ function BootstrapRoot() {
   const hasMacosTitleBarInset =
     typeof window !== "undefined" && Boolean(window.talariaBridge?.macosTitleBarInset);
   const t = getWorkbenchMessages(resolveInitialLocale());
+  const bootTheme = resolveEffectiveTheme(
+    resolveInitialThemePreference(),
+    resolveSystemTheme(),
+  );
 
   useEffect(() => {
     void resolveConnectionConfig()
@@ -35,7 +44,7 @@ function BootstrapRoot() {
   if (error) {
     return (
       <div
-        className={`workbench-shell theme-dark${hasMacosTitleBarInset ? " has-macos-titlebar-inset" : ""}`}
+        className={`workbench-shell theme-${bootTheme}${hasMacosTitleBarInset ? " has-macos-titlebar-inset" : ""}`}
         style={{ padding: hasMacosTitleBarInset ? "44px 24px 24px" : "24px" }}
       >
         <h2>{t.unableToConnectTitle}</h2>
@@ -47,7 +56,7 @@ function BootstrapRoot() {
   if (!client) {
     return (
       <div
-        className={`workbench-shell theme-dark${hasMacosTitleBarInset ? " has-macos-titlebar-inset" : ""}`}
+        className={`workbench-shell theme-${bootTheme}${hasMacosTitleBarInset ? " has-macos-titlebar-inset" : ""}`}
         style={{ padding: hasMacosTitleBarInset ? "44px 24px 24px" : "24px" }}
       >
         <p>{t.connectingDaemon}</p>

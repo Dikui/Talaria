@@ -24,6 +24,7 @@ import {
   type SnapshotReplayPayload,
 } from "@talaria/types";
 import {
+  AGGREGATED_SIGNALS_NATIVE_TYPE,
   BACKTEST_TRADES_NATIVE_TYPE,
   BUILTIN_CORE_PLUGINS,
   TALARIA_REPLAY_INSTANCE_PREFIX,
@@ -46,7 +47,10 @@ import type {
   PluginDescriptor,
   TalariaGatewayClient,
 } from "../src/renderer/lib/gateway-client.js";
-import { MARKET_DATA_SUBPANE_KEYS } from "../src/renderer/lib/market-data-subpanes.js";
+import {
+  MARKET_DATA_SUBPANE_KEYS,
+  PERPETUAL_ONLY_MARKET_DATA_KEYS,
+} from "../src/renderer/lib/market-data-subpanes.js";
 
 interface SpyRendererHarness {
   readonly chart: Vela;
@@ -226,6 +230,7 @@ function makeSampleBarRecords(instrumentId = "BINANCE:BTC-USDT-PERP", count = 4)
     low: assertDecimalStr(String(49_900 + i * 100)),
     close: assertDecimalStr(String(50_050 + i * 100)),
     volume: assertDecimalStr(String(100 + i * 10)),
+    takerBuyVolume: assertDecimalStr(String(60 + i * 5)),
     isClosed: true,
   }));
 }
@@ -503,7 +508,7 @@ describe("vela-core-projections", () => {
     expect(confluenceOut.boxes![0]!.bottom).toBe(50100);
   });
 
-  it("registers and projects all 3 raw market-data subpanes (oi, rates, ratio)", async () => {
+  it("registers and projects all 4 raw market-data subpanes (oi, rates, ratio, cvd-usd)", async () => {
     const bars = makeSampleOhlcvBars(2);
     const barRecords = makeSampleBarRecords("BINANCE:BTC-USDT-PERP", 2);
     const derivatives: DerivativeRecord[] = [
@@ -564,10 +569,11 @@ describe("vela-core-projections", () => {
       expect(descriptor?.paneHint).toBe("new");
       expect(descriptor?.overlay).toBe(false);
 
-      // Verify perpetual vs spot capability gating
+      // Verify perpetual vs spot capability gating (cvd-usd works on both spot and perpetual)
+      const expectSpotSupported = !PERPETUAL_ONLY_MARKET_DATA_KEYS.has(key);
       expect(
         descriptor?.isSupported?.("BINANCE:BTC-USDT-SPOT", harness.chart.data),
-      ).toBe(false);
+      ).toBe(expectSpotSupported);
       expect(
         descriptor?.isSupported?.("BINANCE:BTC-USDT-PERP", harness.chart.data),
       ).toBe(true);
@@ -1698,4 +1704,313 @@ it("renders BOS follow-through as localized read-only labels in live and replay 
   }
   expect(projectCorePluginOutput({ ...input, includeEditableOverlays: true }).labels?.[0])
     .toMatchObject({ text: "1 Hold", tooltip: overlay.title });
+});
+
+it("M4/M5/M10: clears signals on market change, restores legacy snapshot signals, and removes aggregated handle on unbind/rebind", async () => {
+  const bars = makeSampleOhlcvBars(4);
+  const emaPluginId = "indicator.ema";
+  const emaDesc: PluginDescriptor = {
+    manifest: {
+      id: emaPluginId,
+      version: "0.1.0",
+      displayName: "EMA",
+      kind: "indicator",
+      paramsSchema: {},
+      seriesSchema: {
+        ema: { label: "EMA", pane: "price", style: "line" },
+      },
+    },
+    config: {
+      pluginId: emaPluginId,
+      enabled: true,
+      params: {},
+      updatedTs: BASE_TS,
+    },
+  };
+  const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+  await harness.chart.ready();
+
+  const controller = new VelaCoreProjectionController({
+    instruments: [
+      {
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "BINANCE",
+        symbol: "BTCUSDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.1"),
+        qtyStep: assertDecimalStr("0.001"),
+        priceScale: 1,
+        qtyScale: 3,
+        active: true,
+      },
+      {
+        instrumentId: "BINANCE:ETH-USDT-PERP",
+        venue: "BINANCE",
+        symbol: "ETHUSDT",
+        baseAsset: "ETH",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.01"),
+        qtyStep: assertDecimalStr("0.001"),
+        priceScale: 2,
+        qtyScale: 3,
+        active: true,
+      },
+    ],
+    plugins: [emaDesc],
+  });
+
+  controller.bindChart("c-m4", harness.chart, {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+  });
+  controller.syncChartState("c-m4", {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    cutoffTs: bars[3]!.time,
+    seriesByPlugin: {
+      [emaPluginId]: [{ tsEvent: bars[1]!.time, values: { ema: assertDecimalStr("105") } }],
+    },
+    seriesMetaByPlugin: {},
+    overlays: [],
+    signals: [
+      {
+        pluginId: emaPluginId,
+        signal: { signalName: "ema_cross_bullish", tsEvent: bars[1]!.time, direction: "bullish", price: "105" },
+      },
+    ],
+    activePlugins: [emaDesc],
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  expect(harness.chart.indicators().some((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(true);
+
+  // M4: setChartMarket immediately clears signals/series/overlays and removes aggregated handle
+  controller.setChartMarket("c-m4", "BINANCE:ETH-USDT-PERP", "1h");
+  expect(harness.chart.indicators().some((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(false);
+  const emaHandle = harness.chart.indicators().find((h) => h.nativeType === corePluginToNativeType(emaPluginId))!;
+  const emaSeries = harness.getLatestModel(emaHandle.id)?.series[0];
+  expect(
+    emaSeries && emaSeries.kind === "line"
+      ? emaSeries.points.every((p: { value: number | null }) => p.value === null)
+      : true,
+  ).toBe(true);
+
+  // M5: legacy snapshot (missing instances / seriesByInstance) restores per-plugin marker signals
+  const legacySnapshot: SnapshotReplayPayload = {
+    snapshot: {
+      snapshotId: "snap-legacy",
+      instrumentId: "BINANCE:ETH-USDT-PERP",
+      timeframe: "1h",
+      reason: "MANUAL_VIEW",
+      cutoffTs: bars[3]!.time,
+      createdTs: bars[3]!.time,
+      sha256: "abc123",
+      barCount: 0,
+      derivativeCount: 0,
+    },
+    parameterSource: "CURRENT_CONFIG_FALLBACK",
+    bars: [],
+    derivatives: [],
+    seriesByPlugin: {
+      [emaPluginId]: [{ tsEvent: bars[2]!.time, values: { ema: assertDecimalStr("108") } }],
+    },
+    seriesMetaByPlugin: {},
+    overlays: [],
+    signals: [
+      {
+        pluginId: emaPluginId,
+        signal: {
+          signalName: "ema_cross_bullish",
+          tsEvent: bars[2]!.time,
+          direction: "bullish",
+          price: assertDecimalStr("108"),
+        },
+      },
+    ],
+  };
+  controller.syncChartState("c-m4", legacySnapshot);
+  await new Promise((r) => setTimeout(r, 0));
+  const legacyModel = harness.getLatestModel(emaHandle.id)!;
+  expect(legacyModel.series.some((s) => s.kind === "markers")).toBe(true);
+
+  // M10: exit replay, mount aggregated handle, unbindChart removes handle, rebind uses fresh entry
+  controller.setChartReadOnly("c-m4", false);
+  controller.syncChartState("c-m4", {
+    instrumentId: "BINANCE:ETH-USDT-PERP",
+    timeframe: "1h",
+    cutoffTs: bars[3]!.time,
+    seriesByPlugin: {},
+    seriesMetaByPlugin: {},
+    overlays: [],
+    signals: [
+      {
+        pluginId: emaPluginId,
+        signal: { signalName: "ema_cross_bullish", tsEvent: bars[1]!.time, direction: "bullish", price: "105" },
+      },
+    ],
+    activePlugins: [emaDesc],
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  expect(harness.chart.indicators().some((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(true);
+
+  controller.unbindChart("c-m4");
+  expect(harness.chart.indicators().some((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(false);
+
+  controller.bindChart("c-m4-rebound", harness.chart, {
+    instrumentId: "BINANCE:ETH-USDT-PERP",
+    timeframe: "1h",
+  });
+  controller.syncChartState("c-m4-rebound", {
+    instrumentId: "BINANCE:ETH-USDT-PERP",
+    timeframe: "1h",
+    cutoffTs: bars[3]!.time,
+    seriesByPlugin: {},
+    seriesMetaByPlugin: {},
+    overlays: [],
+    signals: [
+      {
+        pluginId: emaPluginId,
+        signal: { signalName: "ema_cross_bearish", tsEvent: bars[2]!.time, direction: "bearish", price: "110" },
+      },
+    ],
+    activePlugins: [emaDesc],
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const reboundAgg = harness.chart.indicators().find((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)!;
+  expect(reboundAgg).toBeDefined();
+  expect(harness.getLatestModel(reboundAgg.id)?.labels).toHaveLength(1);
+  expect(harness.getLatestModel(reboundAgg.id)?.labels?.[0]?.x).toBe(bars[2]!.time);
+
+  controller.destroy();
+  harness.chart.destroy();
+});
+
+it("R3 #9 & #10: keeps empty snapshot overlay filter strict (0 boxes) and re-registers surviving market instances on bindChart rebind", async () => {
+  const bars = makeSampleOhlcvBars(4);
+  const harness = createHeadlessVelaChart("BINANCE:BTC-USDT-PERP", "60", bars);
+  await harness.chart.ready();
+  const instruments: Instrument[] = [
+    {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      venue: "BINANCE",
+      symbol: "BTCUSDT",
+      baseAsset: "BTC",
+      quoteAsset: "USDT",
+      contractType: "perpetual",
+      priceTick: assertDecimalStr("0.1"),
+      qtyStep: assertDecimalStr("0.001"),
+      priceScale: 1,
+      qtyScale: 3,
+      active: true,
+    },
+  ];
+  const controller = new VelaCoreProjectionController({ instruments });
+
+  // #9: Snapshot with sources: [] (overlaysFiltered: true, overlays: []) must emit 0 boxes even when inst.overlays is non-empty
+  controller.bindChart("c-r3", harness.chart, {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    enabledMarketSubpanes: ["cvd-usd"],
+  });
+  const activeBoxOverlay: ChartOverlay = {
+    overlayId: "fvg-inst-1",
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    kind: "zone",
+    source: "SCRIPT",
+    title: "FVG",
+    pluginId: "structure.fvg",
+    geometry: {
+      kind: "zone",
+      lowerPrice: assertDecimalStr("99"),
+      upperPrice: assertDecimalStr("101"),
+      startTs: bars[0]!.time,
+    },
+    lineage: [],
+    lifecycle: { role: "fvg", status: "active", reason: "active", purposes: [] },
+    active: true,
+    createdTs: bars[0]!.time,
+    updatedTs: bars[0]!.time,
+  };
+  const snapshotEmptyFilter: SnapshotReplayPayload = {
+    snapshot: {
+      snapshotId: "snap-empty-filter",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      reason: "MANUAL_VIEW",
+      cutoffTs: bars[3]!.time,
+      createdTs: bars[3]!.time,
+      sha256: "f".repeat(64),
+      barCount: 0,
+      derivativeCount: 0,
+    },
+    parameterSource: "SNAPSHOT_CONTEXT",
+    bars: [],
+    derivatives: [],
+    seriesByPlugin: {},
+    seriesMetaByPlugin: {},
+    overlays: [],
+    signals: [],
+    instances: [
+      {
+        instanceId: "structure.fvg",
+        pluginId: "structure.fvg",
+        version: "0.1.0",
+        displayName: "FVG",
+        params: {},
+        series: [],
+        overlays: [activeBoxOverlay],
+        signals: [],
+      },
+    ],
+  };
+  controller.syncChartState("c-r3", snapshotEmptyFilter, { overlaysFiltered: true });
+  await new Promise((r) => setTimeout(r, 0));
+  const replayHandle = harness.chart
+    .indicators()
+    .find((h) => h.nativeType?.startsWith("talaria.replay."));
+  expect(replayHandle).toBeDefined();
+  expect(harness.getLatestModel(replayHandle!.id)?.boxes ?? []).toHaveLength(0);
+
+  // #10: unbindChart leaves cvd-usd handle alive; rebinding the SAME chart immediately re-registers it
+  // so the next syncMarketData updates cvd-usd without waiting for onBars()
+  controller.setChartReadOnly("c-r3", false);
+  const cvdHandleBefore = harness.chart
+    .indicators()
+    .find((h) => h.nativeType === marketSubpaneToNativeType("cvd-usd"));
+  expect(cvdHandleBefore).toBeDefined();
+  controller.unbindChart("c-r3");
+
+  // Rebind same chart to a new chartId
+  controller.bindChart("c-r3-rebound", harness.chart, {
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    enabledMarketSubpanes: ["cvd-usd"],
+  });
+  const marketBars: BarRecord[] = bars.map((b, i) => ({
+    instrumentId: "BINANCE:BTC-USDT-PERP",
+    timeframe: "1h",
+    tsEvent: b.time,
+    tsAvailable: b.time + 3_600_000,
+    open: assertDecimalStr("100"),
+    high: assertDecimalStr("105"),
+    low: assertDecimalStr("95"),
+    close: assertDecimalStr("100"),
+    volume: assertDecimalStr("100"),
+    takerBuyVolume: assertDecimalStr(String(55 + i)),
+    isClosed: true,
+  }));
+  controller.syncMarketData("c-r3-rebound", {
+    bars: marketBars,
+    timeframe: "1h",
+    contractType: "perpetual",
+  });
+  const cvdSeries = harness.getLatestModel(cvdHandleBefore!.id)?.series?.[0];
+  expect(cvdSeries?.kind).toBe("line");
+  expect(cvdSeries?.kind === "line" ? cvdSeries.points[0]?.value : null).toBe(1000);
+
+  controller.destroy();
+  harness.chart.destroy();
 });

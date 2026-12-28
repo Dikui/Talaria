@@ -388,6 +388,8 @@ const CORE_LOCALE_EXTRA_EN: Readonly<Record<string, string>> = {
   "talaria.market.rates.short": "Rates",
   "talaria.market.ratio": "Top Trader L/S Ratio",
   "talaria.market.ratio.short": "L/S",
+  "talaria.market.cvd-usd": "Spot vs Perp CVD (USD)",
+  "talaria.market.cvd-usd.short": "CVD",
   "talaria.core.snapshot-replay": "Snapshot Replay Context",
   "talaria.backtest.trades": "Execution & Backtest Markers",
   "talaria.core.agent-trajectory": "AI Trajectory Bands & Lines",
@@ -403,6 +405,8 @@ const CORE_LOCALE_EXTRA_ZH: Readonly<Record<string, string>> = {
   "talaria.market.rates.short": "费率",
   "talaria.market.ratio": "大户多空比",
   "talaria.market.ratio.short": "多空比",
+  "talaria.market.cvd-usd": "现货 vs 永续 CVD (USD)",
+  "talaria.market.cvd-usd.short": "CVD",
   "talaria.core.snapshot-replay": "快照回放上下文",
   "talaria.backtest.trades": "执行与回测标记",
   "talaria.core.agent-trajectory": "AI 轨迹区间与连线",
@@ -664,6 +668,7 @@ export const VELA_STRUCTURE_NATIVE_TYPES: ReadonlySet<string> = new Set([
   "52-week-high-low",
   "zigzag",
   "williams-fractal",
+  "po3",
 ]);
 
 function isBuiltInChartStudy(info: Pick<NativeIndicatorInfo, "type">): boolean {
@@ -705,7 +710,7 @@ function getTabLabel(tabId: TalariaIndicatorTabId, locale: WorkbenchLocale): str
   }
 }
 
-export const VIEWPORT_COUPLED_NATIVE_TYPES: ReadonlySet<string> = new Set(["vpvr"]);
+export const VIEWPORT_COUPLED_NATIVE_TYPES: ReadonlySet<string> = new Set(["vpvr", "po3"]);
 
 export const MULTI_SYMBOL_NATIVE_TYPES: ReadonlySet<string> = new Set([
   "correlation-coefficient",
@@ -873,15 +878,19 @@ function createOriginBadgeElement(
   return el;
 }
 
-function getSubpaneLabel(key: MarketDataSubpaneKey, locale: WorkbenchLocale): string {
+export function getSubpaneLabel(key: MarketDataSubpaneKey, locale: WorkbenchLocale): string {
   const isZh = locale === "zh-CN";
-  switch (key) {
+  switch (key as string) {
     case "oi":
       return isZh ? "持仓量 (USDT)" : "Open Interest (USDT)";
     case "rates":
       return isZh ? "资金费率 / 基差 (bps)" : "Funding / Basis (bps)";
     case "ratio":
       return isZh ? "大户多空比" : "Top Trader L/S Ratio";
+    case "cvd-usd":
+      return isZh ? "现货 vs 永续 CVD (USD)" : "Spot vs Perp CVD (USD)";
+    default:
+      return String(key);
   }
 }
 
@@ -1742,6 +1751,7 @@ function createIndicatorsDialogController(
       snap.instrumentId,
       contractType,
       snap.inSnapshotReplay ? "1" : "0",
+      snap.inBarReplay ? "1" : "0",
       state.callbacks.onReloadPlugins ? "1" : "0",
       state.callbacks.onToggleMarketDataSubpane ? "1" : "0",
       state.callbacks.onRemoveUserPlugin ? "1" : "0",
@@ -1877,6 +1887,12 @@ function createIndicatorsDialogController(
       for (const spec of bundle.nativeStudies) {
         const study = nativeByType.get(spec.type);
         if (mode === "enable") {
+          if (
+            spec.type === "po3" &&
+            (state.snapshot.inSnapshotReplay || state.snapshot.inBarReplay)
+          ) {
+            continue;
+          }
           if (study && study.supported && !study.present) {
             ctx.addNativeIndicator(spec.type);
           }
@@ -2327,12 +2343,33 @@ function createIndicatorsDialogController(
         actionsEl.appendChild(removeBtn);
       }
       if (!study.present || study.multiInstance) {
+        const isPo3ReplayBlocked =
+          study.type === "po3" &&
+          Boolean(state.snapshot.inSnapshotReplay || state.snapshot.inBarReplay);
         const addBtn = doc.createElement("button");
         addBtn.type = "button";
         addBtn.className = "talaria-vela-btn talaria-vela-btn-primary";
         addBtn.dataset.testid = `talaria-add-native-${study.type}`;
-        addBtn.textContent = isZh ? "添加" : "Add";
+        addBtn.textContent = isPo3ReplayBlocked
+          ? isZh
+            ? "回放禁用"
+            : "Replay Disabled"
+          : isZh
+            ? "添加"
+            : "Add";
+        if (isPo3ReplayBlocked) {
+          addBtn.disabled = true;
+          addBtn.title = isZh
+            ? "快照回放或逐柱回放期间禁用添加 PO3"
+            : "PO3 cannot be added during snapshot or bar replay";
+        }
         addBtn.addEventListener("click", () => {
+          if (
+            study.type === "po3" &&
+            (state.snapshot.inSnapshotReplay || state.snapshot.inBarReplay)
+          ) {
+            return;
+          }
           const ctx = controller.lastCtx ?? mountCtx;
           ctx.addNativeIndicator(study.type);
           void loadNativeStudies(ctx, { silent: true });

@@ -61,3 +61,9 @@ status: accepted
 - 修订 [ADR-0010](./0010-decoupled-health-monitor-and-data-anomaly-policy.md)：退场 `DATA_BOOK_CROSSED_OR_EMPTY` 探针与错误码；
 - 修订 [ADR-0011](./0011-unified-classic-indicators-tiered-precision-and-alerts.md)：内置精确核心插件调整为 18 项（总内置指标/结构/信号插件 122 项）；
 - 修订 [ADR-0012](./0012-phase2-execution-risk-ledger-and-backtest.md)：常驻流保流与全成本回测不再录制或消费单所 `orderbook_summary`（回测滑点保留 `fixed_bps` 与 `impact`）。
+
+---
+
+## 后续修订
+
+- **市场数据子图扩充为 4 项（新增 `cvd-usd`，红线不变）**：在保持退场单所实时盘口摘要与强平流水录制、零前端直连交易所的前提下，桌面工作台市场数据子图由 `oi` / `rates` / `ratio` 3 项扩至 **4 项**（新增 **`cvd-usd`**）。该子图完全基于标准历史 K 线的 `takerBuyVolume` / `volume` 与 `close` 计算等口径 USD 累计主动买卖差：永续合约自动通过 Permission Gateway 只读拉取同场所同 `baseAsset` 的现货 K 线并绘制双曲线及背离填充带，缺少配对现货数据时静默降级为单标的 `CVD (USD)` 曲线；现货与永续合约均可启用。

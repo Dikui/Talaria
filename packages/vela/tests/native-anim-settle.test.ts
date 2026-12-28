@@ -116,6 +116,7 @@ describe('syncSize paints synchronously while the Animator owns the frame', () =
         r.dataCanvas = canvas();
         r.volumeCanvas = canvas();
         r.vpvrCanvas = canvas();
+        r.po3Canvas = canvas();
         r.chromeCanvas = canvas();
         r.drawingsCanvas = canvas();
         r.cursorCanvas = canvas();

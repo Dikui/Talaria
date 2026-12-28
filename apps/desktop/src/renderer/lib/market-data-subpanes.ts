@@ -12,7 +12,6 @@ import {
   alignDerivativesToBar,
   buildDerivativeIndex,
   ensureSortedBars,
-  expectedBarCloseTs,
   resolveBasisRatioRaw,
 } from "./chart-telemetry.js";
 
@@ -20,6 +19,7 @@ export const MARKET_DATA_SUBPANE_KEYS = [
   "oi",
   "rates",
   "ratio",
+  "cvd-usd",
 ] as const;
 
 export type MarketDataSubpaneKey = (typeof MARKET_DATA_SUBPANE_KEYS)[number];
@@ -85,6 +85,7 @@ function ensureSortedByTsEvent<T extends { readonly tsEvent: number }>(
 
 export interface BuildEffectiveChartSeriesInput {
   readonly bars: readonly BarRecord[];
+  readonly spotBars?: readonly BarRecord[];
   readonly timeframe: Timeframe;
   readonly contractType: ContractType;
   readonly pluginSeriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
@@ -114,6 +115,66 @@ const RATES_META: Readonly<Record<string, PluginSeriesRenderMeta>> = {
 const RATIO_META: Readonly<Record<string, PluginSeriesRenderMeta>> = {
   topTraderLsRatio: { label: "Top L/S Ratio", pane: "subpane", style: "line" },
 };
+
+const CVD_USD_PAIRED_META: Readonly<Record<string, PluginSeriesRenderMeta>> = {
+  spotCvdUsd: { label: "Spot CVD (USD)", pane: "subpane", style: "line" },
+  perpCvdUsd: { label: "Perp CVD (USD)", pane: "subpane", style: "line" },
+};
+
+const CVD_USD_SINGLE_META: Readonly<Record<string, PluginSeriesRenderMeta>> = {
+  cvdUsd: { label: "CVD (USD · Single fallback)", pane: "subpane", style: "line" },
+};
+
+/**
+ * Computes single-bar USD taker delta from K-line `takerBuyVolume`/`volume` and `close`.
+ * Falls back to `takerBuyQuoteVolume`/`quoteVolume` only when base taker buy volume is absent.
+ */
+export function computeBarDeltaUsd(bar: BarRecord): number | null {
+  if (bar.takerBuyVolume !== undefined) {
+    const buyVol = Number(bar.takerBuyVolume);
+    const totalVol = Number(bar.volume);
+    const close = Number(bar.close);
+    if (Number.isFinite(buyVol) && Number.isFinite(totalVol) && Number.isFinite(close)) {
+      return (2 * buyVol - totalVol) * close;
+    }
+    return null;
+  }
+  if (bar.takerBuyQuoteVolume !== undefined && bar.quoteVolume !== undefined) {
+    const buyQuote = Number(bar.takerBuyQuoteVolume);
+    const totalQuote = Number(bar.quoteVolume);
+    if (Number.isFinite(buyQuote) && Number.isFinite(totalQuote)) {
+      return 2 * buyQuote - totalQuote;
+    }
+  }
+  return null;
+}
+
+/**
+ * Builds cumulative USD CVD keyed by `tsEvent` from sorted K-line bars.
+ */
+export function computeCvdUsdByTs(bars: readonly BarRecord[]): {
+  readonly byTs: Map<number, DecimalStr | null>;
+  readonly hasAny: boolean;
+} {
+  const sorted = ensureSortedByTsEvent(bars);
+  const byTs = new Map<number, DecimalStr | null>();
+  let running = 0;
+  let hasAny = false;
+  for (const bar of sorted) {
+    const deltaUsd = computeBarDeltaUsd(bar);
+    if (deltaUsd === null) {
+      byTs.set(bar.tsEvent, null);
+      continue;
+    }
+    running += deltaUsd;
+    const formatted = formatFixedDecimalStr(running, 4);
+    if (formatted !== null) {
+      hasAny = true;
+    }
+    byTs.set(bar.tsEvent, formatted);
+  }
+  return { byTs, hasAny };
+}
 
 export function buildEffectiveChartSeries(
   input: BuildEffectiveChartSeriesInput,
@@ -207,6 +268,109 @@ export function buildEffectiveChartSeries(
     if (wantRatio && hasRatio) {
       seriesByPlugin["market-data.ratio"] = ratioPoints;
       seriesMetaByPlugin["market-data.ratio"] = RATIO_META;
+    }
+  }
+
+  if (activeKeys.includes("cvd-usd")) {
+    const primaryCvd = computeCvdUsdByTs(sortedBars);
+    const hasPairedSpotInput =
+      input.contractType === "perpetual" &&
+      input.spotBars !== undefined &&
+      input.spotBars.length > 0;
+
+    let emittedPaired = false;
+    if (hasPairedSpotInput) {
+      const sortedSpotBars = ensureSortedByTsEvent(input.spotBars!);
+      const primaryDeltaByTs = new Map<number, number>();
+      for (const bar of sortedBars) {
+        const delta = computeBarDeltaUsd(bar);
+        if (delta !== null && Number.isFinite(delta)) {
+          primaryDeltaByTs.set(bar.tsEvent, delta);
+        }
+      }
+      const spotDeltaByTs = new Map<number, number>();
+      for (const bar of sortedSpotBars) {
+        const delta = computeBarDeltaUsd(bar);
+        if (delta !== null && Number.isFinite(delta)) {
+          spotDeltaByTs.set(bar.tsEvent, delta);
+        }
+      }
+
+      // Find the first common valid timestamp t0 where both sides have finite taker delta.
+      let t0: number | null = null;
+      for (const bar of sortedBars) {
+        if (primaryDeltaByTs.has(bar.tsEvent) && spotDeltaByTs.has(bar.tsEvent)) {
+          t0 = bar.tsEvent;
+          break;
+        }
+      }
+
+      if (t0 !== null) {
+        const maxPrimaryTs = sortedBars[sortedBars.length - 1]!.tsEvent;
+        const unionSet = new Set<number>();
+        for (const ts of primaryDeltaByTs.keys()) {
+          if (ts >= t0 && ts <= maxPrimaryTs) unionSet.add(ts);
+        }
+        for (const ts of spotDeltaByTs.keys()) {
+          if (ts >= t0 && ts <= maxPrimaryTs) unionSet.add(ts);
+        }
+        const unionTimestamps = Array.from(unionSet).sort((a, b) => a - b);
+
+        // Invariant: cumulative CVD resets to 0 at t0 open (so t0 close equals delta(t0)),
+        // aligned to the same starting bar as single-line cvdUsd. Accumulate over the union
+        // timeline so a missing bar on one side never drops the other side's intermediate deltas.
+        let spotRunning = 0;
+        let perpRunning = 0;
+        let lastSpot: DecimalStr | null = null;
+        let lastPerp: DecimalStr | null = null;
+        let uIdx = 0;
+        const points: CoreIndicatorPoint[] = [];
+
+        for (const bar of sortedBars) {
+          if (bar.tsEvent < t0) {
+            points.push({
+              tsEvent: bar.tsEvent,
+              values: { spotCvdUsd: null, perpCvdUsd: null },
+            });
+            continue;
+          }
+          while (uIdx < unionTimestamps.length && unionTimestamps[uIdx]! <= bar.tsEvent) {
+            const uTs = unionTimestamps[uIdx]!;
+            const spotDelta = spotDeltaByTs.get(uTs);
+            const perpDelta = primaryDeltaByTs.get(uTs);
+            if (spotDelta !== undefined) {
+              spotRunning += spotDelta;
+              lastSpot = formatFixedDecimalStr(spotRunning, 4) ?? lastSpot;
+            }
+            if (perpDelta !== undefined) {
+              perpRunning += perpDelta;
+              lastPerp = formatFixedDecimalStr(perpRunning, 4) ?? lastPerp;
+            }
+            uIdx += 1;
+          }
+          points.push({
+            tsEvent: bar.tsEvent,
+            values: {
+              spotCvdUsd: lastSpot,
+              perpCvdUsd: lastPerp,
+            },
+          });
+        }
+
+        seriesByPlugin["market-data.cvd-usd"] = points;
+        seriesMetaByPlugin["market-data.cvd-usd"] = CVD_USD_PAIRED_META;
+        emittedPaired = true;
+      }
+    }
+
+    if (!emittedPaired && primaryCvd.hasAny) {
+      seriesByPlugin["market-data.cvd-usd"] = sortedBars.map((bar) => ({
+        tsEvent: bar.tsEvent,
+        values: {
+          cvdUsd: primaryCvd.byTs.get(bar.tsEvent) ?? null,
+        },
+      }));
+      seriesMetaByPlugin["market-data.cvd-usd"] = CVD_USD_SINGLE_META;
     }
   }
 
