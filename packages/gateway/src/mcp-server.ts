@@ -73,6 +73,7 @@ import {
   GatewayError,
   extractInstrumentBaseAsset,
   isLeakyAnonymizedAlias,
+  toSafeAnonymizedReplayErrorMessage,
   type GatewayCallerContext,
   type PermissionGateway,
 } from "./permission-gateway.js";
@@ -771,7 +772,7 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
       ? { availabilityAssumption: record.availabilityAssumption }
       : {}),
     ...(record.error !== undefined
-      ? { error: scrubAnonymizedText(record.error, realInstrumentId, alias, promptPersona) }
+      ? { error: toSafeAnonymizedReplayErrorMessage("AGENT_REPLAY_FAILED", record.error) }
       : {}),
     request: redactedRequest,
     pendingWakeup: redactedPendingWakeup,
@@ -846,6 +847,36 @@ function toToolError(error: unknown): CallToolResult {
       },
     ],
   };
+}
+
+function toSafeAnonymizedToolError(error: unknown): CallToolResult {
+  const code = error instanceof GatewayError ? error.code : "INTERNAL_ERROR";
+  const statusCode = error instanceof GatewayError ? error.statusCode : undefined;
+  const payload = {
+    error: toSafeAnonymizedReplayErrorMessage(code, error),
+    code,
+    ...(statusCode !== undefined ? { statusCode } : {}),
+  };
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(payload),
+      },
+    ],
+  };
+}
+
+async function runReplayTool(
+  isAnonymized: () => boolean,
+  fn: () => Promise<unknown>,
+): Promise<CallToolResult> {
+  try {
+    return toToolSuccess(await fn());
+  } catch (error) {
+    return isAnonymized() ? toSafeAnonymizedToolError(error) : toToolError(error);
+  }
 }
 
 async function runTool(fn: () => Promise<unknown>): Promise<CallToolResult> {
@@ -929,11 +960,14 @@ export function createMcpServer(
         },
       },
       async (args) =>
-        runTool(async () => {
-          assertSandboxScope(args.sessionId, "research.backtest");
-          const rec = await gateway.getAgentReplaySession(ctxFor(), args.sessionId);
-          return redactAnonymizedReplayRecord(rec);
-        }),
+        runReplayTool(
+          () => true,
+          async () => {
+            assertSandboxScope(args.sessionId, "research.backtest");
+            const rec = await gateway.getAgentReplaySession(ctxFor(), args.sessionId);
+            return redactAnonymizedReplayRecord(rec);
+          },
+        ),
     );
 
     server.registerTool(
@@ -963,16 +997,19 @@ export function createMcpServer(
         },
       },
       async (args) =>
-        runTool(async () => {
-          assertSandboxScope(args.sessionId, "research.backtest");
-          const { sessionId, ...decision } = args;
-          const rec = await gateway.submitAgentReplayDecision(
-            ctxFor(args.actorId),
-            sessionId,
-            decision,
-          );
-          return redactAnonymizedReplayRecord(rec);
-        }),
+        runReplayTool(
+          () => true,
+          async () => {
+            assertSandboxScope(args.sessionId, "research.backtest");
+            const { sessionId, ...decision } = args;
+            const rec = await gateway.submitAgentReplayDecision(
+              ctxFor(args.actorId),
+              sessionId,
+              decision,
+            );
+            return redactAnonymizedReplayRecord(rec);
+          },
+        ),
     );
 
     server.registerTool(
@@ -984,11 +1021,14 @@ export function createMcpServer(
         },
       },
       async (args) =>
-        runTool(async () => {
-          assertSandboxScope(args.sessionId, "research.backtest");
-          const rec = await gateway.cancelAgentReplaySession(ctxFor(), args.sessionId);
-          return redactAnonymizedReplayRecord(rec);
-        }),
+        runReplayTool(
+          () => true,
+          async () => {
+            assertSandboxScope(args.sessionId, "research.backtest");
+            const rec = await gateway.cancelAgentReplaySession(ctxFor(), args.sessionId);
+            return redactAnonymizedReplayRecord(rec);
+          },
+        ),
     );
 
     return server;
@@ -2402,8 +2442,10 @@ export function createMcpServer(
       },
     },
     async (args) =>
-      runTool(async () =>
-        redactAnonymizedReplayRecord(await gateway.createAgentReplaySession(ctxFor(), args)),
+      runReplayTool(
+        () => Boolean(args.anonymize?.enabled),
+        async () =>
+          redactAnonymizedReplayRecord(await gateway.createAgentReplaySession(ctxFor(), args)),
       ),
   );
 
@@ -2415,7 +2457,38 @@ export function createMcpServer(
         limit: z.number().int().positive().max(100).optional(),
       },
     },
-    async (args) => runTool(() => gateway.listAgentReplaySessions(ctxFor(), args.limit)),
+    async (args) =>
+      runTool(async () => {
+        const summaries = await gateway.listAgentReplaySessions(ctxFor(), args.limit);
+        return summaries.map((s) => {
+          if (!s.anonymized) return s;
+          const shiftMs = ANONYMIZED_EPOCH_MS - s.startTs;
+          const effectiveShiftMs = shiftMs !== 0 ? shiftMs : ANONYMIZED_ZERO_SHIFT_FALLBACK_MS;
+          const shiftSummaryTs = (ts: number): number => Math.max(0, ts + effectiveShiftMs);
+          return {
+            sessionId: s.sessionId,
+            instrumentId: "ASSET-A",
+            timeframe: s.timeframe,
+            startTs: shiftSummaryTs(s.startTs),
+            endTs: shiftSummaryTs(s.endTs),
+            driverMode: s.driverMode,
+            status: s.status,
+            progress: { ...s.progress },
+            createdTs: 0,
+            anonymized: true,
+            plannedRuns: s.plannedRuns,
+            completedRuns: s.completedRuns,
+            ...(s.medianReturnPct !== undefined ? { medianReturnPct: s.medianReturnPct } : {}),
+            ...(s.availabilityMode !== undefined ? { availabilityMode: s.availabilityMode } : {}),
+            ...(s.availabilityAssumption !== undefined
+              ? { availabilityAssumption: s.availabilityAssumption }
+              : {}),
+            ...(s.error !== undefined
+              ? { error: toSafeAnonymizedReplayErrorMessage("AGENT_REPLAY_FAILED", s.error) }
+              : {}),
+          };
+        });
+      }),
   );
 
   server.registerTool(
@@ -2427,10 +2500,14 @@ export function createMcpServer(
         sessionId: z.string().min(1),
       },
     },
-    async (args) =>
-      runTool(async () =>
-        redactAnonymizedReplayRecord(await gateway.getAgentReplaySession(ctxFor(), args.sessionId)),
-      ),
+    async (args) => {
+      const knownAnon = gateway.isAgentReplaySessionAnonymized?.(args.sessionId) === true;
+      return runReplayTool(
+        () => knownAnon || gateway.isAgentReplaySessionAnonymized?.(args.sessionId) === true,
+        async () =>
+          redactAnonymizedReplayRecord(await gateway.getAgentReplaySession(ctxFor(), args.sessionId)),
+      );
+    },
   );
 
   server.registerTool(
@@ -2461,10 +2538,13 @@ export function createMcpServer(
     },
     async (args) => {
       const { sessionId, ...decision } = args;
-      return runTool(async () =>
-        redactAnonymizedReplayRecord(
-          await gateway.submitAgentReplayDecision(ctxFor(args.actorId), sessionId, decision),
-        ),
+      const knownAnon = gateway.isAgentReplaySessionAnonymized?.(sessionId) === true;
+      return runReplayTool(
+        () => knownAnon || gateway.isAgentReplaySessionAnonymized?.(sessionId) === true,
+        async () =>
+          redactAnonymizedReplayRecord(
+            await gateway.submitAgentReplayDecision(ctxFor(args.actorId), sessionId, decision),
+          ),
       );
     },
   );
@@ -2477,12 +2557,16 @@ export function createMcpServer(
         sessionId: z.string().min(1),
       },
     },
-    async (args) =>
-      runTool(async () =>
-        redactAnonymizedReplayRecord(
-          await gateway.cancelAgentReplaySession(ctxFor(), args.sessionId),
-        ),
-      ),
+    async (args) => {
+      const knownAnon = gateway.isAgentReplaySessionAnonymized?.(args.sessionId) === true;
+      return runReplayTool(
+        () => knownAnon || gateway.isAgentReplaySessionAnonymized?.(args.sessionId) === true,
+        async () =>
+          redactAnonymizedReplayRecord(
+            await gateway.cancelAgentReplaySession(ctxFor(), args.sessionId),
+          ),
+      );
+    },
   );
 
   server.registerTool(

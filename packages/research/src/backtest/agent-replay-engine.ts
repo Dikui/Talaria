@@ -1203,6 +1203,7 @@ export class AgentReplayRunStepper {
       availabilityMode: this.availabilityMode,
       markPrices: this.dataset.markPrices,
       causalClosedBars: this.settledExecBars,
+      roundStateTimelines: this.roundStateTimelines,
       markWindowStartTs,
       processedFundingIndices: this.processedFundingIndices,
       boundarySnapshots: this.fundingBoundarySnapshots,
@@ -4764,10 +4765,38 @@ export class AgentReplayManager {
       );
     }
 
-    const trace = entry.stepper.applyDecision(rawDecision);
+    const parsedDecision = AgentReplayDecisionInputSchema.parse(rawDecision);
+    const trace = entry.stepper.applyDecision(parsedDecision);
     entry.activeRunTraces = [...entry.activeRunTraces, trace];
-    const step = entry.stepper.advanceToNextWakeup();
-    const prog = entry.stepper.getProgressSnapshot();
+    let step: ReturnType<AgentReplayRunStepper["advanceToNextWakeup"]>;
+    let prog: ReturnType<AgentReplayRunStepper["getProgressSnapshot"]>;
+    try {
+      step = entry.stepper.advanceToNextWakeup();
+      prog = entry.stepper.getProgressSnapshot();
+    } catch (error) {
+      const failProg = entry.stepper?.getProgressSnapshot();
+      entry.status = "failed";
+      entry.completedTs = this.now();
+      entry.pendingWakeup = null;
+      entry.error = error instanceof Error ? error.message : String(error);
+      if (failProg) {
+        entry.progress = {
+          currentRunIndex: 0,
+          totalRuns: 1,
+          wakeupsProcessed: failProg.wakeupsProcessed,
+          barsProcessed: failProg.barsProcessed,
+          totalBars: failProg.totalBars,
+          percent:
+            failProg.totalBars > 0
+              ? Math.min(99, Math.round((failProg.barsProcessed / failProg.totalBars) * 100))
+              : 0,
+        };
+      }
+      entry.stepper?.dispose();
+      entry.stepper = undefined;
+      this.persistSession(entry);
+      throw error;
+    }
 
     if (step.done) {
       entry.runs.push(step.result);

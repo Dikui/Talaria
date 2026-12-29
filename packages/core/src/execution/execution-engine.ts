@@ -1482,6 +1482,223 @@ export class ExecutionEngine implements ExecutionSeam {
     return { ...result, round: finalRound };
   }
 
+  private resolveConfirmedActiveStopOrder(
+    round: PositionRound,
+    excludeClientOrderId?: string,
+  ): ExecutionOrder | undefined {
+    const activeOrders = this.ledger.listOrders({ roundId: round.roundId, activeOnly: true });
+    const isStopPurpose = (o: ExecutionOrder): boolean =>
+      o.purpose === "HARD_STOP" || o.purpose === "TRAILING_STOP";
+    const isNonTerminal = (o: ExecutionOrder): boolean =>
+      o.status !== "PENDING_SUBMIT" &&
+      o.status !== "CANCELLED" &&
+      o.status !== "REJECTED" &&
+      o.status !== "EXPIRED" &&
+      o.status !== "FILLED";
+    if (round.venueStopOrderId) {
+      const targetId = round.venueStopOrderId;
+      const directByCid = this.ledger.getOrderByClientOrderId(targetId);
+      if (
+        directByCid &&
+        directByCid.roundId === round.roundId &&
+        isStopPurpose(directByCid) &&
+        directByCid.clientOrderId !== excludeClientOrderId &&
+        isNonTerminal(directByCid)
+      ) {
+        return directByCid;
+      }
+      const matchedActive = activeOrders.find(
+        (o) =>
+          isStopPurpose(o) &&
+          o.clientOrderId !== excludeClientOrderId &&
+          isNonTerminal(o) &&
+          (o.algoOrderId === targetId ||
+            o.exchangeOrderId === targetId ||
+            o.clientOrderId === targetId),
+      );
+      if (matchedActive) {
+        return matchedActive;
+      }
+    }
+    return activeOrders.find(
+      (o) =>
+        isStopPurpose(o) &&
+        o.clientOrderId !== excludeClientOrderId &&
+        (o.status === "OPEN" || o.status === "PARTIALLY_FILLED"),
+    );
+  }
+
+  private resolveEntryOrdersForIntentCancel(params: {
+    readonly intent: InterventionIntentRecord;
+    readonly round: PositionRound;
+    readonly subAccount: SubAccountConfig;
+    readonly checkedTs: number;
+    readonly quoteAsset: string;
+    readonly includeAllActiveForCloseAll: boolean;
+    readonly isIntentStillOpen: () => InterventionIntentRecord | null;
+  }):
+    | {
+        readonly aborted: true;
+      }
+    | {
+        readonly aborted: false;
+        readonly entryOrders: readonly ExecutionOrder[];
+        readonly reconstructedCids: ReadonlySet<string>;
+      } {
+    const {
+      intent,
+      round,
+      subAccount,
+      checkedTs,
+      quoteAsset,
+      includeAllActiveForCloseAll,
+      isIntentStillOpen,
+    } = params;
+    const isEntryPurpose = (o: ExecutionOrder): boolean =>
+      o.purpose === "ENTRY" || o.purpose === "ADD_ON";
+    const activeOrders = this.ledger.listOrders({ roundId: intent.roundId, activeOnly: true });
+    const recentOrders = this.ledger.listOrders({ roundId: intent.roundId });
+    const byCid = new Map<string, ExecutionOrder>();
+    for (const o of [...activeOrders, ...recentOrders]) {
+      if (
+        o.roundId === intent.roundId &&
+        o.subAccountId === round.subAccountId &&
+        isEntryPurpose(o) &&
+        !byCid.has(o.clientOrderId)
+      ) {
+        byCid.set(o.clientOrderId, o);
+      }
+    }
+
+    const targetCids = intent.action?.cancelClientOrderIds;
+    const entryOrders: ExecutionOrder[] = [];
+    const seenCids = new Set<string>();
+    const reconstructedCids = new Set<string>();
+
+    if (targetCids && targetCids.length > 0) {
+      const missingCids: string[] = [];
+      for (const cid of targetCids) {
+        if (seenCids.has(cid)) continue;
+        seenCids.add(cid);
+        const direct = this.ledger.getOrderByClientOrderId(cid);
+        if (direct) {
+          if (
+            direct.roundId !== intent.roundId ||
+            direct.subAccountId !== round.subAccountId ||
+            !isEntryPurpose(direct)
+          ) {
+            this.healthReporter.reportAnomaly({
+              code: "INTERVENTION_BOUND_ORDER_MISMATCH",
+              category: "gateway",
+              severity: "critical",
+              sourceLayer: "core",
+              venue: subAccount.venue,
+              instrumentId: round.instrumentId,
+              message: `Bound entry order ${cid} on intent ${intent.commandId} mismatched round/subAccount/purpose (round=${direct.roundId}, subAccount=${direct.subAccountId}, purpose=${direct.purpose})`,
+              ts: checkedTs,
+            });
+            return { aborted: true };
+          }
+          entryOrders.push(direct);
+        } else {
+          missingCids.push(cid);
+        }
+      }
+
+      if (missingCids.length > 0) {
+        let knownBookedEntryQty = dec("0");
+        const roundFills = this.ledger.listFills({ roundId: intent.roundId, limit: 10_000 });
+        if (roundFills.length > 0) {
+          const entrySide = round.direction === "long" ? "BUY" : "SELL";
+          for (const f of roundFills) {
+            if (f.side === entrySide) {
+              knownBookedEntryQty = knownBookedEntryQty.plus(dec(f.qty));
+            }
+          }
+        } else {
+          for (const existingOrd of byCid.values()) {
+            knownBookedEntryQty = knownBookedEntryQty.plus(dec(existingOrd.filledQty));
+          }
+        }
+        const netMissingQty = dec(round.currentQty).minus(knownBookedEntryQty);
+        const inferredForSingle =
+          missingCids.length === 1 && netMissingQty.gt("0") ? netMissingQty : dec("0");
+        const entrySide = round.direction === "long" ? "BUY" : "SELL";
+        const fallbackRequestedQty = dec(round.peakQty).gt("0")
+          ? round.peakQty
+          : dec(round.currentQty).gt("0")
+            ? round.currentQty
+            : assertDecimalStr("1");
+
+        let aborted = false;
+        this.ledger.runInTransaction(() => {
+          if (!isIntentStillOpen()) {
+            aborted = true;
+            return;
+          }
+          for (const cid of missingCids) {
+            const existingAgain = this.ledger.getOrderByClientOrderId(cid);
+            if (existingAgain) {
+              entryOrders.push(existingAgain);
+              continue;
+            }
+            const reconstructed: ExecutionOrder = {
+              orderId: `ord-${randomUUID()}`,
+              clientOrderId: cid,
+              subAccountId: round.subAccountId,
+              roundId: intent.roundId,
+              instrumentId: round.instrumentId,
+              side: entrySide,
+              type: "LIMIT",
+              purpose: "ENTRY",
+              status: "UNKNOWN",
+              requestedQty: fallbackRequestedQty,
+              filledQty: fmtDec(inferredForSingle),
+              ...(inferredForSingle.gt("0") && dec(round.entryAvgPrice).gt("0")
+                ? { avgFillPrice: round.entryAvgPrice }
+                : {}),
+              fee: ZERO_DEC,
+              feeAsset: quoteAsset,
+              reduceOnly: false,
+              postOnly: false,
+              createdTs: intent.tsUtc,
+              updatedTs: checkedTs,
+            };
+            this.ledger.saveOrder(reconstructed);
+            entryOrders.push(reconstructed);
+            reconstructedCids.add(cid);
+          }
+        });
+        if (aborted) {
+          return { aborted: true };
+        }
+      }
+
+      if (includeAllActiveForCloseAll) {
+        for (const o of activeOrders) {
+          if (
+            o.roundId === intent.roundId &&
+            o.subAccountId === round.subAccountId &&
+            isEntryPurpose(o) &&
+            !seenCids.has(o.clientOrderId)
+          ) {
+            seenCids.add(o.clientOrderId);
+            entryOrders.push(o);
+          }
+        }
+      }
+    } else {
+      for (const o of byCid.values()) {
+        if (!seenCids.has(o.clientOrderId)) {
+          seenCids.add(o.clientOrderId);
+          entryOrders.push(o);
+        }
+      }
+    }
+
+    return { aborted: false, entryOrders, reconstructedCids };
+  }
+
   private async syncProtectiveBarriers(
     round: PositionRound,
     subAccount: SubAccountConfig,
@@ -1494,13 +1711,7 @@ export class ExecutionEngine implements ExecutionSeam {
     if (adapter.isLive) {
       this.assertNoAmbiguousOutbox(subAccount.subAccountId, round.roundId, "HARD_STOP");
     }
-    const activeOrders = this.ledger.listOrders({ roundId: round.roundId, activeOnly: true });
-    const existingStop = activeOrders.find(
-      (o) =>
-        o.purpose === "HARD_STOP" &&
-        o.clientOrderId !== preBoundStopClientOrderId &&
-        o.status !== "PENDING_SUBMIT",
-    );
+    const existingStop = this.resolveConfirmedActiveStopOrder(round, preBoundStopClientOrderId);
     const stopSide = round.direction === "long" ? "SELL" : "BUY";
     const newClientOrderId =
       preBoundStopClientOrderId ??
@@ -1860,34 +2071,89 @@ export class ExecutionEngine implements ExecutionSeam {
     }
     let resultRound: PositionRound = round;
     if (!replacementFailed) {
-      if (existingStop) {
-        this.ledger.saveOrder({
-          ...existingStop,
-          status: "CANCELLED",
-          updatedTs: tsUtc,
+      let updatedRoundToEmit: PositionRound | undefined;
+      let unprotectedToNotify:
+        | {
+            readonly round: PositionRound;
+            readonly anomalyMessage: string;
+            readonly latchReason: string;
+          }
+        | undefined;
+      this.ledger.runInTransaction(() => {
+        if (existingStop) {
+          this.ledger.saveOrder({
+            ...existingStop,
+            status: "CANCELLED",
+            updatedTs: tsUtc,
+          });
+        }
+        this.desiredStopPriceByRoundId.delete(round.roundId);
+        const latestRound = this.ledger.getRound(round.roundId) ?? round;
+        if (
+          latestRound.status !== "CLOSED" &&
+          latestRound.status !== "LIQUIDATED" &&
+          latestRound.status !== "CANCELLED" &&
+          dec(latestRound.currentQty).gt("0")
+        ) {
+          if (dec(round.currentQty).lt(dec(latestRound.currentQty))) {
+            const { venueStopOrderId: _removedStopId, ...roundWithoutStop } = latestRound;
+            const unprotectedRound: PositionRound = {
+              ...roundWithoutStop,
+              status: this.resolveUnprotectedStatus(latestRound.roundId),
+              ledgerSeq: this.ledger.getCurrentSeq(),
+            };
+            this.ledger.saveRound(unprotectedRound, tsUtc);
+            unprotectedToNotify = {
+              round: unprotectedRound,
+              anomalyMessage: `Replacement stop ${newClientOrderId} qty=${round.currentQty} is smaller than current position qty=${latestRound.currentQty} on ${latestRound.instrumentId} (${latestRound.roundId}); triggering LATCHED_STOP`,
+              latchReason: `Under-sized protective stop ${newClientOrderId} on round ${latestRound.roundId}`,
+            };
+            resultRound = unprotectedRound;
+          } else {
+            const updatedRound: PositionRound = {
+              ...latestRound,
+              status:
+                latestRound.status === "EXITING"
+                  ? "EXITING"
+                  : this.resolveProtectedStatus(latestRound.roundId),
+              stopLossPrice: round.stopLossPrice,
+              ...(round.trailingAnchorPrice !== undefined
+                ? { trailingAnchorPrice: round.trailingAnchorPrice }
+                : {}),
+              venueStopOrderId: ack.algoOrderId ?? ack.exchangeOrderId ?? newClientOrderId,
+              ledgerSeq: this.ledger.getCurrentSeq(),
+            };
+            this.ledger.saveRound(updatedRound, tsUtc);
+            updatedRoundToEmit = updatedRound;
+            resultRound = updatedRound;
+          }
+        } else {
+          resultRound = latestRound;
+        }
+      });
+      if (unprotectedToNotify) {
+        this.eventStream.emit({
+          type: "execution.round_updated",
+          tsUtc,
+          round: unprotectedToNotify.round,
         });
-      }
-      this.desiredStopPriceByRoundId.delete(round.roundId);
-      const latestRound = this.ledger.getRound(round.roundId) ?? round;
-      if (
-        latestRound.status !== "CLOSED" &&
-        latestRound.status !== "LIQUIDATED" &&
-        dec(latestRound.currentQty).gt("0")
-      ) {
-        const updatedRound: PositionRound = {
-          ...latestRound,
-          status:
-            latestRound.status === "EXITING"
-              ? "EXITING"
-              : this.resolveProtectedStatus(latestRound.roundId),
-          venueStopOrderId: ack.algoOrderId ?? ack.exchangeOrderId ?? newClientOrderId,
-          ledgerSeq: this.ledger.getCurrentSeq(),
-        };
-        this.ledger.saveRound(updatedRound, tsUtc);
-        this.eventStream.emit({ type: "execution.round_updated", tsUtc, round: updatedRound });
-        resultRound = updatedRound;
-      } else {
-        resultRound = latestRound;
+        this.healthReporter.reportAnomaly({
+          code: "UNPROTECTED_POSITION_STOP_MISSING",
+          category: "gateway",
+          severity: "critical",
+          sourceLayer: "core",
+          venue: subAccount.venue,
+          instrumentId: unprotectedToNotify.round.instrumentId,
+          message: unprotectedToNotify.anomalyMessage,
+          ts: tsUtc,
+        });
+        this.transitionMode("LATCHED_STOP", "execution-engine", unprotectedToNotify.latchReason);
+      } else if (updatedRoundToEmit) {
+        this.eventStream.emit({
+          type: "execution.round_updated",
+          tsUtc,
+          round: updatedRoundToEmit,
+        });
       }
     } else if (oldStopCancelled || !existingStop) {
       // Either old stop is confirmed gone on venue OR initial protection failed with no prior stop
@@ -2374,9 +2640,7 @@ export class ExecutionEngine implements ExecutionSeam {
       const preBoundStop =
         isStopKind && dec(round.currentQty).gt("0")
           ? (() => {
-              const existingActiveStop = this.ledger
-                .listOrders({ roundId: round.roundId, activeOnly: true })
-                .find((o) => o.purpose === "HARD_STOP" && o.status !== "PENDING_SUBMIT");
+              const existingActiveStop = this.resolveConfirmedActiveStopOrder(round);
               const stopClientOrderId = makeClientOrderId(
                 "sl",
                 round.roundId,
@@ -3778,6 +4042,7 @@ export class ExecutionEngine implements ExecutionSeam {
     readonly adapter: ReadOnlyExecutionVenuePort;
     readonly checkedTs: number;
     readonly deferUnprotectedLatch?: boolean;
+    readonly reconstructedCids?: ReadonlySet<string>;
   }): Promise<{
     readonly abortedUnknown: boolean;
     readonly anyStillOpen: boolean;
@@ -3807,13 +4072,27 @@ export class ExecutionEngine implements ExecutionSeam {
     };
 
     for (const ord of entryOrders) {
-      const snap = await adapter.queryOrder({
+      let snap = await adapter.queryOrder({
         instrument,
         clientOrderId: ord.clientOrderId,
         ...(ord.exchangeOrderId ? { exchangeOrderId: ord.exchangeOrderId } : {}),
         ...(ord.algoOrderId ? { algoOrderId: ord.algoOrderId } : {}),
         isAlgo: ord.type === "STOP_MARKET" || ord.type === "TAKE_PROFIT_MARKET",
       });
+      if (
+        !snap &&
+        params.reconstructedCids?.has(ord.clientOrderId) &&
+        ord.type !== "STOP_MARKET" &&
+        ord.type !== "TAKE_PROFIT_MARKET"
+      ) {
+        snap = await adapter.queryOrder({
+          instrument,
+          clientOrderId: ord.clientOrderId,
+          ...(ord.exchangeOrderId ? { exchangeOrderId: ord.exchangeOrderId } : {}),
+          ...(ord.algoOrderId ? { algoOrderId: ord.algoOrderId } : {}),
+          isAlgo: true,
+        });
+      }
       if (!isIntentActive()) {
         return {
           abortedUnknown: true,
@@ -4164,21 +4443,28 @@ export class ExecutionEngine implements ExecutionSeam {
     const roundOrders = this.ledger.listOrders({ roundId: intent.roundId });
 
     if (kind === "CANCEL_ENTRY") {
-      const targetCids = intent.action?.cancelClientOrderIds;
-      const entryOrders = roundOrders.filter(
-        (o) =>
-          (o.purpose === "ENTRY" || o.purpose === "ADD_ON") &&
-          (!targetCids || targetCids.length === 0 || targetCids.includes(o.clientOrderId)),
-      );
+      const resolvedEntries = this.resolveEntryOrdersForIntentCancel({
+        intent,
+        round,
+        subAccount,
+        checkedTs,
+        quoteAsset: instrument.quoteAsset,
+        includeAllActiveForCloseAll: false,
+        isIntentStillOpen,
+      });
+      if (resolvedEntries.aborted) {
+        return;
+      }
       const cancelCheck = await this.reconcileEntryOrdersForCancel({
         intent,
         round,
         previousRound,
-        entryOrders,
+        entryOrders: resolvedEntries.entryOrders,
         subAccount,
         instrument,
         adapter,
         checkedTs,
+        reconstructedCids: resolvedEntries.reconstructedCids,
       });
       if (cancelCheck.abortedUnknown) {
         return;
@@ -4268,7 +4554,8 @@ export class ExecutionEngine implements ExecutionSeam {
       const targetPurpose = kind === "CLOSE_ALL" ? "INTERVENTION_CLOSE" : "INTERVENTION_REDUCE";
       const exitOrder =
         (intent.action?.exitClientOrderId
-          ? roundOrders.find((o) => o.clientOrderId === intent.action!.exitClientOrderId)
+          ? (this.ledger.getOrderByClientOrderId(intent.action.exitClientOrderId) ??
+            roundOrders.find((o) => o.clientOrderId === intent.action!.exitClientOrderId))
           : undefined) ??
         [...roundOrders]
           .filter((o) => o.purpose === targetPurpose && o.createdTs >= intent.tsUtc)
@@ -4277,11 +4564,19 @@ export class ExecutionEngine implements ExecutionSeam {
       if (!exitOrder) {
         if (kind === "CLOSE_ALL") {
           const targetCids = intent.action?.cancelClientOrderIds;
-          const entryOrders = roundOrders.filter(
-            (o) =>
-              (o.purpose === "ENTRY" || o.purpose === "ADD_ON") &&
-              (!targetCids || targetCids.length === 0 || targetCids.includes(o.clientOrderId)),
-          );
+          const resolvedEntries = this.resolveEntryOrdersForIntentCancel({
+            intent,
+            round,
+            subAccount,
+            checkedTs,
+            quoteAsset: instrument.quoteAsset,
+            includeAllActiveForCloseAll: true,
+            isIntentStillOpen,
+          });
+          if (resolvedEntries.aborted) {
+            return;
+          }
+          const entryOrders = resolvedEntries.entryOrders;
           const hasUnreconciledEntry = entryOrders.some(
             (o) =>
               o.status !== "FILLED" &&
@@ -4309,6 +4604,7 @@ export class ExecutionEngine implements ExecutionSeam {
               adapter,
               checkedTs,
               deferUnprotectedLatch: true,
+              reconstructedCids: resolvedEntries.reconstructedCids,
             });
             if (cancelCheck.abortedUnknown) {
               return;
@@ -4322,13 +4618,24 @@ export class ExecutionEngine implements ExecutionSeam {
             let verifiedCoveringStop: VenueOrderSnapshot | null = null;
             if (postRound.venueStopOrderId) {
               const targetVenueStopId = postRound.venueStopOrderId;
-              const localStop = roundOrders.find(
-                (o) =>
-                  (o.purpose === "HARD_STOP" || o.purpose === "TRAILING_STOP") &&
-                  (o.algoOrderId === targetVenueStopId ||
-                    o.exchangeOrderId === targetVenueStopId ||
-                    o.clientOrderId === targetVenueStopId),
-              );
+              const activeForStop = this.ledger.listOrders({
+                roundId: intent.roundId,
+                activeOnly: true,
+              });
+              const directStop = this.ledger.getOrderByClientOrderId(targetVenueStopId);
+              const localStop =
+                (directStop &&
+                directStop.roundId === intent.roundId &&
+                (directStop.purpose === "HARD_STOP" || directStop.purpose === "TRAILING_STOP")
+                  ? directStop
+                  : undefined) ??
+                [...activeForStop, ...roundOrders].find(
+                  (o) =>
+                    (o.purpose === "HARD_STOP" || o.purpose === "TRAILING_STOP") &&
+                    (o.algoOrderId === targetVenueStopId ||
+                      o.exchangeOrderId === targetVenueStopId ||
+                      o.clientOrderId === targetVenueStopId),
+                );
               const matchesPostStopId = (ao: VenueOrderSnapshot): boolean =>
                 ao.algoOrderId === targetVenueStopId ||
                 ao.exchangeOrderId === targetVenueStopId ||
@@ -4336,7 +4643,7 @@ export class ExecutionEngine implements ExecutionSeam {
                 (localStop !== undefined && ao.clientOrderId === localStop.clientOrderId);
               const openAlgos = await adapter.queryOpenAlgoOrders(instrument);
               const matchedAlgo = openAlgos.find(matchesPostStopId) ?? null;
-              if (matchedAlgo && isVerifiedStopCoverage(matchedAlgo, postRound)) {
+              if (matchedAlgo && isVerifiedStopCoverage(matchedAlgo, postRound, postRound.stopLossPrice)) {
                 verifiedCoveringStop = matchedAlgo;
               } else if (!matchedAlgo) {
                 const stopSnap = await adapter.queryOrder({
@@ -4345,7 +4652,7 @@ export class ExecutionEngine implements ExecutionSeam {
                   algoOrderId: localStop?.algoOrderId ?? targetVenueStopId,
                   isAlgo: true,
                 });
-                if (stopSnap && isVerifiedStopCoverage(stopSnap, postRound)) {
+                if (stopSnap && isVerifiedStopCoverage(stopSnap, postRound, postRound.stopLossPrice)) {
                   verifiedCoveringStop = stopSnap;
                 }
               }
@@ -4384,7 +4691,7 @@ export class ExecutionEngine implements ExecutionSeam {
               }
               const stillCovered =
                 verifiedCoveringStop !== null &&
-                isVerifiedStopCoverage(verifiedCoveringStop, latestRound);
+                isVerifiedStopCoverage(verifiedCoveringStop, latestRound, latestRound.stopLossPrice);
               const qtyIncreased = dec(latestRound.currentQty).gt(dec(previousRound.currentQty));
               if (!stillCovered) {
                 const { venueStopOrderId: _removedStopId, ...roundWithoutStop } = latestRound;
@@ -4735,11 +5042,46 @@ export class ExecutionEngine implements ExecutionSeam {
         (!prevStopCid && previousRound.venueStopOrderId !== undefined
           ? previousRound.venueStopOrderId
           : undefined);
-      const existingStopOrder = boundStopCid
-        ? roundOrders.find((o) => o.clientOrderId === boundStopCid)
-        : undefined;
+      const directBoundStop = boundStopCid
+        ? this.ledger.getOrderByClientOrderId(boundStopCid)
+        : null;
+      const existingStopOrder =
+        directBoundStop && directBoundStop.roundId === intent.roundId
+          ? directBoundStop
+          : boundStopCid
+            ? roundOrders.find((o) => o.clientOrderId === boundStopCid)
+            : undefined;
       const targetStopCid = boundStopCid;
       let boundSnap: VenueOrderSnapshot | null = null;
+      let boundStopConfirmedAbsent = false;
+      const rejectAbsentBoundStopInTx = (): ExecutionOrder | undefined => {
+        if (!boundStopConfirmedAbsent || !targetStopCid) {
+          return undefined;
+        }
+        const outboxRec = this.ledger.getOutboxRecord(targetStopCid);
+        if (outboxRec && (outboxRec.status === "DISPATCHED" || outboxRec.status === "UNKNOWN")) {
+          this.ledger.upsertOutboxRecord({
+            ...outboxRec,
+            status: "VOIDED",
+            updatedTs: checkedTs,
+          });
+        }
+        const latestBoundOrd = this.ledger.getOrderByClientOrderId(targetStopCid);
+        if (
+          latestBoundOrd &&
+          latestBoundOrd.roundId === intent.roundId &&
+          (latestBoundOrd.status === "PENDING_SUBMIT" || latestBoundOrd.status === "UNKNOWN")
+        ) {
+          const rejectedStop: ExecutionOrder = {
+            ...latestBoundOrd,
+            status: "REJECTED",
+            updatedTs: checkedTs,
+          };
+          this.ledger.saveOrder(rejectedStop);
+          return rejectedStop;
+        }
+        return undefined;
+      };
 
       if (isClosedOrZeroQty(round)) {
         if (targetStopCid) {
@@ -4751,10 +5093,14 @@ export class ExecutionEngine implements ExecutionSeam {
               : {}),
             isAlgo: true,
           });
+          if (boundSnap === null) {
+            boundStopConfirmedAbsent = true;
+          }
         }
         let orphanToReport:
           | { readonly round: PositionRound; readonly snap: VenueOrderSnapshot }
           | undefined;
+        let rejectedBoundStopToEmit: ExecutionOrder | undefined;
         this.ledger.runInTransaction(() => {
           if (!isIntentStillOpen()) {
             return;
@@ -4763,6 +5109,7 @@ export class ExecutionEngine implements ExecutionSeam {
           if (!latestRound) {
             return;
           }
+          rejectedBoundStopToEmit = rejectAbsentBoundStopInTx();
           if (boundSnap?.status === "OPEN") {
             orphanToReport = { round: latestRound, snap: boundSnap };
           }
@@ -4776,11 +5123,18 @@ export class ExecutionEngine implements ExecutionSeam {
             receipt: baseReceipt(
               "REJECTED",
               "Reconciled: round already closed before stop confirmation",
-              existingStopOrder,
+              rejectedBoundStopToEmit ?? existingStopOrder,
               latestRound,
             ),
           });
         });
+        if (rejectedBoundStopToEmit) {
+          this.eventStream.emit({
+            type: "execution.order_updated",
+            tsUtc: checkedTs,
+            order: rejectedBoundStopToEmit,
+          });
+        }
         if (orphanToReport) {
           reportOrphanStopOnClosedRound(orphanToReport.round, orphanToReport.snap);
         }
@@ -4796,6 +5150,9 @@ export class ExecutionEngine implements ExecutionSeam {
             : {}),
           isAlgo: true,
         });
+        if (boundSnap === null) {
+          boundStopConfirmedAbsent = true;
+        }
         const snap = boundSnap;
         const postQueryRound = this.ledger.getRound(round.roundId);
         if (!postQueryRound) {
@@ -4805,6 +5162,7 @@ export class ExecutionEngine implements ExecutionSeam {
           let orphanToReport:
             | { readonly round: PositionRound; readonly snap: VenueOrderSnapshot }
             | undefined;
+          let rejectedBoundStopToEmit: ExecutionOrder | undefined;
           let handledClosed = false;
           this.ledger.runInTransaction(() => {
             if (!isIntentStillOpen()) {
@@ -4816,6 +5174,7 @@ export class ExecutionEngine implements ExecutionSeam {
               handledClosed = true;
               return;
             }
+            rejectedBoundStopToEmit = rejectAbsentBoundStopInTx();
             if (isClosedOrZeroQty(latestRound)) {
               if (snap?.status === "OPEN") {
                 orphanToReport = { round: latestRound, snap };
@@ -4830,13 +5189,20 @@ export class ExecutionEngine implements ExecutionSeam {
                 receipt: baseReceipt(
                   "REJECTED",
                   "Reconciled: round already closed before stop confirmation",
-                  existingStopOrder,
+                  rejectedBoundStopToEmit ?? existingStopOrder,
                   latestRound,
                 ),
               });
               handledClosed = true;
             }
           });
+          if (rejectedBoundStopToEmit) {
+            this.eventStream.emit({
+              type: "execution.order_updated",
+              tsUtc: checkedTs,
+              order: rejectedBoundStopToEmit,
+            });
+          }
           if (orphanToReport) {
             reportOrphanStopOnClosedRound(orphanToReport.round, orphanToReport.snap);
           }
@@ -5199,19 +5565,24 @@ export class ExecutionEngine implements ExecutionSeam {
         }
       }
 
-      const isVerifiedPrevStop = (ao: VenueOrderSnapshot, targetRound: PositionRound): boolean => {
+      const matchesKnownPrevId = (ao: VenueOrderSnapshot): boolean => {
         if (targetStopCid && ao.clientOrderId === targetStopCid) return false;
-        const matchesKnownPrevId =
+        return (
           (prevStopCid !== undefined && ao.clientOrderId === prevStopCid) ||
           (prevVenueStopId !== undefined &&
             (ao.algoOrderId === prevVenueStopId ||
               ao.exchangeOrderId === prevVenueStopId ||
-              ao.clientOrderId === prevVenueStopId));
-        if (!matchesKnownPrevId) return false;
-        return isVerifiedStopCoverage(ao, targetRound);
+              ao.clientOrderId === prevVenueStopId))
+        );
+      };
+      const isVerifiedPrevStop = (ao: VenueOrderSnapshot, targetRound: PositionRound): boolean => {
+        if (!matchesKnownPrevId(ao)) return false;
+        return isVerifiedStopCoverage(ao, targetRound, previousRound.stopLossPrice);
       };
       const openAlgos = await adapter.queryOpenAlgoOrders(instrument);
       const preQueryRound = this.ledger.getRound(round.roundId) ?? round;
+      let matchedPrevStopIdentity: VenueOrderSnapshot | null =
+        openAlgos.find((ao) => matchesKnownPrevId(ao)) ?? null;
       let verifiedPrevStop: VenueOrderSnapshot | null =
         openAlgos.find((ao) => isVerifiedPrevStop(ao, preQueryRound)) ?? null;
       if (!verifiedPrevStop && (prevStopCid || prevVenueStopId)) {
@@ -5221,14 +5592,18 @@ export class ExecutionEngine implements ExecutionSeam {
           ...(prevVenueStopId ? { algoOrderId: prevVenueStopId } : {}),
           isAlgo: true,
         });
-        if (prevSnap && isVerifiedPrevStop(prevSnap, preQueryRound)) {
-          verifiedPrevStop = prevSnap;
+        if (prevSnap && matchesKnownPrevId(prevSnap)) {
+          matchedPrevStopIdentity = matchedPrevStopIdentity ?? prevSnap;
+          if (isVerifiedPrevStop(prevSnap, preQueryRound)) {
+            verifiedPrevStop = prevSnap;
+          }
         }
       }
 
       let orphanToReport:
         | { readonly round: PositionRound; readonly snap: VenueOrderSnapshot }
         | undefined;
+      let rejectedBoundStopToEmit: ExecutionOrder | undefined;
       let restoredToEmit: PositionRound | undefined;
       let unprotectedToNotify:
         | {
@@ -5246,6 +5621,7 @@ export class ExecutionEngine implements ExecutionSeam {
         if (!latestRound) {
           return;
         }
+        rejectedBoundStopToEmit = rejectAbsentBoundStopInTx();
         if (isClosedOrZeroQty(latestRound)) {
           const orphanSnap =
             boundSnap?.status === "OPEN"
@@ -5266,7 +5642,7 @@ export class ExecutionEngine implements ExecutionSeam {
             receipt: baseReceipt(
               "REJECTED",
               "Reconciled: round already closed before stop confirmation",
-              existingStopOrder,
+              rejectedBoundStopToEmit ?? existingStopOrder,
               latestRound,
             ),
           });
@@ -5287,7 +5663,7 @@ export class ExecutionEngine implements ExecutionSeam {
               receipt: baseReceipt(
                 "REJECTED",
                 "Reconciled: round already closed before stop confirmation",
-                existingStopOrder,
+                rejectedBoundStopToEmit ?? existingStopOrder,
                 restoredRound,
               ),
             });
@@ -5318,7 +5694,7 @@ export class ExecutionEngine implements ExecutionSeam {
               targetStopCid
                 ? `Reconciled: replacement stop ${targetStopCid} absent/rejected; previous stop remains active`
                 : "Reconciled: unbound stop intent never bound a replacement stop; previous stop remains active",
-              existingStopOrder,
+              rejectedBoundStopToEmit ?? existingStopOrder,
               protectedRestored,
             ),
           });
@@ -5332,10 +5708,13 @@ export class ExecutionEngine implements ExecutionSeam {
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
         this.ledger.saveRound(unprotected, checkedTs);
+        const deviationDetail = matchedPrevStopIdentity
+          ? ` (previous stop ${matchedPrevStopIdentity.algoOrderId ?? matchedPrevStopIdentity.clientOrderId} failed coverage/price check: expected stopPrice=${previousRound.stopLossPrice}, actual=${matchedPrevStopIdentity.stopPrice ?? "<missing>"}, qty=${matchedPrevStopIdentity.qty}, type=${matchedPrevStopIdentity.type}, reduceOnly=${String(matchedPrevStopIdentity.reduceOnly)})`
+          : "";
         unprotectedToNotify = {
           round: unprotected,
-          anomalyMessage: `Reconciliation found no verified active protective stop for ${latestRound.instrumentId} (${latestRound.roundId}); triggering LATCHED_STOP`,
-          latchReason: `Missing protective stop while reconciling intervention ${intent.commandId}`,
+          anomalyMessage: `Reconciliation found no verified active protective stop for ${latestRound.instrumentId} (${latestRound.roundId})${deviationDetail}; triggering LATCHED_STOP`,
+          latchReason: `Missing or deviated protective stop while reconciling intervention ${intent.commandId}${deviationDetail}`,
         };
         this.finalizeInterventionOutcome({
           subAccountId: subAccount.subAccountId,
@@ -5345,12 +5724,22 @@ export class ExecutionEngine implements ExecutionSeam {
           tsUtc: checkedTs,
           receipt: baseReceipt(
             "REJECTED",
-            "Reconciled: no active stop on venue; position unprotected and LATCHED_STOP triggered",
-            existingStopOrder,
+            matchedPrevStopIdentity
+              ? `Reconciled: previous stop deviated from expected protection${deviationDetail}; position unprotected and LATCHED_STOP triggered`
+              : "Reconciled: no active stop on venue; position unprotected and LATCHED_STOP triggered",
+            rejectedBoundStopToEmit ?? existingStopOrder,
             unprotected,
           ),
         });
       });
+
+      if (rejectedBoundStopToEmit) {
+        this.eventStream.emit({
+          type: "execution.order_updated",
+          tsUtc: checkedTs,
+          order: rejectedBoundStopToEmit,
+        });
+      }
 
       if (orphanToReport) {
         reportOrphanStopOnClosedRound(orphanToReport.round, orphanToReport.snap);
@@ -5403,6 +5792,25 @@ export class ExecutionEngine implements ExecutionSeam {
             trigger,
             currentMode: this.currentMode,
           });
+          for (const d of report.discrepancies) {
+            if (d.kind === "MISSING_PROTECTIVE_STOP" && d.roundId) {
+              const r = this.ledger.getRound(d.roundId);
+              if (
+                r &&
+                (r.status === "ACTIVE_PROTECTED" || r.status === "PARTIALLY_FILLED_PROTECTED") &&
+                dec(r.currentQty).gt("0")
+              ) {
+                this.markRoundUnprotectedAndLatch({
+                  round: r,
+                  subAccount: sub,
+                  tsUtc: report.checkedTs,
+                  source: "reconciler",
+                  anomalyMessage: d.message,
+                  latchReason: d.message,
+                });
+              }
+            }
+          }
           this.eventStream.emit({
             type: "execution.reconciliation",
             tsUtc: report.checkedTs,

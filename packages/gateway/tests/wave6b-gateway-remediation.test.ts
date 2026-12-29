@@ -639,7 +639,7 @@ describe("Wave 6B gateway remediation", () => {
     expect(redacted.activeRunTraces[0]?.decision.rationale).toBe(
       "ANON-SAFE @ 1000 on [REDACTED_DATE] and [REDACTED_DATE] (ABTCZ untouched)",
     );
-    expect(redacted.error).toBe("Failed on ANON-SAFE at [REDACTED_DATE]");
+    expect(redacted.error).toBe("Anonymized agent replay execution failed");
     expect(rawText).not.toContain("promptPersona");
     expect(rawText).not.toContain("extraSecret");
     expect(rawText).not.toContain("2024-01-01");
@@ -666,7 +666,7 @@ describe("Wave 6B gateway remediation", () => {
     const redactedNoDash = JSON.parse(
       (resNoDash as { content: Array<{ text: string }> }).content[0]!.text,
     ) as AgentReplaySessionRecord;
-    expect(redactedNoDash.error).toBe("ANON-SAFE drifted on [REDACTED_DATE]");
+    expect(redactedNoDash.error).toBe("Anonymized agent replay execution failed");
   });
 
   it("H12: recognizes ACTIVE_UNPROTECTED and PARTIALLY_FILLED_UNPROTECTED in gateway wakeups and notifications", async () => {

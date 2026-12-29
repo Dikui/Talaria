@@ -547,6 +547,50 @@ function normalizeAliasToken(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+export function toSafeAnonymizedReplayErrorMessage(
+  code: string,
+  error?: unknown,
+): string {
+  switch (code) {
+    case "SANDBOX_SCOPE_MISMATCH":
+      return "Sandboxed replay MCP request denied: session scope mismatch";
+    case "NOT_FOUND":
+      return "Agent replay session not found";
+    case "CONFLICT":
+      return "Agent replay session state or wakeup index conflict";
+    case "BAD_REQUEST":
+      return "Invalid agent replay request or decision input";
+    case "INVALID_ANONYMIZATION":
+      return "Invalid replay anonymization configuration";
+    case "UNKNOWN_INSTRUMENT":
+      return "Requested replay instrument is unavailable";
+    default: {
+      const errObj = error && typeof error === "object" ? (error as { name?: unknown; code?: unknown; message?: unknown }) : null;
+      const errName = typeof errObj?.name === "string" ? errObj.name : "";
+      const errCode = typeof errObj?.code === "string" ? errObj.code : "";
+      const rawMsg =
+        typeof error === "string"
+          ? error
+          : error instanceof Error
+            ? error.message
+            : typeof errObj?.message === "string"
+              ? errObj.message
+              : "";
+      if (
+        errName === "StrictPitUnverifiableError" ||
+        errCode === "STRICT_PIT_UNVERIFIABLE" ||
+        rawMsg.includes("Strict PIT") ||
+        rawMsg.includes("STRICT_PIT") ||
+        rawMsg.includes("strict point-in-time") ||
+        rawMsg.includes("UNVERIFIABLE_FUNDING_MARK_PRICE")
+      ) {
+        return "Anonymized agent replay failed: strict point-in-time causality or coverage check failed";
+      }
+      return "Anonymized agent replay execution failed";
+    }
+  }
+}
+
 export function isLeakyAnonymizedAlias(
   aliasSymbol: string,
   realInstrumentId: string,
@@ -7661,26 +7705,67 @@ export class PermissionGateway {
     return job;
   }
 
+  isAgentReplaySessionAnonymized(sessionId: string): boolean {
+    const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    if (!normalizedId) return false;
+    try {
+      return this.agentReplayManager.getSession(normalizedId).anonymized === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private denyAnonymizedSafeGate(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    code: string,
+    statusCode: number,
+    internalAuditReason: string,
+    isAnonymized: boolean,
+    rawError?: unknown,
+  ): never {
+    this.recordAudit(ctx, action, resource, "DENY", internalAuditReason);
+    throw new GatewayError(
+      code,
+      statusCode,
+      isAnonymized
+        ? toSafeAnonymizedReplayErrorMessage(code, rawError ?? internalAuditReason)
+        : internalAuditReason,
+    );
+  }
+
   async createAgentReplaySession(
     ctx: GatewayCallerContext,
     request: AgentReplayRequest,
   ): Promise<AgentReplaySessionRecord> {
     const raw = (request && typeof request === "object" ? request : {}) as Partial<AgentReplayRequest>;
+    const isAnonymized = Boolean(raw.anonymize?.enabled);
     const resource = `research:agent-replay:${String(raw.instrumentId ?? "unknown")}:${String(raw.timeframe ?? "unknown")}`;
     this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
 
     const parsed = AgentReplayRequestSchema.safeParse(request);
     if (!parsed.success) {
-      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, parsed.error.message);
+      this.denyAnonymizedSafeGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "BAD_REQUEST",
+        400,
+        parsed.error.message,
+        isAnonymized,
+        parsed.error,
+      );
     }
     if (!this.dataFoundation.instruments.get(parsed.data.instrumentId)) {
-      this.denyGate(
+      this.denyAnonymizedSafeGate(
         ctx,
         "research.backtest",
         resource,
         "UNKNOWN_INSTRUMENT",
         404,
         `Unknown instrumentId: ${parsed.data.instrumentId}`,
+        isAnonymized,
       );
     }
     if (
@@ -7688,13 +7773,14 @@ export class PermissionGateway {
       parsed.data.anonymize.aliasSymbol !== undefined &&
       isLeakyAnonymizedAlias(parsed.data.anonymize.aliasSymbol, parsed.data.instrumentId)
     ) {
-      this.denyGate(
+      this.denyAnonymizedSafeGate(
         ctx,
         "research.backtest",
         resource,
         "INVALID_ANONYMIZATION",
         400,
         `anonymize.aliasSymbol '${parsed.data.anonymize.aliasSymbol}' leaks real instrument identity`,
+        true,
       );
     }
 
@@ -7710,7 +7796,16 @@ export class PermissionGateway {
       return session;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
-      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+      this.denyAnonymizedSafeGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "AGENT_REPLAY_FAILED",
+        500,
+        msg,
+        isAnonymized,
+        error,
+      );
     }
   }
 
@@ -7727,6 +7822,7 @@ export class PermissionGateway {
     sessionId: string,
   ): Promise<AgentReplaySessionRecord> {
     const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const isAnonymized = this.isAgentReplaySessionAnonymized(normalizedId);
     const resource = `research:agent-replay:${normalizedId || "unknown"}`;
     this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
     if (!normalizedId) {
@@ -7743,11 +7839,30 @@ export class PermissionGateway {
       );
       return session;
     } catch (error) {
+      const stillAnon = isAnonymized || this.isAgentReplaySessionAnonymized(normalizedId);
       if (error instanceof AgentReplayNotFoundError) {
-        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+        this.denyAnonymizedSafeGate(
+          ctx,
+          "research.backtest",
+          resource,
+          "NOT_FOUND",
+          404,
+          error.message,
+          stillAnon,
+          error,
+        );
       }
       const msg = error instanceof Error ? error.message : String(error);
-      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+      this.denyAnonymizedSafeGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "AGENT_REPLAY_FAILED",
+        500,
+        msg,
+        stillAnon,
+        error,
+      );
     }
   }
 
@@ -7757,6 +7872,7 @@ export class PermissionGateway {
     decision: AgentReplayDecisionInput,
   ): Promise<AgentReplaySessionRecord> {
     const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const isAnonymized = this.isAgentReplaySessionAnonymized(normalizedId);
     const resource = `research:agent-replay:${normalizedId || "unknown"}:decision`;
     this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
     if (!normalizedId) {
@@ -7764,7 +7880,16 @@ export class PermissionGateway {
     }
     const parsed = AgentReplayDecisionInputSchema.safeParse(decision);
     if (!parsed.success) {
-      this.denyGate(ctx, "research.backtest", resource, "BAD_REQUEST", 400, parsed.error.message);
+      this.denyAnonymizedSafeGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "BAD_REQUEST",
+        400,
+        parsed.error.message,
+        isAnonymized,
+        parsed.error,
+      );
     }
     try {
       const session = this.agentReplayManager.submitDecision(normalizedId, parsed.data);
@@ -7777,14 +7902,42 @@ export class PermissionGateway {
       );
       return session;
     } catch (error) {
+      const stillAnon = isAnonymized || this.isAgentReplaySessionAnonymized(normalizedId);
       if (error instanceof AgentReplayNotFoundError) {
-        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+        this.denyAnonymizedSafeGate(
+          ctx,
+          "research.backtest",
+          resource,
+          "NOT_FOUND",
+          404,
+          error.message,
+          stillAnon,
+          error,
+        );
       }
       if (error instanceof AgentReplayConflictError) {
-        this.denyGate(ctx, "research.backtest", resource, "CONFLICT", 409, error.message);
+        this.denyAnonymizedSafeGate(
+          ctx,
+          "research.backtest",
+          resource,
+          "CONFLICT",
+          409,
+          error.message,
+          stillAnon,
+          error,
+        );
       }
       const msg = error instanceof Error ? error.message : String(error);
-      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+      this.denyAnonymizedSafeGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "AGENT_REPLAY_FAILED",
+        500,
+        msg,
+        stillAnon,
+        error,
+      );
     }
   }
 
@@ -7793,6 +7946,7 @@ export class PermissionGateway {
     sessionId: string,
   ): Promise<AgentReplaySessionRecord> {
     const normalizedId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const isAnonymized = this.isAgentReplaySessionAnonymized(normalizedId);
     const resource = `research:agent-replay:${normalizedId || "unknown"}`;
     this.authorizeOrThrow(ctx, "research.backtest", resource, null, true);
     if (!normalizedId) {
@@ -7809,11 +7963,30 @@ export class PermissionGateway {
       );
       return session;
     } catch (error) {
+      const stillAnon = isAnonymized || this.isAgentReplaySessionAnonymized(normalizedId);
       if (error instanceof AgentReplayNotFoundError) {
-        this.denyGate(ctx, "research.backtest", resource, "NOT_FOUND", 404, error.message);
+        this.denyAnonymizedSafeGate(
+          ctx,
+          "research.backtest",
+          resource,
+          "NOT_FOUND",
+          404,
+          error.message,
+          stillAnon,
+          error,
+        );
       }
       const msg = error instanceof Error ? error.message : String(error);
-      this.denyGate(ctx, "research.backtest", resource, "AGENT_REPLAY_FAILED", 500, msg);
+      this.denyAnonymizedSafeGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "AGENT_REPLAY_FAILED",
+        500,
+        msg,
+        stillAnon,
+        error,
+      );
     }
   }
 }

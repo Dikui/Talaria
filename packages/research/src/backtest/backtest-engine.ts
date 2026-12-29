@@ -1215,8 +1215,12 @@ export function isLiquidationSampleInterceptedByStop(params: {
   const barOpenDec = dec(barAtSample.open);
   const barLowDec = dec(barAtSample.low);
   const barHighDec = dec(barAtSample.high);
+  const isRealSpanBar = barAtSample.closeTs > barAtSample.tsEvent;
   return stopIntervals.some((interval) => {
-    if (sample.effectiveTs < interval.eligibleTs || sample.effectiveTs >= interval.endTs) {
+    const isEligibleDuringBar = isRealSpanBar
+      ? interval.eligibleTs <= sample.effectiveTs && interval.eligibleTs < barAtSample.closeTs
+      : interval.eligibleTs <= sample.effectiveTs;
+    if (!isEligibleDuringBar || sample.effectiveTs >= interval.endTs) {
       return false;
     }
     const stopPx = dec(interval.stopPrice);
@@ -1315,6 +1319,56 @@ function throwUnverifiableFundingMarkPrice(
  * (predicted/live) quotes, and settling each eligible position idempotently using the mark
  * price observable at or before settlement time.
  */
+export function resolveHistoricalPositionsAtFundingTs(params: {
+  readonly ledger: TwoPhaseLedger;
+  readonly subAccountId: string;
+  readonly fundingTsEvent: number;
+  readonly roundStateTimelines?: ReadonlyMap<string, readonly RoundStateSnapshot[]>;
+}): ReadonlyArray<{
+  readonly roundId: string;
+  readonly direction: TradeDirection;
+  readonly qty: DecimalStr;
+}> {
+  const allRounds = params.ledger.listRounds({ subAccountId: params.subAccountId });
+  const positions: Array<{
+    readonly roundId: string;
+    readonly direction: TradeDirection;
+    readonly qty: DecimalStr;
+  }> = [];
+  for (const r of allRounds) {
+    const openedAt = r.firstFillTs ?? r.openedTs;
+    if (openedAt > params.fundingTsEvent) continue;
+    let qtyAtFunding: DecimalStr = ZERO_DEC;
+    if (params.roundStateTimelines?.has(r.roundId)) {
+      const snap = getRoundStateAtTs(params.roundStateTimelines, r.roundId, params.fundingTsEvent);
+      qtyAtFunding = snap ? snap.qty : ZERO_DEC;
+    } else {
+      const fills = params.ledger.listFills({ roundId: r.roundId, limit: 100_000 });
+      if (fills.length > 0) {
+        const entrySide = r.direction === "long" ? "BUY" : "SELL";
+        let net = dec("0");
+        for (const f of fills) {
+          if (f.tsUtc > params.fundingTsEvent) continue;
+          net = f.side === entrySide ? net.plus(dec(f.qty)) : net.minus(dec(f.qty));
+        }
+        qtyAtFunding = net.gt("0") ? fmtDec(net) : ZERO_DEC;
+      } else if (r.closedTs !== undefined && r.closedTs <= params.fundingTsEvent) {
+        qtyAtFunding = ZERO_DEC;
+      } else {
+        qtyAtFunding = dec(r.currentQty).gt("0") ? r.currentQty : r.peakQty;
+      }
+    }
+    if (dec(qtyAtFunding).gt("0")) {
+      positions.push({
+        roundId: r.roundId,
+        direction: r.direction,
+        qty: qtyAtFunding,
+      });
+    }
+  }
+  return positions;
+}
+
 export function applyFundingSettlementWindow(params: {
   readonly ledger: TwoPhaseLedger;
   readonly subAccount: SubAccountConfig;
@@ -1328,6 +1382,7 @@ export function applyFundingSettlementWindow(params: {
   readonly settleCutoffTs?: number;
   readonly markPrices?: readonly DerivativeRecord[];
   readonly causalClosedBars?: readonly SettledExecBarSnapshot[];
+  readonly roundStateTimelines?: ReadonlyMap<string, readonly RoundStateSnapshot[]>;
   readonly markWindowStartTs?: number;
   readonly fallbackMarkPrice?: DecimalStr;
   readonly processedFundingIndices?: Set<number>;
@@ -1350,6 +1405,7 @@ export function applyFundingSettlementWindow(params: {
     settleCutoffTs = settleTs,
     markPrices,
     causalClosedBars,
+    roundStateTimelines,
     fallbackMarkPrice,
     processedFundingIndices,
     boundarySnapshots,
@@ -1381,14 +1437,12 @@ export function applyFundingSettlementWindow(params: {
         isFundingSettlementRecord(fr) &&
         !boundarySnapshots.has(fr.tsEvent)
       ) {
-        const positions = ledger
-          .listRounds({ subAccountId: subAccount.subAccountId, activeOnly: true })
-          .filter((r) => dec(r.currentQty).gt("0") && (r.firstFillTs ?? r.openedTs) <= fr.tsEvent)
-          .map((r) => ({
-            roundId: r.roundId,
-            direction: r.direction,
-            qty: r.currentQty,
-          }));
+        const positions = resolveHistoricalPositionsAtFundingTs({
+          ledger,
+          subAccountId: subAccount.subAccountId,
+          fundingTsEvent: fr.tsEvent,
+          roundStateTimelines,
+        });
         const snapshotMark =
           markPrices || causalClosedBars
             ? resolveMarkPriceAtTs({
@@ -1427,17 +1481,12 @@ export function applyFundingSettlementWindow(params: {
     const boundarySnap = boundarySnapshots?.get(fr.tsEvent);
     const targetPositions = boundarySnap
       ? boundarySnap.positions
-      : ledger
-          .listRounds({
-            subAccountId: subAccount.subAccountId,
-            activeOnly: true,
-          })
-          .filter((r) => dec(r.currentQty).gt("0") && (r.firstFillTs ?? r.openedTs) <= fr.tsEvent)
-          .map((r) => ({
-            roundId: r.roundId,
-            direction: r.direction,
-            qty: r.currentQty,
-          }));
+      : resolveHistoricalPositionsAtFundingTs({
+          ledger,
+          subAccountId: subAccount.subAccountId,
+          fundingTsEvent: fr.tsEvent,
+          roundStateTimelines,
+        });
     if (targetPositions.length === 0) {
       continue;
     }
@@ -1489,10 +1538,9 @@ export function applyFundingSettlementWindow(params: {
       );
       netFundingDelta = netFundingDelta.plus(signedCashflow);
       if (
-        boundarySnap &&
-        (round.status === "CLOSED" ||
-          round.status === "CANCELLED" ||
-          round.status === "LIQUIDATED")
+        round.status === "CLOSED" ||
+        round.status === "CANCELLED" ||
+        round.status === "LIQUIDATED"
       ) {
         settledAdjustments.push({
           roundId: pos.roundId,
@@ -2327,6 +2375,7 @@ export class BacktestEngine {
           availabilityMode,
           markPrices,
           causalClosedBars: settledExecBars,
+          roundStateTimelines,
           markWindowStartTs,
           processedFundingIndices,
           boundarySnapshots: fundingBoundarySnapshots,

@@ -386,7 +386,7 @@ describe("Wave 7 Gateway Remediation (H13)", () => {
     expect(rawText).not.toContain("should-not-leak");
     assertNoRound4Leaks(rawText, redacted);
 
-    expect(redacted.error).toBe("ERR ASSET-A on [REDACTED_DATE]");
+    expect(redacted.error).toBe("Anonymized agent replay execution failed");
     expect(redacted.activeRunTraces[0]?.triggerReason).toBe(
       "Trigger ASSET-A ASSET-A [REDACTED_DATE]",
     );

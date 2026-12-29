@@ -150,6 +150,133 @@ function parseOkxAlgoRowFields(
   };
 }
 
+function parseRequiredNonNegDecimal(
+  raw: unknown,
+  fieldName: string,
+  orderLabel: string,
+): DecimalStr {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    throw new Error(
+      `OKX order query missing required ${fieldName} for ${orderLabel}; treating as ambiguous`,
+    );
+  }
+  const parsed = normalizeApiDecimalStr(raw);
+  if (dec(parsed).lt("0")) {
+    throw new Error(
+      `OKX order query returned negative ${fieldName}=${parsed} for ${orderLabel}; treating as ambiguous`,
+    );
+  }
+  return parsed;
+}
+
+function validateOkxSizeStateInvariants(params: {
+  readonly label: string;
+  readonly orderRef: string;
+  readonly status: ExecutionOrderStatus;
+  readonly qtyContracts: DecimalStr;
+  readonly filledContracts: DecimalStr;
+}): void {
+  const { label, orderRef, status, qtyContracts, filledContracts } = params;
+  if (!dec(qtyContracts).gt("0")) {
+    throw new Error(
+      `OKX ${label} query returned non-positive sz (${qtyContracts}) for ${orderRef}`,
+    );
+  }
+  if (dec(filledContracts).gt(dec(qtyContracts))) {
+    throw new Error(
+      `OKX ${label} query returned filledQty (${filledContracts}) > sz (${qtyContracts}) for ${orderRef}`,
+    );
+  }
+  if (status === "OPEN" && dec(filledContracts).gt("0")) {
+    throw new Error(
+      `OKX ${label} query returned inconsistent state=OPEN with filledQty=${filledContracts} for ${orderRef}`,
+    );
+  }
+  if (status === "FILLED" && !dec(filledContracts).eq(dec(qtyContracts))) {
+    throw new Error(
+      `OKX ${label} query returned inconsistent state=FILLED with filledQty=${filledContracts} != sz=${qtyContracts} for ${orderRef}`,
+    );
+  }
+  if (
+    status === "PARTIALLY_FILLED" &&
+    (!dec(filledContracts).gt("0") || !dec(filledContracts).lt(dec(qtyContracts)))
+  ) {
+    throw new Error(
+      `OKX ${label} query returned inconsistent state=PARTIALLY_FILLED with filledQty=${filledContracts} for sz=${qtyContracts} (${orderRef})`,
+    );
+  }
+}
+
+function parseAndValidateOkxAlgoStateAndFills(params: {
+  readonly row: Record<string, unknown>;
+  readonly orderRef: string;
+  readonly qtyContracts: DecimalStr;
+  readonly instrument?: Instrument;
+  readonly label: string;
+  readonly statusOverride?: ExecutionOrderStatus;
+}): {
+  readonly status: ExecutionOrderStatus;
+  readonly filledQty: DecimalStr;
+  readonly avgFillPrice?: DecimalStr;
+} {
+  const { row, orderRef, qtyContracts, instrument, label } = params;
+  let status: ExecutionOrderStatus;
+  if (params.statusOverride !== undefined) {
+    status = params.statusOverride;
+  } else {
+    if (typeof row.state !== "string" || row.state.trim() === "") {
+      throw new Error(
+        `OKX ${label} row missing required state for ${orderRef}; treating as ambiguous`,
+      );
+    }
+    status = mapOkxState(row.state.trim());
+    if (status === "UNKNOWN") {
+      throw new Error(
+        `OKX ${label} row has unrecognized state='${row.state}' for ${orderRef}; treating as ambiguous`,
+      );
+    }
+  }
+  const rawAlgoFill = row.actualSz ?? row.accFillSz ?? row.fillSz;
+  const hasFillField =
+    rawAlgoFill !== undefined && rawAlgoFill !== null && String(rawAlgoFill).trim() !== "";
+  const filledContracts = hasFillField
+    ? parseRequiredNonNegDecimal(rawAlgoFill, "actualSz/accFillSz/fillSz", orderRef)
+    : ZERO_DEC;
+  validateOkxSizeStateInvariants({
+    label,
+    orderRef,
+    status,
+    qtyContracts,
+    filledContracts,
+  });
+  const filledQty = okxContractsToCoins(filledContracts, instrument);
+  let avgFillPrice: DecimalStr | undefined;
+  if (
+    status === "FILLED" ||
+    status === "PARTIALLY_FILLED" ||
+    dec(filledQty).gt("0")
+  ) {
+    if (!dec(filledQty).gt("0")) {
+      throw new Error(
+        `OKX ${label} returned non-positive filledQty (${filledQty}) for state=${status} (${orderRef})`,
+      );
+    }
+    const rawAvgPx = row.actualPx ?? row.avgPx ?? row.fillPx;
+    const parsedPx = parseRequiredNonNegDecimal(rawAvgPx, "actualPx/avgPx/fillPx", orderRef);
+    if (!dec(parsedPx).gt("0")) {
+      throw new Error(
+        `OKX ${label} returned non-positive avgPx (${parsedPx}) for state=${status} (${orderRef})`,
+      );
+    }
+    avgFillPrice = parsedPx;
+  }
+  return {
+    status,
+    filledQty,
+    ...(avgFillPrice ? { avgFillPrice } : {}),
+  };
+}
+
 function mapOkxState(state: string): ExecutionOrderStatus {
   switch (state.toLowerCase()) {
     case "live":
@@ -699,24 +826,6 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
     readonly isAlgo?: boolean;
   }): Promise<VenueOrderSnapshot | null> {
     const instId = toOkxInstId(params.instrument);
-    const parseRequiredNonNegDecimal = (
-      raw: unknown,
-      fieldName: string,
-      orderLabel: string,
-    ): DecimalStr => {
-      if (raw === undefined || raw === null || String(raw).trim() === "") {
-        throw new Error(
-          `OKX order query missing required ${fieldName} for ${orderLabel}; treating as ambiguous`,
-        );
-      }
-      const parsed = normalizeApiDecimalStr(raw);
-      if (dec(parsed).lt("0")) {
-        throw new Error(
-          `OKX order query returned negative ${fieldName}=${parsed} for ${orderLabel}; treating as ambiguous`,
-        );
-      }
-      return parsed;
-    };
 
     const validateRowCommon = (
       first: Record<string, unknown>,
@@ -805,36 +914,16 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
       qtyContracts: DecimalStr,
       filledContracts: DecimalStr,
     ): void => {
-      const label = isAlgo ? "order-algo" : "order";
-      const orderRef = params.clientOrderId || (isAlgo ? params.algoOrderId : params.exchangeOrderId) || "<empty>";
-      if (!dec(qtyContracts).gt("0")) {
-        throw new Error(
-          `OKX ${label} query returned non-positive sz (${qtyContracts}) for ${orderRef}`,
-        );
-      }
-      if (dec(filledContracts).gt(dec(qtyContracts))) {
-        throw new Error(
-          `OKX ${label} query returned filledQty (${filledContracts}) > sz (${qtyContracts}) for ${orderRef}`,
-        );
-      }
-      if (status === "OPEN" && dec(filledContracts).gt("0")) {
-        throw new Error(
-          `OKX ${label} query returned inconsistent state=OPEN with filledQty=${filledContracts} for ${orderRef}`,
-        );
-      }
-      if (status === "FILLED" && !dec(filledContracts).eq(dec(qtyContracts))) {
-        throw new Error(
-          `OKX ${label} query returned inconsistent state=FILLED with filledQty=${filledContracts} != sz=${qtyContracts} for ${orderRef}`,
-        );
-      }
-      if (
-        status === "PARTIALLY_FILLED" &&
-        (!dec(filledContracts).gt("0") || !dec(filledContracts).lt(dec(qtyContracts)))
-      ) {
-        throw new Error(
-          `OKX ${label} query returned inconsistent state=PARTIALLY_FILLED with filledQty=${filledContracts} for sz=${qtyContracts} (${orderRef})`,
-        );
-      }
+      validateOkxSizeStateInvariants({
+        label: isAlgo ? "order-algo" : "order",
+        orderRef:
+          params.clientOrderId ||
+          (isAlgo ? params.algoOrderId : params.exchangeOrderId) ||
+          "<empty>",
+        status,
+        qtyContracts,
+        filledContracts,
+      });
     };
 
     try {
@@ -859,37 +948,17 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         if (validated === null) {
           return null;
         }
-        const rawAlgoFill = first.actualSz ?? first.accFillSz ?? first.fillSz;
         const algoRef = params.clientOrderId || params.algoOrderId || "<empty>";
         const algoFields = parseOkxAlgoRowFields(first, algoRef, this.now());
-        const hasFillField =
-          rawAlgoFill !== undefined && rawAlgoFill !== null && String(rawAlgoFill).trim() !== "";
         const qtyContracts = algoFields.qtyContracts;
-        const filledContracts = hasFillField
-          ? parseRequiredNonNegDecimal(rawAlgoFill, "accFillSz/fillSz", params.clientOrderId)
-          : ZERO_DEC;
-        validateSizeStateInvariants(true, validated.status, qtyContracts, filledContracts);
-        const filledQty = okxContractsToCoins(filledContracts, params.instrument);
-        let avgFillPrice: DecimalStr | undefined;
-        if (
-          validated.status === "FILLED" ||
-          validated.status === "PARTIALLY_FILLED" ||
-          dec(filledQty).gt("0")
-        ) {
-          if (!dec(filledQty).gt("0")) {
-            throw new Error(
-              `OKX order-algo query returned non-positive filledQty (${filledQty}) for state=${validated.status} (${params.clientOrderId})`,
-            );
-          }
-          const rawAvgPx = first.actualPx ?? first.avgPx ?? first.fillPx;
-          const parsedPx = parseRequiredNonNegDecimal(rawAvgPx, "avgPx/fillPx", params.clientOrderId);
-          if (!dec(parsedPx).gt("0")) {
-            throw new Error(
-              `OKX order-algo query returned non-positive avgPx (${parsedPx}) for state=${validated.status} (${params.clientOrderId})`,
-            );
-          }
-          avgFillPrice = parsedPx;
-        }
+        const validatedStateAndFills = parseAndValidateOkxAlgoStateAndFills({
+          row: first,
+          orderRef: algoRef,
+          qtyContracts,
+          instrument: params.instrument,
+          label: "order-algo",
+          statusOverride: validated.status,
+        });
         return {
           clientOrderId: validated.clientOrderId,
           ...(validated.venueId ? { algoOrderId: validated.venueId } : {}),
@@ -898,10 +967,12 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           side: algoFields.side,
           type: algoFields.type,
           isAlgo: true,
-          status: validated.status,
+          status: validatedStateAndFills.status,
           qty: okxContractsToCoins(qtyContracts, params.instrument),
-          filledQty,
-          ...(avgFillPrice ? { avgFillPrice } : {}),
+          filledQty: validatedStateAndFills.filledQty,
+          ...(validatedStateAndFills.avgFillPrice
+            ? { avgFillPrice: validatedStateAndFills.avgFillPrice }
+            : {}),
           stopPrice: algoFields.stopPrice,
           reduceOnly: algoFields.reduceOnly,
           updatedTs: algoFields.updatedTs,
@@ -1056,7 +1127,15 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           `OKX orders-algo-pending row instId mismatch: expected ${expectedInstId ?? "<non-empty>"}, got ${instId || "<missing>"}`,
         );
       }
-      const algoFields = parseOkxAlgoRowFields(first, algoId ?? clientOrderId, this.now());
+      const algoRef = algoId ?? clientOrderId;
+      const algoFields = parseOkxAlgoRowFields(first, algoRef, this.now());
+      const validatedStateAndFills = parseAndValidateOkxAlgoStateAndFills({
+        row: first,
+        orderRef: algoRef,
+        qtyContracts: algoFields.qtyContracts,
+        instrument,
+        label: "orders-algo-pending",
+      });
       out.push({
         clientOrderId,
         ...(algoId ? { algoOrderId: algoId } : {}),
@@ -1065,9 +1144,12 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         side: algoFields.side,
         type: algoFields.type,
         isAlgo: true,
-        status: mapOkxState(String(first.state ?? "live")),
+        status: validatedStateAndFills.status,
         qty: okxContractsToCoins(algoFields.qtyContracts, instrument),
-        filledQty: ZERO_DEC,
+        filledQty: validatedStateAndFills.filledQty,
+        ...(validatedStateAndFills.avgFillPrice
+          ? { avgFillPrice: validatedStateAndFills.avgFillPrice }
+          : {}),
         stopPrice: algoFields.stopPrice,
         reduceOnly: algoFields.reduceOnly,
         updatedTs: algoFields.updatedTs,

@@ -11,7 +11,7 @@ import type {
 import { dec, fmtDec } from "./decimal-math.js";
 import type { ExecutionOutbox } from "./outbox.js";
 import type { TwoPhaseLedger } from "./two-phase-ledger.js";
-import type { ReadOnlyExecutionVenuePort } from "./venue-port.js";
+import type { ReadOnlyExecutionVenuePort, VenueOrderSnapshot } from "./venue-port.js";
 
 export interface ReconciliationEngineOptions {
   readonly ledger: TwoPhaseLedger;
@@ -260,16 +260,59 @@ export class ReconciliationEngine {
 
       // Check protective stop algo order on venue
       const stopSide = vp.direction === "long" ? "SELL" : "BUY";
-      const localStopClientIds = new Set(
-        this.ledger
-          .listOrders({ roundId: local.roundId })
-          .filter((o) => o.purpose === "HARD_STOP" || o.purpose === "TRAILING_STOP")
+      const activeRoundOrders = this.ledger.listOrders({ roundId: local.roundId, activeOnly: true });
+      const boundLocalStop = local.venueStopOrderId
+        ? (activeRoundOrders.find(
+            (o) =>
+              (o.purpose === "HARD_STOP" || o.purpose === "TRAILING_STOP") &&
+              (o.algoOrderId === local.venueStopOrderId ||
+                o.exchangeOrderId === local.venueStopOrderId ||
+                o.clientOrderId === local.venueStopOrderId),
+          ) ??
+          (() => {
+            const direct = this.ledger.getOrderByClientOrderId(local.venueStopOrderId);
+            return direct &&
+              direct.roundId === local.roundId &&
+              (direct.purpose === "HARD_STOP" || direct.purpose === "TRAILING_STOP") &&
+              direct.status !== "CANCELLED" &&
+              direct.status !== "REJECTED" &&
+              direct.status !== "EXPIRED" &&
+              direct.status !== "FILLED"
+              ? direct
+              : undefined;
+          })())
+        : undefined;
+      const activeOpenStopCids = new Set(
+        activeRoundOrders
+          .filter(
+            (o) =>
+              (o.purpose === "HARD_STOP" || o.purpose === "TRAILING_STOP") &&
+              o.status === "OPEN",
+          )
           .map((o) => o.clientOrderId),
       );
-      const hasStopOrder = venueAlgoOrders.some((ao) => {
+      const matchesStopIdentity = (ao: VenueOrderSnapshot): boolean => {
+        if (local.venueStopOrderId) {
+          return (
+            ao.algoOrderId === local.venueStopOrderId ||
+            ao.exchangeOrderId === local.venueStopOrderId ||
+            ao.clientOrderId === local.venueStopOrderId ||
+            (boundLocalStop !== undefined && ao.clientOrderId === boundLocalStop.clientOrderId)
+          );
+        }
+        if (
+          local.status === "ACTIVE_UNPROTECTED" ||
+          local.status === "PARTIALLY_FILLED_UNPROTECTED"
+        ) {
+          return false;
+        }
+        return activeOpenStopCids.has(ao.clientOrderId);
+      };
+      const isBaseValidStop = (ao: VenueOrderSnapshot): boolean => {
         if (
           (ao.instrumentId !== vp.instrumentId && ao.symbol !== vp.symbol) ||
           ao.status !== "OPEN" ||
+          !dec(ao.filledQty).eq("0") ||
           ao.side !== stopSide ||
           ao.type !== "STOP_MARKET" ||
           ao.reduceOnly !== true ||
@@ -279,27 +322,42 @@ export class ReconciliationEngine {
           return false;
         }
         const remainingQty = dec(ao.qty).minus(dec(ao.filledQty));
-        if (!remainingQty.gte(dec(vp.qty))) {
-          return false;
-        }
-        const matchesLocalVenueStopId =
-          Boolean(local.venueStopOrderId) &&
-          (ao.algoOrderId === local.venueStopOrderId ||
-            ao.exchangeOrderId === local.venueStopOrderId ||
-            ao.clientOrderId === local.venueStopOrderId);
-        const matchesLocalStopClientId = localStopClientIds.has(ao.clientOrderId);
-        return matchesLocalVenueStopId || matchesLocalStopClientId;
-      });
+        return remainingQty.gte(dec(vp.qty));
+      };
+      const hasStopOrder = venueAlgoOrders.some(
+        (ao) =>
+          isBaseValidStop(ao) &&
+          matchesStopIdentity(ao) &&
+          dec(ao.stopPrice!).eq(dec(local.stopLossPrice)),
+      );
       if (!hasStopOrder) {
-        reduceRequired = true;
-        discrepancies.push({
-          kind: "MISSING_PROTECTIVE_STOP",
-          severity: "critical",
-          instrumentId: vp.instrumentId,
-          roundId: local.roundId,
-          message: `Active position on ${vp.instrumentId} is missing protective venue stop-loss algo order`,
-          actionTaken: "ESCALATE_REDUCING_OR_STOP",
-        });
+        const mismatchedPriceStop = venueAlgoOrders.find(
+          (ao) =>
+            isBaseValidStop(ao) &&
+            matchesStopIdentity(ao) &&
+            !dec(ao.stopPrice!).eq(dec(local.stopLossPrice)),
+        );
+        if (mismatchedPriceStop) {
+          latchRequired = true;
+          discrepancies.push({
+            kind: "MISSING_PROTECTIVE_STOP",
+            severity: "critical",
+            instrumentId: vp.instrumentId,
+            roundId: local.roundId,
+            message: `Protective venue stop order ${mismatchedPriceStop.algoOrderId ?? mismatchedPriceStop.clientOrderId} on ${vp.instrumentId} trigger price mismatch: expected stopPrice=${local.stopLossPrice}, actual=${mismatchedPriceStop.stopPrice}`,
+            actionTaken: "LATCHED_STOP",
+          });
+        } else {
+          reduceRequired = true;
+          discrepancies.push({
+            kind: "MISSING_PROTECTIVE_STOP",
+            severity: "critical",
+            instrumentId: vp.instrumentId,
+            roundId: local.roundId,
+            message: `Active position on ${vp.instrumentId} is missing protective venue stop-loss algo order`,
+            actionTaken: "ESCALATE_REDUCING_OR_STOP",
+          });
+        }
       }
     }
 
