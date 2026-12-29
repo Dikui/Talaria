@@ -71,6 +71,7 @@ import {
 import { registerMcpResourcesAndPrompts } from "./mcp-resources-prompts.js";
 import {
   GatewayError,
+  extractInstrumentBaseAsset,
   isLeakyAnonymizedAlias,
   type GatewayCallerContext,
   type PermissionGateway,
@@ -192,11 +193,20 @@ function scrubAnonymizedText(text: string, realInstrumentId: string, alias: stri
         alias,
       );
     }
+    const baseAsset = extractInstrumentBaseAsset(realInstrumentId);
+    if (baseAsset.length >= 2) {
+      const escapedBase = baseAsset.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      scrubbed = scrubbed.replace(new RegExp(`\\b${escapedBase}\\b`, "gi"), alias);
+    }
   }
-  // Redact explicit venue-prefixed symbol tokens and 10+ digit epoch timestamps inside free-form text.
+  // Redact explicit venue-prefixed symbol tokens, ISO date/datetime strings, and epoch timestamps inside free-form text.
   scrubbed = scrubbed.replace(
     /\b(?:BINANCE|OKX|BYBIT|COINBASE|BITGET|GATE|DERIBIT|KRAKEN):[A-Z0-9._-]+/gi,
     alias,
+  );
+  scrubbed = scrubbed.replace(
+    /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?\b/g,
+    "[REDACTED_DATE]",
   );
   return scrubbed.replace(/\b\d{10,13}\b/g, "[ts]");
 }
@@ -258,7 +268,13 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
           ? { takeProfitPrice: tr.decision.takeProfitPrice }
           : {}),
         ...(tr.decision.takeProfitTargets !== undefined
-          ? { takeProfitTargets: tr.decision.takeProfitTargets.map((t) => ({ ...t })) }
+          ? {
+              takeProfitTargets: tr.decision.takeProfitTargets.map((t, idx) => ({
+                price: t.price,
+                ratioPct: t.ratioPct,
+                label: `TP${idx + 1}`,
+              })),
+            }
           : {}),
         ...(tr.decision.trailingStop !== undefined
           ? { trailingStop: { ...tr.decision.trailingStop } }
@@ -423,12 +439,10 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
       : {}),
     ...(rawStrategy.takeProfitTargets !== undefined
       ? {
-          takeProfitTargets: rawStrategy.takeProfitTargets.map((target) => ({
+          takeProfitTargets: rawStrategy.takeProfitTargets.map((target, idx) => ({
             rrMultiple: target.rrMultiple,
             ratioPct: target.ratioPct,
-            ...(target.label !== undefined
-              ? { label: scrubAnonymizedText(target.label, realInstrumentId, alias) }
-              : {}),
+            label: `TP${idx + 1}`,
           })),
         }
       : {}),
@@ -531,9 +545,6 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
     ...(record.request.seed !== undefined ? { seed: record.request.seed } : {}),
     ...(record.request.compareWithDeterministicBaseline !== undefined
       ? { compareWithDeterministicBaseline: record.request.compareWithDeterministicBaseline }
-      : {}),
-    ...(record.request.promptPersona !== undefined
-      ? { promptPersona: scrubAnonymizedText(record.request.promptPersona, realInstrumentId, alias) }
       : {}),
   };
 

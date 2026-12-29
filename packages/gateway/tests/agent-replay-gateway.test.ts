@@ -410,7 +410,7 @@ describe("Agent Replay Gateway HTTP & MCP Integration", () => {
     const steppedText = JSON.stringify(steppedRecord);
     expect(steppedText).not.toContain("BTC");
     expect(steppedRecord.activeRunTraces[0]?.decision.takeProfitTargets).toEqual([
-      { price: "104", ratioPct: "100", label: "TP1_FIXED" },
+      { price: "104", ratioPct: "100", label: "TP1" },
     ]);
     expect(steppedRecord.activeRunTraces[0]?.decision.trailingStop).toEqual({ enabled: false });
     expect(steppedRecord.activeRunTraces[0]?.decision.probeRatio).toBe("0.5");

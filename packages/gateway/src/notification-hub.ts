@@ -1078,9 +1078,14 @@ export class NotificationHub {
 
     if (event.type === "execution.round_updated") {
       const round = event.round;
+      const isProtectedOpen =
+        round.status === "ACTIVE_PROTECTED" || round.status === "PARTIALLY_FILLED_PROTECTED";
+      const isUnprotectedOpen =
+        round.status === "ACTIVE_UNPROTECTED" || round.status === "PARTIALLY_FILLED_UNPROTECTED";
       if (
         round.mode === "backtest" ||
-        (round.status !== "ACTIVE_PROTECTED" &&
+        (!isProtectedOpen &&
+          !isUnprotectedOpen &&
           round.status !== "CLOSED" &&
           round.status !== "LIQUIDATED")
       ) {
@@ -1094,17 +1099,24 @@ export class NotificationHub {
       const actionLabel =
         round.status === "ACTIVE_PROTECTED"
           ? "Opened"
-          : round.status === "LIQUIDATED"
-            ? "Liquidated"
-            : "Closed";
+          : round.status === "ACTIVE_UNPROTECTED"
+            ? "Opened (UNPROTECTED)"
+            : round.status === "PARTIALLY_FILLED_PROTECTED"
+              ? "Partially Filled"
+              : round.status === "PARTIALLY_FILLED_UNPROTECTED"
+                ? "Partially Filled (UNPROTECTED)"
+                : round.status === "LIQUIDATED"
+                  ? "Liquidated"
+                  : "Closed";
       for (const receiver of subscribed) {
         this.scheduleDispatch(receiver, "trading_alerts", event.type, {
           schema: "talaria.notification.v1",
           domain: "trading_alerts",
           eventType: event.type,
           tsUtc: event.tsUtc,
+          ...(isUnprotectedOpen ? { severity: "critical" } : {}),
           title: `Execution Round ${actionLabel} · ${round.instrumentId}`,
-          message: `[${round.subAccountId}] ${round.direction.toUpperCase()} qty=${round.currentQty} entry=${round.entryAvgPrice} sl=${round.stopLossPrice} realizedPnl=${round.realizedPnl}`,
+          message: `[${round.subAccountId}] status=${round.status} ${round.direction.toUpperCase()} qty=${round.currentQty} entry=${round.entryAvgPrice} sl=${round.stopLossPrice} realizedPnl=${round.realizedPnl}`,
           data: round,
         });
       }

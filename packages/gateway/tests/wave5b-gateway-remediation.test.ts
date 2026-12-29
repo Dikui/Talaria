@@ -470,7 +470,7 @@ describe("Wave 5B gateway remediation", () => {
     expect(s.fixedStopLossPct).toBe("2");
     expect(s.takeProfitRR).toBe("2");
     expect(s.takeProfitTargets).toEqual([
-      { rrMultiple: "2", ratioPct: "100", label: "TP for ASSET-A" },
+      { rrMultiple: "2", ratioPct: "100", label: "TP1" },
     ]);
     expect(s.trailingStop).toEqual({
       enabled: true,

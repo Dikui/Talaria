@@ -511,6 +511,8 @@ const HumanOverlayPatchSchema = z.object({
   editedTs: z.number().int().nonnegative().optional(),
 });
 
+const MAX_EXECUTION_QUOTE_AGE_MS = 2 * 60_000;
+
 const KNOWN_QUOTE_SUFFIXES = [
   "USDT",
   "USDC",
@@ -521,6 +523,25 @@ const KNOWN_QUOTE_SUFFIXES = [
   "PERP",
   "SWAP",
 ] as const;
+
+export function extractInstrumentBaseAsset(realInstrumentId: string): string {
+  const colonIdx = realInstrumentId.indexOf(":");
+  const symbolPart = colonIdx >= 0 ? realInstrumentId.slice(colonIdx + 1) : realInstrumentId;
+  const parts = symbolPart.split(/[-_/]/).filter((p) => p.length > 0);
+  if (parts.length >= 2) {
+    return parts[0]!;
+  }
+  if (parts.length === 1) {
+    let stripped = parts[0]!.toUpperCase();
+    for (const suffix of KNOWN_QUOTE_SUFFIXES) {
+      if (stripped.endsWith(suffix) && stripped.length - suffix.length >= 2) {
+        stripped = stripped.slice(0, -suffix.length);
+      }
+    }
+    return stripped;
+  }
+  return "";
+}
 
 function normalizeAliasToken(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -545,33 +566,12 @@ export function isLeakyAnonymizedAlias(
     return true;
   }
   const parts = symbolPart.split(/[-_/]/).filter((p) => p.length > 0);
-  if (parts.length >= 2) {
-    const base = normalizeAliasToken(parts[0]!);
-    const quote = normalizeAliasToken(parts[1]!);
-    const pair = `${base}${quote}`;
-    if (pair.length > 0 && (normAlias === pair || normAlias.includes(pair))) {
-      return true;
-    }
-    if (
-      base.length > 0 &&
-      (normAlias === base || (base.length >= 2 && normAlias.includes(base)))
-    ) {
-      return true;
-    }
-  } else if (parts.length === 1) {
-    let stripped = parts[0]!.toUpperCase();
-    for (const suffix of KNOWN_QUOTE_SUFFIXES) {
-      if (stripped.endsWith(suffix) && stripped.length - suffix.length >= 2) {
-        stripped = stripped.slice(0, -suffix.length);
-      }
-    }
-    const normBase = normalizeAliasToken(stripped);
-    if (
-      normBase.length > 0 &&
-      (normAlias === normBase || (normBase.length >= 2 && normAlias.includes(normBase)))
-    ) {
-      return true;
-    }
+  const normBase = normalizeAliasToken(extractInstrumentBaseAsset(realInstrumentId));
+  if (
+    normBase.length > 0 &&
+    (normAlias === normBase || (normBase.length >= 2 && normAlias.includes(normBase)))
+  ) {
+    return true;
   }
   return false;
 }
@@ -1678,6 +1678,23 @@ export class PermissionGateway {
     return this.core.collectPluginContext(freezeOptions);
   }
 
+  private async freezeSnapshotViaCore(
+    pitOptions: PitQueryOptions,
+    reason: SnapshotReason,
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
+  ): Promise<EvidenceSnapshot> {
+    const pluginContext = this.resolveSnapshotPluginContext(freezeOptions);
+    const corePort: DeterministicCorePort = this.core;
+    return corePort.freezeEvidenceSnapshot
+      ? corePort.freezeEvidenceSnapshot(pitOptions, reason, {
+          ...freezeOptions,
+          pluginContext,
+        })
+      : this.dataFoundation.freezeEvidenceSnapshot(pitOptions, reason, {
+          pluginContext,
+        });
+  }
+
   async freezeSnapshot(
     ctx: GatewayCallerContext,
     options: PitQueryOptions,
@@ -1710,19 +1727,11 @@ export class PermissionGateway {
       );
     }
     try {
-      const pluginContext = this.resolveSnapshotPluginContext(parsedFreezeOptions?.data);
-      const corePort: DeterministicCorePort = this.core;
-      const snapshot = corePort.freezeEvidenceSnapshot
-        ? await corePort.freezeEvidenceSnapshot(
-            parsedOptions.data,
-            parsedReason.data,
-            { ...parsedFreezeOptions?.data, pluginContext },
-          )
-        : await this.dataFoundation.freezeEvidenceSnapshot(
-            parsedOptions.data,
-            parsedReason.data,
-            { pluginContext },
-          );
+      const snapshot = await this.freezeSnapshotViaCore(
+        parsedOptions.data,
+        parsedReason.data,
+        parsedFreezeOptions?.data,
+      );
       this.recordAudit(
         ctx,
         "snapshot.read",
@@ -4027,10 +4036,7 @@ export class PermissionGateway {
         freezeOpts.pluginContext !== undefined ||
         freezeOpts.pluginInstances !== undefined ||
         freezeOpts.instanceParams !== undefined;
-      const pluginContext = this.resolveSnapshotPluginContext(
-        hasFreezeOpts ? freezeOpts : undefined,
-      );
-      snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
+      snapshot = await this.freezeSnapshotViaCore(
         {
           instrumentId: parsed.data.instrumentId,
           timeframe: parsed.data.timeframe,
@@ -4040,7 +4046,7 @@ export class PermissionGateway {
           strictCutoff: true,
         },
         "MANUAL_VIEW",
-        { pluginContext },
+        hasFreezeOpts ? freezeOpts : undefined,
       );
     }
 
@@ -5294,14 +5300,23 @@ export class PermissionGateway {
       this.lastRoundWakeupState.delete(oldest);
     }
 
-    const isProtectedStatus = (status: PositionRoundStatus): boolean =>
-      status === "PARTIALLY_FILLED_PROTECTED" || status === "ACTIVE_PROTECTED";
+    const isActivePositionStatus = (status: PositionRoundStatus): boolean =>
+      status === "PARTIALLY_FILLED_PROTECTED" ||
+      status === "ACTIVE_PROTECTED" ||
+      status === "PARTIALLY_FILLED_UNPROTECTED" ||
+      status === "ACTIVE_UNPROTECTED";
+    const isUnprotectedStatus = (status: PositionRoundStatus): boolean =>
+      status === "PARTIALLY_FILLED_UNPROTECTED" || status === "ACTIVE_UNPROTECTED";
     const isOpenOrExiting = (status: PositionRoundStatus): boolean =>
-      isProtectedStatus(status) || status === "EXITING";
+      isActivePositionStatus(status) || status === "EXITING";
 
     let tag: string | null = null;
-    if ((!prev || prev.status === "PENDING_ENTRY") && isProtectedStatus(round.status)) {
-      tag = "EXECUTION_ROUND_FILLED";
+    if ((!prev || prev.status === "PENDING_ENTRY") && isActivePositionStatus(round.status)) {
+      tag = isUnprotectedStatus(round.status)
+        ? "EXECUTION_ROUND_FILLED_UNPROTECTED"
+        : "EXECUTION_ROUND_FILLED";
+    } else if (prev && !isUnprotectedStatus(prev.status) && isUnprotectedStatus(round.status)) {
+      tag = "EXECUTION_ROUND_UNPROTECTED";
     } else if (
       prev &&
       isOpenOrExiting(prev.status) &&
@@ -6881,37 +6896,60 @@ export class PermissionGateway {
     timeframe: Timeframe = "1m",
     snapshotCutoffTs?: number,
   ): Promise<DecimalStr | undefined> {
-    const maxQuoteAgeMs = Math.max(2 * 60_000, timeframeToMs(timeframe) * 2);
-    const quote = this.core.executionSeam.getLatestIndependentQuote?.(instrumentId);
-    if (quote && quote.tsAvailable >= 0) {
-      const receptionAgeMs = asOfTs - quote.tsAvailable;
-      const isReceptionFresh = receptionAgeMs >= 0 && receptionAgeMs <= maxQuoteAgeMs;
-      let isEventFresh = false;
-      let isNewerThanSnapshot = false;
-      if (quote.source === "bar_close") {
-        if (quote.tsEvent !== undefined && quote.tsEvent >= 0 && quote.timeframe !== undefined) {
-          const quoteCloseTs = barCloseTs(quote.tsEvent, quote.timeframe);
-          const maxBarQuoteAgeMs = Math.max(2 * 60_000, timeframeToMs(quote.timeframe) * 2);
-          const eventAgeMs = asOfTs - quoteCloseTs;
-          isEventFresh = eventAgeMs >= 0 && eventAgeMs <= maxBarQuoteAgeMs;
-          isNewerThanSnapshot = snapshotCutoffTs === undefined || quoteCloseTs > snapshotCutoffTs;
-        }
-      } else if (quote.tsEvent !== undefined && quote.tsEvent >= 0) {
-        const eventAgeMs = asOfTs - quote.tsEvent;
-        isEventFresh = eventAgeMs >= 0 && eventAgeMs <= maxQuoteAgeMs;
-        isNewerThanSnapshot = snapshotCutoffTs === undefined || quote.tsEvent > snapshotCutoffTs;
+    type ExecutionPriceCandidate = {
+      readonly price: DecimalStr;
+      readonly effectiveEventTs: number;
+    };
+    const isFreshTs = (ts: number): boolean => {
+      const ageMs = asOfTs - ts;
+      return ageMs >= 0 && ageMs <= MAX_EXECUTION_QUOTE_AGE_MS;
+    };
+    const toValidCandidate = (
+      price: DecimalStr,
+      effectiveEventTs: number,
+    ): ExecutionPriceCandidate | undefined => {
+      if (snapshotCutoffTs !== undefined && effectiveEventTs <= snapshotCutoffTs) {
+        return undefined;
       }
-      if (isReceptionFresh && isEventFresh && isNewerThanSnapshot) {
-        try {
-          if (new Decimal(quote.price).gt(0)) {
-            return quote.price;
-          }
-        } catch {
-          // Ignore malformed quote price and fall back to PIT bar check
-        }
+      if (!isFreshTs(effectiveEventTs)) {
+        return undefined;
+      }
+      try {
+        return new Decimal(price).gt(0) ? { price, effectiveEventTs } : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    const pickNewer = (
+      current: ExecutionPriceCandidate | undefined,
+      candidate: ExecutionPriceCandidate | undefined,
+    ): ExecutionPriceCandidate | undefined => {
+      if (!candidate) return current;
+      if (!current || candidate.effectiveEventTs > current.effectiveEventTs) {
+        return candidate;
+      }
+      return current;
+    };
+
+    let best: ExecutionPriceCandidate | undefined;
+    const quote = this.core.executionSeam.getLatestIndependentQuote?.(instrumentId);
+    if (quote && quote.tsAvailable >= 0 && isFreshTs(quote.tsAvailable)) {
+      const quoteEventTs =
+        quote.source === "bar_close"
+          ? quote.tsEvent !== undefined && quote.tsEvent >= 0 && quote.timeframe !== undefined
+            ? barCloseTs(quote.tsEvent, quote.timeframe)
+            : undefined
+          : quote.tsEvent !== undefined && quote.tsEvent >= 0
+            ? quote.tsEvent
+            : undefined;
+      if (quoteEventTs !== undefined) {
+        best = pickNewer(best, toValidCandidate(quote.price, quoteEventTs));
       }
     }
-    for (const tf of new Set<Timeframe>([timeframe, "1m"])) {
+
+    const readFreshPitBarCandidate = async (
+      tf: Timeframe,
+    ): Promise<ExecutionPriceCandidate | undefined> => {
       try {
         const pit = await this.dataFoundation.queryPit({
           instrumentId,
@@ -6921,28 +6959,22 @@ export class PermissionGateway {
           includeDerivatives: false,
         });
         const bar = pit.bars.at(-1);
-        if (!bar || !bar.isClosed || bar.tsEvent < 0 || bar.tsAvailable < 0) continue;
-        const barEndTs = barCloseTs(bar.tsEvent, tf);
-        const maxBarAgeMs = Math.max(2 * 60_000, timeframeToMs(tf) * 2);
-        const isStrictlyNewerThanSnapshot =
-          snapshotCutoffTs === undefined || barEndTs > snapshotCutoffTs;
-        const receptionAgeMs = asOfTs - bar.tsAvailable;
-        const eventAgeMs = asOfTs - barEndTs;
-        const isReceptionFresh = receptionAgeMs >= 0 && receptionAgeMs <= maxBarAgeMs;
-        const isEventFresh = eventAgeMs >= 0 && eventAgeMs <= maxBarAgeMs;
-        if (
-          isStrictlyNewerThanSnapshot &&
-          isReceptionFresh &&
-          isEventFresh &&
-          new Decimal(bar.close).gt(0)
-        ) {
-          return bar.close;
-        }
+        if (!bar || !bar.isClosed || bar.tsEvent < 0 || bar.tsAvailable < 0) return undefined;
+        if (!isFreshTs(bar.tsAvailable)) return undefined;
+        return toValidCandidate(bar.close, barCloseTs(bar.tsEvent, tf));
       } catch {
-        // Fall back to next source
+        return undefined;
       }
+    };
+
+    best = pickNewer(best, await readFreshPitBarCandidate("1m"));
+    if (best !== undefined) {
+      return best.price;
     }
-    return undefined;
+    if (timeframe !== "1m") {
+      best = await readFreshPitBarCandidate(timeframe);
+    }
+    return best?.price;
   }
 
   private requireExecutionSeamCapability<K extends keyof DeterministicCore["executionSeam"]>(
