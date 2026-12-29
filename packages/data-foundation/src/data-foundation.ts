@@ -11,6 +11,7 @@ import {
   SnapshotReasonSchema,
   SyncLocalDatasetsInputSchema,
   TIMEFRAMES,
+  TimeframeSchema,
   normalizeDecimalStr,
   type AbortSignalLike,
   type ArchivePromotionReason,
@@ -950,6 +951,7 @@ export class TalariaDataFoundation implements DataFoundation {
     cutoffTs: number,
     beforeTs?: number,
     maxEventTs?: number,
+    useSourceTsAvailable = false,
   ): readonly HotBarRow[] {
     const streamKey = `${instrumentId}|${timeframe}`;
     const bucket = this.sessionHistoryBars.get(streamKey);
@@ -958,7 +960,10 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     const rows: HotBarRow[] = [];
     for (const bar of bucket.values()) {
-      if (bar.tsAvailable > cutoffTs) {
+      const effAvail = useSourceTsAvailable
+        ? (bar.sourceTsAvailable ?? bar.tsAvailable)
+        : bar.tsAvailable;
+      if (effAvail > cutoffTs) {
         continue;
       }
       if (beforeTs !== undefined && bar.tsEvent >= beforeTs) {
@@ -1039,6 +1044,7 @@ export class TalariaDataFoundation implements DataFoundation {
     instrumentId: string,
     cutoffTs: number,
     maxEventTs?: number,
+    useSourceTsAvailable = false,
   ): readonly HotDerivativeRow[] {
     const bucket = this.sessionHistoryDerivatives.get(instrumentId);
     if (!bucket || bucket.size === 0) {
@@ -1046,7 +1052,10 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     const rows: HotDerivativeRow[] = [];
     for (const rec of bucket.values()) {
-      if (rec.tsAvailable > cutoffTs) {
+      const effAvail = useSourceTsAvailable
+        ? (rec.sourceTsAvailable ?? rec.tsAvailable)
+        : rec.tsAvailable;
+      if (effAvail > cutoffTs) {
         continue;
       }
       if (maxEventTs !== undefined && rec.tsEvent > maxEventTs) {
@@ -5150,21 +5159,35 @@ export class TalariaDataFoundation implements DataFoundation {
             };
             const barRevisionKey = (bar: BarRecord): string =>
               `${bar.tsEvent}|${bar.sourceTsAvailable ?? bar.tsAvailable}|${bar.revision ?? 1}`;
+            const deferredClosedBars = new Map<string, BarRecord>();
             const persistedByEvent = new Map<number, BarVersionWatermark>();
-            const MAX_PERSISTED_EVENT_WATERMARKS = 512;
+            const MAX_PERSISTED_EVENT_WATERMARKS = 4096;
             const recordPersistedBarWatermark = (bar: BarRecord): void => {
               const next = toBarVersion(bar);
               const prev = persistedByEvent.get(bar.tsEvent);
               if (!prev || compareBarVersion(next, prev) > 0) {
                 persistedByEvent.set(bar.tsEvent, next);
                 if (persistedByEvent.size > MAX_PERSISTED_EVENT_WATERMARKS) {
-                  let oldestKey: number | undefined;
-                  for (const key of persistedByEvent.keys()) {
-                    if (oldestKey === undefined || key < oldestKey) {
-                      oldestKey = key;
+                  let protectedTsEvents: Set<number> | null = null;
+                  if (deferredClosedBars.size > 0) {
+                    protectedTsEvents = new Set<number>();
+                    for (const deferredBar of deferredClosedBars.values()) {
+                      protectedTsEvents.add(deferredBar.tsEvent);
                     }
                   }
-                  if (oldestKey !== undefined) {
+                  while (persistedByEvent.size > MAX_PERSISTED_EVENT_WATERMARKS) {
+                    let oldestKey: number | undefined;
+                    for (const key of persistedByEvent.keys()) {
+                      if (protectedTsEvents?.has(key)) {
+                        continue;
+                      }
+                      if (oldestKey === undefined || key < oldestKey) {
+                        oldestKey = key;
+                      }
+                    }
+                    if (oldestKey === undefined) {
+                      break;
+                    }
                     persistedByEvent.delete(oldestKey);
                   }
                 }
@@ -5180,7 +5203,6 @@ export class TalariaDataFoundation implements DataFoundation {
               }
               return true;
             };
-            const deferredClosedBars = new Map<string, BarRecord>();
             const compareDeferredEntries = (a: BarRecord, b: BarRecord): number =>
               a.tsEvent - b.tsEvent || compareBarVersion(toBarVersion(a), toBarVersion(b));
             const sortedDeferredKeys = (): string[] =>
@@ -7442,6 +7464,7 @@ export class TalariaDataFoundation implements DataFoundation {
     }
     const wantDerivatives = parsed.includeDerivatives ?? true;
     const want1m = parsed.includeExecutionBars1m ?? true;
+    const useSourceTsAvailable = parsed.useSourceTsAvailable === true;
     const archived = this.isArchivedInstrument(parsed.instrumentId);
 
     const sessionPrimaryBars = this.getSessionHistoryHotRows(
@@ -7450,6 +7473,7 @@ export class TalariaDataFoundation implements DataFoundation {
       parsed.cutoffTs,
       undefined,
       parsed.endTs,
+      useSourceTsAvailable,
     );
     const session1mBars =
       want1m && parsed.timeframe !== "1m"
@@ -7459,6 +7483,7 @@ export class TalariaDataFoundation implements DataFoundation {
             parsed.cutoffTs,
             undefined,
             parsed.endTs,
+            useSourceTsAvailable,
           )
         : [];
     const sessionDerivs = wantDerivatives
@@ -7466,6 +7491,7 @@ export class TalariaDataFoundation implements DataFoundation {
           parsed.instrumentId,
           parsed.cutoffTs,
           parsed.endTs,
+          useSourceTsAvailable,
         )
       : [];
 
@@ -7474,13 +7500,23 @@ export class TalariaDataFoundation implements DataFoundation {
         parsed.instrumentId,
         parsed.timeframe,
         parsed.cutoffTs,
+        useSourceTsAvailable,
       );
       const viewing1m =
         want1m && parsed.timeframe !== "1m"
-          ? this.viewingCache.readBarsForQuery(parsed.instrumentId, "1m", parsed.cutoffTs)
+          ? this.viewingCache.readBarsForQuery(
+              parsed.instrumentId,
+              "1m",
+              parsed.cutoffTs,
+              useSourceTsAvailable,
+            )
           : [];
       const viewingDerivs = wantDerivatives
-        ? this.viewingCache.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
+        ? this.viewingCache.readDerivativesForQuery(
+            parsed.instrumentId,
+            parsed.cutoffTs,
+            useSourceTsAvailable,
+          )
         : [];
 
       return this.coldStore.queryRange(parsed, instrument, {
@@ -7497,11 +7533,14 @@ export class TalariaDataFoundation implements DataFoundation {
       });
     }
 
+    const partitionCutoffFilter = useSourceTsAvailable
+      ? {}
+      : { maxMinTsAvailable: parsed.cutoffTs };
     const primaryBarPartitions = this.manifestStore.listActivePartitions({
       dataKind: "bars",
       instrumentId: parsed.instrumentId,
       subKey: parsed.timeframe,
-      maxMinTsAvailable: parsed.cutoffTs,
+      ...partitionCutoffFilter,
     });
     const execution1mPartitions =
       want1m && parsed.timeframe !== "1m"
@@ -7509,14 +7548,14 @@ export class TalariaDataFoundation implements DataFoundation {
             dataKind: "bars",
             instrumentId: parsed.instrumentId,
             subKey: "1m",
-            maxMinTsAvailable: parsed.cutoffTs,
+            ...partitionCutoffFilter,
           })
         : [];
     const derivPartitions = wantDerivatives
       ? this.manifestStore.listActivePartitions({
           dataKind: "derivatives",
           instrumentId: parsed.instrumentId,
-          maxMinTsAvailable: parsed.cutoffTs,
+          ...partitionCutoffFilter,
         })
       : [];
 
@@ -7524,13 +7563,23 @@ export class TalariaDataFoundation implements DataFoundation {
       parsed.instrumentId,
       parsed.timeframe,
       parsed.cutoffTs,
+      useSourceTsAvailable,
     );
     const hot1mBars =
       want1m && parsed.timeframe !== "1m"
-        ? this.hotStore.readBarsForQuery(parsed.instrumentId, "1m", parsed.cutoffTs)
+        ? this.hotStore.readBarsForQuery(
+            parsed.instrumentId,
+            "1m",
+            parsed.cutoffTs,
+            useSourceTsAvailable,
+          )
         : [];
     const hotDerivs = wantDerivatives
-      ? this.hotStore.readDerivativesForQuery(parsed.instrumentId, parsed.cutoffTs)
+      ? this.hotStore.readDerivativesForQuery(
+          parsed.instrumentId,
+          parsed.cutoffTs,
+          useSourceTsAvailable,
+        )
       : [];
 
     this.activeColdQueryCount += 1;
@@ -8541,6 +8590,24 @@ export class TalariaDataFoundation implements DataFoundation {
         );
       }
       for (const bar of ev.bars) {
+        if (bar.instrumentId !== options.instrumentId) {
+          throw new Error(
+            `evaluatedView bar instrumentId mismatch: ${bar.instrumentId} !== ${options.instrumentId}`,
+          );
+        }
+        if (bar.timeframe !== options.timeframe) {
+          throw new Error(
+            `evaluatedView bar timeframe mismatch: ${bar.timeframe} !== ${options.timeframe}`,
+          );
+        }
+        if (!bar.isClosed) {
+          throw new Error(`evaluatedView bar must be closed at tsEvent=${bar.tsEvent}`);
+        }
+        if (barCloseTs(bar.tsEvent, options.timeframe) > options.cutoffTs) {
+          throw new Error(
+            `evaluatedView bar closeTs violates PIT cutoffTs: ${barCloseTs(bar.tsEvent, options.timeframe)} > ${options.cutoffTs}`,
+          );
+        }
         if (bar.tsAvailable > options.cutoffTs) {
           throw new Error(
             `evaluatedView bar violates PIT cutoffTs: ${bar.tsAvailable} > ${options.cutoffTs}`,
@@ -8548,6 +8615,11 @@ export class TalariaDataFoundation implements DataFoundation {
         }
       }
       for (const deriv of ev.derivatives) {
+        if (deriv.instrumentId !== options.instrumentId) {
+          throw new Error(
+            `evaluatedView derivative instrumentId mismatch: ${deriv.instrumentId} !== ${options.instrumentId}`,
+          );
+        }
         if (deriv.tsAvailable > options.cutoffTs) {
           throw new Error(
             `evaluatedView derivative violates PIT cutoffTs: ${deriv.tsAvailable} > ${options.cutoffTs}`,
@@ -8561,18 +8633,73 @@ export class TalariaDataFoundation implements DataFoundation {
     const mergedExtra = freezeOptions?.extraTimeframeBars ?? baseView.extraTimeframeBars;
     if (mergedExtra !== undefined) {
       for (const [tf, bars] of Object.entries(mergedExtra)) {
+        const expectedTf = TimeframeSchema.parse(tf);
         if (!bars) continue;
         for (const bar of bars) {
+          if (bar.instrumentId !== options.instrumentId) {
+            throw new Error(
+              `extraTimeframeBars[${expectedTf}] bar instrumentId mismatch: ${bar.instrumentId} !== ${options.instrumentId}`,
+            );
+          }
+          if (bar.timeframe !== expectedTf) {
+            throw new Error(
+              `extraTimeframeBars[${expectedTf}] bar timeframe mismatch: ${bar.timeframe} !== ${expectedTf}`,
+            );
+          }
+          if (!bar.isClosed) {
+            throw new Error(
+              `extraTimeframeBars[${expectedTf}] bar must be closed at tsEvent=${bar.tsEvent}`,
+            );
+          }
+          if (barCloseTs(bar.tsEvent, expectedTf) > options.cutoffTs) {
+            throw new Error(
+              `extraTimeframeBars[${expectedTf}] bar closeTs violates PIT cutoffTs: ${barCloseTs(bar.tsEvent, expectedTf)} > ${options.cutoffTs}`,
+            );
+          }
           if (bar.tsAvailable > options.cutoffTs) {
             throw new Error(
-              `extraTimeframeBars[${tf}] bar violates PIT cutoffTs: ${bar.tsAvailable} > ${options.cutoffTs}`,
+              `extraTimeframeBars[${expectedTf}] bar violates PIT cutoffTs: ${bar.tsAvailable} > ${options.cutoffTs}`,
             );
           }
         }
       }
     }
-    const view: PointInTimeView =
-      mergedExtra !== undefined ? { ...baseView, extraTimeframeBars: mergedExtra } : baseView;
+    const pairedSpotInstrumentId =
+      freezeOptions?.pairedSpotInstrumentId ?? baseView.pairedSpotInstrumentId;
+    const pairedSpotBars = freezeOptions?.pairedSpotBars ?? baseView.pairedSpotBars;
+    if (pairedSpotBars !== undefined) {
+      if (pairedSpotBars.length > 0 && !pairedSpotInstrumentId) {
+        throw new Error("pairedSpotInstrumentId is required when pairedSpotBars is non-empty");
+      }
+      for (const bar of pairedSpotBars) {
+        if (bar.instrumentId !== pairedSpotInstrumentId) {
+          throw new Error(
+            `pairedSpotBars bar instrumentId mismatch: ${bar.instrumentId} !== ${String(pairedSpotInstrumentId)}`,
+          );
+        }
+        if (!bar.isClosed) {
+          throw new Error(`pairedSpotBars bar must be closed at tsEvent=${bar.tsEvent}`);
+        }
+        if (barCloseTs(bar.tsEvent, bar.timeframe) > options.cutoffTs) {
+          throw new Error(
+            `pairedSpotBars bar closeTs violates PIT cutoffTs: ${barCloseTs(bar.tsEvent, bar.timeframe)} > ${options.cutoffTs}`,
+          );
+        }
+        if (bar.tsAvailable > options.cutoffTs) {
+          throw new Error(
+            `pairedSpotBars bar violates PIT cutoffTs: ${bar.tsAvailable} > ${options.cutoffTs}`,
+          );
+        }
+      }
+    }
+    const explicitFrozenExtra = freezeOptions?.frozenExtraTimeframes ?? baseView.frozenExtraTimeframes;
+    const view: PointInTimeView = {
+      ...baseView,
+      ...(mergedExtra !== undefined ? { extraTimeframeBars: mergedExtra } : {}),
+      ...(explicitFrozenExtra !== undefined ? { frozenExtraTimeframes: explicitFrozenExtra } : {}),
+      ...(pairedSpotInstrumentId !== undefined ? { pairedSpotInstrumentId } : {}),
+      ...(pairedSpotBars !== undefined ? { pairedSpotBars } : {}),
+    };
     return this.snapshotStore.freeze(view, parsedReason, this.now(), freezeOptions);
   }
 

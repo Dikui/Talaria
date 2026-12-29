@@ -70,6 +70,9 @@ export interface FreezeEvidenceSnapshotOptions {
   readonly instanceParams?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
   readonly evaluatedView?: PointInTimeView;
   readonly extraTimeframeBars?: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>>;
+  readonly frozenExtraTimeframes?: readonly Timeframe[];
+  readonly pairedSpotInstrumentId?: string;
+  readonly pairedSpotBars?: readonly BarRecord[];
 }
 
 export interface MarketDataRefreshResult {

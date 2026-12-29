@@ -340,4 +340,98 @@ describe("@talaria/plugin-sdk contracts", () => {
     };
     expect(mtfPlugin.resolveDataRequirements?.({ htf: "1d" }, "15m").extraTimeframes).toEqual(["1d"]);
   });
+
+  it("createPluginReadonlyContext supports useSourceTsAvailable for Hub-received records while keeping default on local tsAvailable", () => {
+    const view: PointInTimeView = {
+      instrument: {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        venue: "binance_usdm",
+        symbol: "BTC/USDT:USDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: assertDecimalStr("0.1"),
+        qtyStep: assertDecimalStr("0.001"),
+        priceScale: 1,
+        qtyScale: 3,
+        active: true,
+      },
+      timeframe: "1m",
+      cutoffTs: 60_100,
+      bars: [
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          timeframe: "1m",
+          tsEvent: 0,
+          tsAvailable: 60_600,
+          sourceTsAvailable: 60_100,
+          open: assertDecimalStr("50000"),
+          high: assertDecimalStr("50100"),
+          low: assertDecimalStr("49900"),
+          close: assertDecimalStr("50050"),
+          volume: assertDecimalStr("10"),
+          isClosed: true,
+          revision: 1,
+        },
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          timeframe: "1m",
+          tsEvent: 0,
+          tsAvailable: 60_700,
+          sourceTsAvailable: 60_100,
+          open: assertDecimalStr("50000"),
+          high: assertDecimalStr("50120"),
+          low: assertDecimalStr("49900"),
+          close: assertDecimalStr("50080"),
+          volume: assertDecimalStr("11"),
+          isClosed: true,
+          revision: 1,
+        },
+      ],
+      derivatives: [
+        {
+          instrumentId: "binance_usdm:BTC/USDT:USDT",
+          kind: "funding_rate",
+          tsEvent: 0,
+          tsAvailable: 60_600,
+          sourceTsAvailable: 60_100,
+          value: assertDecimalStr("0.0001"),
+        },
+      ],
+      extraTimeframeBars: {
+        "1m": [],
+        "5m": [
+          {
+            instrumentId: "binance_usdm:BTC/USDT:USDT",
+            timeframe: "5m",
+            tsEvent: -240_000,
+            tsAvailable: 60_600,
+            sourceTsAvailable: 60_100,
+            open: assertDecimalStr("49900"),
+            high: assertDecimalStr("50100"),
+            low: assertDecimalStr("49850"),
+            close: assertDecimalStr("50050"),
+            volume: assertDecimalStr("50"),
+            isClosed: true,
+            revision: 1,
+          },
+        ],
+      },
+    };
+
+    const localCtx = createPluginReadonlyContext(view);
+    expect(localCtx.useSourceTsAvailable).toBeUndefined();
+    expect(localCtx.bars).toEqual([]);
+    expect(localCtx.derivatives).toEqual([]);
+    expect(localCtx.getTimeframeBars("5m")).toEqual([]);
+
+    const sourceCtx = createPluginReadonlyContext(view, { useSourceTsAvailable: true });
+    expect(sourceCtx.useSourceTsAvailable).toBe(true);
+    expect(sourceCtx.bars).toHaveLength(1);
+    expect(sourceCtx.bars[0]?.close).toBe("50080");
+    expect(sourceCtx.bars[0]?.tsAvailable).toBe(60_700);
+    expect(sourceCtx.bars[0]?.sourceTsAvailable).toBe(60_100);
+    expect(sourceCtx.getDerivatives("funding_rate")).toHaveLength(1);
+    expect(sourceCtx.getTimeframeBars("5m")).toHaveLength(1);
+  });
 });

@@ -27,6 +27,7 @@ import {
   EvidenceSnapshotSchema,
   FeedStreamStatusSchema,
   FreezeEvidenceSnapshotOptionsSchema,
+  HistoricalRangeQueryOptionsSchema,
   IncrementalSyncResultSchema,
   IndependentMarketQuoteSchema,
   IndicatorAlertConditionSchema,
@@ -66,6 +67,7 @@ import {
   type DeterministicCorePort,
   type ExecutionSeam,
   type FreezeEvidenceSnapshotOptions,
+  type HistoricalRangeDataset,
   type IndependentMarketQuote,
   type MarketDataSeriesProjection,
   type PointInTimeView,
@@ -1221,5 +1223,98 @@ describe("@talaria/types domain contracts and schemas", () => {
     expect(replayPayload.climateSummary?.rows[0]?.climate).toBe("bullish");
     expect(replayPayload.aggregatedSignals?.[0]?.tier).toBe(3);
     expect(replayPayload.marketDataSeries?.points[0]?.cvdUsd).toBe("12345.67");
+  });
+
+  it("parses new optional remediation fields on range query, quote, and snapshot contracts", () => {
+    const rangeOpts = HistoricalRangeQueryOptionsSchema.parse({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_003_600_000,
+      cutoffTs: 1_700_003_600_000,
+      includeExecutionBars1m: true,
+      includeAllBarRevisions: true,
+      useSourceTsAvailable: true,
+    });
+    expect(rangeOpts.useSourceTsAvailable).toBe(true);
+
+    const quote = IndependentMarketQuoteSchema.parse({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      price: "50123.4",
+      source: "bar_close",
+      tsAvailable: 1_700_000_900_000,
+      tsEvent: 1_700_000_000_000,
+      timeframe: "15m",
+    });
+    expect(quote.tsEvent).toBe(1_700_000_000_000);
+    expect(quote.timeframe).toBe("15m");
+
+    const spotBar = BarRecordSchema.parse({
+      instrumentId: "BINANCE:BTC-USDT",
+      timeframe: "15m",
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_000_900_000,
+      open: "50000",
+      high: "50100",
+      low: "49900",
+      close: "50050",
+      volume: "100",
+      isClosed: true,
+    });
+    const freezeOpts = FreezeEvidenceSnapshotOptionsSchema.parse({
+      frozenExtraTimeframes: ["1h", "4h"],
+      pairedSpotInstrumentId: "BINANCE:BTC-USDT",
+      pairedSpotBars: [spotBar],
+    });
+    expect(freezeOpts.frozenExtraTimeframes).toEqual(["1h", "4h"]);
+    expect(freezeOpts.pairedSpotInstrumentId).toBe("BINANCE:BTC-USDT");
+    expect(freezeOpts.pairedSpotBars).toHaveLength(1);
+
+    const typedFreezeOpts: FreezeEvidenceSnapshotOptions = freezeOpts;
+    expect(typedFreezeOpts.pairedSpotInstrumentId).toBe("BINANCE:BTC-USDT");
+
+    const snap = EvidenceSnapshotSchema.parse({
+      snapshotId: "snap-remediation-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      cutoffTs: 1_700_000_900_000,
+      reason: "RESEARCH_AUDIT",
+      sha256: "b".repeat(64),
+      createdTs: 1_700_000_900_000,
+      barCount: 0,
+      derivativeCount: 0,
+      frozenExtraTimeframes: ["1h"],
+      pairedSpotInstrumentId: "BINANCE:BTC-USDT",
+      pairedSpotBars: [spotBar],
+    });
+    expect(snap.frozenExtraTimeframes).toEqual(["1h"]);
+    expect(snap.pairedSpotBars).toHaveLength(1);
+
+    const datasetCheck: HistoricalRangeDataset = {
+      instrument: InstrumentSchema.parse({
+        instrumentId: "BINANCE:BTC-USDT-PERP",
+        venue: "binance_usdm",
+        symbol: "BTC/USDT:USDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: "0.1",
+        qtyStep: "0.001",
+        priceScale: 1,
+        qtyScale: 3,
+        active: true,
+      }),
+      timeframe: "15m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_003_600_000,
+      cutoffTs: 1_700_003_600_000,
+      bars: [],
+      executionBars1m: [],
+      executionBarRevisions1m: [spotBar],
+      fundingRates: [],
+      markPrices: [],
+      indexPrices: [],
+    };
+    expect(datasetCheck.executionBarRevisions1m).toHaveLength(1);
   });
 });

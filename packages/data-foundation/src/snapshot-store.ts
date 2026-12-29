@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   EvidenceSnapshotSchema,
   InstrumentSchema,
   SnapshotPluginContextEntrySchema,
+  TimeframeSchema,
   type BarRecord,
   type DerivativeRecord,
   type EvidenceSnapshot,
@@ -17,7 +18,7 @@ import {
   type Timeframe,
 } from "@talaria/types";
 import { resolvePathInsideRoot } from "./catalog.js";
-import { alignDecimalToScale, barQuoteStorageScale } from "./decimal-normalize.js";
+import { alignDecimalToScale, barCloseTs, barQuoteStorageScale } from "./decimal-normalize.js";
 import {
   DuckDbSession,
   mapDuckBarRow,
@@ -172,6 +173,172 @@ function normalizeExtraTimeframeBars(
   return hasAny ? out : undefined;
 }
 
+function resolveFrozenExtraTimeframes(
+  explicitFrozen: readonly Timeframe[] | undefined,
+  rawExtra: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>> | undefined,
+  alignedExtra: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>> | undefined,
+): Timeframe[] | undefined {
+  const set = new Set<Timeframe>();
+  if (explicitFrozen) {
+    for (const tf of explicitFrozen) {
+      set.add(TimeframeSchema.parse(tf));
+    }
+  }
+  if (rawExtra) {
+    for (const tf of Object.keys(rawExtra)) {
+      set.add(TimeframeSchema.parse(tf));
+    }
+  }
+  if (alignedExtra) {
+    for (const tf of Object.keys(alignedExtra)) {
+      set.add(TimeframeSchema.parse(tf));
+    }
+  }
+  if (set.size === 0) {
+    return undefined;
+  }
+  return Array.from(set).sort(compareStrings);
+}
+
+function validateSnapshotRows(params: {
+  readonly snapshotId: string;
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+  readonly cutoffTs: number;
+  readonly bars: readonly BarRecord[];
+  readonly derivatives: readonly DerivativeRecord[];
+  readonly extraTimeframeBars?: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>>;
+  readonly pairedSpotInstrumentId?: string;
+  readonly pairedSpotBars?: readonly BarRecord[];
+  readonly expectedBarCount: number;
+  readonly expectedDerivativeCount: number;
+}): void {
+  const {
+    snapshotId,
+    instrumentId,
+    timeframe,
+    cutoffTs,
+    bars,
+    derivatives,
+    extraTimeframeBars,
+    pairedSpotInstrumentId,
+    pairedSpotBars,
+    expectedBarCount,
+    expectedDerivativeCount,
+  } = params;
+  if (bars.length !== expectedBarCount) {
+    throw new Error(
+      `Snapshot bar count mismatch for ${snapshotId}: expected ${expectedBarCount}, got ${bars.length}`,
+    );
+  }
+  if (derivatives.length !== expectedDerivativeCount) {
+    throw new Error(
+      `Snapshot derivative count mismatch for ${snapshotId}: expected ${expectedDerivativeCount}, got ${derivatives.length}`,
+    );
+  }
+  for (const bar of bars) {
+    if (bar.instrumentId !== instrumentId) {
+      throw new Error(`Snapshot bar instrument mismatch for ${snapshotId}: ${bar.instrumentId}`);
+    }
+    if (bar.timeframe !== timeframe) {
+      throw new Error(`Snapshot bar timeframe mismatch for ${snapshotId}: ${bar.timeframe}`);
+    }
+    if (!bar.isClosed) {
+      throw new Error(`Snapshot bar must be closed for ${snapshotId} at tsEvent=${bar.tsEvent}`);
+    }
+    if (barCloseTs(bar.tsEvent, timeframe) > cutoffTs || bar.tsAvailable > cutoffTs) {
+      throw new Error(
+        `Snapshot bar violates PIT cutoffTs for ${snapshotId} at tsEvent=${bar.tsEvent}`,
+      );
+    }
+  }
+  for (const deriv of derivatives) {
+    if (deriv.instrumentId !== instrumentId) {
+      throw new Error(
+        `Snapshot derivative instrument mismatch for ${snapshotId}: ${deriv.instrumentId}`,
+      );
+    }
+    if (deriv.tsAvailable > cutoffTs) {
+      throw new Error(
+        `Snapshot derivative violates PIT cutoffTs for ${snapshotId} at tsEvent=${deriv.tsEvent}`,
+      );
+    }
+  }
+  if (extraTimeframeBars) {
+    for (const [tfKey, extraBars] of Object.entries(extraTimeframeBars)) {
+      if (!extraBars) continue;
+      const tf = TimeframeSchema.parse(tfKey);
+      for (const bar of extraBars) {
+        if (bar.instrumentId !== instrumentId) {
+          throw new Error(
+            `Snapshot extra bar instrument mismatch for ${snapshotId}: ${bar.instrumentId}`,
+          );
+        }
+        if (bar.timeframe !== tf) {
+          throw new Error(
+            `Snapshot extra bar timeframe mismatch for ${snapshotId}: ${bar.timeframe}`,
+          );
+        }
+        if (!bar.isClosed) {
+          throw new Error(
+            `Snapshot extra bar must be closed for ${snapshotId} at ${tf} tsEvent=${bar.tsEvent}`,
+          );
+        }
+        if (barCloseTs(bar.tsEvent, tf) > cutoffTs || bar.tsAvailable > cutoffTs) {
+          throw new Error(
+            `Snapshot extra bar violates PIT cutoffTs for ${snapshotId} at ${tf} tsEvent=${bar.tsEvent}`,
+          );
+        }
+      }
+    }
+  }
+  if (pairedSpotBars && pairedSpotBars.length > 0) {
+    if (!pairedSpotInstrumentId) {
+      throw new Error(`Snapshot missing pairedSpotInstrumentId for ${snapshotId}`);
+    }
+    for (const bar of pairedSpotBars) {
+      if (bar.instrumentId !== pairedSpotInstrumentId) {
+        throw new Error(
+          `Snapshot paired spot bar instrument mismatch for ${snapshotId}: ${bar.instrumentId}`,
+        );
+      }
+      if (!bar.isClosed) {
+        throw new Error(
+          `Snapshot paired spot bar must be closed for ${snapshotId} at tsEvent=${bar.tsEvent}`,
+        );
+      }
+      if (barCloseTs(bar.tsEvent, bar.timeframe) > cutoffTs || bar.tsAvailable > cutoffTs) {
+        throw new Error(
+          `Snapshot paired spot bar violates PIT cutoffTs for ${snapshotId} at tsEvent=${bar.tsEvent}`,
+        );
+      }
+    }
+  }
+}
+
+interface SnapshotManifestMetadata {
+  readonly sha256?: string;
+  readonly parquetSha256?: string;
+  readonly barCount?: number;
+  readonly derivativeCount?: number;
+  readonly pairedSpotBarCount?: number;
+  readonly timeframe?: string;
+  readonly cutoffTs?: number;
+  readonly instrument?: { readonly instrumentId?: string };
+  readonly pluginContext?: readonly SnapshotPluginContextEntry[];
+}
+
+function readSnapshotManifest(manifestPath: string): SnapshotManifestMetadata | null {
+  if (!existsSync(manifestPath)) {
+    return null;
+  }
+  const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as unknown;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  return raw as SnapshotManifestMetadata;
+}
+
 function canonicalPayloadHash(
   view: PointInTimeView,
   pluginContext?: readonly SnapshotPluginContextEntry[],
@@ -211,6 +378,17 @@ function canonicalPayloadHash(
     if (Object.keys(canonicalExtra).length > 0) {
       payloadObj.extraTimeframeBars = canonicalExtra;
     }
+  }
+  if (view.frozenExtraTimeframes !== undefined && view.frozenExtraTimeframes.length > 0) {
+    payloadObj.frozenExtraTimeframes = Array.from(new Set(view.frozenExtraTimeframes)).sort(
+      compareStrings,
+    );
+  }
+  if (view.pairedSpotInstrumentId !== undefined) {
+    payloadObj.pairedSpotInstrumentId = view.pairedSpotInstrumentId;
+  }
+  if (view.pairedSpotBars !== undefined) {
+    payloadObj.pairedSpotBars = view.pairedSpotBars.map(canonicalizeBar);
   }
   if (pluginContext !== undefined) {
     payloadObj.pluginContext = normalizePluginContext(pluginContext);
@@ -299,7 +477,9 @@ export class SnapshotStore {
         derivative_count INTEGER NOT NULL,
         parquet_path TEXT NOT NULL,
         instrument_json TEXT NOT NULL,
-        plugin_context_json TEXT
+        plugin_context_json TEXT,
+        frozen_extra_timeframes_json TEXT,
+        paired_spot_instrument_id TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_snapshots_instrument_cutoff
         ON evidence_snapshots (instrument_id, timeframe, cutoff_ts);
@@ -307,6 +487,8 @@ export class SnapshotStore {
         ON evidence_snapshots (created_ts DESC);
     `);
     this.ensureColumn("evidence_snapshots", "plugin_context_json", "TEXT");
+    this.ensureColumn("evidence_snapshots", "frozen_extra_timeframes_json", "TEXT");
+    this.ensureColumn("evidence_snapshots", "paired_spot_instrument_id", "TEXT");
   }
 
   private ensureColumn(table: string, column: string, typeDef: string): void {
@@ -349,21 +531,50 @@ export class SnapshotStore {
       ...d,
       value: alignDecimalToScale(d.value, 12),
     }));
+    const rawExtra = freezeOptions?.extraTimeframeBars ?? view.extraTimeframeBars;
     const alignedExtraTimeframeBars = normalizeExtraTimeframeBars(
-      freezeOptions?.extraTimeframeBars ?? view.extraTimeframeBars,
+      rawExtra,
       priceScale,
       qtyScale,
       qScale,
     );
+    const frozenExtraTimeframes = resolveFrozenExtraTimeframes(
+      freezeOptions?.frozenExtraTimeframes ?? view.frozenExtraTimeframes,
+      rawExtra,
+      alignedExtraTimeframeBars,
+    );
+    let normalizedExtraTimeframeBars: Partial<Record<Timeframe, readonly BarRecord[]>> | undefined;
+    if (alignedExtraTimeframeBars !== undefined || frozenExtraTimeframes !== undefined) {
+      normalizedExtraTimeframeBars = {};
+      const allTfs = new Set<Timeframe>([
+        ...(frozenExtraTimeframes ?? []),
+        ...((alignedExtraTimeframeBars
+          ? Object.keys(alignedExtraTimeframeBars)
+          : []) as Timeframe[]),
+      ]);
+      for (const tf of Array.from(allTfs).sort(compareStrings)) {
+        normalizedExtraTimeframeBars[tf] = alignedExtraTimeframeBars?.[tf] ?? [];
+      }
+    }
+    const pairedSpotInstrumentId =
+      freezeOptions?.pairedSpotInstrumentId ?? view.pairedSpotInstrumentId;
+    const rawPairedSpotBars = freezeOptions?.pairedSpotBars ?? view.pairedSpotBars;
+    const alignedPairedSpotBars =
+      rawPairedSpotBars !== undefined
+        ? rawPairedSpotBars.map((b) => alignBarToStorageScales(b, priceScale, qtyScale, qScale))
+        : undefined;
     const normalizedView: PointInTimeView = {
       instrument: view.instrument,
       timeframe: view.timeframe,
       cutoffTs: view.cutoffTs,
       bars: alignedBars,
       derivatives: alignedDerivs,
-      ...(alignedExtraTimeframeBars !== undefined
-        ? { extraTimeframeBars: alignedExtraTimeframeBars }
+      ...(normalizedExtraTimeframeBars !== undefined
+        ? { extraTimeframeBars: normalizedExtraTimeframeBars }
         : {}),
+      ...(frozenExtraTimeframes !== undefined ? { frozenExtraTimeframes } : {}),
+      ...(pairedSpotInstrumentId !== undefined ? { pairedSpotInstrumentId } : {}),
+      ...(alignedPairedSpotBars !== undefined ? { pairedSpotBars: alignedPairedSpotBars } : {}),
     };
     const normalizedPluginContext = resolveFreezePluginContext(freezeOptions);
     const sha256 = canonicalPayloadHash(normalizedView, normalizedPluginContext);
@@ -417,7 +628,7 @@ export class SnapshotStore {
         }
       };
       const insertBarRow = async (
-        recordType: "bar" | "extra_bar",
+        recordType: "bar" | "extra_bar" | "paired_spot_bar",
         seq: number,
         bar: BarRecord,
       ): Promise<void> => {
@@ -514,6 +725,12 @@ export class SnapshotStore {
             }
           }
         }
+        if (normalizedView.pairedSpotBars) {
+          for (const bar of normalizedView.pairedSpotBars) {
+            seq += 1;
+            await insertBarRow("paired_spot_bar", seq, bar);
+          }
+        }
       } finally {
         stmt.destroySync();
       }
@@ -547,12 +764,19 @@ export class SnapshotStore {
             ),
           }
         : {}),
+      ...(frozenExtraTimeframes !== undefined ? { frozenExtraTimeframes } : {}),
+      ...(pairedSpotInstrumentId !== undefined ? { pairedSpotInstrumentId } : {}),
+      ...(alignedPairedSpotBars !== undefined
+        ? { pairedSpotBarCount: alignedPairedSpotBars.length }
+        : {}),
       ...(normalizedPluginContext !== undefined ? { pluginContext: normalizedPluginContext } : {}),
     };
     writeFileSync(manifestPath, `${JSON.stringify(manifestPayload, null, 2)}\n`, "utf8");
 
     const pluginContextJson =
       normalizedPluginContext !== undefined ? JSON.stringify(normalizedPluginContext) : null;
+    const frozenExtraTimeframesJson =
+      frozenExtraTimeframes !== undefined ? JSON.stringify(frozenExtraTimeframes) : null;
 
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -562,8 +786,9 @@ export class SnapshotStore {
           INSERT INTO evidence_snapshots (
             snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
             sha256, parquet_sha256, created_ts, bar_count, derivative_count,
-            parquet_path, instrument_json, plugin_context_json
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            parquet_path, instrument_json, plugin_context_json,
+            frozen_extra_timeframes_json, paired_spot_instrument_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
         )
         .run(
@@ -580,6 +805,8 @@ export class SnapshotStore {
           relParquetPath,
           JSON.stringify(normalizedView.instrument),
           pluginContextJson,
+          frozenExtraTimeframesJson,
+          pairedSpotInstrumentId ?? null,
         );
       db.exec("COMMIT");
     } catch (error) {
@@ -599,6 +826,9 @@ export class SnapshotStore {
       derivativeCount: normalizedView.derivatives.length,
       parquetPath: absParquetPath,
       ...(normalizedPluginContext !== undefined ? { pluginContext: normalizedPluginContext } : {}),
+      ...(frozenExtraTimeframes !== undefined ? { frozenExtraTimeframes } : {}),
+      ...(pairedSpotInstrumentId !== undefined ? { pairedSpotInstrumentId } : {}),
+      ...(alignedPairedSpotBars !== undefined ? { pairedSpotBars: alignedPairedSpotBars } : {}),
     });
     return { ...base, view: normalizedView };
   }
@@ -615,6 +845,8 @@ export class SnapshotStore {
       return [];
     }
     const hasPluginContextCol = cols.some((c) => c.name === "plugin_context_json");
+    const hasFrozenExtraCol = cols.some((c) => c.name === "frozen_extra_timeframes_json");
+    const hasPairedSpotIdCol = cols.some((c) => c.name === "paired_spot_instrument_id");
 
     const conditions: string[] = [];
     const params: Array<string | number> = [];
@@ -638,7 +870,7 @@ export class SnapshotStore {
         `
         SELECT snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
                sha256, created_ts, bar_count, derivative_count,
-               parquet_path${hasPluginContextCol ? ", plugin_context_json" : ""}
+               parquet_path${hasPluginContextCol ? ", plugin_context_json" : ""}${hasFrozenExtraCol ? ", frozen_extra_timeframes_json" : ""}${hasPairedSpotIdCol ? ", paired_spot_instrument_id" : ""}
         FROM evidence_snapshots
         ${whereClause}
         ORDER BY created_ts DESC, snapshot_id DESC
@@ -662,6 +894,19 @@ export class SnapshotStore {
           );
         }
       }
+      let frozenExtraTimeframes: Timeframe[] | undefined;
+      if (hasFrozenExtraCol && typeof row.frozen_extra_timeframes_json === "string") {
+        const rawTfs = JSON.parse(row.frozen_extra_timeframes_json) as unknown;
+        if (Array.isArray(rawTfs)) {
+          frozenExtraTimeframes = Array.from(
+            new Set(rawTfs.map((tf) => TimeframeSchema.parse(tf))),
+          ).sort(compareStrings);
+        }
+      }
+      const pairedSpotInstrumentId =
+        hasPairedSpotIdCol && typeof row.paired_spot_instrument_id === "string"
+          ? row.paired_spot_instrument_id
+          : undefined;
       snapshots.push(
         EvidenceSnapshotSchema.parse({
           snapshotId: row.snapshot_id,
@@ -675,6 +920,8 @@ export class SnapshotStore {
           derivativeCount: row.derivative_count,
           parquetPath: absParquetPath,
           ...(pluginContext !== undefined ? { pluginContext } : {}),
+          ...(frozenExtraTimeframes !== undefined ? { frozenExtraTimeframes } : {}),
+          ...(pairedSpotInstrumentId !== undefined ? { pairedSpotInstrumentId } : {}),
         }),
       );
     }
@@ -690,12 +937,14 @@ export class SnapshotStore {
       name?: string;
     }>;
     const hasPluginContextCol = cols.some((c) => c.name === "plugin_context_json");
+    const hasFrozenExtraCol = cols.some((c) => c.name === "frozen_extra_timeframes_json");
+    const hasPairedSpotIdCol = cols.some((c) => c.name === "paired_spot_instrument_id");
     const row = db
       .prepare(
         `
         SELECT snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
                sha256, parquet_sha256, created_ts, bar_count, derivative_count,
-               parquet_path, instrument_json${hasPluginContextCol ? ", plugin_context_json" : ""}
+               parquet_path, instrument_json${hasPluginContextCol ? ", plugin_context_json" : ""}${hasFrozenExtraCol ? ", frozen_extra_timeframes_json" : ""}${hasPairedSpotIdCol ? ", paired_spot_instrument_id" : ""}
         FROM evidence_snapshots
         WHERE snapshot_id = ?
       `,
@@ -723,7 +972,36 @@ export class SnapshotStore {
     const timeframe = row.timeframe as Timeframe;
     const cutoffTs = row.cutoff_ts as number;
 
-    const { bars, derivatives, extraTimeframeBars, ignoredLegacyRowCount } =
+    let frozenExtraTimeframes: Timeframe[] | undefined;
+    if (
+      hasFrozenExtraCol &&
+      row.frozen_extra_timeframes_json !== null &&
+      row.frozen_extra_timeframes_json !== undefined
+    ) {
+      if (typeof row.frozen_extra_timeframes_json !== "string") {
+        throw new Error(`Invalid frozen_extra_timeframes_json type for ${snapshotId}`);
+      }
+      const rawTfs = JSON.parse(row.frozen_extra_timeframes_json) as unknown;
+      if (!Array.isArray(rawTfs)) {
+        throw new Error(`Invalid frozen_extra_timeframes_json array for ${snapshotId}`);
+      }
+      frozenExtraTimeframes = Array.from(
+        new Set(rawTfs.map((tf) => TimeframeSchema.parse(tf))),
+      ).sort(compareStrings);
+    }
+    const pairedSpotInstrumentId =
+      hasPairedSpotIdCol &&
+      row.paired_spot_instrument_id !== null &&
+      row.paired_spot_instrument_id !== undefined
+        ? (() => {
+            if (typeof row.paired_spot_instrument_id !== "string") {
+              throw new Error(`Invalid paired_spot_instrument_id type for ${snapshotId}`);
+            }
+            return row.paired_spot_instrument_id;
+          })()
+        : undefined;
+
+    const { bars, derivatives, extraTimeframeBars, pairedSpotRows, ignoredLegacyRowCount } =
       await this.session.withConnection(async (conn) => {
         const descRes = await conn.run(
           `DESCRIBE SELECT * FROM read_parquet(${sqlStringLiteral(absParquetPath)})`,
@@ -766,6 +1044,7 @@ export class SnapshotStore {
         const rows = await res.getRowObjectsJS();
         const loadedBars: BarRecord[] = [];
         const loadedDerivs: DerivativeRecord[] = [];
+        const loadedPairedSpotBars: BarRecord[] = [];
         const extraByTf = new Map<Timeframe, BarRecord[]>();
         let ignoredCount = 0;
 
@@ -782,6 +1061,8 @@ export class SnapshotStore {
               extraByTf.set(extraBar.timeframe, list);
             }
             list.push(extraBar);
+          } else if (item.record_type === "paired_spot_bar") {
+            loadedPairedSpotBars.push(mapDuckBarRow(item, "snap.pairedSpotBar"));
           } else if (
             typeof item.record_type === "string" &&
             KNOWN_RETIRED_LEGACY_ROW_TYPES.has(item.record_type)
@@ -794,19 +1075,39 @@ export class SnapshotStore {
           }
         }
         let loadedExtra: Partial<Record<Timeframe, readonly BarRecord[]>> | undefined;
-        if (extraByTf.size > 0) {
+        if (extraByTf.size > 0 || frozenExtraTimeframes !== undefined) {
           loadedExtra = {};
-          for (const tf of Array.from(extraByTf.keys()).sort(compareStrings)) {
-            loadedExtra[tf] = extraByTf.get(tf)!;
+          const allTfs = new Set<Timeframe>([
+            ...(frozenExtraTimeframes ?? []),
+            ...extraByTf.keys(),
+          ]);
+          for (const tf of Array.from(allTfs).sort(compareStrings)) {
+            loadedExtra[tf] = extraByTf.get(tf) ?? [];
           }
         }
         return {
           bars: loadedBars,
           derivatives: loadedDerivs,
           extraTimeframeBars: loadedExtra,
+          pairedSpotRows: loadedPairedSpotBars,
           ignoredLegacyRowCount: ignoredCount,
         };
       });
+
+    const manifestPath = resolvePathInsideRoot(
+      this.dataDir,
+      path.posix.join("snapshots", `${snapshotId}.manifest.json`),
+    );
+    const shouldReadManifest =
+      ignoredLegacyRowCount > 0 ||
+      (pairedSpotInstrumentId !== undefined && pairedSpotRows.length === 0);
+    const manifest = shouldReadManifest ? readSnapshotManifest(manifestPath) : null;
+    const pairedSpotBars =
+      pairedSpotRows.length > 0
+        ? pairedSpotRows
+        : pairedSpotInstrumentId !== undefined && manifest?.pairedSpotBarCount === 0
+          ? []
+          : undefined;
 
     const view: PointInTimeView = {
       instrument,
@@ -815,6 +1116,9 @@ export class SnapshotStore {
       bars,
       derivatives,
       ...(extraTimeframeBars !== undefined ? { extraTimeframeBars } : {}),
+      ...(frozenExtraTimeframes !== undefined ? { frozenExtraTimeframes } : {}),
+      ...(pairedSpotInstrumentId !== undefined ? { pairedSpotInstrumentId } : {}),
+      ...(pairedSpotBars !== undefined ? { pairedSpotBars } : {}),
     };
 
     let pluginContext: SnapshotPluginContextEntry[] | undefined;
@@ -836,10 +1140,49 @@ export class SnapshotStore {
     }
 
     const recomputedSha = canonicalPayloadHash(view, pluginContext);
-    if (ignoredLegacyRowCount === 0 && recomputedSha !== row.sha256) {
-      throw new Error(
-        `Snapshot payload SHA-256 mismatch for ${snapshotId}: expected ${String(row.sha256)}, got ${recomputedSha}`,
-      );
+    if (ignoredLegacyRowCount === 0) {
+      if (recomputedSha !== row.sha256) {
+        throw new Error(
+          `Snapshot payload SHA-256 mismatch for ${snapshotId}: expected ${String(row.sha256)}, got ${recomputedSha}`,
+        );
+      }
+    } else {
+      validateSnapshotRows({
+        snapshotId,
+        instrumentId: row.instrument_id as string,
+        timeframe,
+        cutoffTs,
+        bars,
+        derivatives,
+        extraTimeframeBars,
+        pairedSpotInstrumentId,
+        pairedSpotBars,
+        expectedBarCount: row.bar_count as number,
+        expectedDerivativeCount: row.derivative_count as number,
+      });
+      if (recomputedSha !== row.sha256) {
+        const manifestPluginCtx =
+          manifest?.pluginContext !== undefined
+            ? normalizePluginContext(
+                manifest.pluginContext.map((entry) => SnapshotPluginContextEntrySchema.parse(entry)),
+              )
+            : undefined;
+        const manifestMatches =
+          manifest !== null &&
+          manifest.sha256 === row.sha256 &&
+          manifest.parquetSha256 === actualParquetSha &&
+          manifest.barCount === bars.length &&
+          manifest.derivativeCount === derivatives.length &&
+          manifest.instrument?.instrumentId === row.instrument_id &&
+          manifest.timeframe === timeframe &&
+          manifest.cutoffTs === cutoffTs &&
+          JSON.stringify(manifestPluginCtx ?? null) === JSON.stringify(pluginContext ?? null);
+        if (!manifestMatches) {
+          throw new Error(
+            `Snapshot payload SHA-256 mismatch for ${snapshotId}: expected ${String(row.sha256)}, got ${recomputedSha}`,
+          );
+        }
+      }
     }
 
     const base = EvidenceSnapshotSchema.parse({
@@ -854,6 +1197,9 @@ export class SnapshotStore {
       derivativeCount: row.derivative_count,
       parquetPath: absParquetPath,
       ...(pluginContext !== undefined ? { pluginContext } : {}),
+      ...(frozenExtraTimeframes !== undefined ? { frozenExtraTimeframes } : {}),
+      ...(pairedSpotInstrumentId !== undefined ? { pairedSpotInstrumentId } : {}),
+      ...(pairedSpotBars !== undefined ? { pairedSpotBars } : {}),
     });
     return { ...base, view };
   }

@@ -836,4 +836,200 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
     );
     roStore.close();
   });
+
+  it("round-trips empty frozenExtraTimeframes and pairedSpotBars, enforces strict evaluatedView validation, and rejects tampered legacy retired snapshots", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const m15 = 900_000;
+    const cutoff = t0 + m15;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      now: () => cutoff + 1_000,
+    });
+    await foundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: cutoff,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    const queryOptions = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: false,
+    };
+    const evaluatedView = await foundation.queryPit(queryOptions);
+
+    // Rejects wrong instrumentId, wrong timeframe, unclosed bar, and barCloseTs > cutoffTs
+    await expect(
+      foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+        evaluatedView: {
+          ...evaluatedView,
+          bars: [{ ...evaluatedView.bars[0]!, instrumentId: "ETH-USDT-PERP" }],
+        },
+      }),
+    ).rejects.toThrow(/instrumentId mismatch/i);
+    await expect(
+      foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+        evaluatedView: {
+          ...evaluatedView,
+          bars: [{ ...evaluatedView.bars[0]!, timeframe: "1h" }],
+        },
+      }),
+    ).rejects.toThrow(/timeframe mismatch/i);
+    await expect(
+      foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+        evaluatedView: {
+          ...evaluatedView,
+          bars: [{ ...evaluatedView.bars[0]!, isClosed: false }],
+        },
+      }),
+    ).rejects.toThrow(/must be closed/i);
+    await expect(
+      foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+        evaluatedView: {
+          ...evaluatedView,
+          bars: [{ ...evaluatedView.bars[0]!, tsEvent: t0 + 1, tsAvailable: cutoff }],
+        },
+      }),
+    ).rejects.toThrow(/closeTs violates PIT cutoffTs/i);
+
+    const spotBar = {
+      instrumentId: "BINANCE:BTC-USDT",
+      timeframe: "15m" as const,
+      tsEvent: t0,
+      tsAvailable: cutoff,
+      open: assertDecimalStr("49990"),
+      high: assertDecimalStr("50090"),
+      low: assertDecimalStr("49890"),
+      close: assertDecimalStr("50040"),
+      volume: assertDecimalStr("25"),
+      isClosed: true,
+      revision: 1,
+    };
+    await expect(
+      foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+        evaluatedView,
+        pairedSpotInstrumentId: "BINANCE:BTC-USDT",
+        pairedSpotBars: [{ ...spotBar, instrumentId: "BINANCE:ETH-USDT" }],
+      }),
+    ).rejects.toThrow(/pairedSpotBars bar instrumentId mismatch/i);
+
+    // Explicit empty extraTimeframeBars["1h"] = [] and pairedSpotBars round-trip cleanly
+    const frozen = await foundation.freezeEvidenceSnapshot(queryOptions, "RESEARCH_AUDIT", {
+      evaluatedView,
+      extraTimeframeBars: { "1h": [] },
+      pairedSpotInstrumentId: "BINANCE:BTC-USDT",
+      pairedSpotBars: [spotBar],
+    });
+    const listed = await foundation.listEvidenceSnapshots({ reason: "RESEARCH_AUDIT" });
+    expect(listed[0]?.frozenExtraTimeframes).toEqual(["1h"]);
+    expect(listed[0]?.pairedSpotInstrumentId).toBe("BINANCE:BTC-USDT");
+
+    const verified = await foundation.getEvidenceSnapshot(frozen.snapshotId);
+    expect(verified?.frozenExtraTimeframes).toEqual(["1h"]);
+    expect(verified?.view?.frozenExtraTimeframes).toEqual(["1h"]);
+    expect(verified?.view?.extraTimeframeBars?.["1h"]).toEqual([]);
+    expect(verified?.pairedSpotInstrumentId).toBe("BINANCE:BTC-USDT");
+    expect(verified?.pairedSpotBars).toEqual([spotBar]);
+    expect(verified?.view?.pairedSpotBars).toEqual([spotBar]);
+
+    // Empty pairedSpotBars: [] also round-trips distinct from undefined
+    const emptySpotSnap = await foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+      evaluatedView,
+      pairedSpotInstrumentId: "BINANCE:BTC-USDT",
+      pairedSpotBars: [],
+    });
+    const verifiedEmptySpot = await foundation.getEvidenceSnapshot(emptySpotSnap.snapshotId);
+    expect(verifiedEmptySpot?.pairedSpotInstrumentId).toBe("BINANCE:BTC-USDT");
+    expect(verifiedEmptySpot?.pairedSpotBars).toEqual([]);
+    expect(verifiedEmptySpot?.view?.pairedSpotBars).toEqual([]);
+
+    // Tampered legacy retired snapshot (with liquidation row + tampered pluginContext) is rejected
+    const baseCtxSnap = await foundation.freezeEvidenceSnapshot(queryOptions, "ALERT_TRIGGER", {
+      evaluatedView,
+      pluginContext: [
+        { pluginId: "classic.ema", version: "1.0.0", enabled: true, params: { length: 20 } },
+      ],
+    });
+    await foundation.close();
+
+    const { DuckDbSession, sha256File, sqlStringLiteral } = await import("../src/duckdb-session.js");
+    const session = new DuckDbSession();
+    const tamperedParquet = path.join(dataDir, "snapshots", "legacy-retired-tampered.parquet");
+    await session.withConnection(async (conn) => {
+      await conn.run(
+        `COPY (
+          SELECT * FROM read_parquet(${sqlStringLiteral(baseCtxSnap.parquetPath!)})
+          UNION ALL
+          (
+            SELECT
+              'liquidation' AS record_type,
+              999 AS seq,
+              instrument_id, timeframe, kind, ts_event, ts_available, source_ts_available,
+              open, high, low, close, volume, quote_volume, taker_buy_volume, taker_buy_quote_volume,
+              is_closed, deriv_value, next_funding_ts, funding_interval_hours, revision, granularity
+            FROM read_parquet(${sqlStringLiteral(baseCtxSnap.parquetPath!)})
+            LIMIT 1
+          )
+        ) TO ${sqlStringLiteral(tamperedParquet)} (FORMAT PARQUET, COMPRESSION ZSTD)`,
+      );
+    });
+    const validManifest = JSON.parse(
+      readFileSync(path.join(dataDir, "snapshots", `${baseCtxSnap.snapshotId}.manifest.json`), "utf8"),
+    ) as Record<string, unknown>;
+    writeFileSync(
+      path.join(dataDir, "snapshots", "snap-legacy-tampered-ctx.manifest.json"),
+      `${JSON.stringify({ ...validManifest, snapshotId: "snap-legacy-tampered-ctx", parquetSha256: sha256File(tamperedParquet) })}\n`,
+      "utf8",
+    );
+    const db = new DatabaseSync(path.join(dataDir, "snapshots.sqlite"));
+    const srcRow = db
+      .prepare("SELECT * FROM evidence_snapshots WHERE snapshot_id = ?")
+      .get(baseCtxSnap.snapshotId) as Record<string, unknown>;
+    db.prepare(
+      `
+      INSERT INTO evidence_snapshots (
+        snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
+        sha256, parquet_sha256, created_ts, bar_count, derivative_count,
+        parquet_path, instrument_json, plugin_context_json,
+        frozen_extra_timeframes_json, paired_spot_instrument_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    ).run(
+      "snap-legacy-tampered-ctx",
+      srcRow.instrument_id as string,
+      srcRow.timeframe as string,
+      srcRow.cutoff_ts as number,
+      srcRow.reason as string,
+      srcRow.sha256 as string,
+      sha256File(tamperedParquet),
+      srcRow.created_ts as number,
+      srcRow.bar_count as number,
+      srcRow.derivative_count as number,
+      "snapshots/legacy-retired-tampered.parquet",
+      srcRow.instrument_json as string,
+      JSON.stringify([
+        { pluginId: "classic.ema", version: "1.0.0", enabled: false, params: { length: 99 } },
+      ]),
+      null,
+      null,
+    );
+    db.close();
+
+    const roStore = new SnapshotStore(dataDir, session, { readOnly: true });
+    await expect(roStore.getVerified("snap-legacy-tampered-ctx")).rejects.toThrow(
+      /SHA-256 mismatch/i,
+    );
+    roStore.close();
+  });
 });

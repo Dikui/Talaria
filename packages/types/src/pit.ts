@@ -40,6 +40,9 @@ export interface PointInTimeView {
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
   readonly extraTimeframeBars?: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>>;
+  readonly frozenExtraTimeframes?: readonly Timeframe[];
+  readonly pairedSpotInstrumentId?: string;
+  readonly pairedSpotBars?: readonly BarRecord[];
 }
 
 export const SNAPSHOT_REASONS = [
@@ -90,6 +93,9 @@ export const FreezeEvidenceSnapshotOptionsSchema = z.object({
   pluginInstances: z.array(PluginInstanceDescriptorSchema).readonly().optional(),
   instanceParams: InstanceParamsMapSchema.optional(),
   extraTimeframeBars: z.partialRecord(TimeframeSchema, z.array(BarRecordSchema).readonly()).optional(),
+  frozenExtraTimeframes: z.array(TimeframeSchema).readonly().optional(),
+  pairedSpotInstrumentId: z.string().min(1).optional(),
+  pairedSpotBars: z.array(BarRecordSchema).readonly().optional(),
 });
 
 export const EvidenceSnapshotSchema = z.object({
@@ -104,6 +110,9 @@ export const EvidenceSnapshotSchema = z.object({
   derivativeCount: z.number().int().nonnegative(),
   parquetPath: z.string().min(1).optional(),
   pluginContext: z.array(SnapshotPluginContextEntrySchema).readonly().optional(),
+  frozenExtraTimeframes: z.array(TimeframeSchema).readonly().optional(),
+  pairedSpotInstrumentId: z.string().min(1).optional(),
+  pairedSpotBars: z.array(BarRecordSchema).readonly().optional(),
 });
 
 export type EvidenceSnapshot = z.infer<typeof EvidenceSnapshotSchema> & {
@@ -143,6 +152,8 @@ export const IndependentMarketQuoteSchema = z.object({
   price: DecimalStrSchema,
   source: z.string().min(1),
   tsAvailable: z.number().int().nonnegative(),
+  tsEvent: z.number().int().nonnegative().optional(),
+  timeframe: TimeframeSchema.optional(),
 });
 
 export type IndependentMarketQuote = z.infer<typeof IndependentMarketQuoteSchema>;

@@ -785,7 +785,10 @@ export class ColdStore {
 
   private async loadPitBarsAndOptionalRevisions(
     conn: DuckDBConnection,
-    options: Omit<PitQueryOptions, "limitBars"> & { readonly limitBars?: number },
+    options: Omit<PitQueryOptions, "limitBars"> & {
+      readonly limitBars?: number;
+      readonly useSourceTsAvailable?: boolean;
+    },
     instrument: Instrument,
     selectedPartitions: readonly ColdPartitionEntry[],
     hotBars: readonly HotBarRow[],
@@ -799,6 +802,16 @@ export class ColdStore {
     const priceScale = instrument.priceScale;
     const qtyScale = instrument.qtyScale;
     const qScale = barQuoteStorageScale(instrument);
+    const useSourceAvail = options.useSourceTsAvailable === true;
+    const availExpr = useSourceAvail
+      ? "COALESCE(source_ts_available, ts_available)"
+      : "ts_available";
+    const latestOrderBy = useSourceAvail
+      ? `${availExpr} DESC, revision DESC, ts_available DESC, source_rank DESC`
+      : "ts_available DESC, revision DESC, source_rank DESC";
+    const revOrderBy = useSourceAvail
+      ? `${availExpr} ASC, ts_event ASC, revision ASC, ts_available ASC`
+      : "ts_available ASC, ts_event ASC, revision ASC";
     const maxEventClause =
       options.maxEventTs !== undefined ? `AND ts_event <= ${options.maxEventTs}` : "";
     const minEventClause =
@@ -834,7 +847,7 @@ export class ColdStore {
         FROM read_parquet([${parquetFilesSql}], union_by_name = true)
         WHERE instrument_id = ${instLiteral}
           AND timeframe = ${tfLiteral}
-          AND ts_available <= ${options.cutoffTs}
+          AND ${availExpr} <= ${options.cutoffTs}
           ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
           ${minEventClause}
           ${maxEventClause};
@@ -862,7 +875,7 @@ export class ColdStore {
         FROM stage_hot_bars
         WHERE instrument_id = ${instLiteral}
           AND timeframe = ${tfLiteral}
-          AND ts_available <= ${options.cutoffTs}
+          AND ${availExpr} <= ${options.cutoffTs}
           ${options.beforeTs !== undefined ? `AND ts_event < ${options.beforeTs}` : ""}
           ${minEventClause}
           ${maxEventClause}
@@ -923,7 +936,7 @@ export class ColdStore {
         FROM combined
         QUALIFY ROW_NUMBER() OVER (
           PARTITION BY ts_event
-          ORDER BY ts_available DESC, revision DESC, source_rank DESC
+          ORDER BY ${latestOrderBy}
         ) = 1
       )
       SELECT *
@@ -955,7 +968,7 @@ export class ColdStore {
         SELECT
           ${castColumnsSql}
         FROM dedup_revisions
-        ORDER BY ts_available ASC, ts_event ASC, revision ASC
+        ORDER BY ${revOrderBy}
       `);
       const rawRevRows = await revRes.getRowObjectsJS();
       barRevisions = rawRevRows.map((row) => mapDuckBarRow(row, "barRevision"));
@@ -978,7 +991,10 @@ export class ColdStore {
 
   private async loadPitBarsFromPartitions(
     conn: DuckDBConnection,
-    options: Omit<PitQueryOptions, "limitBars"> & { readonly limitBars?: number },
+    options: Omit<PitQueryOptions, "limitBars"> & {
+      readonly limitBars?: number;
+      readonly useSourceTsAvailable?: boolean;
+    },
     instrument: Instrument,
     selectedPartitions: readonly ColdPartitionEntry[],
     hotBars: readonly HotBarRow[],
@@ -1045,7 +1061,9 @@ export class ColdStore {
 
   private async queryAlignedDerivatives(
     conn: DuckDBConnection,
-    options: Pick<PitQueryOptions, "timeframe" | "cutoffTs" | "maxEventTs">,
+    options: Pick<PitQueryOptions, "timeframe" | "cutoffTs" | "maxEventTs"> & {
+      readonly useSourceTsAvailable?: boolean;
+    },
     instrument: Instrument,
     bars: readonly BarRecord[],
     derivPartitions: readonly ColdPartitionEntry[],
@@ -1057,6 +1075,13 @@ export class ColdStore {
       "funding_rate",
     ],
   ): Promise<readonly DerivativeRecord[]> {
+    const useSourceAvail = options.useSourceTsAvailable === true;
+    const availExpr = useSourceAvail
+      ? "COALESCE(source_ts_available, ts_available)"
+      : "ts_available";
+    const dAvailExpr = useSourceAvail
+      ? "COALESCE(d.source_ts_available, d.ts_available)"
+      : "d.ts_available";
     const kindSet = onlyKinds ? new Set<string>(onlyKinds) : null;
     const scopedPartitions = kindSet
       ? derivPartitions.filter((p) => kindSet.has(parseDerivativeSubKey(p.subKey).kind))
@@ -1108,7 +1133,7 @@ export class ColdStore {
           SELECT *, 0 AS source_rank
           FROM read_parquet([${inWindowFilesSql}], union_by_name = true)
           WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-            AND ts_available <= ${options.cutoffTs}
+            AND ${availExpr} <= ${options.cutoffTs}
             AND ts_event >= ${windowStartTs}
             AND ts_event <= ${upperBoundTs};
         `);
@@ -1135,7 +1160,7 @@ export class ColdStore {
           SELECT *, 0 AS source_rank
           FROM read_parquet([${anchorFilesSql}], union_by_name = true)
           WHERE instrument_id = ${sqlStringLiteral(instrument.instrumentId)}
-            AND ts_available <= ${options.cutoffTs}
+            AND ${availExpr} <= ${options.cutoffTs}
             AND ts_event < ${windowStartTs};
           INSERT INTO stage_cold_derivs
           SELECT
@@ -1144,7 +1169,11 @@ export class ColdStore {
           FROM stage_cold_derivs_anchor
           QUALIFY ROW_NUMBER() OVER (
             PARTITION BY kind, COALESCE(granularity, '')
-            ORDER BY ts_event DESC, ts_available DESC, revision DESC
+            ORDER BY ${
+              useSourceAvail
+                ? `ts_event DESC, ${availExpr} DESC, revision DESC, ts_available DESC`
+                : "ts_event DESC, ts_available DESC, revision DESC"
+            }
           ) = 1;
           DROP TABLE stage_cold_derivs_anchor;
         `);
@@ -1258,7 +1287,7 @@ export class ColdStore {
           instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
           value, next_funding_ts, funding_interval_hours, revision, source_rank
         FROM stage_hot_derivs
-        WHERE ts_available <= ${options.cutoffTs}
+        WHERE ${availExpr} <= ${options.cutoffTs}
           ${maxEventClause}
       `);
     }
@@ -1300,7 +1329,11 @@ export class ColdStore {
         FROM combined_derivs
         QUALIFY ROW_NUMBER() OVER (
           PARTITION BY kind, COALESCE(granularity, ''), ts_event
-          ORDER BY ts_available DESC, revision DESC, source_rank DESC
+          ORDER BY ${
+            useSourceAvail
+              ? `${availExpr} DESC, revision DESC, ts_available DESC, source_rank DESC`
+              : "ts_available DESC, revision DESC, source_rank DESC"
+          }
         ) = 1
       ),
       bar_bounds AS (
@@ -1408,8 +1441,11 @@ export class ColdStore {
               WHEN (${granMsSql}) <= ${tfMs} THEN -(${granMsSql})
               ELSE (${granMsSql})
             END ASC,
-            d.ts_available DESC,
-            d.revision DESC
+            ${
+              useSourceAvail
+                ? `${dAvailExpr} DESC, d.revision DESC, d.ts_available DESC`
+                : "d.ts_available DESC, d.revision DESC"
+            }
         ) = 1
       ),
       kinds AS (
@@ -1607,6 +1643,7 @@ export class ColdStore {
     const wantDerivatives = options.includeDerivatives ?? true;
     const want1m = options.includeExecutionBars1m ?? true;
     const wantAllBarRevisions = options.includeAllBarRevisions === true;
+    const useSourceTsAvailable = options.useSourceTsAvailable === true;
     const requestedKinds: readonly DerivativeKind[] = options.derivativeKinds ?? [
       "funding_rate",
       "mark_price",
@@ -1628,6 +1665,7 @@ export class ColdStore {
         bars: [],
         ...(wantAllBarRevisions ? { barRevisions: [] } : {}),
         executionBars1m: [],
+        ...(want1m && wantAllBarRevisions ? { executionBarRevisions1m: [] } : {}),
         fundingRates: [],
         markPrices: [],
         indexPrices: [],
@@ -1647,6 +1685,7 @@ export class ColdStore {
               cutoffTs: options.cutoffTs,
               maxEventTs: options.endTs,
               includeDerivatives: wantDerivatives,
+              useSourceTsAvailable,
             },
             instrument,
             primaryCandidates,
@@ -1662,20 +1701,22 @@ export class ColdStore {
       const barRevisions = primaryResult.barRevisions;
 
       let executionBars1m: readonly BarRecord[] = [];
+      let executionBarRevisions1m: readonly BarRecord[] | undefined;
       let activePitTimeframe: Timeframe = options.timeframe;
       let activePitBars: readonly BarRecord[] = bars;
 
       if (want1m) {
         if (options.timeframe === "1m") {
           executionBars1m = bars;
+          if (wantAllBarRevisions) {
+            executionBarRevisions1m = barRevisions ?? [];
+          }
         } else if (has1m) {
           const candidates1m = inputs.execution1mPartitions.filter(
             (p) => p.maxTsEvent >= options.startTs && p.minTsEvent <= options.endTs,
           );
-          if (bars.length > 0) {
-            await conn.run("DROP TABLE IF EXISTS pit_bars;");
-          }
-          executionBars1m = await this.loadPitBarsFromPartitions(
+          await conn.run("DROP TABLE IF EXISTS pit_bars;");
+          const exec1mResult = await this.loadPitBarsAndOptionalRevisions(
             conn,
             {
               instrumentId: options.instrumentId,
@@ -1683,12 +1724,18 @@ export class ColdStore {
               cutoffTs: options.cutoffTs,
               maxEventTs: options.endTs,
               includeDerivatives: wantDerivatives,
+              useSourceTsAvailable,
             },
             instrument,
             candidates1m,
             inputs.hot1mBars,
             options.startTs,
+            wantAllBarRevisions,
           );
+          executionBars1m = exec1mResult.bars;
+          if (wantAllBarRevisions) {
+            executionBarRevisions1m = exec1mResult.barRevisions ?? [];
+          }
           if (executionBars1m.length > 0) {
             activePitTimeframe = "1m";
             activePitBars = executionBars1m;
@@ -1702,6 +1749,7 @@ export class ColdStore {
                 cutoffTs: options.cutoffTs,
                 maxEventTs: options.endTs,
                 includeDerivatives: wantDerivatives,
+                useSourceTsAvailable,
               },
               instrument,
               primaryCandidates,
@@ -1709,6 +1757,8 @@ export class ColdStore {
               options.startTs,
             );
           }
+        } else if (wantAllBarRevisions) {
+          executionBarRevisions1m = [];
         }
       }
 
@@ -1722,6 +1772,7 @@ export class ColdStore {
                 timeframe: activePitTimeframe,
                 cutoffTs: options.cutoffTs,
                 maxEventTs: options.endTs,
+                useSourceTsAvailable,
               },
               instrument,
               activePitBars,
@@ -1743,6 +1794,7 @@ export class ColdStore {
         bars,
         ...(barRevisions !== undefined ? { barRevisions } : {}),
         executionBars1m,
+        ...(executionBarRevisions1m !== undefined ? { executionBarRevisions1m } : {}),
         fundingRates: derivatives.filter((d) => d.kind === "funding_rate"),
         markPrices: derivatives.filter((d) => d.kind === "mark_price"),
         indexPrices: derivatives.filter((d) => d.kind === "index_price"),

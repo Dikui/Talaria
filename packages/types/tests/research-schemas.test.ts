@@ -361,4 +361,72 @@ describe("@talaria/types research scan job schemas", () => {
     });
     expect(parsedMc.availabilityAssumption).toBe("bar_close + 0ms delay");
   });
+
+  it("validates eventClockDelayMs and strictPitMaxFirstArrivalDelayMs on backtest and agent replay requests", () => {
+    const bt = BacktestRequestSchema.parse({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_086_400_000,
+      eventClockDelayMs: 0,
+      strictPitMaxFirstArrivalDelayMs: 30_000,
+      strategy: {
+        kind: "plugin_signal",
+        pluginId: "structure.bos-choch",
+        entrySignalName: "bos_bullish",
+        direction: "long",
+        stopLossPct: "0.01",
+        takeProfitRMultiple: "2",
+        riskPerTradePct: "1",
+      },
+    });
+    expect(bt.eventClockDelayMs).toBe(0);
+    expect(bt.strictPitMaxFirstArrivalDelayMs).toBe(30_000);
+
+    const replay = AgentReplayRequestSchema.parse({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_086_400_000,
+      driverMode: "external_mcp",
+      eventClockDelayMs: 5_000,
+      strictPitMaxFirstArrivalDelayMs: 60_000,
+      strategy: {
+        kind: "plugin_signal",
+        pluginId: "structure.bos-choch",
+        entrySignalName: "bos_bullish",
+        direction: "long",
+        stopLossPct: "0.01",
+        takeProfitRMultiple: "2",
+        riskPerTradePct: "1",
+      },
+    });
+    expect(replay.eventClockDelayMs).toBe(5_000);
+    expect(replay.strictPitMaxFirstArrivalDelayMs).toBe(60_000);
+
+    expect(() =>
+      BacktestRequestSchema.parse({
+        ...bt,
+        strictPitMaxFirstArrivalDelayMs: 0,
+      }),
+    ).toThrow();
+    expect(() =>
+      BacktestRequestSchema.parse({
+        ...bt,
+        eventClockDelayMs: 3_600_001,
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentReplayRequestSchema.parse({
+        ...replay,
+        strictPitMaxFirstArrivalDelayMs: 3_600_001,
+      }),
+    ).toThrow();
+    expect(() =>
+      AgentReplayRequestSchema.parse({
+        ...replay,
+        eventClockDelayMs: -1,
+      }),
+    ).toThrow();
+  });
 });

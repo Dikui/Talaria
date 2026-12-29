@@ -505,6 +505,7 @@ export const HistoricalRangeQueryOptionsSchema = z
     includeExecutionBars1m: z.boolean().optional(),
     includeDerivatives: z.boolean().optional(),
     includeAllBarRevisions: z.boolean().optional(),
+    useSourceTsAvailable: z.boolean().optional(),
     derivativeKinds: z.array(DerivativeKindSchema).min(1).optional(),
     localOnly: z.boolean().optional(),
   })
@@ -523,6 +524,7 @@ export interface HistoricalRangeDataset {
   readonly bars: readonly BarRecord[];
   readonly barRevisions?: readonly BarRecord[];
   readonly executionBars1m: readonly BarRecord[];
+  readonly executionBarRevisions1m?: readonly BarRecord[];
   readonly fundingRates: readonly DerivativeRecord[];
   readonly markPrices: readonly DerivativeRecord[];
   readonly indexPrices: readonly DerivativeRecord[];

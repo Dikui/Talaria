@@ -3746,4 +3746,131 @@ describe("Gap Continuity & Incremental Dataset Sync", () => {
     await pump;
     await df.close();
   });
+
+  it("retains persistedByEvent watermark for deferred bars across >4096-bar gap backfills", async () => {
+    const dataDir = makeTempDir();
+    const minMs = 60_000;
+    const gapBars = 4_200;
+    const t0 = 1_760_000_040_000;
+    const tGap = t0 + (gapBars + 1) * minMs;
+    const btcId = "BINANCE:BTC-USDT-PERP";
+    const clockTs = tGap + minMs + 5_000;
+
+    let releaseBackfill!: () => void;
+    let backfillStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      backfillStarted = resolve;
+    });
+    const stream = createManualTickStream();
+    const feed: MarketFeed = {
+      async fetchHistoricalBars(inst, tf, opts) {
+        if (opts?.sinceTs !== undefined && opts.sinceTs === t0 + minMs) {
+          backfillStarted();
+          await new Promise<void>((resolve) => {
+            releaseBackfill = resolve;
+          });
+          const bars: BarRecord[] = [];
+          const endTs = Math.min(opts.untilTs ?? tGap - minMs, tGap - minMs);
+          for (let ts = opts.sinceTs; ts <= endTs; ts += minMs) {
+            bars.push(makeBar(inst.instrumentId, tf, ts, ts + minMs + 500, "95010"));
+          }
+          return bars;
+        }
+        return [];
+      },
+      async fetchHistoricalDerivatives() {
+        return [];
+      },
+      streamBars: stream.streamBars,
+    };
+
+    const df = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      flushThreshold: 10_000,
+      now: () => clockTs,
+    });
+    await df.promoteToArchivedDataset(btcId, "download_job");
+
+    const ac = new AbortController();
+    const pump = (async () => {
+      for await (const _ of df.subscribeRealtime(btcId, "1m", {
+        healPreSubscriptionGap: true,
+        signal: ac.signal,
+      })) {
+        // drain
+      }
+    })();
+
+    await stream.ready;
+
+    // Persist initial bar t0 (revision 1, sourceTsAvailable = t0 + minMs)
+    stream.push({
+      instrumentId: btcId,
+      timeframe: "1m",
+      tsEvent: t0,
+      tsAvailable: t0 + minMs,
+      isBarClosed: true,
+      bar: {
+        ...makeBar(btcId, "1m", t0, t0 + minMs, "95000"),
+        sourceTsAvailable: t0 + minMs,
+        revision: 1,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Trigger >4096-bar gap backfill
+    stream.push({
+      instrumentId: btcId,
+      timeframe: "1m",
+      tsEvent: tGap,
+      tsAvailable: tGap + minMs,
+      isBarClosed: true,
+      bar: { ...makeBar(btcId, "1m", tGap, tGap + minMs, "96000"), revision: 1 },
+    });
+    await startedPromise;
+
+    // Queue a deferred same-revision (rev 1) update for t0 with newer sourceTsAvailable.
+    // If persistedByEvent evicted t0 during the 4200-bar backfill, shouldAcceptClosedBar would drop it
+    // because t0 <= lastClosedTsEvent and revision === 1.
+    stream.push({
+      instrumentId: btcId,
+      timeframe: "1m",
+      tsEvent: t0,
+      tsAvailable: clockTs,
+      isBarClosed: true,
+      bar: {
+        ...makeBar(btcId, "1m", t0, clockTs, "95099"),
+        sourceTsAvailable: tGap + 5_000,
+        revision: 1,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+
+    const backfilledDone = new Promise<void>((resolve) => {
+      const unsub = df.onBarsBackfilled(() => {
+        unsub();
+        resolve();
+      });
+    });
+    releaseBackfill();
+    await backfilledDone;
+    await new Promise((r) => setTimeout(r, 150));
+
+    const view = await df.queryPit({
+      instrumentId: btcId,
+      timeframe: "1m",
+      cutoffTs: clockTs + 1_000,
+      limitBars: 5_000,
+      strictCutoff: true,
+      includeDerivatives: false,
+    });
+    const barAtT0 = view.bars.find((b) => b.tsEvent === t0);
+    expect(barAtT0?.close).toBe("95099");
+    expect(view.bars.find((b) => b.tsEvent === tGap)?.close).toBe("96000");
+
+    ac.abort();
+    await pump;
+    await df.close();
+  });
 });

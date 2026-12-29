@@ -729,7 +729,11 @@ export class ViewingCacheStore {
     instrumentId: string,
     timeframe: Timeframe,
     cutoffTs: number,
+    useSourceTsAvailable = false,
   ): readonly HotBarRow[] {
+    const availClause = useSourceTsAvailable
+      ? "COALESCE(source_ts_available, ts_available) <= ?"
+      : "ts_available <= ?";
     const rows = this.db
       .prepare(
         `
@@ -737,7 +741,7 @@ export class ViewingCacheStore {
                open, high, low, close, volume, quote_volume,
                taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM viewing_bars
-        WHERE instrument_id = ? AND timeframe = ? AND ts_available <= ?
+        WHERE instrument_id = ? AND timeframe = ? AND ${availClause}
         ORDER BY row_id ASC
       `,
       )
@@ -745,14 +749,21 @@ export class ViewingCacheStore {
     return rows.map((row) => mapViewingBarRow(row));
   }
 
-  readDerivativesForQuery(instrumentId: string, cutoffTs: number): readonly HotDerivativeRow[] {
+  readDerivativesForQuery(
+    instrumentId: string,
+    cutoffTs: number,
+    useSourceTsAvailable = false,
+  ): readonly HotDerivativeRow[] {
+    const availClause = useSourceTsAvailable
+      ? "COALESCE(source_ts_available, ts_available) <= ?"
+      : "ts_available <= ?";
     const rows = this.db
       .prepare(
         `
         SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM viewing_derivatives
-        WHERE instrument_id = ? AND ts_available <= ?
+        WHERE instrument_id = ? AND ${availClause}
         ORDER BY row_id ASC
       `,
       )

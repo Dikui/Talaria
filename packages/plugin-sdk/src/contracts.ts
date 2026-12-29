@@ -87,6 +87,7 @@ export interface PluginReadonlyContext {
   readonly instrument: Instrument;
   readonly timeframe: Timeframe;
   readonly cutoffTs: number;
+  readonly useSourceTsAvailable?: boolean;
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
   getTimeframeBars(timeframe: Timeframe): readonly BarRecord[];

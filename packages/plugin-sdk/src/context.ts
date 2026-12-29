@@ -110,23 +110,50 @@ function binarySearchLatestAtOrBefore<T extends { readonly tsEvent: number }>(
   return match;
 }
 
-function latestVisibleByKey<T extends { readonly tsEvent: number; readonly tsAvailable: number; readonly revision?: number }>(
+function effectiveAvailability(
+  record: { readonly tsAvailable: number; readonly sourceTsAvailable?: number },
+  useSourceTsAvailable: boolean,
+): number {
+  return useSourceTsAvailable
+    ? (record.sourceTsAvailable ?? record.tsAvailable)
+    : record.tsAvailable;
+}
+
+function latestVisibleByKey<
+  T extends {
+    readonly tsEvent: number;
+    readonly tsAvailable: number;
+    readonly sourceTsAvailable?: number;
+    readonly revision?: number;
+  },
+>(
   records: readonly T[],
   cutoffTs: number,
   keyFn: (record: T) => string,
   predicate: (record: T) => boolean,
+  useSourceTsAvailable = false,
 ): readonly T[] {
   const byKey = new Map<string, T>();
   for (const record of records) {
-    if (record.tsAvailable > cutoffTs || !predicate(record)) {
+    const effAvail = effectiveAvailability(record, useSourceTsAvailable);
+    if (effAvail > cutoffTs || !predicate(record)) {
       continue;
     }
     const key = keyFn(record);
     const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, Object.freeze({ ...record }));
+      continue;
+    }
+    const existingEffAvail = effectiveAvailability(existing, useSourceTsAvailable);
+    const rev = record.revision ?? 0;
+    const existingRev = existing.revision ?? 0;
     if (
-      !existing ||
-      record.tsAvailable > existing.tsAvailable ||
-      (record.tsAvailable === existing.tsAvailable && (record.revision ?? 0) >= (existing.revision ?? 0))
+      effAvail > existingEffAvail ||
+      (effAvail === existingEffAvail && rev > existingRev) ||
+      (effAvail === existingEffAvail &&
+        rev === existingRev &&
+        record.tsAvailable >= existing.tsAvailable)
     ) {
       byKey.set(key, Object.freeze({ ...record }));
     }
@@ -137,13 +164,18 @@ function latestVisibleByKey<T extends { readonly tsEvent: number; readonly tsAva
 
 /**
  * Pure helper building an immutable, lookahead-free PluginReadonlyContext from a PointInTimeView.
- * Filters to closed bars and records with tsAvailable <= cutoffTs, selecting the latest visible
- * revision per event timestamp.
+ * Filters to closed bars and records with effective availability <= cutoffTs (local tsAvailable
+ * by default, or sourceTsAvailable ?? tsAvailable when options.useSourceTsAvailable is true),
+ * selecting the latest visible revision per event timestamp.
  */
-export function createPluginReadonlyContext(view: PointInTimeView): PluginReadonlyContext {
+export function createPluginReadonlyContext(
+  view: PointInTimeView,
+  options?: { readonly useSourceTsAvailable?: boolean },
+): PluginReadonlyContext {
   if (!Number.isInteger(view.cutoffTs) || view.cutoffTs < 0) {
     throw new RangeError(`Invalid PointInTimeView cutoffTs: ${view.cutoffTs}`);
   }
+  const useSourceTsAvailable = options?.useSourceTsAvailable === true;
 
   const instrument = Object.freeze({ ...view.instrument });
   const bars: readonly BarRecord[] = latestVisibleByKey(
@@ -151,12 +183,14 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
     view.cutoffTs,
     (bar) => `${bar.instrumentId}:${bar.timeframe}:${bar.tsEvent}`,
     (bar) => bar.isClosed,
+    useSourceTsAvailable,
   );
   const derivatives: readonly DerivativeRecord[] = latestVisibleByKey(
     view.derivatives,
     view.cutoffTs,
     (item) => `${item.instrumentId}:${item.kind}:${item.granularity ?? ""}:${item.tsEvent}`,
     () => true,
+    useSourceTsAvailable,
   );
   const extraTimeframeBarsByTf = new Map<Timeframe, readonly BarRecord[]>();
   if (view.extraTimeframeBars) {
@@ -173,6 +207,7 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
           bar.timeframe === tf &&
           bar.isClosed &&
           computeBarCloseTs(bar.tsEvent, tf) <= view.cutoffTs,
+        useSourceTsAvailable,
       );
       extraTimeframeBarsByTf.set(tf, filtered);
     }
@@ -207,6 +242,7 @@ export function createPluginReadonlyContext(view: PointInTimeView): PluginReadon
     instrument,
     timeframe: view.timeframe,
     cutoffTs: view.cutoffTs,
+    ...(useSourceTsAvailable ? { useSourceTsAvailable: true } : {}),
     bars,
     derivatives,
     getTimeframeBars(timeframe: Timeframe): readonly BarRecord[] {

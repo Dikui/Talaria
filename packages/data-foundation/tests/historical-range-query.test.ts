@@ -404,4 +404,168 @@ describe("TalariaDataFoundation.queryHistoricalRange", () => {
       hotStore.close();
     }
   });
+
+  it("supports useSourceTsAvailable and returns executionBarRevisions1m for H01 and H03", async () => {
+    const dataDir = makeTempDir();
+    const df = new TalariaDataFoundation({ dataDir });
+    foundations.push(df);
+
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    await df.promoteToArchivedDataset(instrumentId, "download_job");
+
+    const t0 = 1_700_000_400_000;
+    const minMs = 60_000;
+
+    // 15m bar received locally after cutoff (tsAvailable = t0 + 900_600) with sourceTsAvailable = t0 + 900_100
+    await df.ingestBar({
+      instrumentId,
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t0 + 900_600,
+      sourceTsAvailable: t0 + 900_100,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+      revision: 1,
+    });
+    // 1m bar with v1 arriving on time (sourceTsAvailable = t0 + 60_100, tsAvailable = t0 + 60_600)
+    // and late v2 revision arriving later (sourceTsAvailable = t0 + 120_100, tsAvailable = t0 + 120_600)
+    await df.ingestBar({
+      instrumentId,
+      timeframe: "1m",
+      tsEvent: t0,
+      tsAvailable: t0 + minMs + 600,
+      sourceTsAvailable: t0 + minMs + 100,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50020"),
+      low: assertDecimalStr("49990"),
+      close: assertDecimalStr("50010"),
+      volume: assertDecimalStr("2"),
+      isClosed: true,
+      revision: 1,
+    });
+    await df.flushColdStore();
+
+    await df.ingestBar({
+      instrumentId,
+      timeframe: "1m",
+      tsEvent: t0,
+      tsAvailable: t0 + 2 * minMs + 600,
+      sourceTsAvailable: t0 + 2 * minMs + 100,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50090"),
+      low: assertDecimalStr("49990"),
+      close: assertDecimalStr("50077"),
+      volume: assertDecimalStr("3"),
+      isClosed: true,
+      revision: 2,
+    });
+    await df.ingestDerivative({
+      instrumentId,
+      kind: "mark_price",
+      granularity: "1m",
+      tsEvent: t0,
+      tsAvailable: t0 + minMs + 600,
+      sourceTsAvailable: t0 + minMs + 100,
+      value: assertDecimalStr("50011"),
+    });
+
+    // Default local tsAvailable cutoff excludes Hub-received 1m v1 + mark price at t0 + 60_100
+    const localAt1m = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs: t0 + 900_000,
+      cutoffTs: t0 + minMs + 100,
+      includeExecutionBars1m: true,
+      includeAllBarRevisions: true,
+      includeDerivatives: true,
+    });
+    expect(localAt1m.bars).toEqual([]);
+    expect(localAt1m.executionBars1m).toEqual([]);
+    expect(localAt1m.executionBarRevisions1m).toEqual([]);
+    expect(localAt1m.markPrices).toEqual([]);
+
+    // useSourceTsAvailable: true sees Hub-received 1m v1 + mark price at t0 + 60_100
+    const sourceAt1m = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs: t0 + 900_000,
+      cutoffTs: t0 + minMs + 100,
+      includeExecutionBars1m: true,
+      includeAllBarRevisions: true,
+      includeDerivatives: true,
+      useSourceTsAvailable: true,
+    });
+    expect(sourceAt1m.bars).toEqual([]);
+    expect(sourceAt1m.executionBars1m.map((b) => b.close)).toEqual(["50010"]);
+    expect(sourceAt1m.executionBarRevisions1m?.map((b) => b.close)).toEqual(["50010"]);
+    expect(sourceAt1m.markPrices).toHaveLength(1);
+    expect(sourceAt1m.markPrices[0]?.sourceTsAvailable).toBe(t0 + minMs + 100);
+    expect(sourceAt1m.markPrices[0]?.tsAvailable).toBe(t0 + minMs + 600);
+
+    // Default local tsAvailable cutoff at t0 + 900_100 still excludes the 15m bar (local tsAvailable = t0 + 900_600)
+    const localOnly = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs: t0 + 900_000,
+      cutoffTs: t0 + 900_100,
+      includeExecutionBars1m: true,
+      includeAllBarRevisions: true,
+      includeDerivatives: true,
+    });
+    expect(localOnly.bars).toEqual([]);
+    expect(localOnly.executionBars1m.map((b) => b.close)).toEqual(["50077"]);
+
+    // useSourceTsAvailable: true includes Hub-received 15m bar, preserves both timestamps, and exposes all 1m revisions
+    const sourceAware = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs: t0 + 900_000,
+      cutoffTs: t0 + 900_100,
+      includeExecutionBars1m: true,
+      includeAllBarRevisions: true,
+      includeDerivatives: true,
+      useSourceTsAvailable: true,
+    });
+    expect(sourceAware.bars).toHaveLength(1);
+    expect(sourceAware.bars[0]?.sourceTsAvailable).toBe(t0 + 900_100);
+    expect(sourceAware.bars[0]?.tsAvailable).toBe(t0 + 900_600);
+    expect(sourceAware.executionBars1m).toHaveLength(1);
+    expect(sourceAware.executionBars1m[0]?.close).toBe("50077");
+    expect(
+      sourceAware.executionBarRevisions1m?.map((b) => [
+        b.sourceTsAvailable,
+        b.tsAvailable,
+        b.revision,
+        b.close,
+      ]),
+    ).toEqual([
+      [t0 + minMs + 100, t0 + minMs + 600, 1, "50010"],
+      [t0 + 2 * minMs + 100, t0 + 2 * minMs + 600, 2, "50077"],
+    ]);
+    expect(sourceAware.markPrices).toHaveLength(1);
+    expect(sourceAware.markPrices[0]?.sourceTsAvailable).toBe(t0 + minMs + 100);
+    expect(sourceAware.markPrices[0]?.tsAvailable).toBe(t0 + minMs + 600);
+
+    // Primary timeframe === "1m" reuses barRevisions as executionBarRevisions1m
+    const primary1m = await df.queryHistoricalRange({
+      instrumentId,
+      timeframe: "1m",
+      startTs: t0,
+      endTs: t0 + minMs,
+      cutoffTs: t0 + 2 * minMs + 100,
+      includeExecutionBars1m: true,
+      includeAllBarRevisions: true,
+      useSourceTsAvailable: true,
+    });
+    expect(primary1m.executionBarRevisions1m).toEqual(primary1m.barRevisions);
+    expect(primary1m.executionBarRevisions1m).toHaveLength(2);
+  });
 });
