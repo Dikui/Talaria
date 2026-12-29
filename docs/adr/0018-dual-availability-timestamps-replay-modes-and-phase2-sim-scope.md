@@ -10,8 +10,8 @@ status: accepted
 
 1. **Hub 双接收时间语义（`sourceTsAvailable` + `tsAvailable`）**：实时经 `Market Data Hub` 采集的记录同时保留 `sourceTsAvailable`（Hub 源端接收时刻）与 `tsAvailable`（本机首次落库可读时刻）；事后下载的历史冷库如实记录下载墙钟时间，不伪造收盘即达的历史可读时刻。
 2. **双模式回测与盯盘回放（`availabilityMode: "event_clock" | "strict_pit"`）**：全成本回测与 `Agent Historical Replay` 显式声明 `availabilityMode`：
-   - `"event_clock"`（默认）：按 K 线收盘时刻加固定延迟推进，报告显式披露假设，且 Agent 与确定性基线严格同源；
-   - `"strict_pit"`：严格校验双时间可见性，缺乏实时录制覆盖时直接报错 `STRICT_PIT_UNVERIFIABLE`，严禁静默输出“0 交易、已完成”。
+   - `"event_clock"`（默认）：按 K 线收盘时刻加可配置固定延迟 `eventClockDelayMs`（默认 `0` ms，非负整数，上限 `3_600_000`）推进，报告显式披露假设，且 Agent 与确定性基线严格同源；
+   - `"strict_pit"`：严格校验双时间可见性（可配置首版到达宽限 `strictPitMaxFirstArrivalDelayMs`，默认 `60000` ms，正整数，上限 `3_600_000`），缺乏实时录制覆盖时直接报错 `STRICT_PIT_UNVERIFIABLE`，严禁静默输出“0 交易、已完成”。
 3. **现阶段聚焦研究与模拟盘（`daemon` 默认锁死 `live`）**：`ExecutionEngine` 与 `apps/daemon` 默认 `allowLiveTrading: false`，启动强制禁入 `live` 模式（实盘全链路对账接入前不开放真实资金闭环）；底层核心、两阶段账本、幂等发件箱与 OKX 适配器中已识别的安全性缺陷仍须一并修复以备后续演进。
 4. **活跃 `PositionRound` 标的自动升格归档（修订 ADR-0006 §4）**：开启活跃持仓回合的标的自动升格进 L2 `Archived Dataset`（升格原因 `"position_round"`）；普通单币 `Alert`、观察清单、`Dynamic Candidate Pool` 与 `Watchlist Alert` 保持停留在 `Viewing Cache`，并移除死枚举 `"alert_rule"`。
 5. **前端派生特征与信号统一归属 `Deterministic Core`**：跨周期气候 HUD、现货/永续主动流主导权、`★A+` 共振聚合信号、`cvd-usd` 与费率基差等特征/信号一律在 `Deterministic Core` 使用 `decimal.js` 同源计算，桌面工作台仅负责投影渲染，确保 `Snapshot Chart Replay` 等只读回放同样具备完整投影。

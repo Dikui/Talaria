@@ -339,14 +339,106 @@ function collectSourceFiles(pkgAbsDir) {
   return files.sort();
 }
 
+const REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "typeof",
+  "void",
+  "delete",
+  "in",
+  "instanceof",
+  "of",
+  "await",
+  "yield",
+  "new",
+  "do",
+  "else",
+]);
+
+function isIdentChar(ch) {
+  return ch !== undefined && /[\w$]/.test(ch);
+}
+
+function isRegexStartContext(lex) {
+  if (lex.lastNonSpace === "" || "=(,[!&|?:;{}".includes(lex.lastNonSpace)) {
+    return true;
+  }
+  return !lex.lastWordWasProperty && REGEX_PREFIX_KEYWORDS.has(lex.lastWord);
+}
+
+function updateLexContext(lex, ch) {
+  if (/\s/.test(ch)) return;
+  if (isIdentChar(ch)) {
+    if (lex.inWord) {
+      lex.lastWord += ch;
+    } else {
+      lex.lastWordWasProperty = lex.lastNonSpace === ".";
+      lex.lastWord = ch;
+      lex.inWord = true;
+    }
+  } else {
+    lex.inWord = false;
+    lex.lastWord = "";
+    lex.lastWordWasProperty = false;
+  }
+  lex.lastNonSpace = ch;
+}
+
+function resetLexContext(lex, ch) {
+  lex.lastNonSpace = ch;
+  lex.lastWord = "";
+  lex.lastWordWasProperty = false;
+  lex.inWord = false;
+}
+
 /**
- * Strips // and /* * / comments while preserving string literals and exact newline positions.
+ * Single tokenizer shared by comment stripping and literal masking so exact newline
+ * positions stay aligned with the original source text and regex/template boundaries match.
  */
-function stripComments(source) {
+function scanSource(source, { maskLiterals }) {
   let out = "";
   let i = 0;
   const n = source.length;
+  const templateBraceStack = [];
+  let inTemplateSegment = false;
+  const lex = {
+    lastNonSpace: "",
+    lastWord: "",
+    lastWordWasProperty: false,
+    inWord: false,
+  };
+
+  const maskedChar = (c) => (c === "\n" ? "\n" : " ");
+
   while (i < n) {
+    if (inTemplateSegment) {
+      const c = source[i];
+      if (c === "\\" && i + 1 < n) {
+        out += maskLiterals ? ` ${maskedChar(source[i + 1])}` : c + source[i + 1];
+        i += 2;
+        continue;
+      }
+      if (c === "`") {
+        out += "`";
+        i += 1;
+        inTemplateSegment = false;
+        resetLexContext(lex, "`");
+        continue;
+      }
+      if (c === "$" && source[i + 1] === "{") {
+        out += "${";
+        i += 2;
+        inTemplateSegment = false;
+        templateBraceStack.push(0);
+        resetLexContext(lex, "{");
+        continue;
+      }
+      out += maskLiterals ? maskedChar(c) : c;
+      i += 1;
+      continue;
+    }
+
     const ch = source[i];
     const next = source[i + 1];
 
@@ -374,53 +466,14 @@ function stripComments(source) {
       continue;
     }
 
-    if (ch === "'" || ch === '"' || ch === "`") {
+    if (ch === "'" || ch === '"') {
       const quote = ch;
       out += quote;
       i += 1;
       while (i < n) {
         const c = source[i];
-        out += c;
         if (c === "\\" && i + 1 < n) {
-          out += source[i + 1];
-          i += 2;
-          continue;
-        }
-        i += 1;
-        if (c === quote) break;
-      }
-      continue;
-    }
-
-    out += ch;
-    i += 1;
-  }
-  return out;
-}
-
-/**
- * Masks string/template literal interiors and regex literals with spaces, preserving newlines.
- */
-function maskStringsAndRegexes(commentStripped) {
-  let out = "";
-  let i = 0;
-  const n = commentStripped.length;
-  let lastNonSpace = "";
-
-  const isRegexStartContext = (prev) =>
-    prev === "" || "=(,[!&|?:;{}\n".includes(prev);
-
-  while (i < n) {
-    const ch = commentStripped[i];
-
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out += quote;
-      i += 1;
-      while (i < n) {
-        const c = commentStripped[i];
-        if (c === "\\" && i + 1 < n) {
-          out += "  ";
+          out += maskLiterals ? ` ${maskedChar(source[i + 1])}` : c + source[i + 1];
           i += 2;
           continue;
         }
@@ -429,21 +482,28 @@ function maskStringsAndRegexes(commentStripped) {
           i += 1;
           break;
         }
-        out += c === "\n" ? "\n" : " ";
+        out += maskLiterals ? maskedChar(c) : c;
         i += 1;
       }
-      lastNonSpace = quote;
+      resetLexContext(lex, quote);
       continue;
     }
 
-    if (ch === "/" && isRegexStartContext(lastNonSpace)) {
+    if (ch === "`") {
+      out += "`";
+      i += 1;
+      inTemplateSegment = true;
+      continue;
+    }
+
+    if (ch === "/" && isRegexStartContext(lex)) {
       out += "/";
       i += 1;
       let inClass = false;
       while (i < n) {
-        const c = commentStripped[i];
+        const c = source[i];
         if (c === "\\" && i + 1 < n) {
-          out += "  ";
+          out += maskLiterals ? ` ${maskedChar(source[i + 1])}` : c + source[i + 1];
           i += 2;
           continue;
         }
@@ -459,21 +519,91 @@ function maskStringsAndRegexes(commentStripped) {
           i += 1;
           break;
         }
-        out += " ";
+        out += maskLiterals ? " " : c;
         i += 1;
       }
-      lastNonSpace = "/";
+      resetLexContext(lex, "/");
       continue;
     }
 
-    out += ch;
-    if (!/\s/.test(ch)) {
-      lastNonSpace = ch;
+    if (ch === "{" && templateBraceStack.length > 0) {
+      templateBraceStack[templateBraceStack.length - 1] += 1;
+    } else if (ch === "}" && templateBraceStack.length > 0) {
+      const top = templateBraceStack[templateBraceStack.length - 1];
+      if (top === 0) {
+        templateBraceStack.pop();
+        out += "}";
+        i += 1;
+        inTemplateSegment = true;
+        continue;
+      }
+      templateBraceStack[templateBraceStack.length - 1] = top - 1;
     }
+
+    out += ch;
+    updateLexContext(lex, ch);
     i += 1;
   }
 
   return out;
+}
+
+/**
+ * Strips // and /* * / comments while preserving string/template/regex literals and exact newlines.
+ */
+function stripComments(source) {
+  return scanSource(source, { maskLiterals: false });
+}
+
+/**
+ * Masks string, template-text, and regex interiors with spaces while preserving exact newlines
+ * and keeping template interpolation expressions (${...}) visible for boundary scanning.
+ */
+function maskStringsAndRegexes(commentStripped) {
+  return scanSource(commentStripped, { maskLiterals: true });
+}
+
+function buildLineIndex(text) {
+  const lineStarts = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === "\n") {
+      lineStarts.push(i + 1);
+    }
+  }
+  return lineStarts;
+}
+
+function lineAtOffset(lineStarts, offset) {
+  let lo = 0;
+  let hi = lineStarts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (lineStarts[mid] <= offset) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return lo + 1;
+}
+
+function hasPrecedingDot(text, index) {
+  let i = index - 1;
+  while (i >= 0 && /\s/.test(text[i])) {
+    i -= 1;
+  }
+  return i >= 0 && text[i] === ".";
+}
+
+function isAllowedNumber(rawLines, lineStarts, startOffset, endOffset) {
+  const startLine = lineAtOffset(lineStarts, startOffset);
+  const endLine = lineAtOffset(lineStarts, Math.max(startOffset, endOffset - 1));
+  for (let line = startLine; line <= endLine; line += 1) {
+    if ((rawLines[line - 1] ?? "").includes("@talaria-allow-number:")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function lineNumberAt(text, index) {
@@ -695,7 +825,7 @@ export function checkBoundaries(workspaceRoot) {
       const rawLines = raw.split(/\r?\n/);
       const commentStripped = stripComments(raw);
       const masked = maskStringsAndRegexes(commentStripped);
-      const maskedLines = masked.split(/\r?\n/);
+      const lineStarts = buildLineIndex(masked);
 
       for (const { specifier, line } of extractModuleSpecifiers(commentStripped)) {
         checkSpecifierAgainstRule({
@@ -711,85 +841,110 @@ export function checkBoundaries(workspaceRoot) {
       }
 
       if (fileRule.zeroIo) {
-        maskedLines.forEach((lineText, idx) => {
-          if (
-            /\b(?:Date\.now|performance\.now|process\.hrtime(?:\.bigint)?)\s*\(/.test(lineText) ||
-            /(?<![.\w$])(?:new\s+)?(?:(?:globalThis|window|self)\.)?Date\s*\(\s*\)(?!\s*\{)/.test(lineText)
-          ) {
+        const wallClockPatterns = [
+          {
+            regex: /\b(?:Date\s*\.\s*now|performance\s*\.\s*now|process\s*\.\s*hrtime(?:\s*\.\s*bigint)?)\s*\(/g,
+            skipPrecedingDot: false,
+          },
+          {
+            regex: /(?<![.\w$])(?:new\s+)?(?:(?:globalThis|window|self)\s*\.\s*)?Date\s*\(\s*\)(?!\s*\{)/g,
+            skipPrecedingDot: true,
+          },
+        ];
+        for (const { regex, skipPrecedingDot } of wallClockPatterns) {
+          regex.lastIndex = 0;
+          let match;
+          while ((match = regex.exec(masked)) !== null) {
+            if (
+              skipPrecedingDot &&
+              !/^(?:new|globalThis|window|self)\b/.test(match[0]) &&
+              hasPrecedingDot(masked, match.index)
+            ) {
+              continue;
+            }
             violations.push({
               rule: "WALL_CLOCK_VIOLATION",
               file: relFile,
-              line: idx + 1,
+              line: lineAtOffset(lineStarts, match.index),
               message: `Zero-I/O module '${fileRule.id}' must not call non-deterministic wall-clock APIs`,
             });
           }
-          if (/\b(?:Math\.random|randomUUID)\s*\(/.test(lineText)) {
-            violations.push({
-              rule: "NON_DETERMINISM_VIOLATION",
-              file: relFile,
-              line: idx + 1,
-              message: `Zero-I/O module '${fileRule.id}' must not call non-deterministic random APIs (Math.random / randomUUID)`,
-            });
-          }
-        });
+        }
+
+        const nonDeterminismRegex =
+          /\b(?:Math\s*\.\s*random|(?:crypto\s*\.\s*)?(?:randomUUID|randomBytes|getRandomValues))\s*\(/g;
+        let match;
+        while ((match = nonDeterminismRegex.exec(masked)) !== null) {
+          violations.push({
+            rule: "NON_DETERMINISM_VIOLATION",
+            file: relFile,
+            line: lineAtOffset(lineStarts, match.index),
+            message: `Zero-I/O module '${fileRule.id}' must not call non-deterministic random APIs (Math.random / crypto.randomUUID / randomBytes / getRandomValues)`,
+          });
+        }
       }
 
       if (fileRule.zeroIo || fileRule.noNetwork) {
-        maskedLines.forEach((lineText, idx) => {
+        const networkRegex =
+          /(?:(?<![.\w$])|\b(?:globalThis|window|self)\s*\.\s*)(?:fetch\s*\(|WebSocket\b|XMLHttpRequest\b|EventSource\b)|\bnavigator\s*\.\s*sendBeacon\b/g;
+        let match;
+        while ((match = networkRegex.exec(masked)) !== null) {
           if (
-            /(?:(?<![.\w$])|\b(?:globalThis|window|self)\.)(?:fetch\s*\(|WebSocket\b|XMLHttpRequest\b|EventSource\b)|\bnavigator\s*\.\s*sendBeacon\b/.test(
-              lineText,
-            )
+            !/^(?:globalThis|window|self|navigator)\b/.test(match[0]) &&
+            hasPrecedingDot(masked, match.index)
           ) {
-            violations.push({
-              rule: "ZERO_IO_VIOLATION",
-              file: relFile,
-              line: idx + 1,
-              message: `Module '${fileRule.id}' must not use global network APIs`,
-            });
+            continue;
           }
-        });
+          violations.push({
+            rule: "ZERO_IO_VIOLATION",
+            file: relFile,
+            line: lineAtOffset(lineStarts, match.index),
+            message: `Module '${fileRule.id}' must not use global network APIs`,
+          });
+        }
       }
 
       if (fileRule.noRawFloat) {
-        maskedLines.forEach((lineText, idx) => {
-          const rawLine = rawLines[idx] ?? "";
-          if (rawLine.includes("@talaria-allow-number:")) {
-            return;
-          }
-          if (/\b(?:Number\.)?parseFloat\s*\(/.test(lineText)) {
+        const precisionPatterns = [
+          {
+            regex: /\b(?:Number\s*\.\s*)?parseFloat\s*\(/g,
+            skipPrecedingDot: false,
+            message: "Raw parseFloat() is banned in precision-critical modules; use assertDecimalStr",
+          },
+          {
+            regex: /(?<![.\w$])Number\s*\(/g,
+            skipPrecedingDot: true,
+            message: "Raw Number() coercion is banned in precision-critical modules",
+          },
+          {
+            regex: /\bnew\s+(?:Fin)?Decimal\s*\(\s*[+-]?\s*\d/g,
+            skipPrecedingDot: false,
+            message: "Pass DecimalStr string literals to new Decimal(...)/new FinDecimal(...), never numeric literals",
+          },
+          {
+            regex: /(?<![\w.$])(?:\d+\.\d+|\d+[eE][+-]?\d+)\b/g,
+            skipPrecedingDot: false,
+            message: "Raw floating-point literal is banned in precision-critical modules",
+          },
+        ];
+        for (const { regex, skipPrecedingDot, message } of precisionPatterns) {
+          regex.lastIndex = 0;
+          let match;
+          while ((match = regex.exec(masked)) !== null) {
+            if (skipPrecedingDot && hasPrecedingDot(masked, match.index)) {
+              continue;
+            }
+            if (isAllowedNumber(rawLines, lineStarts, match.index, match.index + match[0].length)) {
+              continue;
+            }
             violations.push({
               rule: "PRECISION_VIOLATION",
               file: relFile,
-              line: idx + 1,
-              message: "Raw parseFloat() is banned in precision-critical modules; use assertDecimalStr",
+              line: lineAtOffset(lineStarts, match.index),
+              message,
             });
           }
-          if (/(?<![.\w$])Number\s*\(/.test(lineText)) {
-            violations.push({
-              rule: "PRECISION_VIOLATION",
-              file: relFile,
-              line: idx + 1,
-              message: "Raw Number() coercion is banned in precision-critical modules",
-            });
-          }
-          if (/\bnew\s+Decimal\s*\(\s*[+-]?\s*\d/.test(lineText)) {
-            violations.push({
-              rule: "PRECISION_VIOLATION",
-              file: relFile,
-              line: idx + 1,
-              message: "Pass DecimalStr string literals to new Decimal(...), never numeric literals",
-            });
-          }
-          if (/(?<![\w.$])(?:\d+\.\d+|\d+[eE][+-]?\d+)\b/.test(lineText)) {
-            violations.push({
-              rule: "PRECISION_VIOLATION",
-              file: relFile,
-              line: idx + 1,
-              message: "Raw floating-point literal is banned in precision-critical modules",
-            });
-          }
-        });
+        }
       }
     }
   }

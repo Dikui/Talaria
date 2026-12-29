@@ -284,4 +284,96 @@ describe("hardened static boundary gates", () => {
     assert.ok(rules.includes("BANNED_PACKAGE"));
     assert.ok(rules.includes("DAG_VIOLATION"));
   });
+
+  it("catches multiline wall-clock, random, and Decimal constructor calls while ignoring comments and strings", () => {
+    const fixture = createFixtureWorkspace({
+      "packages/types/package.json": JSON.stringify({ name: "@talaria/types" }),
+      "packages/types/src/multiline-bad.ts": [
+        "export const r = Math.random",
+        "();",
+        "export const d = new Date",
+        "();",
+        "export const now = Date",
+        ".now();",
+        "export const perf = performance",
+        ".now();",
+        "export const bytes = crypto",
+        ".randomBytes(8);",
+        "export const arr = crypto",
+        ".getRandomValues(new Uint8Array(4));",
+        "export const g = globalThis",
+        ".Date();",
+        "export const f = globalThis",
+        ".fetch('https://example.com');",
+        "export const tpl = `val=${Math",
+        ".random()}`;",
+      ].join("\n"),
+      "packages/types/src/safe-text.ts": [
+        "// Math.random()",
+        "/* new Date\n() */",
+        'export const s1 = "Math.random()";',
+        "export const s2 = 'Date\\n.now()';",
+        "export const s3 = `new Date",
+        "()`;",
+        "export const s4 = `crypto",
+        ".randomUUID()`;",
+        "export const re = /Math\\.random\\(\\)/;",
+        "export const okMethod = obj",
+        ".Date();",
+      ].join("\n"),
+      "packages/core/package.json": JSON.stringify({ name: "@talaria/core" }),
+      "packages/core/src/multiline-decimal.ts": [
+        'import { Decimal } from "decimal.js";',
+        "const FinDecimal = Decimal.clone({});",
+        "export const bad1 = new Decimal",
+        "(-1);",
+        "export const bad2 = new FinDecimal",
+        "( +2 );",
+        "export const badNum = Number",
+        '("1");',
+        "export const badParse = Number",
+        '.parseFloat("1");',
+        "// new Decimal\n(-1)",
+        'export const commentStr = "new Decimal\\n(-1)";',
+        "export const tplStr = `new FinDecimal",
+        "(-1)`;",
+        'export const ok = new Decimal\n("-1");',
+        "export const okAllowed = new Decimal",
+        "(-1); // @talaria-allow-number: explicit selftest",
+      ].join("\n"),
+    });
+
+    const report = checkBoundaries(fixture);
+    const badTypes = report.violations.filter((v) => v.file === "packages/types/src/multiline-bad.ts");
+    assert.ok(badTypes.some((v) => v.line === 1 && v.rule === "NON_DETERMINISM_VIOLATION"));
+    assert.ok(badTypes.some((v) => v.line === 3 && v.rule === "WALL_CLOCK_VIOLATION"));
+    assert.ok(badTypes.some((v) => v.line === 5 && v.rule === "WALL_CLOCK_VIOLATION"));
+    assert.ok(badTypes.some((v) => v.line === 7 && v.rule === "WALL_CLOCK_VIOLATION"));
+    assert.ok(badTypes.some((v) => v.line === 9 && v.rule === "NON_DETERMINISM_VIOLATION"));
+    assert.ok(badTypes.some((v) => v.line === 11 && v.rule === "NON_DETERMINISM_VIOLATION"));
+    assert.ok(badTypes.some((v) => v.line === 13 && v.rule === "WALL_CLOCK_VIOLATION"));
+    assert.ok(badTypes.some((v) => v.line === 15 && v.rule === "ZERO_IO_VIOLATION"));
+    assert.ok(badTypes.some((v) => v.line === 17 && v.rule === "NON_DETERMINISM_VIOLATION"));
+
+    assert.deepEqual(
+      report.violations.filter((v) => v.file === "packages/types/src/safe-text.ts"),
+      [],
+    );
+
+    const badCore = report.violations.filter(
+      (v) => v.file === "packages/core/src/multiline-decimal.ts" && v.rule === "PRECISION_VIOLATION",
+    );
+    assert.ok(badCore.some((v) => v.line === 3));
+    assert.ok(badCore.some((v) => v.line === 5));
+    assert.ok(badCore.some((v) => v.line === 7));
+    assert.ok(badCore.some((v) => v.line === 9));
+    // Comment/string/template/string-arg/allowed occurrences must not be flagged.
+    for (const safeLine of [11, 12, 13, 14, 15, 16, 17, 18]) {
+      assert.equal(
+        badCore.some((v) => v.line === safeLine),
+        false,
+        `expected no PRECISION_VIOLATION on line ${safeLine}`,
+      );
+    }
+  });
 });

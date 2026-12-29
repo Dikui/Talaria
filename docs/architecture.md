@@ -14,7 +14,7 @@ Talaria 是面向日内与波段交易的本机研究与人机协同分析桌面
 
 ```mermaid
 flowchart TB
-  Agent["External Agent（外部智能体）<br/>首期：只读 · 提议草稿<br/>预留：单向停止"]
+  Agent["External Agent（外部智能体）<br/>只读 PIT/上下文 · 直写 AI 图元/简报/结论与预警<br/>提交交易计划草稿 · PAPER_AUTONOMOUS 模拟自治 · 单向停止（禁 live 执行）"]
   Gate["Permission Gateway（权限与接口层 / 唯一在线入口）<br/>身份识别 · 权限门禁 · 系统状态 · 不可变审计 · 标准 MCP"]
   UI["Workbench（界面 / 人）<br/>Electron + Vela 看盘 · 插件图层 · 审阅确认草稿 · 预警通知"]
   Core["Deterministic Core（确定性核心）<br/>首期：插件化指标 / 市场结构 / 信号 · 预警 · 核心事件流<br/>预留：风控 · 执行 · 两阶段账本 · 外部对账（Execution Seam）"]
