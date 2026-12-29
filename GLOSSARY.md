@@ -190,7 +190,7 @@ _Avoid_: Choosing leverage first and deriving the stop from it
 _Avoid_: Unbounded market buy, draft without stop loss
 
 **Position Round（仓位回合）**:
-同一 `(subAccountId, instrumentId)` 从开仓挂单到完全平仓或强平的完整生命周期状态机（`PENDING_ENTRY -> PARTIALLY_FILLED_PROTECTED -> ACTIVE_PROTECTED -> EXITING -> CLOSED | CANCELLED | LIQUIDATED`），首笔成交即按实际成交数量激活硬止损、分段止盈、移动止损与时间止损四重保护屏障。
+同一 `(subAccountId, instrumentId)` 从开仓挂单到完全平仓或强平的完整生命周期状态机（`PENDING_ENTRY -> PARTIALLY_FILLED_PROTECTED | PARTIALLY_FILLED_UNPROTECTED -> ACTIVE_PROTECTED | ACTIVE_UNPROTECTED -> EXITING -> CLOSED | CANCELLED | LIQUIDATED`），首笔成交即按实际成交数量激活硬止损、分段止盈、移动止损与时间止损四重保护屏障；若场所保护单未能确认，必须如实标为 `*_UNPROTECTED` 降级紧急态并联动 `LATCHED_STOP` 阻止新增风险。
 _Avoid_: Bare net position float, unprotected fill
 
 **Two-Phase Double-Entry Ledger（两阶段十进制复式账本）**:

@@ -62,7 +62,9 @@ export type ExecutionOrderStatus = z.infer<typeof ExecutionOrderStatusSchema>;
 export const POSITION_ROUND_STATUSES = [
   "PENDING_ENTRY",
   "PARTIALLY_FILLED_PROTECTED",
+  "PARTIALLY_FILLED_UNPROTECTED",
   "ACTIVE_PROTECTED",
+  "ACTIVE_UNPROTECTED",
   "EXITING",
   "CLOSED",
   "CANCELLED",
