@@ -2,8 +2,7 @@
 // its own `chart.replay` (per-chart history, indicators, watermark); this drives them all
 // so that at any moment every chart shows exactly the bars that had CLOSED by the shared
 // replay time — a 1h chart and a 1D chart next to each other never reveal the future to
-// one another. A single-chart layout hands every call straight to that chart's replay
-// (tick replay included).
+// one another. A single-chart layout hands every call straight to that chart's replay.
 import type { Vela } from '../Vela';
 import { TypedEventBus } from '../core/events/EventBus';
 import type { VelaEventMap } from '../core/events/types';
@@ -50,8 +49,7 @@ const MAX_BARS_PER_STEP = 100_000;
  * shows its bar when it completes. Cells added while replaying join at the shared time; a
  * cell switching symbol rejoins once its new bars load; a timeframe switch keeps the
  * cell's place. The replay ends on every chart together: `stop()`, or any chart reaching
- * its last bar. In a multi-chart layout bars are revealed whole (tick replay needs a
- * single-chart layout).
+ * its last bar. Every layout reveals native bars whole (intrabar tick synthesis is disabled).
  */
 export class WorkspaceReplay {
     private readonly bus = new TypedEventBus<WorkspaceReplayEventMap>();
@@ -111,7 +109,7 @@ export class WorkspaceReplay {
         return solo ? solo.replay.step() : this.stepGroup();
     }
 
-    /** Reveal the next update — in a single-chart layout, the chart's `stepUpdate()` (tick replay); otherwise {@link step}. */
+    /** Reveal the next native bar — in a single-chart layout, the chart's `stepUpdate()`; otherwise {@link step}. */
     stepUpdate(): boolean {
         const solo = this.solo();
         return solo ? solo.replay.stepUpdate() : this.stepGroup();

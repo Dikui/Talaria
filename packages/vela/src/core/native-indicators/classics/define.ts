@@ -48,43 +48,28 @@ function barStepMs(bars: readonly OHLCV[], timeframe: string): number {
 function toPoints(
     bars: readonly OHLCV[],
     values: readonly number[],
+    realIndexBySlot: readonly number[] | null,
+    realBarCount: number,
     colors?: ReadonlyArray<string | null>,
     offset = 0,
     stepMs = 60_000,
 ): SeriesPoint[] {
-    const shift = Math.trunc(offset);
-    if (shift === 0) {
-        const pts = new Array<SeriesPoint>(bars.length);
-        for (let i = 0; i < bars.length; i++) {
-            const v = values[i];
-            const p: SeriesPoint = { time: bars[i]!.time, value: v != null && Number.isFinite(v) ? v : null };
-            const c = colors?.[i];
-            if (c != null) p.color = c;
-            pts[i] = p;
-        }
-        return pts;
-    }
     if (bars.length === 0) return [];
-    if (shift < 0) {
-        const back = -shift;
-        const pts = new Array<SeriesPoint>(bars.length);
-        for (let i = 0; i < bars.length; i++) {
-            const src = i + back;
-            const v = src < values.length ? values[src] : undefined;
-            const p: SeriesPoint = { time: bars[i]!.time, value: v != null && Number.isFinite(v) ? v : null };
-            const c = src < values.length ? colors?.[src] : undefined;
-            if (c != null) p.color = c;
-            pts[i] = p;
-        }
-        return pts;
-    }
-    // Positive shift: extend past the last bar so the renderer paints into right whitespace.
-    const total = bars.length + shift;
+    const shift = Math.trunc(offset);
+    // Shift on compact real (non-gap) indices FIRST, then map back onto gap-expanded
+    // canvas slots plus future overhang slots so values and colors never land in gap slots.
+    const total = shift > 0 ? bars.length + shift : bars.length;
     const lastTime = bars[bars.length - 1]!.time;
     const pts = new Array<SeriesPoint>(total);
     for (let i = 0; i < total; i++) {
-        const time = i < bars.length ? bars[i]!.time : lastTime + (i - (bars.length - 1)) * stepMs;
-        const src = i - shift;
+        const isOverhang = i >= bars.length;
+        const time = isOverhang ? lastTime + (i - (bars.length - 1)) * stepMs : bars[i]!.time;
+        const r = isOverhang ? realBarCount + (i - bars.length) : realIndexBySlot ? realIndexBySlot[i]! : i;
+        if (r < 0) {
+            pts[i] = { time, value: null };
+            continue;
+        }
+        const src = r - shift;
         const v = src >= 0 && src < values.length ? values[src] : undefined;
         const p: SeriesPoint = { time, value: v != null && Number.isFinite(v) ? v : null };
         const c = src >= 0 && src < values.length ? colors?.[src] : undefined;
@@ -117,36 +102,27 @@ function partitionRealBars(bars: readonly OHLCV[]): { readonly realBars: readonl
     return { realBars, realIndexBySlot };
 }
 
-/** Expand a real-bar-aligned numeric series back to full chart slots (`NaN` at gap slots). */
-function expandNumericSeries(values: readonly number[], realIndexBySlot: readonly number[]): number[] {
-    const out = new Array<number>(realIndexBySlot.length);
-    for (let i = 0; i < realIndexBySlot.length; i++) {
-        const r = realIndexBySlot[i]!;
-        const v = r >= 0 && r < values.length ? values[r] : undefined;
-        out[i] = v != null ? v : Number.NaN;
-    }
-    return out;
-}
-
-/** Expand a real-bar-aligned nullable array (`colors` or `gradient`) back to full chart slots (`null` at gap slots). */
-function expandNullableSeries<T>(arr: ReadonlyArray<T | null>, realIndexBySlot: readonly number[]): Array<T | null> {
-    const out = new Array<T | null>(realIndexBySlot.length);
-    for (let i = 0; i < realIndexBySlot.length; i++) {
-        const r = realIndexBySlot[i]!;
-        const v = r >= 0 && r < arr.length ? arr[r] : undefined;
-        out[i] = v != null ? v : null;
-    }
-    return out;
-}
-
-/** Shift a bar-aligned per-column band array (`colors` or `gradient`) to match a displaced pair of plots. */
-function shiftBandArray<T>(arr: ReadonlyArray<T | null>, offset: number): Array<T | null> {
+/** Shift a real-bar-aligned per-column band array (`colors` or `gradient`) on compact real bars, then expand back to canvas slots (plus positive-offset overhang). */
+function expandShiftedBandArray<T>(
+    arr: ReadonlyArray<T | null>,
+    slotCount: number,
+    realIndexBySlot: readonly number[] | null,
+    realBarCount: number,
+    offset: number,
+): Array<T | null> {
+    if (slotCount === 0) return [];
     const shift = Math.trunc(offset);
-    if (shift === 0) return [...arr];
-    if (shift > 0) return [...new Array<T | null>(shift).fill(null), ...arr];
-    const back = -shift;
-    const out = new Array<T | null>(arr.length).fill(null);
-    for (let i = 0; i + back < arr.length; i++) out[i] = arr[i + back]!;
+    const total = shift > 0 ? slotCount + shift : slotCount;
+    const out = new Array<T | null>(total);
+    for (let i = 0; i < total; i++) {
+        const r = i >= slotCount ? realBarCount + (i - slotCount) : realIndexBySlot ? realIndexBySlot[i]! : i;
+        if (r < 0) {
+            out[i] = null;
+            continue;
+        }
+        const src = r - shift;
+        out[i] = src >= 0 && src < arr.length ? (arr[src] ?? null) : null;
+    }
     return out;
 }
 
@@ -354,19 +330,13 @@ class ClassicIndicator implements NativeIndicator {
             idsByKey.set(plot.key, id);
             offsetsByKey.set(plot.key, offset);
             const displayTitle = plot.displayTitle ?? messageOnly(plot.title);
-            const plotValues = realIndexBySlot ? expandNumericSeries(plot.values, realIndexBySlot) : plot.values;
-            const plotColors = plot.colors
-                ? realIndexBySlot
-                    ? expandNullableSeries(plot.colors, realIndexBySlot)
-                    : plot.colors
-                : undefined;
             series.push({
                 id,
                 title,
                 ...(displayTitle ? { displayTitle } : {}),
                 paneId: '', // stamped by the orchestrator
                 kind,
-                points: toPoints(bars, plotValues, plotColors, offset, step),
+                points: toPoints(bars, plot.values, realIndexBySlot, realBars.length, plot.colors, offset, step),
                 style: {
                     color: plot.color,
                     width: plot.width ?? 1,
@@ -397,14 +367,10 @@ class ClassicIndicator implements NativeIndicator {
             const toOff = offsetsByKey.get(band.to) ?? 0;
             const bandOff = fromOff === toOff ? fromOff : 0;
             const bandColors = band.colors
-                ? realIndexBySlot
-                    ? expandNullableSeries(band.colors, realIndexBySlot)
-                    : band.colors
+                ? expandShiftedBandArray(band.colors, bars.length, realIndexBySlot, realBars.length, bandOff)
                 : undefined;
             const bandGradient = band.gradient
-                ? realIndexBySlot
-                    ? expandNullableSeries(band.gradient, realIndexBySlot)
-                    : band.gradient
+                ? expandShiftedBandArray(band.gradient, bars.length, realIndexBySlot, realBars.length, bandOff)
                 : undefined;
             return [
                 {
@@ -413,8 +379,8 @@ class ClassicIndicator implements NativeIndicator {
                     fromSeriesId: from,
                     toSeriesId: to,
                     color: band.color,
-                    ...(bandColors ? { colors: shiftBandArray(bandColors, bandOff) } : {}),
-                    ...(bandGradient ? { gradient: shiftBandArray(bandGradient, bandOff) } : {}),
+                    ...(bandColors ? { colors: bandColors } : {}),
+                    ...(bandGradient ? { gradient: bandGradient } : {}),
                 },
             ];
         });

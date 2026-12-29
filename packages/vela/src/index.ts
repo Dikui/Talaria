@@ -32,8 +32,6 @@ export {
     type ReplayStartOptions,
     type ReplayEndReason,
     type ReplayBounds,
-    type ReplayTick,
-    type ReplayTickSource,
 } from './core/ReplayControl';
 
 // Native indicators (core-computed, no scripting engine) — register a type, then chart.addNativeIndicator(type)

@@ -284,21 +284,25 @@ describe('WorkspaceReplay', () => {
         expect(ends).toEqual([]); // the workspace replay never ended
     });
 
-    it('a single-chart layout hands every call to the chart itself (tick replay included)', async () => {
+    it('a single-chart layout hands every call to the chart itself and reveals whole native bars', async () => {
         const a = cell('a', 'AAA', '60');
         const { replay } = workspace([a]);
         await a.chart.ready();
         await replay.start({ from: T0 + 10 * DAY });
-        a.chart.replay.setTicks((bar) => [{ price: bar.open + 1 }, { price: bar.open + 2 }, { price: bar.close }]);
+        const before = shownEnd(a);
         const ticks: number[] = [];
+        const steps: number[] = [];
         replay.on('replay:tick', (e) => ticks.push(e.index));
+        replay.on('replay:step', (e) => steps.push(e.cursorTime));
 
         replay.stepUpdate();
         replay.stepUpdate();
-        expect(ticks).toEqual([0, 1]); // tick by tick, through the chart's own replay
+        expect(ticks).toEqual([]);
+        expect(steps).toHaveLength(2);
+        expect(shownEnd(a)).toBeGreaterThan(before);
 
         replay.play(10);
-        expect(a.chart.replay.state.playing).toBe(true); // the chart's own timer paces the ticks
+        expect(a.chart.replay.state.playing).toBe(true);
         replay.pause();
         expect(a.chart.replay.state.playing).toBe(false);
     });

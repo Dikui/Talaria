@@ -506,6 +506,96 @@ describe('classic descriptor adapter', () => {
         expect(pointsOf(forcedOut.series![0]).map((p) => p.value)).toEqual([null, null, 20]);
     });
 
+    it('applies plot and band offsets on compact real bars before expanding across gap slots', () => {
+        const makeOffsetSpec = (offset: number): ClassicIndicatorSpec => ({
+            type: `gap-offset-test-${offset}`,
+            title: 'Gap Offset',
+            overlay: true,
+            inputs: [],
+            compute: (realBars) => ({
+                plots: [
+                    {
+                        key: 'val',
+                        title: 'Val',
+                        values: realBars.map((b) => b.close),
+                        colors: realBars.map((_, i) => `#00000${i}`),
+                        color: '#ffffff',
+                        offset,
+                    },
+                    {
+                        key: 'base',
+                        title: 'Base',
+                        values: realBars.map(() => 0),
+                        color: '#888888',
+                        offset,
+                    },
+                ],
+                bands: [
+                    {
+                        key: 'fill',
+                        from: 'val',
+                        to: 'base',
+                        color: '#12345633',
+                        colors: realBars.map((_, i) => `#11111${i}`),
+                        gradient: realBars.map((_, i) => ({
+                            topValue: 1,
+                            bottomValue: 0,
+                            topColor: `#22222${i}`,
+                            bottomColor: `#33333${i}`,
+                        })),
+                    },
+                ],
+            }),
+        });
+        const bars: OHLCV[] = [
+            { time: 0, open: 10, high: 11, low: 9, close: 10, volume: 1 },
+            { time: 60_000, open: 20, high: 21, low: 19, close: 20, volume: 1 },
+            { time: 120_000, open: 999, high: 1000, low: 998, close: 999, volume: 0, isGapSlot: true },
+            { time: 180_000, open: 30, high: 31, low: 29, close: 30, volume: 1 },
+        ];
+
+        // Positive +1 offset on real [10, 20, 30] -> [null, 10, 20, 30], mapped onto
+        // [real0, real1, GAP, real2, overhang0] -> [null, 10, null, 20, 30].
+        const pos1 = runOnce(makeOffsetSpec(1), bars);
+        const pos1Pts = pointsOf(pos1.series![0]);
+        expect(pos1Pts.map((p) => p.time)).toEqual([0, 60_000, 120_000, 180_000, 240_000]);
+        expect(pos1Pts.map((p) => p.value)).toEqual([null, 10, null, 20, 30]);
+        expect(pos1Pts.map((p) => p.color ?? null)).toEqual([null, '#000000', null, '#000001', '#000002']);
+        expect(pos1.fills![0]!.colors).toEqual([null, '#111110', null, '#111111', '#111112']);
+        expect(pos1.fills![0]!.gradient).toEqual([
+            null,
+            { topValue: 1, bottomValue: 0, topColor: '#222220', bottomColor: '#333330' },
+            null,
+            { topValue: 1, bottomValue: 0, topColor: '#222221', bottomColor: '#333331' },
+            { topValue: 1, bottomValue: 0, topColor: '#222222', bottomColor: '#333332' },
+        ]);
+
+        // Positive +2 offset pushes 10 onto real2 and [20, 30] onto the two future overhang slots.
+        const pos2 = runOnce(makeOffsetSpec(2), bars);
+        const pos2Pts = pointsOf(pos2.series![0]);
+        expect(pos2Pts.map((p) => p.time)).toEqual([0, 60_000, 120_000, 180_000, 240_000, 300_000]);
+        expect(pos2Pts.map((p) => p.value)).toEqual([null, null, null, 10, 20, 30]);
+        expect(pos2Pts.map((p) => p.color ?? null)).toEqual([null, null, null, '#000000', '#000001', '#000002']);
+        expect(pos2.fills![0]!.colors).toEqual([null, null, null, '#111110', '#111111', '#111112']);
+
+        // Negative -1 offset also shifts on compact real bars so the gap slot stays null.
+        const neg1 = runOnce(makeOffsetSpec(-1), bars);
+        const neg1Pts = pointsOf(neg1.series![0]);
+        expect(neg1Pts.map((p) => p.time)).toEqual([0, 60_000, 120_000, 180_000]);
+        expect(neg1Pts.map((p) => p.value)).toEqual([20, 30, null, null]);
+        expect(neg1Pts.map((p) => p.color ?? null)).toEqual(['#000001', '#000002', null, null]);
+        expect(neg1.fills![0]!.colors).toEqual(['#111111', '#111112', null, null]);
+
+        // All-gap series with positive offset never fabricates values into gap or overhang slots.
+        const allGaps: OHLCV[] = [
+            { time: 0, open: 10, high: 10, low: 10, close: 10, isGapSlot: true },
+            { time: 60_000, open: 20, high: 20, low: 20, close: 20, isGapSlot: true },
+        ];
+        const gapOut = runOnce(makeOffsetSpec(1), allGaps);
+        expect(pointsOf(gapOut.series![0]).map((p) => p.value)).toEqual([null, null, null]);
+        expect(gapOut.fills![0]!.colors).toEqual([null, null, null]);
+    });
+
     it('filters gap slots from external symbol series before passing them to classic compute', async () => {
         const seenExtLengths: number[] = [];
         const spec: ClassicIndicatorSpec = {

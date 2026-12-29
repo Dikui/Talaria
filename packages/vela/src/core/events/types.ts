@@ -195,11 +195,9 @@ export interface VelaEventMap extends Record<string, unknown> {
   };
   /** Replay mode began (or seeked): the chart shows history up to `cursorTime`, `remaining` bars are hidden. */
   "replay:start": { cursorTime: number; remaining: number };
-  /** One hidden bar was revealed (it also fires `bar`, like a live bar). A bar played tick
-   *  by tick steps once, when its last tick settles it. */
+  /** One hidden native bar was revealed (it also fires `bar`, like a live bar). */
   "replay:step": { cursorTime: number; remaining: number };
-  /** An intrabar update of the bar forming at `cursorTime` (`chart.replay.setTicks`):
-   *  tick `index` of `count` is applied (batched updates report the last one). */
+  /** Retained for event-map compatibility; never emitted now that replay steps native bars only. */
   "replay:tick": { cursorTime: number; index: number; count: number };
   /** Timed reveal started, or its pace changed. */
   "replay:play": { intervalMs: number };

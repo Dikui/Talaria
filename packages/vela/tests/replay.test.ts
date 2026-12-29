@@ -24,7 +24,6 @@ import type { InputValue } from '../src/core/model/inputs';
 import type { Unsubscribe } from '../src/core/util/types';
 import { registerChartType, unregisterChartType, type SeriesDataEngineHost } from '../src/chart-types/registry';
 import { registerNativeIndicator, unregisterNativeIndicator, type NativeIndicatorContext } from '../src/core/native-indicators/NativeIndicator';
-import type { ReplayTick, ReplayTickSource } from '../src/index';
 
 const flush = async (): Promise<void> => {
     for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
@@ -780,7 +779,7 @@ describe('chart.replay', () => {
         expect(feed.subs).toBe(subs);
     });
 
-    it('switching to a coarser timeframe ignores a forming bar when computing revealedEnd and round-trips losslessly', async () => {
+    it('switching to a coarser timeframe carries only closed native bars when computing revealedEnd and round-trips losslessly', async () => {
         const h1 = universe(12);
         const h2: OHLCV[] = [];
         for (let i = 0; i + 1 < h1.length; i += 2) {
@@ -807,8 +806,8 @@ describe('chart.replay', () => {
         await chart.ready();
 
         await chart.replay.start({ from: h1[2]!.time });
-        chart.replay.setTicks((bar) => [{ price: bar.close + 0.25 }, { price: bar.close }]);
-        expect(chart.replay.stepUpdate()).toBe(true); // opens forming bar at t3; only [t0, t1, t2] are closed
+        // Only [t0, t1, t2] are closed (revealedEnd = t3); no intrabar forming bar can be injected.
+        expect(chart.replay.state).toMatchObject({ active: true, cursorTime: h1[2]!.time, nextTime: h1[3]!.time });
 
         await chart.setMarket({ timeframe: '120' });
         await flush();
@@ -820,6 +819,10 @@ describe('chart.replay', () => {
         await flush();
         expect(renderer.bars.map((b) => b.time)).toEqual([h1[0]!.time, h1[1]!.time, h1[2]!.time]);
         expect(chart.replay.state).toMatchObject({ active: true, cursorTime: h1[2]!.time, nextTime: h1[3]!.time });
+
+        // stepUpdate() advances whole native bars rather than fabricating a forming bar.
+        expect(chart.replay.stepUpdate()).toBe(true);
+        expect(renderer.bars[renderer.bars.length - 1]).toEqual(h1[3]);
     });
 
     it('switching to a coarser timeframe before its first bar closes yields cut === 0 and preserves replay state', async () => {
@@ -981,268 +984,45 @@ describe('chart.replay', () => {
     });
 });
 
-describe('chart.replay tick replay (setTicks)', () => {
-    /** The ticks a test source serves for any bar whose close is `i`: i+0.5, i-0.5, i. */
-    const threeTicks: ReplayTickSource = (bar) => [{ price: bar.close + 0.5 }, { price: bar.close - 0.5 }, { price: bar.close }];
-    /** Timed playback runs on fake timers — installed once the chart is loaded and cut. */
-    const fakeTimers = (): void => void vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
-    const advance = (ms: number): Promise<void> => vi.advanceTimersByTimeAsync(ms).then(() => undefined);
+describe('native-only public replay exports', () => {
     afterEach(() => {
         vi.useRealTimers();
     });
 
-    it('playing a bar walks the forming candle through its ticks, then settles on the stored bar', async () => {
-        const { chart, renderer } = make();
+    it('does not export synthetic lowerTimeframeTicks, barsToTicks, ReplayTick, or setTicks', async () => {
+        expect('lowerTimeframeTicks' in velaPublic).toBe(false);
+        expect('barsToTicks' in velaPublic).toBe(false);
+        expect('ReplayTick' in velaPublic).toBe(false);
+        expect('ReplayTickSource' in velaPublic).toBe(false);
+        const { chart } = make();
         await chart.ready();
-        const from = renderer.bars[49]!.time; // next hidden bar: close 150, high 151, low 149, volume 1
-        await chart.replay.start({ from });
-        chart.replay.setTicks(threeTicks);
-        const events: string[] = [];
-        chart.on('replay:tick', (e) => events.push(`tick:${e.index}/${e.count}`));
-        chart.on('replay:step', (e) => events.push(`step:${e.remaining}`));
-        renderer.updated = [];
-        fakeTimers();
-
-        chart.replay.play(60); // the interval is per TICK: the bar opens one interval in, then one tick per 60 ms
-        await advance(60);
-        expect(renderer.updated).toEqual([{ time: from + HOUR, open: 150.5, high: 150.5, low: 150.5, close: 150.5, volume: 1 / 3 }]);
-        await advance(60);
-        expect(renderer.updated[1]).toMatchObject({ open: 150.5, high: 150.5, low: 149.5, close: 149.5 });
-        await advance(59);
-        expect(renderer.updated).toHaveLength(2);
-        await advance(1);
-        chart.replay.pause();
-
-        expect(renderer.updated[2]).toEqual({ time: from + HOUR, open: 150, high: 151, low: 149, close: 150, volume: 1 });
-        expect(events).toEqual(['tick:0/3', 'tick:1/3', 'tick:2/3', 'step:49']);
-        expect(chart.replay.state).toMatchObject({ cursorTime: from + HOUR, remaining: 49 });
+        expect('setTicks' in chart.replay).toBe(false);
     });
 
-    it('a timer that fires late catches up on every tick due, so the bar keeps its interval', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        const from = renderer.bars[49]!.time;
-        await chart.replay.start({ from });
-        chart.replay.setTicks(threeTicks);
-        const steps: number[] = [];
-        chart.on('replay:step', (e) => steps.push(e.cursorTime));
-        renderer.updated = [];
-        fakeTimers();
-        let lag = 0;
-        const clock = performance.now.bind(performance);
-        vi.spyOn(performance, 'now').mockImplementation(() => clock() + lag);
-
-        chart.replay.play(60); // ticks due 0, 60 and 120 ms after the open
-        await advance(60);
-        expect(renderer.updated).toHaveLength(1);
-        lag = 70; // the next beat runs 70 ms late: ticks 1 AND 2 are due
-        await advance(60);
-        chart.replay.pause();
-
-        expect(renderer.updated[renderer.updated.length - 1]).toEqual({ time: from + HOUR, open: 150, high: 151, low: 149, close: 150, volume: 1 });
-        expect(steps).toEqual([from + HOUR]);
-    });
-
-    it('volume is spread over ticks without one, and summed from ticks that carry one', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        const from = renderer.bars[49]!.time;
-        await chart.replay.start({ from });
-        chart.replay.setTicks((bar) => (bar.close === 150 ? [{ price: 150 }, { price: 150 }, { price: 150 }, { price: 150 }] : [{ price: bar.close, volume: 3 }, { price: bar.close, volume: 4 }]));
-        renderer.updated = [];
-        fakeTimers();
-
-        chart.replay.play(20); // one tick per 20 ms; the next bar opens 20 ms after the last tick
-        await advance(40);
-        expect(renderer.updated.map((b) => b.volume)).toEqual([0.25, 0.5]);
-        await advance(60);
-        chart.replay.pause();
-        const next = renderer.updated.filter((b) => b.time === from + 2 * HOUR);
-        expect(next[0]!.volume).toBe(3);
-    });
-
-    it('step() mid-bar completes it on the stored values', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        const from = renderer.bars[49]!.time;
-        await chart.replay.start({ from });
-        chart.replay.setTicks(threeTicks);
-        fakeTimers();
-        chart.replay.play(600);
-        await advance(600); // the open is on screen; the next tick is 600 ms away
-        chart.replay.pause();
-        expect(renderer.bars[renderer.bars.length - 1]).toMatchObject({ time: from + HOUR, close: 150.5 });
-        const steps: number[] = [];
-        chart.on('replay:step', (e) => steps.push(e.cursorTime));
-
-        expect(chart.replay.step()).toBe(true);
-
-        expect(renderer.bars[renderer.bars.length - 1]).toEqual({ time: from + HOUR, open: 150, high: 151, low: 149, close: 150, volume: 1 });
-        expect(steps).toEqual([from + HOUR]);
-        expect(chart.replay.step()).toBe(true); // the next one comes whole
-        expect(renderer.bars[renderer.bars.length - 1]!.close).toBe(151);
-    });
-
-    it('stepUpdate() reveals one tick at a time, opening the next bar at its first', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        const from = renderer.bars[49]!.time;
-        await chart.replay.start({ from });
-        chart.replay.setTicks(threeTicks);
-        const steps: number[] = [];
-        chart.on('replay:step', (e) => steps.push(e.cursorTime));
-        const last = (): OHLCV => renderer.bars[renderer.bars.length - 1]!;
-
-        expect(chart.replay.stepUpdate()).toBe(true);
-        expect(last()).toMatchObject({ time: from + HOUR, close: 150.5 });
-        chart.replay.stepUpdate();
-        expect(last()).toMatchObject({ time: from + HOUR, close: 149.5 });
-        chart.replay.stepUpdate(); // the last tick settles the bar
-        expect(last()).toEqual({ time: from + HOUR, open: 150, high: 151, low: 149, close: 150, volume: 1 });
-        expect(steps).toEqual([from + HOUR]);
-        chart.replay.stepUpdate(); // the next bar opens at its first tick
-        expect(last()).toMatchObject({ time: from + 2 * HOUR, close: 151.5 });
-    });
-
-    it('stepUpdate() without ticks reveals whole bars, and waits for ticks still loading', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        const from = renderer.bars[49]!.time;
-        await chart.replay.start({ from });
-        const last = (): OHLCV => renderer.bars[renderer.bars.length - 1]!;
-        chart.replay.stepUpdate();
-        expect(last()).toMatchObject({ time: from + HOUR, close: 150, high: 151 });
-
-        let release: (() => void) | null = null;
-        chart.replay.setTicks(async (bar) => {
-            await new Promise<void>((r) => (release = r));
-            return [{ price: bar.close - 0.25 }, { price: bar.close }];
-        });
-        expect(chart.replay.stepUpdate()).toBe(true);
-        expect(last().time).toBe(from + HOUR); // nothing yet: the ticks are loading
-        release!();
-        await flush();
-        expect(last()).toMatchObject({ time: from + 2 * HOUR, close: 150.75 });
-    });
-
-    it('an async source is asked ahead for the next bar, and playback waits for late ticks', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        const from = renderer.bars[49]!.time;
-        await chart.replay.start({ from });
-        const asked: Array<{ time: number; end: number }> = [];
-        let release: (() => void) | null = null;
-        chart.replay.setTicks(async (bar, { end }) => {
-            asked.push({ time: bar.time, end });
-            if (bar.time === from + HOUR) await new Promise<void>((r) => (release = r));
-            return [{ price: bar.close }, { price: bar.close }];
-        });
-        expect(asked).toEqual([{ time: from + HOUR, end: from + 2 * HOUR }]); // prefetched on setTicks
-        renderer.updated = [];
-        fakeTimers();
-
-        chart.replay.play(300);
-        await advance(500);
-        expect(renderer.updated).toEqual([]); // still waiting on the first bar's ticks
-
-        release!();
-        await advance(0);
-        expect(renderer.updated[0]).toMatchObject({ time: from + HOUR, close: 150 });
-        expect(asked.map((a) => a.time)).toEqual([from + HOUR, from + 2 * HOUR]); // the next bar asked while this one plays
-        chart.replay.pause();
-    });
-
-    it('an empty or failing source reveals the bar whole', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        await chart.replay.start({ from: renderer.bars[49]!.time });
-        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-        chart.replay.setTicks((bar) => {
-            if (bar.close === 150) return [];
-            throw new Error('no data');
-        });
-        renderer.updated = [];
-        fakeTimers();
-
-        chart.replay.play(20);
-        await advance(40);
-        chart.replay.pause();
-
-        expect(renderer.updated.map((b) => [b.close, b.high])).toEqual([[150, 151], [151, 152]]);
-        expect(warn).toHaveBeenCalled();
-    });
-
-    it('a pace faster than a frame batches ticks so updates never come faster than one', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        await chart.replay.start({ from: renderer.bars[49]!.time });
-        const ticks: ReplayTick[] = Array.from({ length: 10 }, (_, i) => ({ price: 150 + i / 10 }));
-        chart.replay.setTicks(() => ticks);
-        const indices: number[] = [];
-        chart.on('replay:tick', (e) => indices.push(e.index));
-        fakeTimers();
-
-        chart.replay.play(5); // one tick per 5 ms → 4 ticks per 20 ms update
-        await advance(5 + 2 * 20);
-        chart.replay.pause();
-
-        expect(indices).toEqual([3, 7, 9]);
-    });
-
-    it('a tick carrying its span stretches the candle to it, and the first one can set the open', async () => {
-        const { chart, renderer } = make();
-        await chart.ready();
-        const from = renderer.bars[49]!.time;
-        await chart.replay.start({ from });
-        chart.replay.setTicks(() => [
-            { price: 150.2, open: 149.8, high: 150.6, low: 149.5 },
-            { price: 149.9, high: 150.9, low: 149.7 },
-            { price: 150 },
-        ]);
-        renderer.updated = [];
-        fakeTimers();
-
-        chart.replay.play(30);
-        await advance(60);
-        chart.replay.pause();
-
-        expect(renderer.updated[0]).toMatchObject({ open: 149.8, high: 150.6, low: 149.5, close: 150.2 });
-        expect(renderer.updated[1]).toMatchObject({ open: 149.8, high: 150.9, low: 149.5, close: 149.9 });
-    });
-
-    it('a seek or a stop mid-bar puts the stored bar back and aborts the tick requests', async () => {
+    it('steps and plays strictly whole native OHLCV bars without emitting replay:tick', async () => {
         const { chart, renderer } = make();
         await chart.ready();
         const full = [...renderer.bars];
         await chart.replay.start({ from: full[49]!.time });
-        const signals: AbortSignal[] = [];
-        chart.replay.setTicks((bar, { signal }) => {
-            signals.push(signal);
-            return threeTicks(bar, { end: 0, signal });
-        });
-        fakeTimers();
-        chart.replay.play(600);
-        await advance(600);
+        const ticks: unknown[] = [];
+        const steps: number[] = [];
+        chart.on('replay:tick', (e) => ticks.push(e));
+        chart.on('replay:step', (e) => steps.push(e.cursorTime));
+        renderer.updated = [];
+
+        expect(chart.replay.stepUpdate()).toBe(true);
+        expect(renderer.updated).toEqual([full[50]]);
+        expect(steps).toEqual([full[50]!.time]);
+        expect(ticks).toEqual([]);
+
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        chart.replay.play(50);
+        await vi.advanceTimersByTimeAsync(110);
         chart.replay.pause();
-        expect(renderer.bars[renderer.bars.length - 1]!.close).toBe(150.5); // mid-bar
 
-        await chart.replay.start({ from: full[59]!.time }); // forward over the forming bar
-        expect(renderer.bars[50]).toEqual(full[50]);
-        expect(signals[0]!.aborted).toBe(true);
-
-        chart.replay.play(600);
-        await advance(600);
-        expect(renderer.bars[renderer.bars.length - 1]!.close).toBe(160.5);
-        vi.useRealTimers();
-        chart.replay.stop();
-        await flush();
-        expect(renderer.bars).toEqual(full);
-    });
-});
-
-describe('native-only public replay exports', () => {
-    it('does not export synthetic lowerTimeframeTicks or barsToTicks helpers', () => {
-        expect('lowerTimeframeTicks' in velaPublic).toBe(false);
-        expect('barsToTicks' in velaPublic).toBe(false);
+        expect(renderer.updated).toEqual([full[50], full[51], full[52]]);
+        expect(steps).toEqual([full[50]!.time, full[51]!.time, full[52]!.time]);
+        expect(ticks).toEqual([]);
+        expect(chart.replay.state).toMatchObject({ cursorTime: full[52]!.time, remaining: 47, nextTime: full[53]!.time });
     });
 });

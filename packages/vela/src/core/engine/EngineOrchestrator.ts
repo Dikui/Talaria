@@ -44,7 +44,7 @@ import { englishTranslator } from '../i18n/translator';
 import { textOf } from '../i18n/text';
 import type { Translator } from '../i18n/types';
 import { messageOnly } from '../native-indicators/localize';
-import type { ReplayBounds, ReplayController, ReplayEndReason, ReplayStartOptions, ReplayState, ReplayTick, ReplayTickSource } from '../ReplayControl';
+import type { ReplayBounds, ReplayController, ReplayEndReason, ReplayStartOptions, ReplayState } from '../ReplayControl';
 
 export interface ResolvedConfig {
     market: MarketConfig;
@@ -119,10 +119,6 @@ interface ReplayCarry {
     /** True once the carry successfully cut the new series into a replay queue. */
     entered?: boolean;
 }
-
-/** Floor between two intrabar updates of a replayed bar (~one frame) — at a faster pace,
- *  ticks are folded into one update rather than painted faster than the screen refreshes. */
-const MIN_TICK_UPDATE_MS = 16;
 
 /**
  * Renderer- and engine-agnostic orchestration: owns market data (via the injected
@@ -202,26 +198,6 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
      *  and the cut of the new one: still ACTIVE for the outside (`replayState`), resumed
      *  at `revealedEnd` once the new bars land, unless stopped (`cancelled`) meanwhile. */
     private replayCarrying: ReplayCarry | null = null;
-    /** Intrabar prices for the bars replay reveals — null ≡ whole bars. */
-    private replayTickSource: ReplayTickSource | null = null;
-    /** The bar being revealed tick by tick: its stored form (what it settles on), its ticks,
-     *  the next tick to apply, the candle built so far, the volume each tick adds when the
-     *  ticks carry none, and its pacing (ticks per update, ms between updates — one play
-     *  interval per tick — and the clock time tick 0 is due at, so late timers catch up). */
-    private replayForming: {
-        bar: OHLCV;
-        ticks: readonly ReplayTick[];
-        next: number;
-        candle: OHLCV | null;
-        volumeEach: number | null;
-        batch: number;
-        delayMs: number;
-        origin: number;
-    } | null = null;
-    /** Tick requests by bar time, shared by prefetch and playback; `ticks` once they landed. */
-    private replayTickFetches = new Map<number, { ticks: readonly ReplayTick[] | null; done: Promise<void> }>();
-    /** Aborts the tick requests in flight — renewed whenever the replay moves on. */
-    private replayTickAbort: AbortController | null = null;
     /** What the last applied bar did: refine the open candle, or open a new one (which
      *  settles the previous). Read by the `script:run` cause attribution. */
     private barCause: 'tick' | 'bar' = 'tick';
@@ -877,12 +853,10 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
                 this.events.emit('replay:end', { reason: 'market' });
             }
         }
-        const closedIdx = this.replayForming ? this.rawBars.length - 2 : this.rawBars.length - 1;
+        const closedIdx = this.rawBars.length - 1;
         const activeRevealedEnd =
             this.replayCarriedRevealedEnd ??
-            (closedIdx >= 0
-                ? this.rawBars[closedIdx]!.time + this.barIntervalMs()
-                : (this.replayForming?.bar.time ?? null));
+            (closedIdx >= 0 ? this.rawBars[closedIdx]!.time + this.barIntervalMs() : null);
         const replayCarry: ReplayCarry | null =
             this.replayQueue && sameClock && activeRevealedEnd !== null
                 ? { revealedEnd: activeRevealedEnd, playing: this.replayPlaying, cancelled: false }
@@ -1280,8 +1254,6 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
             if (carry?.cancelled || !this.replayLoading || this.generation !== gen || (this.historyBars.length === 0 && !this.replayQueue?.length)) return; // cancelled or superseded
             this.replayLoading = null;
         }
-        this.settleFormingBar();
-        this.dropTickFetches();
         const tape = this.replayQueue ? [...this.historyBars, ...this.replayQueue] : this.historyBars;
         let cut = 0;
         if (carry) {
@@ -1312,7 +1284,6 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
             this.restartBarConsumers({ blank: true });
             if (wasPlaying) this.events.emit('replay:pause', undefined);
             this.events.emit('replay:start', { cursorTime: opts.from, remaining: this.replayQueue.length });
-            this.prefetchTicks();
             return;
         }
         this.replayQueue = tape.slice(cut);
@@ -1320,24 +1291,16 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
         this.restartBarConsumers({ blank: true });
         if (wasPlaying) this.events.emit('replay:pause', undefined);
         this.events.emit('replay:start', { cursorTime: tape[cut - 1]!.time, remaining: this.replayQueue.length });
-        this.prefetchTicks();
     }
 
-    /** Reveal the next queued bar through the live-bar path — or complete the bar forming
-     *  tick by tick; the last one ends the replay. */
+    /** Reveal the next queued native bar through the live-bar path; the last one ends the replay. */
     replayStep(): boolean {
-        if (this.replayForming) {
-            this.finishFormingBar();
-            return true;
-        }
         const queue = this.replayQueue;
         const bar = queue?.shift();
         if (!queue || !bar) return false;
         this.replayCarriedRevealedEnd = null;
-        this.replayTickFetches.delete(bar.time);
         this.applyBar(bar);
         this.completeReveal(bar);
-        this.prefetchTicks();
         return true;
     }
 
@@ -1369,35 +1332,6 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
         if (!this.replayLoading) this.startLive();
     }
 
-    replayStepUpdate(): boolean {
-        if (!this.replayQueue) return false;
-        if (this.replayForming) {
-            this.applyReplayTicks(1);
-            return true;
-        }
-        const bar = this.replayQueue[0];
-        if (!bar) return false;
-        const entry = this.replayTickSource ? this.requestTicks(bar) : null;
-        if (entry && !entry.ticks) {
-            const epoch = this.replayTickAbort;
-            // Timed playback, when on, opens the bar itself once the ticks land.
-            void entry.done.then(() => {
-                if (!this.replayPlaying && !this.replayForming && this.replayTickAbort === epoch && this.replayQueue?.[0] === bar) this.replayStepUpdate();
-            });
-            return true;
-        }
-        if (!entry?.ticks?.length) return this.replayStep();
-        this.openFormingBar(entry.ticks, 1);
-        return true;
-    }
-
-    replaySetTicks(source: ReplayTickSource | null): void {
-        this.finishFormingBar();
-        this.dropTickFetches();
-        this.replayTickSource = source;
-        this.prefetchTicks();
-    }
-
     replayPlay(intervalMs?: number): void {
         if (!this.replayQueue) return;
         if (intervalMs !== undefined) {
@@ -1409,8 +1343,7 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
         }
         this.clearReplayTimer();
         this.replayPlaying = true;
-        if (this.replayForming) this.paceFormingBar(this.replayForming);
-        this.scheduleReplayStep(this.replayForming?.delayMs);
+        this.scheduleReplayStep();
         this.events.emit('replay:play', { intervalMs: this.replayIntervalMs });
     }
 
@@ -1455,7 +1388,7 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
             playing: this.replayCarrying?.playing ?? this.replayPlaying,
             cursorTime: active ? (this.rawBars[this.rawBars.length - 1]?.time ?? null) : null,
             remaining: this.replayQueue?.length ?? 0,
-            nextTime: this.replayForming?.bar.time ?? this.replayQueue?.[0]?.time ?? null,
+            nextTime: this.replayQueue?.[0]?.time ?? null,
             intervalMs: this.replayIntervalMs,
         };
     }
@@ -1473,104 +1406,10 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
         }, delayMs);
     }
 
-    /** One beat of timed playback: the forming bar's next ticks, else the next bar — whole,
-     *  or opened from its ticks (waiting for them when they have not landed yet). */
+    /** One beat of timed playback: reveal the next native bar whole. */
     private replayAdvance(): void {
         if (!this.replayPlaying || !this.replayQueue) return;
-        const forming = this.replayForming;
-        if (forming) {
-            // Every tick due by the clock — a timer that fired late (throttling, a busy
-            // frame) catches up instead of stretching the bar past its interval.
-            const due = Math.floor((now() - forming.origin) / this.replayIntervalMs) + 1;
-            this.applyReplayTicks(Math.max(forming.batch, due - forming.next));
-            if (this.replayPlaying) this.scheduleReplayStep(forming.delayMs);
-            return;
-        }
-        const bar = this.replayQueue[0];
-        if (!bar) return;
-        const entry = this.replayTickSource ? this.requestTicks(bar) : null;
-        if (entry && !entry.ticks) {
-            const epoch = this.replayTickAbort;
-            void entry.done.then(() => {
-                if (this.replayPlaying && this.replayTimer == null && this.replayTickAbort === epoch && this.replayQueue?.[0] === bar) this.replayAdvance();
-            });
-            return;
-        }
-        if (!entry?.ticks?.length) {
-            if (this.replayStep() && this.replayPlaying) this.scheduleReplayStep();
-            return;
-        }
-        this.openFormingBar(entry.ticks);
-        if (this.replayPlaying) this.scheduleReplayStep(this.replayForming?.delayMs);
-    }
-
-    /** Take the next queued bar off the tape and open it at its first tick (the first
-     *  `count` ticks — default: one timed update's worth). */
-    private openFormingBar(ticks: readonly ReplayTick[], count?: number): void {
-        const bar = this.replayQueue!.shift()!;
-        const volumeEach = ticks.every((t) => t.volume === undefined) ? (bar.volume ?? 0) / ticks.length : null;
-        const forming = { bar, ticks, next: 0, candle: null, volumeEach, batch: 1, delayMs: this.replayIntervalMs, origin: 0 };
-        this.paceFormingBar(forming);
-        this.replayForming = forming;
-        this.applyReplayTicks(count ?? forming.batch);
-        this.prefetchTicks();
-    }
-
-    /** One tick per interval, batched when the interval is shorter than a frame; the clock
-     *  is anchored on the ticks already applied (a resume or a pace change carries on from
-     *  there, never jumps). */
-    private paceFormingBar(f: NonNullable<EngineOrchestrator['replayForming']>): void {
-        f.batch = Math.max(1, Math.ceil(MIN_TICK_UPDATE_MS / this.replayIntervalMs));
-        f.delayMs = this.replayIntervalMs * f.batch;
-        f.origin = now() - Math.max(0, f.next - 1) * this.replayIntervalMs;
-    }
-
-    /** Fold the next `count` ticks into the forming candle; the last one settles the bar. */
-    private applyReplayTicks(count: number): void {
-        const f = this.replayForming;
-        if (!f) return;
-        let c = f.candle;
-        const stop = Math.min(f.ticks.length, f.next + count);
-        for (; f.next < stop; f.next += 1) {
-            const t = f.ticks[f.next]!;
-            const v = f.volumeEach ?? t.volume ?? 0;
-            const hi = Math.max(t.high ?? t.price, t.price);
-            const lo = Math.min(t.low ?? t.price, t.price);
-            if (c) {
-                c = { ...c, high: Math.max(c.high, hi), low: Math.min(c.low, lo), close: t.price, volume: (c.volume ?? 0) + v };
-            } else {
-                const open = t.open ?? t.price;
-                c = { time: f.bar.time, open, high: Math.max(open, hi), low: Math.min(open, lo), close: t.price, volume: v };
-            }
-        }
-        f.candle = c;
-        if (f.next >= f.ticks.length) {
-            this.finishFormingBar();
-            return;
-        }
-        this.applyBar(c!);
-        this.events.emit('replay:tick', { cursorTime: f.bar.time, index: f.next - 1, count: f.ticks.length });
-    }
-
-    /** Settle the forming bar on its stored values and announce it revealed. */
-    private finishFormingBar(): void {
-        const f = this.replayForming;
-        if (!f) return;
-        this.replayForming = null;
-        this.replayCarriedRevealedEnd = null;
-        this.replayTickFetches.delete(f.bar.time);
-        this.applyBar(f.bar);
-        this.events.emit('replay:tick', { cursorTime: f.bar.time, index: f.ticks.length - 1, count: f.ticks.length });
-        this.completeReveal(f.bar);
-    }
-
-    /** Put the forming bar back in its stored form, silently — a seek or an end rebuilds
-     *  from the tape, which must hold the stored bar. */
-    private settleFormingBar(): void {
-        const f = this.replayForming;
-        if (!f) return;
-        this.replayForming = null;
-        this.applyBar(f.bar);
+        if (this.replayStep() && this.replayPlaying) this.scheduleReplayStep();
     }
 
     /**
@@ -1603,47 +1442,6 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
         if (queue.length === 0) this.endReplay('finished', { restore: true, resume: true });
     }
 
-    /** Ask for the ticks of the next hidden bar ahead of time. */
-    private prefetchTicks(): void {
-        const next = this.replayQueue?.[0];
-        if (next && this.replayTickSource) this.requestTicks(next);
-    }
-
-    /** The (shared) tick request of a queued bar — the source runs once per bar. */
-    private requestTicks(bar: OHLCV): { ticks: readonly ReplayTick[] | null; done: Promise<void> } {
-        const known = this.replayTickFetches.get(bar.time);
-        if (known) return known;
-        const source = this.replayTickSource!;
-        this.replayTickAbort ??= new AbortController();
-        const signal = this.replayTickAbort.signal;
-        const queue = this.replayQueue ?? [];
-        const end = queue[queue.indexOf(bar) + 1]?.time ?? bar.time + this.barIntervalMs();
-        const entry: { ticks: readonly ReplayTick[] | null; done: Promise<void> } = { ticks: null, done: Promise.resolve() };
-        const land = (ticks: unknown): void => {
-            entry.ticks = usableTicks(ticks);
-        };
-        const fail = (e: unknown): void => {
-            if (!signal.aborted) console.warn(`[vela] replay tick source failed — revealing the bar whole (${e instanceof Error ? e.message : String(e)})`);
-            land([]);
-        };
-        try {
-            const out = source(bar, { end, signal });
-            if (Array.isArray(out)) land(out);
-            else entry.done = Promise.resolve(out).then(land, fail);
-        } catch (e) {
-            fail(e);
-        }
-        this.replayTickFetches.set(bar.time, entry);
-        return entry;
-    }
-
-    /** Abort the tick requests in flight and forget the landed ones. */
-    private dropTickFetches(): void {
-        this.replayTickAbort?.abort();
-        this.replayTickAbort = null;
-        this.replayTickFetches.clear();
-    }
-
     private clearReplayTimer(): void {
         if (this.replayTimer != null) clearTimeout(this.replayTimer);
         this.replayTimer = null;
@@ -1660,9 +1458,6 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
         const queue = this.replayQueue;
         if (!queue) return;
         this.clearReplayTimer();
-        if (opts.restore) this.settleFormingBar();
-        else this.replayForming = null;
-        this.dropTickFetches();
         this.replayQueue = null;
         this.replayCarriedRevealedEnd = null;
         // A real end hands back the depth the replay borrowed; a seek keeps it for the re-entry.
@@ -2561,11 +2356,9 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
         this.resolveHistoryComplete(); // never leave historyComplete() awaiters hanging
         this.clearReplayTimer();
         this.replayQueue = null;
-        this.replayForming = null;
         if (this.replayCarrying) this.replayCarrying.cancelled = true;
         this.replayCarrying = null;
         this.replayCarriedRevealedEnd = null;
-        this.dropTickFetches();
         this.replayDepth = null;
         this.replayLoading = null;
         this.stopLive();
@@ -3470,19 +3263,6 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
  * paint in the browser (the first callback runs pre-paint, the second resumes the
  * frame after); falls back to a macrotask where rAF is unavailable (tests/headless).
  */
-function now(): number {
-    return typeof performance !== 'undefined' ? performance.now() : Date.now();
-}
-
-/** A tick source's answer, kept to the ticks whose price (and optional fields) are finite. */
-function usableTicks(value: unknown): readonly ReplayTick[] {
-    if (!Array.isArray(value)) return [];
-    const optional = (n: number | undefined): boolean => n === undefined || Number.isFinite(n);
-    return (value as ReplayTick[]).filter(
-        (t) => t != null && Number.isFinite(t.price) && optional(t.volume) && optional(t.high) && optional(t.low) && optional(t.open),
-    );
-}
-
 function yieldToPaint(): Promise<void> {
     if (typeof requestAnimationFrame === 'function') {
         return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
