@@ -419,6 +419,140 @@ describe('classic descriptor adapter', () => {
         expect(second.series!.map((s) => s.id)).toEqual(first.series!.map((s) => s.id));
     });
 
+    it('excludes explicit isGapSlot and legacy whitespace gap bars from compute and maps null back to gap slots', () => {
+        const seenCloses: number[] = [];
+        const spec: ClassicIndicatorSpec = {
+            type: 'gap-sma-test',
+            title: 'Gap SMA',
+            overlay: true,
+            inputs: [],
+            compute: (realBars) => {
+                seenCloses.splice(0, seenCloses.length, ...realBars.map((b) => b.close));
+                return {
+                    plots: [
+                        {
+                            key: 'sma',
+                            title: 'SMA(3)',
+                            values: sma(realBars.map((b) => b.close), 3),
+                            colors: realBars.map((_, i) => `#00000${i}`),
+                            color: '#ffffff',
+                        },
+                        {
+                            key: 'base',
+                            title: 'Base',
+                            values: realBars.map(() => 0),
+                            color: '#888888',
+                        },
+                    ],
+                    bands: [
+                        {
+                            key: 'fill',
+                            from: 'sma',
+                            to: 'base',
+                            color: '#12345633',
+                            colors: realBars.map((_, i) => `#11111${i}`),
+                            gradient: realBars.map((_, i) => ({
+                                topValue: 1,
+                                bottomValue: 0,
+                                topColor: `#22222${i}`,
+                                bottomColor: `#33333${i}`,
+                            })),
+                        },
+                    ],
+                };
+            },
+        };
+        const bars: OHLCV[] = [
+            { time: 0, open: 10, high: 11, low: 9, close: 10, volume: 1 },
+            { time: 60_000, open: 20, high: 21, low: 19, close: 20, volume: 1 },
+            // Explicit gap slot even if volume=0 and high>low
+            { time: 120_000, open: 999, high: 1000, low: 998, close: 999, volume: 0, isGapSlot: true },
+            { time: 180_000, open: 30, high: 31, low: 29, close: 30, volume: 1 },
+        ];
+        const out = runOnce(spec, bars);
+        expect(seenCloses).toEqual([10, 20, 30]);
+        const pts = pointsOf(out.series![0]);
+        expect(pts.map((p) => p.time)).toEqual([0, 60_000, 120_000, 180_000]);
+        expect(pts.map((p) => p.value)).toEqual([null, null, null, 20]);
+        expect(pts.map((p) => p.color ?? null)).toEqual(['#000000', '#000001', null, '#000002']);
+        expect(out.fills![0]!.colors).toEqual(['#111110', '#111111', null, '#111112']);
+        expect(out.fills![0]!.gradient).toEqual([
+            { topValue: 1, bottomValue: 0, topColor: '#222220', bottomColor: '#333330' },
+            { topValue: 1, bottomValue: 0, topColor: '#222221', bottomColor: '#333331' },
+            null,
+            { topValue: 1, bottomValue: 0, topColor: '#222222', bottomColor: '#333332' },
+        ]);
+
+        // Legacy flat whitespace gap (high <= low, volume undefined) is still excluded,
+        // while a flat real bar with volume === 0 (and no isGapSlot) stays included.
+        const legacyBars: OHLCV[] = [
+            { time: 0, open: 10, high: 10, low: 10, close: 10, volume: 0 },
+            { time: 60_000, open: 20, high: 20, low: 20, close: 20 },
+            { time: 120_000, open: 20, high: 21, low: 19, close: 20, volume: 2 },
+            { time: 180_000, open: 30, high: 31, low: 29, close: 30, volume: 3 },
+        ];
+        const legacyOut = runOnce(spec, legacyBars);
+        expect(seenCloses).toEqual([10, 20, 30]);
+        expect(pointsOf(legacyOut.series![0]).map((p) => p.value)).toEqual([null, null, null, 20]);
+
+        // Explicit isGapSlot: false overrides the legacy flat/no-volume heuristic.
+        const forcedRealBars: OHLCV[] = [
+            { time: 0, open: 10, high: 10, low: 10, close: 10, isGapSlot: false },
+            { time: 60_000, open: 20, high: 21, low: 19, close: 20, volume: 1 },
+            { time: 120_000, open: 30, high: 31, low: 29, close: 30, volume: 1 },
+        ];
+        const forcedOut = runOnce(spec, forcedRealBars);
+        expect(seenCloses).toEqual([10, 20, 30]);
+        expect(pointsOf(forcedOut.series![0]).map((p) => p.value)).toEqual([null, null, 20]);
+    });
+
+    it('filters gap slots from external symbol series before passing them to classic compute', async () => {
+        const seenExtLengths: number[] = [];
+        const spec: ClassicIndicatorSpec = {
+            type: 'gap-ext-test',
+            title: 'Gap Ext',
+            overlay: false,
+            inputs: [],
+            externalSymbols: () => ['ETHUSDT'],
+            compute: (realBars, _inputs, external) => {
+                const ext = external?.get('ETHUSDT') ?? [];
+                seenExtLengths.push(ext.length);
+                return { plots: [{ key: 'p', title: 'P', values: realBars.map(() => ext.length), color: '#ffffff' }] };
+            },
+        };
+        const bars: OHLCV[] = [
+            { time: 0, open: 10, high: 11, low: 9, close: 10, volume: 1 },
+            { time: 60_000, open: 10, high: 10, low: 10, close: 10, isGapSlot: true },
+            { time: 120_000, open: 20, high: 21, low: 19, close: 20, volume: 1 },
+        ];
+        const extBars: OHLCV[] = [
+            { time: 0, open: 1, high: 2, low: 1, close: 2, volume: 1 },
+            { time: 60_000, open: 2, high: 2, low: 2, close: 2 },
+            { time: 120_000, open: 3, high: 4, low: 2, close: 3, volume: 1 },
+        ];
+        let latest: NativeIndicatorOutput | undefined;
+        const inst = classicDescriptor(spec).create();
+        const ctx: NativeIndicatorContext = {
+            id: 'ext-gap',
+            symbol: 'BTCUSDT',
+            timeframe: '1',
+            live: false,
+            bars: () => bars,
+            data: { canonicalSymbol: (s: string) => s } as NativeIndicatorContext['data'],
+            fetchSeries: async () => extBars,
+            emit: (out) => {
+                latest = out;
+            },
+            pushData: () => {},
+            setStatus: () => {},
+        };
+        inst.start(ctx, {});
+        await new Promise((r) => setTimeout(r, 0));
+        expect(seenExtLengths[seenExtLengths.length - 1]).toBe(2);
+        expect(pointsOf(latest!.series![0]).map((p) => p.value)).toEqual([2, null, 2]);
+        inst.stop();
+    });
+
     it('computes a monotonic RSI and a symmetric Bollinger band', () => {
         const rsiSpec = classicSpecs.find((s) => s.type === 'rsi')!;
         const rising = Array.from({ length: 50 }, (_, i) => bar(100 + i, i));

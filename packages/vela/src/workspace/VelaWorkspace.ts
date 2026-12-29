@@ -84,6 +84,7 @@ import {
 } from './layouts';
 import { SplitterLayer, evenTracks } from './splitters';
 import { compositeLayoutScreenshot, tilesFromCellRects, triggerPngDownload, type LayoutShotTile } from './screenshot';
+import { rasterizeOverlay } from '../renderers/shared/dom-raster';
 import { injectChromeStyles } from '../ui/chromeStyles';
 import { css } from '@talaria/vela-ui/css';
 import { t } from '@talaria/vela-ui/t';
@@ -832,17 +833,15 @@ export class VelaWorkspace {
         this.toastHost = new Toast(this.gridEl);
         this.toaster = createToaster({ host: this.gridEl, contained: true, i18n: this.localeState });
 
-        // ONE attribution mark for the whole grid (bottom-left, floating above the
-        // bottom-left cell's time axis) — the cells disable their per-chart marks, and
-        // this single mark is the NOTICE-required equivalent visible attribution. It
-        // follows the app-wide default a plugin may have set for the attribution corner
-        // (`registerRendererDefaults({ attribution })`): the cells read it through their
-        // renderer, and the grid reads it here, so one setting covers every surface
-        // instead of leaving this mark behind as the one a host cannot reach. It LIVES
-        // inside the bottom-left cell (mountAttributionMark): the offsets ride that
-        // cell's renderer-published gutters, so the mark climbs above collapsed pane
-        // strips exactly like a lone chart's own mark instead of sitting on a strip's
-        // legend row.
+        // ONE attribution mark for the whole workspace (bottom-left) — the cells disable
+        // their per-chart marks, and this single mark is the NOTICE-required equivalent
+        // visible attribution. It follows the app-wide default a plugin may have set for
+        // the attribution corner (`registerRendererDefaults({ attribution })`): the cells
+        // read it through their renderer, and the workspace reads it here, so one setting
+        // covers every surface instead of leaving this mark behind as the one a host
+        // cannot reach. It mounts directly on the outer `VelaWorkspace` container
+        // (`this.root`) above cell overlays and cover strips so occluding or hiding the
+        // bottom-left pane never hides the attribution mark.
         const attribution = rendererDefaults().attribution;
         if (attribution !== false) {
             const background = resolveTheme(opts.theme).background;
@@ -853,10 +852,10 @@ export class VelaWorkspace {
             Object.assign(mark.style, {
                 left: 'calc(var(--vela-toolbar-gutter, 0px) + 12px)',
                 bottom: `calc(var(--vela-bottom-gutter, ${TIME_AXIS_H}px) + 10px)`,
-                zIndex: '11',
+                zIndex: '31',
             });
             mark.dataset.velaScreenshot = '1';
-            this.gridEl.appendChild(mark); // pre-cells fallback host; re-parented by mountAttributionMark
+            this.root.appendChild(mark);
             this.attributionMark = mark; // kept so a live theme swap re-inks it
         }
 
@@ -1095,12 +1094,18 @@ export class VelaWorkspace {
             if (!place) continue;
             tiles.push({ source, ...place });
         }
-        return compositeLayoutScreenshot(gridEl.ownerDocument, {
-            width: grid.width,
-            height: grid.height,
-            dpr,
-            gapColor: gapColor || '#000000',
-        }, tiles);
+        const mark = this.attributionMark;
+        return compositeLayoutScreenshot(
+            gridEl.ownerDocument,
+            {
+                width: grid.width,
+                height: grid.height,
+                dpr,
+                gapColor: gapColor || '#000000',
+            },
+            tiles,
+            mark ? (ctx, scale) => rasterizeOverlay(ctx, mark, { left: grid.left, top: grid.top, dpr: scale }) : undefined,
+        );
     }
 
     setActiveCell(id: string | null): void {
@@ -2075,26 +2080,13 @@ export class VelaWorkspace {
         }
     }
 
-    /** The cell whose bottom-left corner the grid's attribution mark floats in — the
-     *  maximized cell while one covers the grid, else the bottom-left slot's cell. */
-    private bottomLeftCell(): ChartCell | undefined {
-        if (this.maximizedId) return this.cellsById.get(this.maximizedId);
-        const grid = occupancyGrid(this.def);
-        const slot = grid[grid.length - 1]?.[0];
-        const idx = this.def.cells.findIndex((c) => (c.area ?? c.id) === slot);
-        return this.cellsById.get(this.order[idx >= 0 ? idx : 0] ?? '');
-    }
-
-    /** Keep the shared attribution mark inside the BOTTOM-LEFT visible cell: its
-     *  offsets ride that cell's renderer-published `--vela-bottom-gutter` /
-     *  `--vela-toolbar-gutter`, so collapsed pane strips push the mark up without any
-     *  bookkeeping here. Re-run after anything that changes which host that is
-     *  (layout switch, maximize, cell rebuild); a destroyed host drops the mark from
-     *  the DOM, and this re-mount brings it back. */
+    /** Keep the shared attribution mark mounted directly on the outer `VelaWorkspace`
+     *  container (`this.root`), outside every cell host so occluding or hiding the
+     *  bottom-left pane never hides it. Re-run after layout/maximize/cell rebuilds. */
     private mountAttributionMark(): void {
         const mark = this.attributionMark;
         if (!mark) return;
-        const host = this.bottomLeftCell()?.host ?? this.gridEl;
+        const host = this.root;
         if (mark.parentElement !== host) host.appendChild(mark);
     }
 

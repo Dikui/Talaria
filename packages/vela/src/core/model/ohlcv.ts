@@ -15,6 +15,12 @@ export interface OHLCV {
      * new bar in the same millisecond appends rather than overwriting the closed bar.
      */
     seq?: number;
+    /**
+     * Optional explicit marker for invisible whitespace gap slots inserted to preserve
+     * missing horizontal time spans. Excluded from classic indicator computations and
+     * mapped back as `null` plot points at the original slot timestamps.
+     */
+    isGapSlot?: boolean;
 }
 
 /** Whether `a` and `b` address the same bar slot (live refinement of the forming bar). */
@@ -32,6 +38,12 @@ export function isNewerBar(bar: OHLCV, last: OHLCV): boolean {
 }
 
 /** True for invisible whitespace gap slots inserted to preserve missing horizontal time spans. */
-export function isWhitespaceGapBar(bar: { readonly high: number; readonly low: number; readonly volume?: number | null }): boolean {
+export function isWhitespaceGapBar(bar: {
+    readonly high: number;
+    readonly low: number;
+    readonly volume?: number | null;
+    readonly isGapSlot?: boolean;
+}): boolean {
+    if (bar.isGapSlot !== undefined) return bar.isGapSlot;
     return bar.high <= bar.low && bar.volume == null;
 }

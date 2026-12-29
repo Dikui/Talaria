@@ -7,7 +7,7 @@ import type {
     ClassicPlot,
 } from '@talaria/classic-indicators';
 import { CLASSIC_INPUT_LABELS } from '@talaria/classic-indicators';
-import type { OHLCV } from '../../model/ohlcv';
+import { isWhitespaceGapBar, type OHLCV } from '../../model/ohlcv';
 import type { InputSchema, InputValue } from '../../model/inputs';
 import type { SeriesPoint, SeriesSpec } from '../../model/series';
 import type { Fill, PriceLine } from '../../model/scene';
@@ -92,6 +92,51 @@ function toPoints(
         pts[i] = p;
     }
     return pts;
+}
+
+/** Partition bars into real (non-gap) bars and a slot→real index map (`-1` at gap slots). */
+function partitionRealBars(bars: readonly OHLCV[]): { readonly realBars: readonly OHLCV[]; readonly realIndexBySlot: readonly number[] | null } {
+    let gapCount = 0;
+    for (let i = 0; i < bars.length; i++) {
+        if (isWhitespaceGapBar(bars[i]!)) gapCount++;
+    }
+    if (gapCount === 0) return { realBars: bars, realIndexBySlot: null };
+    const realBars: OHLCV[] = new Array<OHLCV>(bars.length - gapCount);
+    const realIndexBySlot = new Array<number>(bars.length);
+    let r = 0;
+    for (let i = 0; i < bars.length; i++) {
+        const b = bars[i]!;
+        if (isWhitespaceGapBar(b)) {
+            realIndexBySlot[i] = -1;
+        } else {
+            realBars[r] = b;
+            realIndexBySlot[i] = r;
+            r++;
+        }
+    }
+    return { realBars, realIndexBySlot };
+}
+
+/** Expand a real-bar-aligned numeric series back to full chart slots (`NaN` at gap slots). */
+function expandNumericSeries(values: readonly number[], realIndexBySlot: readonly number[]): number[] {
+    const out = new Array<number>(realIndexBySlot.length);
+    for (let i = 0; i < realIndexBySlot.length; i++) {
+        const r = realIndexBySlot[i]!;
+        const v = r >= 0 && r < values.length ? values[r] : undefined;
+        out[i] = v != null ? v : Number.NaN;
+    }
+    return out;
+}
+
+/** Expand a real-bar-aligned nullable array (`colors` or `gradient`) back to full chart slots (`null` at gap slots). */
+function expandNullableSeries<T>(arr: ReadonlyArray<T | null>, realIndexBySlot: readonly number[]): Array<T | null> {
+    const out = new Array<T | null>(realIndexBySlot.length);
+    for (let i = 0; i < realIndexBySlot.length; i++) {
+        const r = realIndexBySlot[i]!;
+        const v = r >= 0 && r < arr.length ? arr[r] : undefined;
+        out[i] = v != null ? v : null;
+    }
+    return out;
 }
 
 /** Shift a bar-aligned per-column band array (`colors` or `gradient`) to match a displaced pair of plots. */
@@ -193,11 +238,16 @@ class ClassicIndicator implements NativeIndicator {
         return canon(sym) === canon(this.ctx.symbol);
     }
 
-    private buildExternalMap(bars: readonly OHLCV[], wanted: readonly string[]): Map<string, readonly OHLCV[]> | undefined {
+    private buildExternalMap(realBars: readonly OHLCV[], wanted: readonly string[]): Map<string, readonly OHLCV[]> | undefined {
         if (wanted.length === 0) return undefined;
         const map = new Map<string, readonly OHLCV[]>();
         for (const sym of wanted) {
-            map.set(sym, this.isOwnSymbol(sym) ? bars : (this.extBars.get(sym) ?? []));
+            if (this.isOwnSymbol(sym)) {
+                map.set(sym, realBars);
+            } else {
+                const ext = this.extBars.get(sym) ?? [];
+                map.set(sym, partitionRealBars(ext).realBars);
+            }
         }
         return map;
     }
@@ -288,8 +338,9 @@ class ClassicIndicator implements NativeIndicator {
 
     private emitCompute(bars: readonly OHLCV[], wanted: readonly string[]): void {
         if (!this.ctx) return;
-        const external = this.buildExternalMap(bars, wanted);
-        const out = this.spec.compute(bars, this.inputs, external);
+        const { realBars, realIndexBySlot } = partitionRealBars(bars);
+        const external = this.buildExternalMap(realBars, wanted);
+        const out = this.spec.compute(realBars, this.inputs, external);
         const step = barStepMs(bars, this.ctx.timeframe);
         const instanceId = this.spec.type;
         const series: SeriesSpec[] = [];
@@ -303,13 +354,19 @@ class ClassicIndicator implements NativeIndicator {
             idsByKey.set(plot.key, id);
             offsetsByKey.set(plot.key, offset);
             const displayTitle = plot.displayTitle ?? messageOnly(plot.title);
+            const plotValues = realIndexBySlot ? expandNumericSeries(plot.values, realIndexBySlot) : plot.values;
+            const plotColors = plot.colors
+                ? realIndexBySlot
+                    ? expandNullableSeries(plot.colors, realIndexBySlot)
+                    : plot.colors
+                : undefined;
             series.push({
                 id,
                 title,
                 ...(displayTitle ? { displayTitle } : {}),
                 paneId: '', // stamped by the orchestrator
                 kind,
-                points: toPoints(bars, plot.values, plot.colors, offset, step),
+                points: toPoints(bars, plotValues, plotColors, offset, step),
                 style: {
                     color: plot.color,
                     width: plot.width ?? 1,
@@ -339,6 +396,16 @@ class ClassicIndicator implements NativeIndicator {
             const fromOff = offsetsByKey.get(band.from) ?? 0;
             const toOff = offsetsByKey.get(band.to) ?? 0;
             const bandOff = fromOff === toOff ? fromOff : 0;
+            const bandColors = band.colors
+                ? realIndexBySlot
+                    ? expandNullableSeries(band.colors, realIndexBySlot)
+                    : band.colors
+                : undefined;
+            const bandGradient = band.gradient
+                ? realIndexBySlot
+                    ? expandNullableSeries(band.gradient, realIndexBySlot)
+                    : band.gradient
+                : undefined;
             return [
                 {
                     id: stableSeriesId({ instanceId, kind: 'fill', title: band.key, ordinal }),
@@ -346,8 +413,8 @@ class ClassicIndicator implements NativeIndicator {
                     fromSeriesId: from,
                     toSeriesId: to,
                     color: band.color,
-                    ...(band.colors ? { colors: shiftBandArray(band.colors, bandOff) } : {}),
-                    ...(band.gradient ? { gradient: shiftBandArray(band.gradient, bandOff) } : {}),
+                    ...(bandColors ? { colors: shiftBandArray(bandColors, bandOff) } : {}),
+                    ...(bandGradient ? { gradient: shiftBandArray(bandGradient, bandOff) } : {}),
                 },
             ];
         });

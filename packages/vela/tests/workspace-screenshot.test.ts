@@ -105,4 +105,19 @@ describe('compositeLayoutScreenshot', () => {
             { source: src('a'), x: 0, y: 0, width: 0, height: 10 },
         ])).toBeNull();
     });
+
+    it('invokes optional onComposite hook after blitting tiles with context and effective dpr', () => {
+        const rec = setupComposite();
+        const events: string[] = [];
+        const url = compositeLayoutScreenshot(
+            document as Document,
+            { width: 200, height: 100, dpr: 2, gapColor: '#000' },
+            [{ source: src('a'), x: 0, y: 0, width: 200, height: 100 }],
+            (_ctx, scale) => {
+                events.push(`overlay:${scale}:${rec.drawn.length}`);
+            },
+        );
+        expect(url).toBe('data:image/png;base64,LAYOUT');
+        expect(events).toEqual(['overlay:2:1']);
+    });
 });

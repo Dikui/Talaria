@@ -35,7 +35,6 @@ export {
     type ReplayTick,
     type ReplayTickSource,
 } from './core/ReplayControl';
-export { lowerTimeframeTicks, barsToTicks } from './core/replayTicks';
 
 // Native indicators (core-computed, no scripting engine) — register a type, then chart.addNativeIndicator(type)
 export { registerNativeIndicator, unregisterNativeIndicator, getNativeIndicator, nativeIndicatorTypes, nativeIndicatorDescriptors } from './core/native-indicators';

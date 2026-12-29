@@ -60,6 +60,7 @@ export function compositeLayoutScreenshot(
     doc: Document,
     frame: LayoutShotFrame,
     tiles: readonly LayoutShotTile[],
+    onComposite?: (ctx: CanvasRenderingContext2D, dpr: number) => void,
 ): string | null {
     if (frame.width <= 0 || frame.height <= 0 || tiles.length === 0) return null;
     const dpr = frame.dpr > 0 ? frame.dpr : 1;
@@ -79,6 +80,7 @@ export function compositeLayoutScreenshot(
         painted += 1;
     }
     if (painted === 0) return null;
+    if (onComposite) onComposite(ctx, dpr);
     return out.toDataURL('image/png');
 }
 

@@ -3,6 +3,7 @@
 // (or revealing the last bar) restores the full history and resumes them.
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { BarStore, MultiProviderFeed, Vela } from '../src/index';
+import * as velaPublic from '../src/index';
 import type {
     IChartRenderer,
     RendererCapabilities,
@@ -23,7 +24,7 @@ import type { InputValue } from '../src/core/model/inputs';
 import type { Unsubscribe } from '../src/core/util/types';
 import { registerChartType, unregisterChartType, type SeriesDataEngineHost } from '../src/chart-types/registry';
 import { registerNativeIndicator, unregisterNativeIndicator, type NativeIndicatorContext } from '../src/core/native-indicators/NativeIndicator';
-import { barsToTicks, lowerTimeframeTicks, type ReplayTick, type ReplayTickSource } from '../src/index';
+import type { ReplayTick, ReplayTickSource } from '../src/index';
 
 const flush = async (): Promise<void> => {
     for (let i = 0; i < 6; i += 1) await new Promise((r) => setTimeout(r, 0));
@@ -1239,46 +1240,9 @@ describe('chart.replay tick replay (setTicks)', () => {
     });
 });
 
-describe('lower-timeframe ticks', () => {
-    it('barsToTicks makes one update per bar: its close, its span, its volume (and the open)', () => {
-        const up = { time: 0, open: 10, high: 12, low: 9, close: 11, volume: 8 };
-        const down = { time: 60_000, open: 11, high: 13, low: 10, close: 10 };
-        expect(barsToTicks([up, down])).toEqual([
-            { price: 11, open: 10, high: 12, low: 9, volume: 8 },
-            { price: 10, open: 11, high: 13, low: 10 },
-        ]);
-    });
-
-    it('lowerTimeframeTicks fetches the finer bars inside the replayed bar from the chart provider', async () => {
-        const calls: Array<{ ticker: string; tf: string; range: BarRange }> = [];
-        const provider = {
-            getBars: (ticker: string, tf: string, range: BarRange): Promise<OHLCV[]> => {
-                calls.push({ ticker, tf, range });
-                return Promise.resolve([
-                    { time: T0 - 60_000, open: 1, high: 1, low: 1, close: 1 }, // before the bar: dropped
-                    { time: T0, open: 5, high: 6, low: 4, close: 6 },
-                    { time: T0 + HOUR, open: 9, high: 9, low: 9, close: 9 }, // the next bar: dropped
-                ]);
-            },
-        };
-        const chart = {
-            market: { symbol: 'BINANCE:BTCUSDT', session: 'extended' },
-            data: {
-                resolve: () => ({ provider: 'binance', ticker: 'BTCUSDT' }),
-                providerInstance: (name: string) => (name === 'binance' ? provider : undefined),
-            },
-        } as unknown as Parameters<typeof lowerTimeframeTicks>[0];
-        const source = lowerTimeframeTicks(chart, '1');
-
-        const ticks = await source({ time: T0, open: 5, high: 6, low: 4, close: 6 }, { end: T0 + HOUR, signal: new AbortController().signal });
-
-        expect(calls).toEqual([{ ticker: 'BTCUSDT', tf: '1', range: { from: T0, to: T0 + HOUR - 1, session: 'extended' } }]);
-        expect(ticks).toEqual([{ price: 6, open: 5, high: 6, low: 4 }]);
-    });
-
-    it('lowerTimeframeTicks serves nothing for a symbol no provider resolves', async () => {
-        const chart = { market: { symbol: 'NOPE' }, data: { resolve: () => null, providerInstance: () => undefined } } as unknown as Parameters<typeof lowerTimeframeTicks>[0];
-        const ticks = await lowerTimeframeTicks(chart, '1')({ time: T0, open: 1, high: 1, low: 1, close: 1 }, { end: T0 + HOUR, signal: new AbortController().signal });
-        expect(ticks).toEqual([]);
+describe('native-only public replay exports', () => {
+    it('does not export synthetic lowerTimeframeTicks or barsToTicks helpers', () => {
+        expect('lowerTimeframeTicks' in velaPublic).toBe(false);
+        expect('barsToTicks' in velaPublic).toBe(false);
     });
 });
