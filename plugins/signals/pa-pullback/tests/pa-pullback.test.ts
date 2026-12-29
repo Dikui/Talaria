@@ -189,7 +189,7 @@ describe("signal.pa-pullback", () => {
         bars: fullBars.slice(0, 39),
         derivatives: [],
       }),
-      { emaLength: 20, maxTrendBars: 30, emaZoneAtr: "1.5" },
+      { emaLength: 20, maxTrendBars: 30, emaZoneAtr: assertDecimalStr("1.5") },
     );
     const futureAppendedRes = paPullbackPlugin.compute(
       createPluginReadonlyContext({
@@ -199,7 +199,7 @@ describe("signal.pa-pullback", () => {
         bars: fullBars,
         derivatives: [],
       }),
-      { emaLength: 20, maxTrendBars: 30, emaZoneAtr: "1.5" },
+      { emaLength: 20, maxTrendBars: 30, emaZoneAtr: assertDecimalStr("1.5") },
     );
     expect(futureAppendedRes).toEqual(prefixRes);
   });

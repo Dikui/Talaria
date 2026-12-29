@@ -144,9 +144,9 @@ export const bosChochPlugin: TalariaPlugin<BosChochParams, PluginComputedResult>
   compute(ctx: PluginReadonlyContext, params: BosChochParams = {}): PluginComputedResult {
     const { confirmBars, maxEvents } = resolveAndValidateParams(params);
 
-    const visibleClosedBars = ctx.bars.filter(
-      (bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs,
-    );
+    const visibleClosedBars = ctx.bars
+      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .sort((a, b) => a.tsEvent - b.tsEvent);
 
     if (visibleClosedBars.length === 0) {
       return { overlays: [], signals: [] };

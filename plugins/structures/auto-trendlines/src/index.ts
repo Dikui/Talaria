@@ -207,6 +207,7 @@ interface PivotAnchor {
   readonly tsEvent: number;
   readonly tsOffsetDec: FinDec;
   readonly confirmTs: number;
+  readonly confirmEventTs: number;
   readonly anchorDec: FinDec;
   readonly coordDec: FinDec;
   readonly islandId: number;
@@ -236,6 +237,7 @@ interface ActiveLineEvaluator {
   readonly role: AutoTrendlineRole;
   readonly startTs: number;
   readonly anchorEndTs: number;
+  readonly confirmEventTs: number;
   readonly startCoord: FinDec;
   readonly slopePerMs: FinDec;
   readonly normSlope: FinDec;
@@ -772,6 +774,7 @@ function extractWindowPivots(
         tsEvent: cur.tsEvent,
         tsOffsetDec: curWrap.tsOffsetDec,
         confirmTs: confirmBar.tsAvailable,
+        confirmEventTs: confirmBar.tsEvent,
         anchorDec: cur.upperDec,
         coordDec: curWrap.upperCoord,
         islandId: cur.islandId,
@@ -786,6 +789,7 @@ function extractWindowPivots(
         tsEvent: cur.tsEvent,
         tsOffsetDec: curWrap.tsOffsetDec,
         confirmTs: confirmBar.tsAvailable,
+        confirmEventTs: confirmBar.tsEvent,
         anchorDec: cur.lowerDec,
         coordDec: curWrap.lowerCoord,
         islandId: cur.islandId,
@@ -1231,6 +1235,7 @@ function runPivotClusteredEngineFromCoords(
         role: item.role,
         startTs: item.p1.tsEvent,
         anchorEndTs: item.p2.tsEvent,
+        confirmEventTs: item.p2.confirmEventTs,
         startCoord: item.p1.coordDec,
         slopePerMs: item.slopePerMs,
         normSlope: item.normSlope,
@@ -1480,6 +1485,7 @@ function buildParallelChannelRail(
         role: channelRole,
         startTs: primary.p1.tsEvent,
         anchorEndTs: primary.p2.tsEvent,
+        confirmEventTs: primary.p2.confirmEventTs,
         startCoord: railStartCoord,
         slopePerMs: primary.slopePerMs,
         normSlope: primary.normSlope,
@@ -1746,6 +1752,7 @@ function runRollingEnvelopeEngine(
       role: side.role,
       startTs: sampleStartTs,
       anchorEndTs: sampleStartTs,
+      confirmEventTs: sampleStartTs,
       startCoord,
       slopePerMs,
       normSlope,
@@ -1895,7 +1902,7 @@ function evaluateSignalsOnLatestBar(
         let inCooldown = false;
         for (let k = cooldownStart; k < priorFeatures.length; k += 1) {
           const recent = priorFeatures[k]!;
-          if (recent.tsEvent <= line.anchorEndTs) continue;
+          if (recent.tsEvent <= line.confirmEventTs) continue;
           if (isBarTouchOnEvaluator(line, recent)) {
             inCooldown = true;
             break;
@@ -1929,7 +1936,7 @@ function evaluateSignalsOnLatestBar(
         let inCooldown = false;
         for (let k = cooldownStart; k < priorFeatures.length; k += 1) {
           const recent = priorFeatures[k]!;
-          if (recent.tsEvent <= line.anchorEndTs) continue;
+          if (recent.tsEvent <= line.confirmEventTs) continue;
           if (isBarTouchOnEvaluator(line, recent)) {
             inCooldown = true;
             break;

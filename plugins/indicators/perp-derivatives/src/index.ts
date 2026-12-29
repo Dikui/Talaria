@@ -30,7 +30,45 @@ function formatDecimal(value: InstanceType<typeof FinDecimal>): DecimalStr {
 }
 
 const DEFAULT_OI_SURGE_PCT = assertDecimalStr("2");
+const MIN_OI_SURGE_PCT = assertDecimalStr("0.1");
+const MAX_OI_SURGE_PCT = assertDecimalStr("100");
 const DEFAULT_FUNDING_EXTREME_BPS = assertDecimalStr("5");
+const MIN_FUNDING_EXTREME_BPS = assertDecimalStr("0.5");
+const MAX_FUNDING_EXTREME_BPS = assertDecimalStr("500");
+
+function validateDecParam(
+  name: string,
+  raw: DecimalStr,
+  minStr: DecimalStr,
+  maxStr: DecimalStr,
+): InstanceType<typeof FinDecimal> {
+  const normalized = assertDecimalStr(raw);
+  const dec = new FinDecimal(normalized);
+  if (dec.lt(minStr) || dec.gt(maxStr)) {
+    throw new RangeError(`${name} must be between ${minStr} and ${maxStr}, got: ${normalized}`);
+  }
+  return dec;
+}
+
+function resolveAndValidateParams(params: PerpDerivativesParams = {}): {
+  readonly oiSurgePct: InstanceType<typeof FinDecimal>;
+  readonly fundingExtremeBps: InstanceType<typeof FinDecimal>;
+} {
+  return {
+    oiSurgePct: validateDecParam(
+      "oiSurgePct",
+      params.oiSurgePct ?? DEFAULT_OI_SURGE_PCT,
+      MIN_OI_SURGE_PCT,
+      MAX_OI_SURGE_PCT,
+    ),
+    fundingExtremeBps: validateDecParam(
+      "fundingExtremeBps",
+      params.fundingExtremeBps ?? DEFAULT_FUNDING_EXTREME_BPS,
+      MIN_FUNDING_EXTREME_BPS,
+      MAX_FUNDING_EXTREME_BPS,
+    ),
+  };
+}
 
 export const PERP_DERIVATIVES_MANIFEST: PluginManifest = {
   id: PLUGIN_PERP_DERIVATIVES_ID,
@@ -45,16 +83,16 @@ export const PERP_DERIVATIVES_MANIFEST: PluginManifest = {
       label: "OI Surge Threshold (%)",
       description: "Minimum single-step OI expansion % to emit an OI breakout signal.",
       defaultValue: DEFAULT_OI_SURGE_PCT,
-      min: assertDecimalStr("0.1"),
-      max: assertDecimalStr("100"),
+      min: MIN_OI_SURGE_PCT,
+      max: MAX_OI_SURGE_PCT,
     },
     fundingExtremeBps: {
       type: "decimal",
       label: "Funding Extreme (bps)",
       description: "Absolute funding rate in bps triggering crowded_funding_warning.",
       defaultValue: DEFAULT_FUNDING_EXTREME_BPS,
-      min: assertDecimalStr("0.5"),
-      max: assertDecimalStr("500"),
+      min: MIN_FUNDING_EXTREME_BPS,
+      max: MAX_FUNDING_EXTREME_BPS,
     },
   },
   seriesSchema: {
@@ -83,6 +121,26 @@ export const PERP_DERIVATIVES_MANIFEST: PluginManifest = {
       subpaneGroup: "ratio",
     },
   },
+  signalsSchema: {
+    oi_breakout_long: {
+      label: "OI Breakout Long",
+      direction: "bullish",
+      description:
+        "Single-step open interest USD expansion meets or exceeds oiSurgePct% on a bullish or flat closed bar.",
+    },
+    oi_breakout_short: {
+      label: "OI Breakout Short",
+      direction: "bearish",
+      description:
+        "Single-step open interest USD expansion meets or exceeds oiSurgePct% on a bearish closed bar.",
+    },
+    crowded_funding_warning: {
+      label: "Crowded Funding Warning",
+      direction: "neutral",
+      description:
+        "Absolute funding rate in bps meets or exceeds fundingExtremeBps (emits bearish when positive, bullish when negative).",
+    },
+  },
   dataRequirements: {
     requiresPerpetual: true,
     derivativeKinds: [
@@ -100,10 +158,16 @@ export const PERP_DERIVATIVES_MANIFEST: PluginManifest = {
 export const perpDerivativesPlugin: TalariaPlugin<PerpDerivativesParams, PluginComputedResult> = {
   manifest: PERP_DERIVATIVES_MANIFEST,
 
+  validateParams(params: PerpDerivativesParams = {}): void {
+    resolveAndValidateParams(params);
+  },
+
   compute(
     ctx: PluginReadonlyContext,
     params: PerpDerivativesParams = {},
   ): PluginComputedResult {
+    const { oiSurgePct, fundingExtremeBps } = resolveAndValidateParams(params);
+
     if (ctx.instrument.contractType === "spot") {
       return {
         series: {
@@ -116,11 +180,6 @@ export const perpDerivativesPlugin: TalariaPlugin<PerpDerivativesParams, PluginC
         signals: [],
       };
     }
-
-    const oiSurgePct = new FinDecimal(assertDecimalStr(params.oiSurgePct ?? DEFAULT_OI_SURGE_PCT));
-    const fundingExtremeBps = new FinDecimal(
-      assertDecimalStr(params.fundingExtremeBps ?? DEFAULT_FUNDING_EXTREME_BPS),
-    );
 
     const bars = ctx.bars
       .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)

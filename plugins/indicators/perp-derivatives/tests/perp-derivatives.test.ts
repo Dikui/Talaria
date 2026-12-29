@@ -96,6 +96,52 @@ describe("indicator.perp-derivatives", () => {
     expect(schema?.topTraderLsRatio?.subpaneGroup).toBe("ratio");
   });
 
+  it("declares complete signalsSchema entries matching emitted signals", () => {
+    const schema = perpDerivativesPlugin.manifest.signalsSchema;
+    expect(schema).toBeDefined();
+    expect(Object.keys(schema!).sort()).toEqual([
+      "crowded_funding_warning",
+      "oi_breakout_long",
+      "oi_breakout_short",
+    ]);
+    expect(schema?.oi_breakout_long?.direction).toBe("bullish");
+    expect(schema?.oi_breakout_short?.direction).toBe("bearish");
+    expect(schema?.crowded_funding_warning?.direction).toBe("neutral");
+    for (const spec of Object.values(schema!)) {
+      expect(spec.label.trim().length).toBeGreaterThan(0);
+      expect((spec.description ?? "").trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it("rejects out-of-range and negative parameters on direct compute() calls for perp and spot", () => {
+    const perpCtx = createPluginReadonlyContext(makePerpView("perpetual"));
+    const spotCtx = createPluginReadonlyContext(makePerpView("spot"));
+
+    for (const ctx of [perpCtx, spotCtx]) {
+      expect(() =>
+        perpDerivativesPlugin.compute(ctx, { oiSurgePct: assertDecimalStr("-1") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        perpDerivativesPlugin.compute(ctx, { oiSurgePct: assertDecimalStr("0.05") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        perpDerivativesPlugin.compute(ctx, { oiSurgePct: assertDecimalStr("101") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        perpDerivativesPlugin.compute(ctx, { fundingExtremeBps: assertDecimalStr("-5") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        perpDerivativesPlugin.compute(ctx, { fundingExtremeBps: assertDecimalStr("0.4") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        perpDerivativesPlugin.compute(ctx, { fundingExtremeBps: assertDecimalStr("501") }),
+      ).toThrow(RangeError);
+    }
+    expect(() =>
+      perpDerivativesPlugin.validateParams?.({ oiSurgePct: assertDecimalStr("0.1"), fundingExtremeBps: assertDecimalStr("500") }),
+    ).not.toThrow();
+  });
+
   it("ignores unclosed bars and derivatives with tsAvailable > cutoffTs (PIT invariance)", () => {
     const baseView = makePerpView("perpetual");
     const cutoffTs = baseView.bars[1]!.tsAvailable;

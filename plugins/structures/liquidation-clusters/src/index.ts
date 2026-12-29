@@ -22,8 +22,55 @@ const FinDecimal = Decimal.clone({
 });
 
 const DEFAULT_MAX_CLUSTERS = 2;
+const MIN_MAX_CLUSTERS = 1;
+const MAX_MAX_CLUSTERS = 5;
 const DEFAULT_BIN_WIDTH_PCT = assertDecimalStr("0.3");
+const MIN_BIN_WIDTH_PCT = assertDecimalStr("0.05");
+const MAX_BIN_WIDTH_PCT = assertDecimalStr("5");
 const DEFAULT_MMR = assertDecimalStr("0.004");
+const MIN_MMR = assertDecimalStr("0.001");
+const MAX_MMR = assertDecimalStr("0.05");
+
+function validateDecParam(
+  name: string,
+  raw: DecimalStr,
+  minStr: DecimalStr,
+  maxStr: DecimalStr,
+): InstanceType<typeof FinDecimal> {
+  const normalized = assertDecimalStr(raw);
+  const dec = new FinDecimal(normalized);
+  if (dec.lt(minStr) || dec.gt(maxStr)) {
+    throw new RangeError(`${name} must be between ${minStr} and ${maxStr}, got: ${normalized}`);
+  }
+  return dec;
+}
+
+function resolveAndValidateParams(params: LiquidationClustersParams = {}): {
+  readonly maxClustersPerSide: number;
+  readonly binWidthPct: InstanceType<typeof FinDecimal>;
+  readonly mmr: InstanceType<typeof FinDecimal>;
+} {
+  const maxClustersPerSide = params.maxClustersPerSide ?? DEFAULT_MAX_CLUSTERS;
+  if (
+    !Number.isInteger(maxClustersPerSide) ||
+    maxClustersPerSide < MIN_MAX_CLUSTERS ||
+    maxClustersPerSide > MAX_MAX_CLUSTERS
+  ) {
+    throw new RangeError(
+      `maxClustersPerSide must be an integer between ${MIN_MAX_CLUSTERS} and ${MAX_MAX_CLUSTERS}, got: ${maxClustersPerSide}`,
+    );
+  }
+  return {
+    maxClustersPerSide,
+    binWidthPct: validateDecParam(
+      "binWidthPct",
+      params.binWidthPct ?? DEFAULT_BIN_WIDTH_PCT,
+      MIN_BIN_WIDTH_PCT,
+      MAX_BIN_WIDTH_PCT,
+    ),
+    mmr: validateDecParam("mmr", params.mmr ?? DEFAULT_MMR, MIN_MMR, MAX_MMR),
+  };
+}
 
 const LEVERAGE_TIERS: ReadonlyArray<{
   readonly leverage: number;
@@ -49,24 +96,24 @@ export const LIQUIDATION_CLUSTERS_MANIFEST: PluginManifest = {
       label: "Max Clusters Per Side",
       description: "Maximum top liquidation clusters emitted above and below price.",
       defaultValue: DEFAULT_MAX_CLUSTERS,
-      min: 1,
-      max: 5,
+      min: MIN_MAX_CLUSTERS,
+      max: MAX_MAX_CLUSTERS,
     },
     binWidthPct: {
       type: "decimal",
       label: "Bin Width (%)",
       description: "Price bin width as a percentage of latest close price.",
       defaultValue: DEFAULT_BIN_WIDTH_PCT,
-      min: assertDecimalStr("0.05"),
-      max: assertDecimalStr("5"),
+      min: MIN_BIN_WIDTH_PCT,
+      max: MAX_BIN_WIDTH_PCT,
     },
     mmr: {
       type: "decimal",
       label: "Maintenance Margin Rate",
       description: "Assumed maintenance margin rate for liquidation projection.",
       defaultValue: DEFAULT_MMR,
-      min: assertDecimalStr("0.001"),
-      max: assertDecimalStr("0.05"),
+      min: MIN_MMR,
+      max: MAX_MMR,
     },
   },
   dataRequirements: {
@@ -188,22 +235,19 @@ export const liquidationClustersPlugin: TalariaPlugin<
 > = {
   manifest: LIQUIDATION_CLUSTERS_MANIFEST,
 
+  validateParams(params: LiquidationClustersParams = {}): void {
+    resolveAndValidateParams(params);
+  },
+
   compute(
     ctx: PluginReadonlyContext,
     params: LiquidationClustersParams = {},
   ): PluginComputedResult {
+    const { maxClustersPerSide, binWidthPct, mmr } = resolveAndValidateParams(params);
+
     if (ctx.instrument.contractType !== "perpetual") {
       return { overlays: [] };
     }
-
-    const maxClustersPerSide = params.maxClustersPerSide ?? DEFAULT_MAX_CLUSTERS;
-    if (!Number.isInteger(maxClustersPerSide) || maxClustersPerSide < 1 || maxClustersPerSide > 5) {
-      throw new RangeError(
-        `maxClustersPerSide must be an integer between 1 and 5, got: ${maxClustersPerSide}`,
-      );
-    }
-    const binWidthPct = new FinDecimal(assertDecimalStr(params.binWidthPct ?? DEFAULT_BIN_WIDTH_PCT));
-    const mmr = new FinDecimal(assertDecimalStr(params.mmr ?? DEFAULT_MMR));
 
     const bars = ctx.bars
       .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)

@@ -247,6 +247,36 @@ describe("BOS follow-through", () => {
     expect(observe(bars).overlays!.slice(0, 2)).toEqual(first.overlays);
   });
 
+  it("sorts unsorted visibleClosedBars before computing breaks, follow-through, and signals", () => {
+    const sorted = observe(bars);
+    const unsortedBars = [
+      bars[7]!,
+      bars[2]!,
+      bars[9]!,
+      bars[0]!,
+      bars[5]!,
+      bars[8]!,
+      bars[1]!,
+      bars[6]!,
+      bars[4]!,
+      bars[3]!,
+    ];
+    expect(observe(unsortedBars, bars[bars.length - 1]!.tsAvailable)).toEqual(sorted);
+
+    const breakUnsorted = [bars[5]!, bars[1]!, bars[4]!, bars[0]!, bars[3]!, bars[2]!];
+    expect(
+      bosChochPlugin.compute(createPluginReadonlyContext(makeView(breakUnsorted, bars[5]!.tsAvailable)), {
+        confirmBars: 1,
+        showFollowThrough: true,
+      }),
+    ).toEqual(
+      bosChochPlugin.compute(createPluginReadonlyContext(makeView(bars.slice(0, 6), bars[5]!.tsAvailable)), {
+        confirmBars: 1,
+        showFollowThrough: true,
+      }),
+    );
+  });
+
   it("leaves original signals intact, never annotates CHoCH and defaults to off", () => {
     const reversal = [...bars.slice(0, 8), makeBar(8, "109.9", "112", "86", "88")];
     const ctx = createPluginReadonlyContext(makeView(reversal));

@@ -1042,7 +1042,7 @@ function evaluateFibSignalsOnLatestBar(
       const coolStart = Math.max(0, priorFeatures.length - GP_COOLDOWN_BARS);
       for (let i = coolStart; i < priorFeatures.length; i += 1) {
         const recent = priorFeatures[i]!;
-        if (recent.tsEvent <= impulse.endPivot.tsEvent) continue;
+        if (recent.tsEvent <= impulse.endPivot.confirmEventTs) continue;
         const recentTol = recent.closeDec.abs().times(resolved.touchToleranceBps).dividedBy(TEN_THOUSAND);
         const recentGpLo = plan.gpLowerDec.minus(recentTol);
         const recentGpHi = plan.gpUpperDec.plus(recentTol);

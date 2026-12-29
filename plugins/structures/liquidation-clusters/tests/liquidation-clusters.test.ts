@@ -302,4 +302,47 @@ describe("structure.liquidation-clusters", () => {
 
     expect(leakyOut).toEqual(baseOut);
   });
+
+  it("rejects out-of-range and negative parameters on direct compute() calls for perp and non-perp", () => {
+    const perpCtx = createPluginReadonlyContext(makeView(false));
+    const spotView = makeView(false);
+    const spotCtx = createPluginReadonlyContext({
+      ...spotView,
+      instrument: { ...spotView.instrument, contractType: "spot" },
+    });
+
+    for (const ctx of [perpCtx, spotCtx]) {
+      expect(() =>
+        liquidationClustersPlugin.compute(ctx, { maxClustersPerSide: 0 }),
+      ).toThrow(RangeError);
+      expect(() =>
+        liquidationClustersPlugin.compute(ctx, { maxClustersPerSide: 6 }),
+      ).toThrow(RangeError);
+      expect(() =>
+        liquidationClustersPlugin.compute(ctx, { binWidthPct: assertDecimalStr("-0.1") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        liquidationClustersPlugin.compute(ctx, { binWidthPct: assertDecimalStr("0.04") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        liquidationClustersPlugin.compute(ctx, { binWidthPct: assertDecimalStr("5.1") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        liquidationClustersPlugin.compute(ctx, { mmr: assertDecimalStr("-0.01") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        liquidationClustersPlugin.compute(ctx, { mmr: assertDecimalStr("0.0005") }),
+      ).toThrow(RangeError);
+      expect(() =>
+        liquidationClustersPlugin.compute(ctx, { mmr: assertDecimalStr("0.06") }),
+      ).toThrow(RangeError);
+    }
+    expect(() =>
+      liquidationClustersPlugin.validateParams?.({
+        maxClustersPerSide: 5,
+        binWidthPct: assertDecimalStr("0.05"),
+        mmr: assertDecimalStr("0.05"),
+      }),
+    ).not.toThrow();
+  });
 });

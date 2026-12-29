@@ -304,6 +304,52 @@ describe("@talaria/plugin-auto-fibonacci", () => {
       gpCoolRes.signals?.some((s) => s.signalName === "fib_golden_pocket_touch_bullish"),
     ).toBe(false);
 
+    // Regression: a Golden Pocket touch on the confirmation bar itself (bar 10) must NOT
+    // suppress the first eligible signal on bar 11 (since bar 10 could not emit before confirmation),
+    // while a repeat touch on bar 12 IS suppressed by the post-confirmation cooldown.
+    const confirmBarTouchCandles: [string, string, string, string][] = [
+      ...baseBull.slice(0, 10),
+      ["365", "370", "207", "350"], // bar 10 confirms H=400 and dips into GP [205, 214.6]
+    ];
+    const confirmBarRes = runPlugin(makeBars(confirmBarTouchCandles), {
+      swingLeft: 2,
+      swingRight: 2,
+      minSwingAtrMult: assertDecimalStr("1"),
+    });
+    expect(
+      confirmBarRes.signals?.some((s) => s.signalName === "fib_golden_pocket_touch_bullish"),
+    ).toBe(false);
+
+    const postConfirmRes = runPlugin(
+      makeBars([...confirmBarTouchCandles, ["218", "225", "207", "220"]]),
+      {
+        swingLeft: 2,
+        swingRight: 2,
+        minSwingAtrMult: assertDecimalStr("1"),
+      },
+    );
+    expect(
+      postConfirmRes.signals?.some((s) => s.signalName === "fib_golden_pocket_touch_bullish"),
+    ).toBe(true);
+
+    const postConfirmCooldownRes = runPlugin(
+      makeBars([
+        ...confirmBarTouchCandles,
+        ["218", "225", "207", "220"],
+        ["220", "222", "208", "218"],
+      ]),
+      {
+        swingLeft: 2,
+        swingRight: 2,
+        minSwingAtrMult: assertDecimalStr("1"),
+      },
+    );
+    expect(
+      postConfirmCooldownRes.signals?.some(
+        (s) => s.signalName === "fib_golden_pocket_touch_bullish",
+      ),
+    ).toBe(false);
+
     // Bar 11 hits 1.272 extension (100 + 300*1.272 = 481.6) for the first time -> emits
     const extHit1Bars = makeBars([
       ...baseBull,

@@ -93,6 +93,20 @@ describe("@talaria/plugin-kagi-state", () => {
     expect(full.series?.kagiState?.slice(0, 5)).toEqual(prefix.series?.kagiState);
     expect(() => kagiStatePlugin.validateParams?.({ breakoutLevel: 4 })).toThrow(RangeError);
     expect(() => kagiStatePlugin.validateParams?.({ extremePivotCount: 3 })).toThrow(RangeError);
+
+    const directCtx = createPluginReadonlyContext(makeView(closes));
+    expect(() =>
+      kagiStatePlugin.compute(directCtx, { reversalFixed: assertDecimalStr("-1") }),
+    ).toThrow(RangeError);
+    expect(() =>
+      kagiStatePlugin.compute(directCtx, { reversalFixed: assertDecimalStr("0") }),
+    ).toThrow(RangeError);
+    expect(() =>
+      kagiStatePlugin.compute(directCtx, { reversalFixed: assertDecimalStr("0.0000005") }),
+    ).toThrow(RangeError);
+    expect(() =>
+      kagiStatePlugin.compute(directCtx, { reversalFixed: assertDecimalStr("1000001") }),
+    ).toThrow(RangeError);
   });
 
   it("handles 2,500+ alternating bars in linear time without quadratic degradation", () => {

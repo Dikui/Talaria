@@ -99,5 +99,19 @@ describe("@talaria/plugin-renko-state", () => {
     });
     expect(atrFull.series?.renkoTrend?.slice(0, 5)).toEqual(atrPrefix.series?.renkoTrend);
     expect(() => renkoStatePlugin.validateParams?.({ brickFixed: assertDecimalStr("0") })).toThrow(RangeError);
+
+    const directCtx = createPluginReadonlyContext(makeView(closes));
+    expect(() =>
+      renkoStatePlugin.compute(directCtx, { brickFixed: assertDecimalStr("-1") }),
+    ).toThrow(RangeError);
+    expect(() =>
+      renkoStatePlugin.compute(directCtx, { brickFixed: assertDecimalStr("0") }),
+    ).toThrow(RangeError);
+    expect(() =>
+      renkoStatePlugin.compute(directCtx, { brickFixed: assertDecimalStr("0.0000005") }),
+    ).toThrow(RangeError);
+    expect(() =>
+      renkoStatePlugin.compute(directCtx, { brickFixed: assertDecimalStr("1000001") }),
+    ).toThrow(RangeError);
   });
 });

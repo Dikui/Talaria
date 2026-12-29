@@ -70,11 +70,12 @@ function resolveParams(params: RenkoStateParams = {}): ResolvedRenkoParams {
 
   const brickPct = validateDec("brickPct", params.brickPct ?? DEFAULT_BRICK_PCT, "0.05", "20");
   const atrMult = validateDec("atrMult", params.atrMult ?? DEFAULT_ATR_MULT, "0.2", "5");
-  const brickFixedStr = assertDecimalStr(params.brickFixed ?? DEFAULT_BRICK_FIXED);
-  const brickFixed = new FinDecimal(brickFixedStr);
-  if (brickFixed.lte("0")) {
-    throw new RangeError(`brickFixed must be > 0, got: ${brickFixedStr}`);
-  }
+  const brickFixed = validateDec(
+    "brickFixed",
+    params.brickFixed ?? DEFAULT_BRICK_FIXED,
+    "0.000001",
+    "1000000",
+  );
 
   return { brickMode, brickPct, atrLength, atrMult, brickFixed };
 }

@@ -108,11 +108,12 @@ function resolveParams(params: KagiStateParams = {}): ResolvedKagiParams {
     "30",
   );
   const atrMult = validateDec("atrMult", params.atrMult ?? DEFAULT_ATR_MULT, "0.3", "5");
-  const fixedStr = assertDecimalStr(params.reversalFixed ?? DEFAULT_REVERSAL_FIXED);
-  const reversalFixed = new FinDecimal(fixedStr);
-  if (reversalFixed.lte("0")) {
-    throw new RangeError(`reversalFixed must be > 0, got: ${fixedStr}`);
-  }
+  const reversalFixed = validateDec(
+    "reversalFixed",
+    params.reversalFixed ?? DEFAULT_REVERSAL_FIXED,
+    "0.000001",
+    "1000000",
+  );
 
   return {
     reversalMode,

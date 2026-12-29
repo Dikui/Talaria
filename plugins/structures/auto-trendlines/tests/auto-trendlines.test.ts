@@ -549,4 +549,57 @@ describe("@talaria/plugin-auto-trendlines", () => {
       expect(res20.signals?.some((s) => s.signalName === "trendline_touch_support")).toBe(false);
     }
   });
+
+  it("does not suppress first post-confirmation touch signal due to unconfirmed or confirmation-bar touches", () => {
+    // Resistance through strict swing highs at bar 3 (100) and bar 9 (100), confirmed at bar 11.
+    // Bars 10 and 11 stay strictly below 100 (high = 99.5) so H2 remains valid, while 99.5 falls
+    // within touch tolerance (~1.0 ATR tolerance). Neither bar can emit before p2 is confirmed.
+    const baseCandles: [string, string, string, string][] = [
+      ["94", "96", "92", "95"], // 0
+      ["95", "97", "93", "96"], // 1
+      ["96", "98", "94", "97"], // 2
+      ["97", "100", "95", "98"], // 3: H1 = 100
+      ["98", "99", "94", "95"], // 4
+      ["95", "96", "92", "93"], // 5
+      ["93", "95", "91", "94"], // 6
+      ["94", "97", "92", "96"], // 7
+      ["96", "99", "94", "98"], // 8
+      ["98", "100", "95", "98"], // 9: H2 = 100
+      ["98", "99.5", "94", "95"], // 10: unconfirmed bar touches tolerance zone
+      ["95", "99.5", "93", "96"], // 11: confirms H2 and touches tolerance zone
+    ];
+    const params: AutoTrendlinesParams = {
+      engine: "pivot_clustered",
+      swingLeft: 2,
+      swingRight: 2,
+      islandAtrMult: assertDecimalStr("0"),
+      enableChannels: false,
+      toleranceAtrMult: assertDecimalStr("0.25"),
+    };
+
+    const atConfirm = runPlugin(makeBars(baseCandles), params);
+    expect(
+      atConfirm.signals?.some((s) => s.signalName === "trendline_touch_resistance"),
+    ).toBe(false);
+
+    const firstEligible = runPlugin(
+      makeBars([...baseCandles, ["96", "100.2", "95", "98"]]),
+      params,
+    );
+    expect(
+      firstEligible.signals?.some((s) => s.signalName === "trendline_touch_resistance"),
+    ).toBe(true);
+
+    const repeatTouch = runPlugin(
+      makeBars([
+        ...baseCandles,
+        ["96", "100.2", "95", "98"],
+        ["98", "100.1", "95", "97"],
+      ]),
+      params,
+    );
+    expect(
+      repeatTouch.signals?.some((s) => s.signalName === "trendline_touch_resistance"),
+    ).toBe(false);
+  });
 });
