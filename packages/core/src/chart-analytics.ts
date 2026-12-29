@@ -769,13 +769,15 @@ export function computeMarketDataSeries(input: {
       if (basis === null && markDec !== null && idxDec !== null) {
         basis = fmtExactDec(markDec.minus(idxDec));
       }
-      if (premDec !== null) {
-        basisBps = fmtFixedDec(premDec.times(BPS_FACTOR), 4);
-      } else if (markDec !== null && idxDec !== null && idxDec.gt(ZERO)) {
-        basisBps = fmtFixedDec(
-          markDec.minus(idxDec).dividedBy(idxDec).times(BPS_FACTOR),
-          4,
-        );
+      if (basisBps === null) {
+        if (premDec !== null) {
+          basisBps = fmtFixedDec(premDec.times(BPS_FACTOR), 4);
+        } else if (markDec !== null && idxDec !== null && idxDec.gt(ZERO)) {
+          basisBps = fmtFixedDec(
+            markDec.minus(idxDec).dividedBy(idxDec).times(BPS_FACTOR),
+            4,
+          );
+        }
       }
     }
 

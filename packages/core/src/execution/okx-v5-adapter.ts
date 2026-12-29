@@ -417,12 +417,39 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         );
       }
       const rawFilledContracts = first.accFillSz ?? first.fillSz;
-      const filledQty =
-        rawFilledContracts !== undefined &&
-        rawFilledContracts !== null &&
-        String(rawFilledContracts).trim() !== ""
-          ? okxContractsToCoins(normalizeApiDecimalStr(rawFilledContracts), request.instrument)
-          : request.qty;
+      if (
+        rawFilledContracts === undefined ||
+        rawFilledContracts === null ||
+        String(rawFilledContracts).trim() === ""
+      ) {
+        throw new Error(
+          "OKX MARKET order ack missing accFillSz/fillSz; refusing fake FILLED ack pending reconciliation",
+        );
+      }
+      const filledQty = okxContractsToCoins(
+        normalizeApiDecimalStr(rawFilledContracts),
+        request.instrument,
+      );
+      if (dec(filledQty).lte("0")) {
+        const stateStr = String(first.state ?? "").toLowerCase();
+        if (stateStr === "filled" || stateStr === "partially_filled") {
+          throw new Error(
+            `OKX MARKET order ack returned non-positive filledQty (${filledQty}) for state=${stateStr}; pending reconciliation`,
+          );
+        }
+        return {
+          clientOrderId: String(first.clOrdId ?? request.clientOrderId),
+          exchangeOrderId: first.ordId !== undefined ? String(first.ordId) : undefined,
+          attachStopAlgoOrderId:
+            first.attachAlgoId !== undefined ? String(first.attachAlgoId) : undefined,
+          status: "OPEN",
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: request.instrument.quoteAsset,
+          isMaker: false,
+          tsUtc: this.now(),
+        };
+      }
       const filledStatus = dec(filledQty).lt(dec(request.qty)) ? "PARTIALLY_FILLED" : "FILLED";
       return {
         clientOrderId: String(first.clOrdId ?? request.clientOrderId),
@@ -461,28 +488,65 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
     readonly isAlgo?: boolean;
   }): Promise<VenueCancelAck> {
     const instId = toOkxInstId(params.instrument);
-    if (params.isAlgo || params.algoOrderId) {
-      await this.requestJson("POST", "/api/v5/trade/cancel-algos", [
-        {
+    const isAlgo = Boolean(params.isAlgo || params.algoOrderId);
+    const rows = isAlgo
+      ? await this.requestJson<Record<string, unknown>[]>("POST", "/api/v5/trade/cancel-algos", [
+          {
+            instId,
+            ...(params.algoOrderId
+              ? { algoId: params.algoOrderId }
+              : { algoClOrdId: params.clientOrderId }),
+          },
+        ])
+      : await this.requestJson<Record<string, unknown>[]>("POST", "/api/v5/trade/cancel-order", {
           instId,
-          ...(params.algoOrderId
-            ? { algoId: params.algoOrderId }
-            : { algoClOrdId: params.clientOrderId }),
-        },
-      ]);
-    } else {
-      await this.requestJson("POST", "/api/v5/trade/cancel-order", {
-        instId,
-        ...(params.exchangeOrderId
-          ? { ordId: params.exchangeOrderId }
-          : { clOrdId: params.clientOrderId }),
-      });
+          ...(params.exchangeOrderId
+            ? { ordId: params.exchangeOrderId }
+            : { clOrdId: params.clientOrderId }),
+        });
+    if (!Array.isArray(rows) || rows.length === 0 || !rows[0]) {
+      throw new Error(
+        `OKX ${isAlgo ? "cancel-algos" : "cancel-order"} response missing required data row for ${params.clientOrderId}`,
+      );
     }
-    return {
+    const first = rows[0];
+    if (first.sCode === undefined || first.sCode === null || String(first.sCode).trim() === "") {
+      throw new Error(
+        `OKX ${isAlgo ? "cancel-algos" : "cancel-order"} response missing required sCode for ${params.clientOrderId}`,
+      );
+    }
+    const sCodeStr = String(first.sCode);
+    if (sCodeStr === "0") {
+      return {
+        clientOrderId: params.clientOrderId,
+        cancelled: true,
+        tsUtc: this.now(),
+      };
+    }
+    // Non-zero sCode: verify against queryOrder before treating order as already gone.
+    const verified = await this.queryOrder({
+      instrument: params.instrument,
       clientOrderId: params.clientOrderId,
-      cancelled: true,
-      tsUtc: this.now(),
-    };
+      isAlgo,
+    });
+    if (
+      verified === null ||
+      verified.status === "CANCELLED" ||
+      verified.status === "FILLED" ||
+      verified.status === "EXPIRED" ||
+      verified.status === "REJECTED"
+    ) {
+      return {
+        clientOrderId: params.clientOrderId,
+        cancelled: verified === null || verified.status === "CANCELLED",
+        tsUtc: this.now(),
+      };
+    }
+    const err = new Error(
+      `OKX ${isAlgo ? "cancel-algos" : "cancel-order"} failed for ${params.clientOrderId} (sCode=${sCodeStr}): ${String(first.sMsg || "cancel rejected")}; order remains ${verified.status}`,
+    ) as Error & { okxSCode?: string };
+    err.okxSCode = sCodeStr;
+    throw err;
   }
 
   async replaceStopOrder(params: {
@@ -499,34 +563,50 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
     readonly leverage: number;
     readonly tsUtc: number;
   }): Promise<VenueOrderAck> {
+    let oldStopCancelled = false;
     if (params.oldAlgoOrderId || params.oldClientOrderId) {
-      try {
-        await this.cancelOrder({
-          instrument: params.instrument,
-          clientOrderId: params.oldClientOrderId ?? "",
-          algoOrderId: params.oldAlgoOrderId,
-          isAlgo: true,
-        });
-      } catch {
-        // Ignore if already filled/cancelled
-      }
+      // Do NOT swallow cancel errors: ambiguous/failed cancel must block submitting a duplicate stop.
+      await this.cancelOrder({
+        instrument: params.instrument,
+        clientOrderId: params.oldClientOrderId ?? "",
+        algoOrderId: params.oldAlgoOrderId,
+        isAlgo: true,
+      });
+      oldStopCancelled = true;
     }
-    return this.submitOrder({
-      subAccountId: params.subAccountId,
-      roundId: params.roundId,
-      instrument: params.instrument,
-      clientOrderId: params.newClientOrderId,
-      side: params.side,
-      type: "STOP_MARKET",
-      purpose: "HARD_STOP",
-      qty: params.qty,
-      stopPrice: params.stopPrice,
-      reduceOnly: true,
-      postOnly: false,
-      marginMode: params.marginMode,
-      leverage: params.leverage,
-      tsUtc: params.tsUtc,
-    });
+    try {
+      const ack = await this.submitOrder({
+        subAccountId: params.subAccountId,
+        roundId: params.roundId,
+        instrument: params.instrument,
+        clientOrderId: params.newClientOrderId,
+        side: params.side,
+        type: "STOP_MARKET",
+        purpose: "HARD_STOP",
+        qty: params.qty,
+        stopPrice: params.stopPrice,
+        reduceOnly: true,
+        postOnly: false,
+        marginMode: params.marginMode,
+        leverage: params.leverage,
+        tsUtc: params.tsUtc,
+      });
+      if (
+        oldStopCancelled &&
+        (ack.status === "REJECTED" ||
+          ack.status === "CANCELLED" ||
+          ack.status === "EXPIRED" ||
+          ack.status === "UNKNOWN")
+      ) {
+        return { ...ack, oldStopCancelled: true };
+      }
+      return ack;
+    } catch (error) {
+      if (oldStopCancelled && error && typeof error === "object") {
+        (error as { oldStopCancelled?: boolean }).oldStopCancelled = true;
+      }
+      throw error;
+    }
   }
 
   async queryOrder(params: {
@@ -542,7 +622,14 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           `/api/v5/trade/order-algo?instId=${encodeURIComponent(instId)}&algoClOrdId=${encodeURIComponent(params.clientOrderId)}`,
         );
         const first = rows[0];
-        if (!first) return null;
+        if (!first) {
+          throw new Error(
+            `OKX order-algo query returned empty data without explicit 51603 for ${params.clientOrderId}; treating as ambiguous`,
+          );
+        }
+        if (first.sCode !== undefined && String(first.sCode) === "51603") {
+          return null;
+        }
         return {
           clientOrderId: String(first.algoClOrdId ?? params.clientOrderId),
           algoOrderId: first.algoId !== undefined ? String(first.algoId) : undefined,
@@ -564,7 +651,14 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         `/api/v5/trade/order?instId=${encodeURIComponent(instId)}&clOrdId=${encodeURIComponent(params.clientOrderId)}`,
       );
       const first = rows[0];
-      if (!first) return null;
+      if (!first) {
+        throw new Error(
+          `OKX order query returned empty data without explicit 51603 for ${params.clientOrderId}; treating as ambiguous`,
+        );
+      }
+      if (first.sCode !== undefined && String(first.sCode) === "51603") {
+        return null;
+      }
       return {
         clientOrderId: String(first.clOrdId ?? params.clientOrderId),
         exchangeOrderId: first.ordId !== undefined ? String(first.ordId) : undefined,
@@ -587,8 +681,8 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
       };
     } catch (error) {
-      const okxCode = (error as { readonly okxCode?: unknown } | null)?.okxCode;
-      if (okxCode === "51603") {
+      const errObj = error as { readonly okxCode?: unknown; readonly okxSCode?: unknown } | null;
+      if (errObj?.okxCode === "51603" || errObj?.okxSCode === "51603") {
         return null;
       }
       throw error;

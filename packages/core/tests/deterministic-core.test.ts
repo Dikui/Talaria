@@ -1749,7 +1749,10 @@ describe("DeterministicCore", () => {
 
     const emptyState = await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
     expect(emptyState.seriesByPlugin).toEqual({});
-    expect(recordedCalls).toHaveLength(0);
+    // H16: sunken climateSummary and marketDataSeries are computed even with 0 enabled plugins
+    expect(emptyState.climateSummary).toBeDefined();
+    expect(emptyState.marketDataSeries).toBeDefined();
+    recordedCalls.length = 0;
 
     await core.setPluginConfig({
       pluginId: "structure.pure-ohlcv",
@@ -2160,7 +2163,10 @@ describe("DeterministicCore", () => {
     const defaultState = await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
     expect(defaultState.seriesByPlugin).toEqual({});
     expect(defaultState.overlays).toEqual([]);
-    expect(recordedCalls).toHaveLength(0);
+    // H16: sunken climateSummary and marketDataSeries are computed even with 0 enabled plugins
+    expect(defaultState.climateSummary).toBeDefined();
+    expect(defaultState.marketDataSeries).toBeDefined();
+    recordedCalls.length = 0;
     expect(core.collectPluginContext()).toEqual([
       {
         pluginId: "structure.unconfigured-default",

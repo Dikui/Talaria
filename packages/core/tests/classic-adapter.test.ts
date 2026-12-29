@@ -229,8 +229,11 @@ describe("Classic Indicator Core Adapter & Multi-Instance Snapshot/Replay", () =
       bars[28]!.tsAvailable,
     );
     expect(idleState.seriesByPlugin).toEqual({});
-    expect(df.pitQueries).toHaveLength(0);
+    // H16: sunken climateSummary and marketDataSeries remain computed with 0 enabled plugins
+    expect(idleState.climateSummary).toBeDefined();
+    expect(idleState.marketDataSeries).toBeDefined();
     expect(emaSpy).not.toHaveBeenCalled();
+    df.pitQueries.length = 0;
 
     // 2. Closed-bar tick with no enabled classic studies executes 0 classic computes
     df.bars.push(bars[29]!);

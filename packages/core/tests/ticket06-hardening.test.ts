@@ -775,6 +775,8 @@ describe("Ticket 06 — live lock, execution hardening, archive promotion, alert
       price: "60000",
       source: "bar_close",
       tsAvailable: 1_700_000_002_000,
+      tsEvent: 1_700_000_001_000,
+      timeframe: "1m",
     });
 
     await engine.processDerivativeRecord({

@@ -1646,11 +1646,15 @@ describe("Add-on protection", () => {
     await bar("110");
     // Simulate a transport failure at the venue boundary during stop replacement.
     engine.paperAdapter.replaceStopOrder = async () => { throw new Error("venue timeout"); };
-    await expect(engine.intervene({
+    const receipt = await engine.intervene({
       commandId: "timeout", subAccountId: round.subAccountId, roundId: round.roundId,
       kind: "TIGHTEN_STOP", newStopLossPrice: assertDecimalStr("108"),
       basedOnLedgerSeq: engine.ledger.getCurrentSeq(), actorId: "human", tsUtc: now(),
-    })).rejects.toThrow("venue timeout");
+    });
+    expect(receipt.status).toBe("REJECTED");
+    expect(receipt.message).toContain("INTERVENTION_UNKNOWN");
+    expect(receipt.message).toContain("venue timeout");
+    expect(engine.ledger.getInterventionIntent("timeout")?.phase).toBe("UNKNOWN");
     expectDeniedWithCode(await add("110", "108"), "ADD_ON_STOP_UNCONFIRMED");
   });
 

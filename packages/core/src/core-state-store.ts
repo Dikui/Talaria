@@ -1281,13 +1281,10 @@ export class CoreStateStore {
         throw new CrossSourceMutationError(parsed.overlayId, existing.source, parsed.source);
       }
 
-      if (parsed.source === "HUMAN" && parsed.lineage.length > 0) {
-        const lastParentId = parsed.lineage[parsed.lineage.length - 1]!.parentOverlayId;
-        const parent = this.getOverlay(lastParentId);
-        if (parent && parent.source !== "HUMAN" && parent.active) {
-          this.saveRevision({
-            ...parent, active: false, updatedTs: parsed.updatedTs,
-          }, parent, "人工创建新版本");
+      for (const link of parsed.lineage) {
+        const parent = this.getOverlay(link.parentOverlayId);
+        if (parent && parent.source !== parsed.source) {
+          throw new CrossSourceMutationError(parent.overlayId, parent.source, parsed.source);
         }
       }
 
@@ -1295,6 +1292,7 @@ export class CoreStateStore {
         ? ChartOverlaySchema.parse({
             ...parsed,
             createdTs: existing.createdTs,
+            updatedTs: Math.max(existing.updatedTs + 1, parsed.updatedTs),
           })
         : parsed;
       return this.saveRevision(toWrite, existing);
@@ -1687,6 +1685,9 @@ export class CoreStateStore {
           ? parsed.triggerOnce
           : existing?.triggerOnce === true;
       const { triggerOnce: _ignoredTriggerOnce, ...parsedBase } = parsed;
+      const nextUpdatedTs = existing
+        ? Math.max(existing.updatedTs + 1, parsed.updatedTs)
+        : parsed.updatedTs;
       const toWrite = AlertRuleSchema.parse({
         ...parsedBase,
         source: resolvedSource,
@@ -1694,6 +1695,7 @@ export class CoreStateStore {
         enabled: resolvedEnabled,
         ...(resolvedTriggerOnce ? { triggerOnce: true } : {}),
         createdTs: existing?.createdTs ?? parsed.createdTs,
+        updatedTs: nextUpdatedTs,
         ...(parsed.snapshotId !== undefined
           ? { snapshotId: parsed.snapshotId }
           : existing?.snapshotId !== undefined
@@ -1746,7 +1748,7 @@ export class CoreStateStore {
         source: existingSource,
         status: nextStatus,
         enabled: nextStatus === "active",
-        updatedTs,
+        updatedTs: Math.max(existing.updatedTs + 1, updatedTs),
       });
       this.writeAlertRuleRow(updated, existingSource, nextStatus);
       return updated;
@@ -1815,7 +1817,7 @@ export class CoreStateStore {
         source: existingSource,
         status: "deactivated",
         enabled: false,
-        updatedTs: params.deactivatedTs,
+        updatedTs: Math.max(latestRule.updatedTs + 1, params.deactivatedTs),
       });
       this.writeAlertRuleRow(deactivated, existingSource, "deactivated");
       return {

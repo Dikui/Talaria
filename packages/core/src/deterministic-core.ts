@@ -480,6 +480,7 @@ export class DeterministicCore implements DeterministicCorePort {
   private readonly foundationUnsubscribers: Array<() => void> = [];
   private executionRoundUnsubscribe: (() => void) | null = null;
   private lastActiveRoundInstrumentKey = "";
+  private readonly archivedRoundInstruments = new Set<string>();
   private readonly enableMarketScanner: boolean;
   private scannerConfig: ScannerConfig;
   private latestCandidatePool: DynamicCandidatePool;
@@ -575,13 +576,36 @@ export class DeterministicCore implements DeterministicCorePort {
         if (this.isClosed || event.type !== "execution.round_updated" || !this.executionEngine) {
           return;
         }
-        const nextKey = [...this.executionEngine.listActiveRoundInstruments()].sort().join(",");
-        if (nextKey !== this.lastActiveRoundInstrumentKey) {
-          this.lastActiveRoundInstrumentKey = nextKey;
+        const activeInstruments = [...this.executionEngine.listActiveRoundInstruments()].sort();
+        const nextKey = activeInstruments.join(",");
+        const hasUnpromoted = activeInstruments.some(
+          (id) =>
+            this.dataFoundation.instruments.get(id) !== null &&
+            (!this.archivedRoundInstruments.has(id) ||
+              this.dataFoundation.isArchivedInstrument?.(id) === false),
+        );
+        if (nextKey !== this.lastActiveRoundInstrumentKey || hasUnpromoted) {
           queueMicrotask(() => {
             if (!this.isClosed) {
-              void this.promoteActiveRoundInstruments().catch(() => {});
-              void this.refreshManagedStreams().catch(() => {});
+              void this.promoteActiveRoundInstruments()
+                .then(async (result) => {
+                  const shouldRefresh =
+                    nextKey !== this.lastActiveRoundInstrumentKey || result.promoted.length > 0;
+                  if (shouldRefresh) {
+                    await this.refreshManagedStreams();
+                    this.lastActiveRoundInstrumentKey = nextKey;
+                  }
+                })
+                .catch((error) => {
+                  this.healthReporter.reportAnomaly({
+                    code: "ACTIVE_ROUND_STREAM_REFRESH_FAILED",
+                    category: "storage",
+                    severity: "warn",
+                    sourceLayer: "core",
+                    message: `Failed to promote/refresh active round streams: ${error instanceof Error ? error.message : String(error)}`,
+                    ts: this.now(),
+                  });
+                });
             }
           });
         }
@@ -784,8 +808,8 @@ export class DeterministicCore implements DeterministicCorePort {
         await this.dataFoundation.promoteToArchivedDataset?.(instrumentId, "pinned_collector");
       }
     }
-    const activeRoundInstruments = await this.promoteActiveRoundInstruments();
-    if (pinned.length > 0 || activeRoundInstruments.length > 0) {
+    const activeRoundPromotion = await this.promoteActiveRoundInstruments();
+    if (pinned.length > 0 || activeRoundPromotion.active.length > 0) {
       await this.refreshManagedStreams();
     }
     this.scannerConfig = this.store.getScannerConfig();
@@ -2183,6 +2207,16 @@ export class DeterministicCore implements DeterministicCorePort {
         }
       }
 
+      const persistedFrozenTfs = new Set<Timeframe>([
+        ...(snapshot.frozenExtraTimeframes ?? []),
+        ...(baseView.frozenExtraTimeframes ?? []),
+      ]);
+      for (const frozenTf of persistedFrozenTfs) {
+        if (frozenTf !== timeframe) {
+          extraTimeframesSet.add(frozenTf);
+        }
+      }
+
       const limitBars = Math.max(baseView.bars.length, this.defaultLimitBars);
       const view = await this.attachExtraTimeframeBars(
         baseView,
@@ -2273,8 +2307,32 @@ export class DeterministicCore implements DeterministicCorePort {
       }
 
       const aggregatedSignals = computeAggregatedSignals(signals);
+      const paired = resolvePairedCounterpartInstrument(
+        baseView.instrument,
+        this.dataFoundation.instruments.list(),
+      );
+      const persistedPairedSpotId =
+        baseView.pairedSpotInstrumentId ?? snapshot.pairedSpotInstrumentId;
+      const persistedPairedSpotBars =
+        baseView.pairedSpotBars ?? snapshot.pairedSpotBars;
+      const effectivePairedSpotId = persistedPairedSpotId ?? paired.pairedSpotInstrumentId;
+      const effectiveSpotBars =
+        persistedPairedSpotBars ?? (paired.activeIsSpot ? view.bars : undefined);
+      if (
+        baseView.instrument.contractType === "perpetual" &&
+        paired.peer &&
+        persistedPairedSpotBars === undefined
+      ) {
+        pluginWarnings.push(
+          `Incomplete reproducibility: snapshot '${snapshot.snapshotId}' lacks persisted pairedSpotBars for '${paired.peer.instrumentId}'.`,
+        );
+      }
       const marketDataSeries = computeMarketDataSeries({
         bars: view.bars,
+        ...(effectiveSpotBars !== undefined ? { spotBars: effectiveSpotBars } : {}),
+        ...(effectivePairedSpotId !== undefined
+          ? { pairedSpotInstrumentId: effectivePairedSpotId }
+          : {}),
         derivatives: view.derivatives,
         timeframe,
         contractType: baseView.instrument.contractType,
@@ -2282,6 +2340,8 @@ export class DeterministicCore implements DeterministicCorePort {
       const climateSummary = this.computeReplayClimateSummary(
         view,
         seriesByPlugin["indicator.market-regime"],
+        effectivePairedSpotId,
+        effectiveSpotBars,
       );
       const hasExtraBars =
         view.extraTimeframeBars !== undefined &&
@@ -2389,34 +2449,175 @@ export class DeterministicCore implements DeterministicCorePort {
     });
   }
 
-  private async promoteActiveRoundInstruments(): Promise<readonly string[]> {
+  private async promoteActiveRoundInstruments(): Promise<{
+    readonly active: readonly string[];
+    readonly promoted: readonly string[];
+    readonly failed: readonly string[];
+  }> {
     const activeRoundInstruments = this.executionEngine?.listActiveRoundInstruments() ?? [];
+    const promoted: string[] = [];
+    const failed: string[] = [];
     for (const instrumentId of activeRoundInstruments) {
-      if (
-        this.dataFoundation.instruments.get(instrumentId) &&
-        !this.dataFoundation.isArchivedInstrument?.(instrumentId)
-      ) {
-        await this.dataFoundation.promoteToArchivedDataset?.(instrumentId, "position_round");
+      if (!this.dataFoundation.instruments.get(instrumentId)) {
+        continue;
+      }
+      const isArchivedNow = this.dataFoundation.isArchivedInstrument?.(instrumentId);
+      if (isArchivedNow === true) {
+        this.archivedRoundInstruments.add(instrumentId);
+        continue;
+      }
+      if (isArchivedNow === false) {
+        this.archivedRoundInstruments.delete(instrumentId);
+      }
+      if (this.archivedRoundInstruments.has(instrumentId)) {
+        continue;
+      }
+      try {
+        const ok = await this.dataFoundation.promoteToArchivedDataset?.(
+          instrumentId,
+          "position_round",
+        );
+        if (ok === true || (ok === undefined && this.dataFoundation.promoteToArchivedDataset === undefined)) {
+          this.archivedRoundInstruments.add(instrumentId);
+          promoted.push(instrumentId);
+        } else if (this.dataFoundation.isArchivedInstrument?.(instrumentId) === true) {
+          this.archivedRoundInstruments.add(instrumentId);
+          promoted.push(instrumentId);
+        }
+      } catch (error) {
+        failed.push(instrumentId);
+        this.healthReporter.reportAnomaly({
+          code: "ARCHIVE_PROMOTION_FAILED",
+          category: "storage",
+          severity: "warn",
+          sourceLayer: "core",
+          instrumentId,
+          message: `Failed to promote active round instrument '${instrumentId}' to archived dataset: ${error instanceof Error ? error.message : String(error)}`,
+          ts: this.now(),
+        });
       }
     }
-    return activeRoundInstruments;
+    return { active: activeRoundInstruments, promoted, failed };
+  }
+
+  private async buildSnapshotAnalyticsFreezeOptions(params: {
+    readonly instrumentId: string;
+    readonly timeframe: Timeframe;
+    readonly cutoffTs: number;
+    readonly limitBars: number;
+    readonly freezeView: PointInTimeView | null;
+  }): Promise<
+    Pick<
+      FreezeEvidenceSnapshotOptions,
+      "extraTimeframeBars" | "frozenExtraTimeframes" | "pairedSpotInstrumentId" | "pairedSpotBars"
+    >
+  > {
+    const { instrumentId, timeframe, cutoffTs, limitBars, freezeView } = params;
+    const activeInstrument =
+      freezeView?.instrument ?? this.dataFoundation.instruments.get(instrumentId) ?? null;
+    const extraTimeframeBars: Partial<Record<Timeframe, readonly BarRecord[]>> = {
+      ...(freezeView?.extraTimeframeBars ?? {}),
+    };
+    const frozenTfSet = new Set<Timeframe>(Object.keys(extraTimeframeBars) as Timeframe[]);
+    for (const hudTf of CLIMATE_HUD_TIMEFRAMES) {
+      if (hudTf !== timeframe) {
+        frozenTfSet.add(hudTf);
+      }
+    }
+    for (const extraTf of frozenTfSet) {
+      if (extraTf === timeframe || extraTimeframeBars[extraTf] !== undefined) {
+        continue;
+      }
+      try {
+        const res = await this.dataFoundation.queryPit({
+          instrumentId,
+          timeframe: extraTf,
+          cutoffTs,
+          limitBars: Math.max(limitBars, 120),
+          includeDerivatives: false,
+          strictCutoff: true,
+          localOnly: true,
+        });
+        extraTimeframeBars[extraTf] = res.bars;
+      } catch {
+        extraTimeframeBars[extraTf] = [];
+      }
+    }
+    const frozenExtraTimeframes = Array.from(frozenTfSet).filter((tf) => tf !== timeframe);
+
+    let pairedSpotInstrumentId: string | undefined;
+    let pairedSpotBars: readonly BarRecord[] | undefined;
+    if (activeInstrument) {
+      const paired = resolvePairedCounterpartInstrument(
+        activeInstrument,
+        this.dataFoundation.instruments.list(),
+      );
+      if (paired.activeIsSpot) {
+        pairedSpotInstrumentId = activeInstrument.instrumentId;
+        if (freezeView) {
+          pairedSpotBars = freezeView.bars.filter(
+            (bar) =>
+              bar.isClosed &&
+              bar.instrumentId === activeInstrument.instrumentId &&
+              bar.tsAvailable <= cutoffTs,
+          );
+        }
+      } else if (paired.peer) {
+        pairedSpotInstrumentId = paired.peer.instrumentId;
+        try {
+          const peerView = await this.dataFoundation.queryPit({
+            instrumentId: paired.peer.instrumentId,
+            timeframe,
+            cutoffTs,
+            limitBars,
+            includeDerivatives: false,
+            strictCutoff: true,
+            localOnly: true,
+          });
+          pairedSpotBars = peerView.bars.filter(
+            (bar) =>
+              bar.isClosed &&
+              bar.instrumentId === paired.peer!.instrumentId &&
+              bar.tsAvailable <= cutoffTs,
+          );
+        } catch {
+          pairedSpotBars = [];
+        }
+      }
+    }
+
+    return {
+      ...(Object.keys(extraTimeframeBars).length > 0 ? { extraTimeframeBars } : {}),
+      ...(frozenExtraTimeframes.length > 0 ? { frozenExtraTimeframes } : {}),
+      ...(pairedSpotInstrumentId !== undefined ? { pairedSpotInstrumentId } : {}),
+      ...(pairedSpotBars !== undefined ? { pairedSpotBars } : {}),
+    };
   }
 
   private computeReplayClimateSummary(
     view: PointInTimeView,
     activeTfRegimePoints: readonly CoreIndicatorPoint[] | undefined,
+    pairedSpotInstrumentIdOverride?: string,
+    pairedSpotBars?: readonly BarRecord[],
   ): ClimateSummaryProjection {
     const activeInstrument = view.instrument;
     const paired = resolvePairedCounterpartInstrument(
       activeInstrument,
       this.dataFoundation.instruments.list(),
     );
+    const effectivePairedSpotId = pairedSpotInstrumentIdOverride ?? paired.pairedSpotInstrumentId;
     const regimePlugin = this.registry.get("indicator.market-regime");
     const timeframes: ClimateTimeframeInput[] = CLIMATE_HUD_TIMEFRAMES.map((tf) => {
       const activeBars =
         tf === view.timeframe
           ? view.bars
           : (view.extraTimeframeBars?.[tf] ?? []);
+      const spotBars =
+        tf === view.timeframe
+          ? (pairedSpotBars ?? (paired.activeIsSpot ? activeBars : undefined))
+          : undefined;
+      const perpBars =
+        tf === view.timeframe && !paired.activeIsSpot ? activeBars : undefined;
       let regimePoints = tf === view.timeframe ? activeTfRegimePoints : undefined;
       if (regimePoints === undefined && regimePlugin && activeBars.length > 0) {
         try {
@@ -2435,14 +2636,16 @@ export class DeterministicCore implements DeterministicCorePort {
       return {
         timeframe: tf,
         activeBars,
+        ...(spotBars !== undefined ? { spotBars } : {}),
+        ...(perpBars !== undefined ? { perpBars } : {}),
         ...(regimePoints !== undefined ? { regimePoints } : {}),
       };
     });
     return computeClimateSummary({
       instrumentId: activeInstrument.instrumentId,
       cutoffTs: view.cutoffTs,
-      ...(paired.pairedSpotInstrumentId !== undefined
-        ? { pairedSpotInstrumentId: paired.pairedSpotInstrumentId }
+      ...(effectivePairedSpotId !== undefined
+        ? { pairedSpotInstrumentId: effectivePairedSpotId }
         : {}),
       timeframes,
     });
@@ -2484,10 +2687,9 @@ export class DeterministicCore implements DeterministicCorePort {
       }
     };
 
-    const peerBarsForActiveTf =
-      includeClimate && paired.peer
-        ? await queryLocalBarsSafe(paired.peer.instrumentId, view.timeframe, limitBars)
-        : [];
+    const peerBarsForActiveTf = paired.peer
+      ? await queryLocalBarsSafe(paired.peer.instrumentId, view.timeframe, limitBars)
+      : [];
     const spotBarsForMarketData = paired.activeIsSpot ? view.bars : peerBarsForActiveTf;
 
     const marketDataSeries = computeMarketDataSeries({
@@ -2648,6 +2850,71 @@ export class DeterministicCore implements DeterministicCorePort {
       options,
     );
     return projection;
+  }
+
+  private async buildEmptyChartStateWithAnalytics(
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs: number,
+    options: ChartStateOptions,
+  ): Promise<{
+    readonly projection: ChartStateProjection;
+    readonly evaluatedView: PointInTimeView | null;
+  }> {
+    const shouldComputeRichAnalytics =
+      (options.pluginIds === undefined &&
+        options.instances === undefined &&
+        !options.persistOverlays) ||
+      options.includeClimate === true;
+    const includeClimate =
+      options.includeClimate ?? (!options.persistOverlays && shouldComputeRichAnalytics);
+    let evaluatedView: PointInTimeView | null = null;
+    let richAnalytics: {
+      readonly climateSummary?: ClimateSummaryProjection;
+      readonly marketDataSeries: MarketDataSeriesProjection;
+    } | null = null;
+    if (shouldComputeRichAnalytics) {
+      const limitBars = options.limitBars ?? this.defaultLimitBars;
+      evaluatedView = await this.dataFoundation.queryPit({
+        instrumentId,
+        timeframe,
+        cutoffTs,
+        limitBars,
+        includeDerivatives: options.includeDerivatives ?? true,
+        ...(options.strictCutoff ? { strictCutoff: true } : {}),
+        ...(options.localOnly ? { localOnly: true } : {}),
+      });
+      richAnalytics = await this.computeLiveSunkenAnalytics({
+        view: evaluatedView,
+        limitBars,
+        activeTfRegimePoints: undefined,
+        includeClimate,
+      });
+    }
+    return {
+      projection: {
+        instrumentId,
+        timeframe,
+        cutoffTs,
+        seriesByPlugin: {},
+        seriesMetaByPlugin: {},
+        instances: [],
+        seriesByInstance: {},
+        seriesMetaByInstance: {},
+        overlays: [],
+        signals: [],
+        aggregatedSignals: [],
+        ...(richAnalytics
+          ? {
+              ...(richAnalytics.climateSummary
+                ? { climateSummary: richAnalytics.climateSummary }
+                : {}),
+              marketDataSeries: richAnalytics.marketDataSeries,
+            }
+          : {}),
+      },
+      evaluatedView,
+    };
   }
 
   private async computeChartStateWithView(
@@ -2845,22 +3112,7 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     if (enabledPlugins.length === 0) {
-      return {
-        projection: {
-          instrumentId,
-          timeframe,
-          cutoffTs,
-          seriesByPlugin: {},
-          seriesMetaByPlugin: {},
-          instances: [],
-          seriesByInstance: {},
-          seriesMetaByInstance: {},
-          overlays: [],
-          signals: [],
-          aggregatedSignals: [],
-        },
-        evaluatedView: null,
-      };
+      return this.buildEmptyChartStateWithAnalytics(instrumentId, timeframe, cutoffTs, options);
     }
 
     const extraTimeframesSet = new Set<Timeframe>();
@@ -2895,22 +3147,7 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     if (computablePlugins.length === 0) {
-      return {
-        projection: {
-          instrumentId,
-          timeframe,
-          cutoffTs,
-          seriesByPlugin: {},
-          seriesMetaByPlugin: {},
-          instances: [],
-          seriesByInstance: {},
-          seriesMetaByInstance: {},
-          overlays: [],
-          signals: [],
-          aggregatedSignals: [],
-        },
-        evaluatedView: null,
-      };
+      return this.buildEmptyChartStateWithAnalytics(instrumentId, timeframe, cutoffTs, options);
     }
 
     const limitBars = options.limitBars ?? this.defaultLimitBars;
@@ -3075,14 +3312,15 @@ export class DeterministicCore implements DeterministicCorePort {
       options.pluginIds === undefined && options.instances === undefined;
     const includeClimate =
       options.includeClimate ?? (!options.persistOverlays && shouldComputeRichAnalytics);
-    const richAnalytics = shouldComputeRichAnalytics
-      ? await this.computeLiveSunkenAnalytics({
-          view,
-          limitBars,
-          activeTfRegimePoints: seriesByPlugin["indicator.market-regime"],
-          includeClimate,
-        })
-      : null;
+    const richAnalytics =
+      shouldComputeRichAnalytics || options.includeClimate === true
+        ? await this.computeLiveSunkenAnalytics({
+            view,
+            limitBars,
+            activeTfRegimePoints: seriesByPlugin["indicator.market-regime"],
+            includeClimate,
+          })
+        : null;
 
     return {
       projection: {
@@ -3509,15 +3747,23 @@ export class DeterministicCore implements DeterministicCorePort {
         (match.pluginId !== undefined && extraSignalPluginIdSet.has(match.pluginId)
           ? extraEvaluatedView
           : mainEvaluatedView);
+      const alertLimitBars =
+        freezeView && freezeView.bars.length > 0
+          ? freezeView.bars.length
+          : this.defaultLimitBars;
+      const analyticsFreezeOpts = await this.buildSnapshotAnalyticsFreezeOptions({
+        instrumentId: tick.instrumentId,
+        timeframe: tick.timeframe,
+        cutoffTs: tick.tsAvailable,
+        limitBars: alertLimitBars,
+        freezeView,
+      });
       const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         {
           instrumentId: tick.instrumentId,
           timeframe: tick.timeframe,
           cutoffTs: tick.tsAvailable,
-          limitBars:
-            freezeView && freezeView.bars.length > 0
-              ? freezeView.bars.length
-              : this.defaultLimitBars,
+          limitBars: alertLimitBars,
           includeDerivatives:
             freezeView !== null
               ? freezeView.derivatives.length > 0 ||
@@ -3529,9 +3775,7 @@ export class DeterministicCore implements DeterministicCorePort {
         {
           pluginContext,
           ...(freezeView ? { evaluatedView: freezeView } : {}),
-          ...(freezeView?.extraTimeframeBars
-            ? { extraTimeframeBars: freezeView.extraTimeframeBars }
-            : {}),
+          ...analyticsFreezeOpts,
         },
       );
 
@@ -3764,17 +4008,25 @@ export class DeterministicCore implements DeterministicCorePort {
         (match.pluginId !== undefined && extraSignalPluginIdSet.has(match.pluginId)
           ? extraEvaluatedView
           : mainEvaluatedView);
+      const wlLimitBars =
+        freezeView && freezeView.bars.length > 0
+          ? freezeView.bars.length
+          : Math.min(this.defaultLimitBars, 300);
       let snapshot: EvidenceSnapshot;
       try {
+        const analyticsFreezeOpts = await this.buildSnapshotAnalyticsFreezeOptions({
+          instrumentId: tick.instrumentId,
+          timeframe: tick.timeframe,
+          cutoffTs: tick.tsAvailable,
+          limitBars: wlLimitBars,
+          freezeView,
+        });
         snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
           {
             instrumentId: tick.instrumentId,
             timeframe: tick.timeframe,
             cutoffTs: tick.tsAvailable,
-            limitBars:
-              freezeView && freezeView.bars.length > 0
-                ? freezeView.bars.length
-                : Math.min(this.defaultLimitBars, 300),
+            limitBars: wlLimitBars,
             includeDerivatives:
               freezeView !== null
                 ? freezeView.derivatives.length > 0 ||
@@ -3787,13 +4039,20 @@ export class DeterministicCore implements DeterministicCorePort {
           {
             pluginContext,
             ...(freezeView ? { evaluatedView: freezeView } : {}),
-            ...(freezeView?.extraTimeframeBars
-              ? { extraTimeframeBars: freezeView.extraTimeframeBars }
-              : {}),
+            ...analyticsFreezeOpts,
           },
         );
-      } catch {
+      } catch (error) {
         this.watchlistAlertAggregator.cancelReservation(reservation);
+        this.healthReporter.reportAnomaly({
+          code: "WATCHLIST_ALERT_SNAPSHOT_FAILED",
+          category: "storage",
+          severity: "warn",
+          sourceLayer: "core",
+          instrumentId: tick.instrumentId,
+          message: `Failed to freeze snapshot for watchlist alert '${rule.watchlistAlertId}': ${error instanceof Error ? error.message : String(error)}`,
+          ts: this.now(),
+        });
         continue;
       }
 

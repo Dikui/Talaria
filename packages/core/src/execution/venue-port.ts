@@ -57,6 +57,8 @@ export interface VenueOrderAck {
   readonly isMaker: boolean;
   readonly slippageCost?: DecimalStr;
   readonly rejectReason?: string;
+  /** True when replaceStopOrder confirmed the old stop was cancelled before the new stop failed. */
+  readonly oldStopCancelled?: boolean;
   readonly tsUtc: number;
 }
 
@@ -368,25 +370,43 @@ export class PaperExecutionAdapter implements ExecutionVenuePort {
     readonly leverage: number;
     readonly tsUtc: number;
   }): Promise<VenueOrderAck> {
+    let oldStopDeleted = false;
     if (params.oldClientOrderId) {
-      this.openOrders.delete(params.oldClientOrderId);
+      oldStopDeleted = this.openOrders.delete(params.oldClientOrderId);
     }
-    return this.submitOrder({
-      subAccountId: params.subAccountId,
-      roundId: params.roundId,
-      instrument: params.instrument,
-      clientOrderId: params.newClientOrderId,
-      side: params.side,
-      type: "STOP_MARKET",
-      purpose: "HARD_STOP",
-      qty: params.qty,
-      stopPrice: params.stopPrice,
-      reduceOnly: true,
-      postOnly: false,
-      marginMode: params.marginMode,
-      leverage: params.leverage,
-      tsUtc: params.tsUtc,
-    });
+    try {
+      const ack = await this.submitOrder({
+        subAccountId: params.subAccountId,
+        roundId: params.roundId,
+        instrument: params.instrument,
+        clientOrderId: params.newClientOrderId,
+        side: params.side,
+        type: "STOP_MARKET",
+        purpose: "HARD_STOP",
+        qty: params.qty,
+        stopPrice: params.stopPrice,
+        reduceOnly: true,
+        postOnly: false,
+        marginMode: params.marginMode,
+        leverage: params.leverage,
+        tsUtc: params.tsUtc,
+      });
+      if (
+        oldStopDeleted &&
+        (ack.status === "REJECTED" ||
+          ack.status === "CANCELLED" ||
+          ack.status === "EXPIRED" ||
+          ack.status === "UNKNOWN")
+      ) {
+        return { ...ack, oldStopCancelled: true };
+      }
+      return ack;
+    } catch (error) {
+      if (oldStopDeleted && error && typeof error === "object") {
+        (error as { oldStopCancelled?: boolean }).oldStopCancelled = true;
+      }
+      throw error;
+    }
   }
 
   onMarketBar(bar: BarRecord, tsUtc: number): readonly PaperFillEvent[] {

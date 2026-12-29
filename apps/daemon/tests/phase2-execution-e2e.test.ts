@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  assertDecimalStr,
   type AgentReplaySessionRecord,
   type AuditRecord,
   type BacktestJobRecord,
@@ -218,6 +219,17 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     });
     expect(submitRes.status).toBe(201);
     const draft = (await submitRes.json()) as ProposalDraft;
+
+    // H08: MARKET approval requires a fresh independent quote (not the frozen snapshot close)
+    const quoteTs = Date.now();
+    await activeDaemon.core.executionEngine!.processDerivativeRecord({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "mark_price",
+      value: assertDecimalStr(latestClose),
+      tsEvent: quoteTs,
+      tsAvailable: quoteTs,
+      revision: 0,
+    });
 
     // Human approves trade_plan
     const reviewRes = await fetch(`${baseUrl}/api/drafts/${draft.draftId}/review`, {
@@ -509,6 +521,17 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     });
     expect(agentApprove.status).toBe(403);
 
+    // H08: MARKET approval requires a fresh independent quote (not the frozen snapshot close)
+    const approveQuoteTs = Date.now();
+    await daemon.core.executionEngine!.processDerivativeRecord({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "mark_price",
+      value: assertDecimalStr(latestClose),
+      tsEvent: approveQuoteTs,
+      tsAvailable: approveQuoteTs,
+      revision: 0,
+    });
+
     // 4. HUMAN approves -> PaperExecutionAdapter fills -> REDUCE_RATIO(50%) -> MOVE_TO_BREAKEVEN -> CLOSE_ALL
     const approveRes = await fetch(`${baseUrl}/api/drafts/${draft.draftId}/review`, {
       method: "POST",
@@ -556,6 +579,15 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
         volume: "50" as never,
         isClosed: true,
       },
+    });
+    const profitQuoteTs = Date.now();
+    await daemon.core.executionEngine!.processDerivativeRecord({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "mark_price",
+      value: assertDecimalStr(profitTickPrice),
+      tsEvent: profitQuoteTs,
+      tsAvailable: profitQuoteTs,
+      revision: 0,
     });
 
     const refreshSeq = async () => {
@@ -783,6 +815,17 @@ describe("Phase 2B Daemon Execution & Backtest E2E", () => {
     const latestClose = snapCall.data.view.bars.at(-1)?.close ?? "50000";
     const slPrice = (Number(latestClose) * 0.98).toFixed(1);
     const tpPrice = (Number(latestClose) * 1.04).toFixed(1);
+
+    // H08: MARKET autonomous execution requires a fresh independent quote
+    const openQuoteTs = Date.now();
+    await daemon.core.executionEngine!.processDerivativeRecord({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "mark_price",
+      value: assertDecimalStr(latestClose),
+      tsEvent: openQuoteTs,
+      tsAvailable: openQuoteTs,
+      revision: 0,
+    });
 
     const openCall = await callMcpToolJson<{
       executionResult: { round: { roundId: string; ledgerSeq: number } };

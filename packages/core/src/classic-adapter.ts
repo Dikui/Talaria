@@ -194,7 +194,13 @@ export function createClassicIndicatorPlugin(spec: ClassicIndicatorSpec): Classi
     ): PluginComputedResult {
       // Strictly evaluate on closed PIT bars only; never read unclosed forming bars.
       const closedBars: readonly BarRecord[] = ctx.bars
-        .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+        .filter(
+          (bar) =>
+            bar.isClosed &&
+            (ctx.useSourceTsAvailable
+              ? (bar.sourceTsAvailable ?? bar.tsAvailable)
+              : bar.tsAvailable) <= ctx.cutoffTs,
+        )
         .slice()
         .sort((a, b) => a.tsEvent - b.tsEvent);
 

@@ -546,6 +546,8 @@ export class PositionRoundMachine {
     readonly subAccount: SubAccountConfig;
     readonly markPrice: DecimalStr;
     readonly accountEquity: DecimalStr;
+    readonly allowLiveTrading?: boolean;
+    readonly deferFinalReceipt?: boolean;
   }): {
     readonly receipt: ExecutionInterventionReceipt;
     readonly exitOrderSpec?: {
@@ -554,11 +556,53 @@ export class PositionRoundMachine {
     };
     readonly cancelPendingEntryOrders?: boolean;
     readonly stopUpdated?: boolean;
+    readonly deferredIntent?: boolean;
+    readonly previousRound?: PositionRound;
   } {
-    const { intervention, instrument, subAccount, markPrice, accountEquity } = params;
+    const {
+      intervention,
+      instrument,
+      subAccount,
+      markPrice,
+      accountEquity,
+      allowLiveTrading,
+      deferFinalReceipt,
+    } = params;
+    const existingIntent = this.ledger.getInterventionIntent(intervention.commandId);
+    if (existingIntent) {
+      if (existingIntent.receipt) {
+        return { receipt: existingIntent.receipt };
+      }
+      if (existingIntent.phase === "PENDING" || existingIntent.phase === "UNKNOWN") {
+        return {
+          receipt: {
+            commandId: intervention.commandId,
+            roundId: existingIntent.roundId,
+            kind: intervention.kind,
+            status: "REJECTED",
+            message: `INTERVENTION_${existingIntent.phase}: ${existingIntent.message ?? "intervention awaiting venue outcome; reconcile first"}`,
+            ledgerSeq: this.ledger.getCurrentSeq(),
+            ...(existingIntent.previousRound ? { round: existingIntent.previousRound } : {}),
+          },
+        };
+      }
+    }
     const existingReceipt = this.ledger.getInterventionReceipt(intervention.commandId);
     if (existingReceipt) {
       return { receipt: existingReceipt };
+    }
+
+    if (allowLiveTrading === false && subAccount.mode === "live") {
+      return {
+        receipt: {
+          commandId: intervention.commandId,
+          roundId: intervention.roundId,
+          kind: intervention.kind,
+          status: "REJECTED",
+          message: `LIVE_TRADING_DISABLED: live intervention is disabled (allowLiveTrading=false) for sub-account '${subAccount.subAccountId}'`,
+          ledgerSeq: this.ledger.getCurrentSeq(),
+        },
+      };
     }
 
     const round = this.ledger.getRound(intervention.roundId);
@@ -572,6 +616,15 @@ export class PositionRoundMachine {
         ledgerSeq: this.ledger.getCurrentSeq(),
       };
       this.ledger.saveInterventionReceipt(subAccount.subAccountId, receipt, intervention.tsUtc);
+      this.ledger.saveInterventionIntent({
+        commandId: intervention.commandId,
+        subAccountId: subAccount.subAccountId,
+        roundId: intervention.roundId,
+        phase: "COMMAND_STALE",
+        receipt,
+        message: receipt.message,
+        tsUtc: intervention.tsUtc,
+      });
       return { receipt };
     }
 
@@ -590,6 +643,15 @@ export class PositionRoundMachine {
         round,
       };
       this.ledger.saveInterventionReceipt(subAccount.subAccountId, receipt, intervention.tsUtc);
+      this.ledger.saveInterventionIntent({
+        commandId: intervention.commandId,
+        subAccountId: subAccount.subAccountId,
+        roundId: round.roundId,
+        phase: "COMMAND_STALE",
+        receipt,
+        message: receipt.message,
+        tsUtc: intervention.tsUtc,
+      });
       return { receipt };
     }
 
@@ -604,6 +666,15 @@ export class PositionRoundMachine {
         round,
       };
       this.ledger.saveInterventionReceipt(subAccount.subAccountId, receipt, intervention.tsUtc);
+      this.ledger.saveInterventionIntent({
+        commandId: intervention.commandId,
+        subAccountId: subAccount.subAccountId,
+        roundId: round.roundId,
+        phase: "COMMAND_STALE",
+        receipt,
+        message: receipt.message,
+        tsUtc: intervention.tsUtc,
+      });
       return { receipt };
     }
 
@@ -615,7 +686,32 @@ export class PositionRoundMachine {
         readonly stopUpdated?: boolean;
       },
     ) => {
+      const requiresVenueAction = Boolean(
+        extra?.exitOrderSpec || extra?.cancelPendingEntryOrders || extra?.stopUpdated,
+      );
+      if (deferFinalReceipt && receipt.status === "APPLIED" && requiresVenueAction) {
+        this.ledger.saveInterventionIntent({
+          commandId: receipt.commandId,
+          subAccountId: subAccount.subAccountId,
+          roundId: receipt.roundId,
+          phase: "PENDING",
+          previousRound: round,
+          message: receipt.message,
+          tsUtc: intervention.tsUtc,
+        });
+        return { receipt, ...extra, deferredIntent: true, previousRound: round };
+      }
       this.ledger.saveInterventionReceipt(subAccount.subAccountId, receipt, intervention.tsUtc);
+      this.ledger.saveInterventionIntent({
+        commandId: receipt.commandId,
+        subAccountId: subAccount.subAccountId,
+        roundId: receipt.roundId,
+        phase: receipt.status,
+        receipt,
+        previousRound: round,
+        message: receipt.message,
+        tsUtc: intervention.tsUtc,
+      });
       return { receipt, ...extra };
     };
 

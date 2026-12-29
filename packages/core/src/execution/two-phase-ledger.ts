@@ -33,6 +33,25 @@ import {
 import { dec, fmtDec, ZERO_DEC } from "./decimal-math.js";
 import { journalAttribution } from "./trade-journal.js";
 
+export type InterventionIntentPhase =
+  | "PENDING"
+  | "UNKNOWN"
+  | "APPLIED"
+  | "REJECTED"
+  | "NOOP"
+  | "COMMAND_STALE";
+
+export interface InterventionIntentRecord {
+  readonly commandId: string;
+  readonly subAccountId: string;
+  readonly roundId: string;
+  readonly phase: InterventionIntentPhase;
+  readonly receipt?: ExecutionInterventionReceipt;
+  readonly previousRound?: PositionRound;
+  readonly message?: string;
+  readonly tsUtc: number;
+}
+
 export interface TwoPhaseLedgerOptions {
   readonly dbPath?: string;
 }
@@ -283,6 +302,17 @@ export class TwoPhaseLedger {
         sub_account_id TEXT NOT NULL,
         round_id TEXT NOT NULL,
         receipt_json TEXT NOT NULL,
+        ts_utc INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS execution_intervention_intents (
+        command_id TEXT PRIMARY KEY,
+        sub_account_id TEXT NOT NULL,
+        round_id TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        receipt_json TEXT,
+        previous_round_json TEXT,
+        message TEXT,
         ts_utc INTEGER NOT NULL
       );
 
@@ -1322,6 +1352,16 @@ export class TwoPhaseLedger {
     return rows.map((r) => ExecutionOrderSchema.parse(JSON.parse(r.payload_json)));
   }
 
+  getNextOrderLegSeq(roundId: string, purpose: ExecutionOrder["purpose"]): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM execution_orders
+         WHERE round_id = ? AND json_extract(payload_json, '$.purpose') = ?`,
+      )
+      .get(roundId, purpose) as { cnt: number } | undefined;
+    return typeof row?.cnt === "number" ? row.cnt : 0;
+  }
+
   countEntryOrdersSince(subAccountId: string, sinceTs: number): number {
     const rows = this.db
       .prepare(
@@ -1395,8 +1435,11 @@ export class TwoPhaseLedger {
     this.db
       .prepare(
         `
-        INSERT OR IGNORE INTO execution_interventions (command_id, sub_account_id, round_id, receipt_json, ts_utc)
+        INSERT INTO execution_interventions (command_id, sub_account_id, round_id, receipt_json, ts_utc)
         VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(command_id) DO UPDATE SET
+          receipt_json = excluded.receipt_json,
+          ts_utc = excluded.ts_utc
       `,
       )
       .run(receipt.commandId, subAccountId, receipt.roundId, JSON.stringify(receipt), tsUtc);
@@ -1408,6 +1451,70 @@ export class TwoPhaseLedger {
       .prepare("SELECT receipt_json FROM execution_interventions WHERE command_id = ?")
       .get(commandId) as { receipt_json: string } | undefined;
     return row ? ExecutionInterventionReceiptSchema.parse(JSON.parse(row.receipt_json)) : null;
+  }
+
+  saveInterventionIntent(intent: InterventionIntentRecord): InterventionIntentRecord {
+    this.db
+      .prepare(
+        `
+        INSERT INTO execution_intervention_intents (
+          command_id, sub_account_id, round_id, phase, receipt_json, previous_round_json, message, ts_utc
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(command_id) DO UPDATE SET
+          phase = excluded.phase,
+          receipt_json = excluded.receipt_json,
+          previous_round_json = COALESCE(excluded.previous_round_json, execution_intervention_intents.previous_round_json),
+          message = excluded.message,
+          ts_utc = excluded.ts_utc
+      `,
+      )
+      .run(
+        intent.commandId,
+        intent.subAccountId,
+        intent.roundId,
+        intent.phase,
+        intent.receipt ? JSON.stringify(ExecutionInterventionReceiptSchema.parse(intent.receipt)) : null,
+        intent.previousRound ? JSON.stringify(PositionRoundSchema.parse(intent.previousRound)) : null,
+        intent.message ?? null,
+        intent.tsUtc,
+      );
+    return intent;
+  }
+
+  getInterventionIntent(commandId: string): InterventionIntentRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT command_id, sub_account_id, round_id, phase, receipt_json, previous_round_json, message, ts_utc
+         FROM execution_intervention_intents WHERE command_id = ?`,
+      )
+      .get(commandId) as
+      | {
+          command_id: string;
+          sub_account_id: string;
+          round_id: string;
+          phase: InterventionIntentPhase;
+          receipt_json: string | null;
+          previous_round_json: string | null;
+          message: string | null;
+          ts_utc: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      commandId: row.command_id,
+      subAccountId: row.sub_account_id,
+      roundId: row.round_id,
+      phase: row.phase,
+      ...(row.receipt_json
+        ? { receipt: ExecutionInterventionReceiptSchema.parse(JSON.parse(row.receipt_json)) }
+        : {}),
+      ...(row.previous_round_json
+        ? { previousRound: PositionRoundSchema.parse(JSON.parse(row.previous_round_json)) }
+        : {}),
+      ...(row.message !== null ? { message: row.message } : {}),
+      tsUtc: row.ts_utc,
+    };
   }
 
   saveJournalEntry(entryInput: TradeJournalEntry): TradeJournalEntry {
