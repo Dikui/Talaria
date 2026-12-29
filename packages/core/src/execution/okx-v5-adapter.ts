@@ -80,6 +80,76 @@ function toOkxInstId(instrument: Instrument): string {
     : `${base}-${quote}`;
 }
 
+function parseOkxAlgoRowFields(
+  row: Record<string, unknown>,
+  orderRef: string,
+  nowTs: number,
+): {
+  readonly side: OrderSide;
+  readonly qtyContracts: DecimalStr;
+  readonly stopPrice: DecimalStr;
+  readonly type: OrderType;
+  readonly reduceOnly: boolean;
+  readonly updatedTs: number;
+} {
+  const rawSide = typeof row.side === "string" ? row.side.trim().toUpperCase() : "";
+  if (rawSide !== "BUY" && rawSide !== "SELL") {
+    throw new Error(
+      `OKX algo order row has missing or invalid side '${String(row.side ?? "")}' for ${orderRef}`,
+    );
+  }
+  if (row.sz === undefined || row.sz === null || String(row.sz).trim() === "") {
+    throw new Error(`OKX algo order row missing sz for ${orderRef}`);
+  }
+  const qtyContracts = normalizeApiDecimalStr(row.sz);
+  if (!dec(qtyContracts).gt("0")) {
+    throw new Error(`OKX algo order row has non-positive sz=${qtyContracts} for ${orderRef}`);
+  }
+  const hasTriggerPx =
+    row.triggerPx !== undefined && row.triggerPx !== null && String(row.triggerPx).trim() !== "";
+  const hasSlPx =
+    row.slTriggerPx !== undefined &&
+    row.slTriggerPx !== null &&
+    String(row.slTriggerPx).trim() !== "";
+  const hasTpPx =
+    row.tpTriggerPx !== undefined &&
+    row.tpTriggerPx !== null &&
+    String(row.tpTriggerPx).trim() !== "";
+  const rawTrigger = hasTriggerPx
+    ? row.triggerPx
+    : hasSlPx
+      ? row.slTriggerPx
+      : hasTpPx
+        ? row.tpTriggerPx
+        : undefined;
+  if (rawTrigger === undefined) {
+    throw new Error(`OKX algo order row missing trigger price for ${orderRef}`);
+  }
+  const stopPrice = normalizeApiDecimalStr(rawTrigger);
+  if (!dec(stopPrice).gt("0")) {
+    throw new Error(
+      `OKX algo order row has non-positive trigger price=${stopPrice} for ${orderRef}`,
+    );
+  }
+  const ordTypeLower = typeof row.ordType === "string" ? row.ordType.trim().toLowerCase() : "";
+  if (ordTypeLower !== "" && ordTypeLower !== "conditional" && ordTypeLower !== "trigger") {
+    throw new Error(
+      `OKX algo order row has unsupported ordType='${String(row.ordType)}' for ${orderRef}`,
+    );
+  }
+  const type: OrderType =
+    hasTpPx && !hasSlPx && !hasTriggerPx ? "TAKE_PROFIT_MARKET" : "STOP_MARKET";
+  const updatedTs = row.uTime ? Number.parseInt(String(row.uTime), 10) : nowTs;
+  return {
+    side: rawSide,
+    qtyContracts,
+    stopPrice,
+    type,
+    reduceOnly: row.reduceOnly === true || row.reduceOnly === "true",
+    updatedTs: Number.isFinite(updatedTs) ? updatedTs : nowTs,
+  };
+}
+
 function mapOkxState(state: string): ExecutionOrderStatus {
   switch (state.toLowerCase()) {
     case "live":
@@ -757,6 +827,14 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           `OKX ${label} query returned inconsistent state=FILLED with filledQty=${filledContracts} != sz=${qtyContracts} for ${orderRef}`,
         );
       }
+      if (
+        status === "PARTIALLY_FILLED" &&
+        (!dec(filledContracts).gt("0") || !dec(filledContracts).lt(dec(qtyContracts)))
+      ) {
+        throw new Error(
+          `OKX ${label} query returned inconsistent state=PARTIALLY_FILLED with filledQty=${filledContracts} for sz=${qtyContracts} (${orderRef})`,
+        );
+      }
     };
 
     try {
@@ -782,10 +860,11 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           return null;
         }
         const rawAlgoFill = first.actualSz ?? first.accFillSz ?? first.fillSz;
-        const rawAlgoSz = first.sz;
+        const algoRef = params.clientOrderId || params.algoOrderId || "<empty>";
+        const algoFields = parseOkxAlgoRowFields(first, algoRef, this.now());
         const hasFillField =
           rawAlgoFill !== undefined && rawAlgoFill !== null && String(rawAlgoFill).trim() !== "";
-        const qtyContracts = parseRequiredNonNegDecimal(rawAlgoSz, "sz", params.clientOrderId);
+        const qtyContracts = algoFields.qtyContracts;
         const filledContracts = hasFillField
           ? parseRequiredNonNegDecimal(rawAlgoFill, "accFillSz/fillSz", params.clientOrderId)
           : ZERO_DEC;
@@ -811,22 +890,21 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           }
           avgFillPrice = parsedPx;
         }
-        const updatedTs = first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now();
         return {
           clientOrderId: validated.clientOrderId,
           ...(validated.venueId ? { algoOrderId: validated.venueId } : {}),
           instrumentId: params.instrument.instrumentId,
           symbol: params.instrument.symbol,
-          side: String(first.side ?? "sell").toUpperCase() === "BUY" ? "BUY" : "SELL",
-          type: "STOP_MARKET",
+          side: algoFields.side,
+          type: algoFields.type,
           isAlgo: true,
           status: validated.status,
           qty: okxContractsToCoins(qtyContracts, params.instrument),
           filledQty,
           ...(avgFillPrice ? { avgFillPrice } : {}),
-          stopPrice: normalizeApiDecimalStr(first.triggerPx ?? first.slTriggerPx ?? first.tpTriggerPx ?? "0"),
-          reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
-          updatedTs: Number.isFinite(updatedTs) ? updatedTs : this.now(),
+          stopPrice: algoFields.stopPrice,
+          reduceOnly: algoFields.reduceOnly,
+          updatedTs: algoFields.updatedTs,
         };
       }
       const orderQuery =
@@ -978,65 +1056,21 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           `OKX orders-algo-pending row instId mismatch: expected ${expectedInstId ?? "<non-empty>"}, got ${instId || "<missing>"}`,
         );
       }
-      const rawSide = typeof first.side === "string" ? first.side.trim().toUpperCase() : "";
-      if (rawSide !== "BUY" && rawSide !== "SELL") {
-        throw new Error(`OKX orders-algo-pending row has invalid side '${String(first.side ?? "")}' for ${algoId ?? clientOrderId}`);
-      }
-      if (first.sz === undefined || first.sz === null || String(first.sz).trim() === "") {
-        throw new Error(`OKX orders-algo-pending row missing sz for ${algoId ?? clientOrderId}`);
-      }
-      const qtyContracts = normalizeApiDecimalStr(first.sz);
-      if (!dec(qtyContracts).gt("0")) {
-        throw new Error(`OKX orders-algo-pending row has non-positive sz=${qtyContracts} for ${algoId ?? clientOrderId}`);
-      }
-      const hasTriggerPx =
-        first.triggerPx !== undefined && first.triggerPx !== null && String(first.triggerPx).trim() !== "";
-      const hasSlPx =
-        first.slTriggerPx !== undefined && first.slTriggerPx !== null && String(first.slTriggerPx).trim() !== "";
-      const hasTpPx =
-        first.tpTriggerPx !== undefined && first.tpTriggerPx !== null && String(first.tpTriggerPx).trim() !== "";
-      const rawTrigger = hasTriggerPx
-        ? first.triggerPx
-        : hasSlPx
-          ? first.slTriggerPx
-          : hasTpPx
-            ? first.tpTriggerPx
-            : undefined;
-      if (rawTrigger === undefined) {
-        throw new Error(`OKX orders-algo-pending row missing trigger price for ${algoId ?? clientOrderId}`);
-      }
-      const stopPrice = normalizeApiDecimalStr(rawTrigger);
-      if (!dec(stopPrice).gt("0")) {
-        throw new Error(`OKX orders-algo-pending row has non-positive trigger price=${stopPrice} for ${algoId ?? clientOrderId}`);
-      }
-      const ordTypeLower =
-        typeof first.ordType === "string" ? first.ordType.trim().toLowerCase() : "";
-      if (
-        ordTypeLower !== "" &&
-        ordTypeLower !== "conditional" &&
-        ordTypeLower !== "trigger"
-      ) {
-        throw new Error(
-          `OKX orders-algo-pending row has unsupported ordType='${first.ordType}' for ${algoId ?? clientOrderId}`,
-        );
-      }
-      const inferredType: OrderType =
-        hasTpPx && !hasSlPx && !hasTriggerPx ? "TAKE_PROFIT_MARKET" : "STOP_MARKET";
-      const updatedTs = first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now();
+      const algoFields = parseOkxAlgoRowFields(first, algoId ?? clientOrderId, this.now());
       out.push({
         clientOrderId,
         ...(algoId ? { algoOrderId: algoId } : {}),
         instrumentId: instrument?.instrumentId ?? this.symbolToInstrumentId(instId),
         symbol: instrument?.symbol ?? instId,
-        side: rawSide,
-        type: inferredType,
+        side: algoFields.side,
+        type: algoFields.type,
         isAlgo: true,
         status: mapOkxState(String(first.state ?? "live")),
-        qty: okxContractsToCoins(qtyContracts, instrument),
+        qty: okxContractsToCoins(algoFields.qtyContracts, instrument),
         filledQty: ZERO_DEC,
-        stopPrice,
-        reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
-        updatedTs: Number.isFinite(updatedTs) ? updatedTs : this.now(),
+        stopPrice: algoFields.stopPrice,
+        reduceOnly: algoFields.reduceOnly,
+        updatedTs: algoFields.updatedTs,
       });
     }
     return out;

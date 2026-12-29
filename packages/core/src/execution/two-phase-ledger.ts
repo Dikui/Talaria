@@ -1274,6 +1274,16 @@ export class TwoPhaseLedger {
 
   saveRound(roundInput: PositionRound, updatedTs: number): PositionRound {
     const round = PositionRoundSchema.parse(roundInput);
+    const existing = this.getRound(round.roundId);
+    if (
+      existing &&
+      (existing.status === "CLOSED" || existing.status === "LIQUIDATED") &&
+      round.status !== existing.status
+    ) {
+      throw new Error(
+        `ROUND_TERMINAL_IMMUTABLE: cannot transition round ${round.roundId} from terminal state ${existing.status} to ${round.status}`,
+      );
+    }
     this.db
       .prepare(
         `

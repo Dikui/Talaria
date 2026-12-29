@@ -671,6 +671,8 @@ describe("Wave 5B remediation regressions", () => {
                   instId: "BTC-USDT-SWAP",
                   algoId: "algo-old",
                   algoClOrdId: "old-sl",
+                  side: "sell",
+                  slTriggerPx: "49000",
                   state: "filled",
                   sz: "10",
                   actualSz: "10",

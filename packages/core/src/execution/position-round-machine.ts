@@ -551,6 +551,12 @@ export class PositionRoundMachine {
     readonly accountEquity: DecimalStr;
     readonly allowLiveTrading?: boolean;
     readonly deferFinalReceipt?: boolean;
+    readonly preBoundStop?: {
+      readonly stopClientOrderId: string;
+      readonly pendingStopOrderId: string;
+      readonly previousStopClientOrderId?: string;
+      readonly previousVenueStopOrderId?: string;
+    };
   }): {
     readonly receipt: ExecutionInterventionReceipt;
     readonly exitOrderSpec?: {
@@ -561,6 +567,7 @@ export class PositionRoundMachine {
     readonly stopUpdated?: boolean;
     readonly deferredIntent?: boolean;
     readonly previousRound?: PositionRound;
+    readonly pendingStopOrder?: ExecutionOrder;
   } {
     const {
       intervention,
@@ -570,6 +577,7 @@ export class PositionRoundMachine {
       accountEquity,
       allowLiveTrading,
       deferFinalReceipt,
+      preBoundStop,
     } = params;
     const existingIntent = this.ledger.getInterventionIntent(intervention.commandId);
     if (existingIntent) {
@@ -709,11 +717,45 @@ export class PositionRoundMachine {
         const existingHardStop = extra?.stopUpdated
           ? this.ledger
               .listOrders({ roundId: round.roundId, activeOnly: true })
-              .find((o) => o.purpose === "HARD_STOP")
+              .find((o) => o.purpose === "HARD_STOP" && o.status !== "PENDING_SUBMIT")
           : undefined;
-        // Persist pre-intervention snapshot + PENDING intent + transitional round atomically,
-        // writing the intent BEFORE the transitional round row.
+        const previousStopClientOrderId =
+          preBoundStop?.previousStopClientOrderId ?? existingHardStop?.clientOrderId;
+        const previousVenueStopOrderId =
+          preBoundStop?.previousVenueStopOrderId ?? round.venueStopOrderId;
+        let pendingStopOrder: ExecutionOrder | undefined;
+        if (
+          extra?.stopUpdated &&
+          transitionalRound &&
+          dec(transitionalRound.currentQty).gt("0") &&
+          preBoundStop
+        ) {
+          pendingStopOrder = {
+            orderId: preBoundStop.pendingStopOrderId,
+            clientOrderId: preBoundStop.stopClientOrderId,
+            subAccountId: transitionalRound.subAccountId,
+            roundId: transitionalRound.roundId,
+            instrumentId: transitionalRound.instrumentId,
+            side: transitionalRound.direction === "long" ? "SELL" : "BUY",
+            type: "STOP_MARKET",
+            purpose: "HARD_STOP",
+            status: "PENDING_SUBMIT",
+            stopPrice: transitionalRound.stopLossPrice,
+            requestedQty: transitionalRound.currentQty,
+            filledQty: ZERO_DEC,
+            fee: ZERO_DEC,
+            feeAsset: instrument.quoteAsset,
+            reduceOnly: true,
+            postOnly: false,
+            createdTs: intervention.tsUtc,
+            updatedTs: intervention.tsUtc,
+          };
+        }
+        // Persist pre-intervention snapshot + bound pending stop + PENDING intent + transitional round atomically.
         this.ledger.runInTransaction(() => {
+          if (pendingStopOrder) {
+            this.ledger.saveOrder(pendingStopOrder);
+          }
           this.ledger.saveInterventionIntent({
             commandId: receipt.commandId,
             subAccountId: subAccount.subAccountId,
@@ -730,11 +772,10 @@ export class PositionRoundMachine {
                 : {}),
               ...(extra?.exitOrderSpec ? { exitOrderSpec: extra.exitOrderSpec } : {}),
               ...(extra?.stopUpdated ? { stopUpdated: true } : {}),
-              ...(existingHardStop
-                ? { previousStopClientOrderId: existingHardStop.clientOrderId }
-                : {}),
-              ...(extra?.stopUpdated && round.venueStopOrderId
-                ? { previousVenueStopOrderId: round.venueStopOrderId }
+              ...(pendingStopOrder ? { stopClientOrderId: pendingStopOrder.clientOrderId } : {}),
+              ...(previousStopClientOrderId ? { previousStopClientOrderId } : {}),
+              ...(extra?.stopUpdated && previousVenueStopOrderId
+                ? { previousVenueStopOrderId }
                 : {}),
             },
             message: receipt.message,
@@ -744,7 +785,13 @@ export class PositionRoundMachine {
             this.ledger.saveRound(transitionalRound, intervention.tsUtc);
           }
         });
-        return { receipt, ...publicExtra, deferredIntent: true, previousRound: round };
+        return {
+          receipt,
+          ...publicExtra,
+          deferredIntent: true,
+          previousRound: round,
+          ...(pendingStopOrder ? { pendingStopOrder } : {}),
+        };
       }
       this.ledger.runInTransaction(() => {
         if (transitionalRound) {

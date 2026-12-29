@@ -260,12 +260,36 @@ export class ReconciliationEngine {
 
       // Check protective stop algo order on venue
       const stopSide = vp.direction === "long" ? "SELL" : "BUY";
-      const hasStopOrder = venueAlgoOrders.some(
-        (ao) =>
-          (ao.instrumentId === vp.instrumentId || ao.symbol === vp.symbol) &&
-          ao.side === stopSide &&
-          ao.type === "STOP_MARKET",
+      const localStopClientIds = new Set(
+        this.ledger
+          .listOrders({ roundId: local.roundId })
+          .filter((o) => o.purpose === "HARD_STOP" || o.purpose === "TRAILING_STOP")
+          .map((o) => o.clientOrderId),
       );
+      const hasStopOrder = venueAlgoOrders.some((ao) => {
+        if (
+          (ao.instrumentId !== vp.instrumentId && ao.symbol !== vp.symbol) ||
+          ao.status !== "OPEN" ||
+          ao.side !== stopSide ||
+          ao.type !== "STOP_MARKET" ||
+          ao.reduceOnly !== true ||
+          ao.stopPrice === undefined ||
+          !dec(ao.stopPrice).gt("0")
+        ) {
+          return false;
+        }
+        const remainingQty = dec(ao.qty).minus(dec(ao.filledQty));
+        if (!remainingQty.gte(dec(vp.qty))) {
+          return false;
+        }
+        const matchesLocalVenueStopId =
+          Boolean(local.venueStopOrderId) &&
+          (ao.algoOrderId === local.venueStopOrderId ||
+            ao.exchangeOrderId === local.venueStopOrderId ||
+            ao.clientOrderId === local.venueStopOrderId);
+        const matchesLocalStopClientId = localStopClientIds.has(ao.clientOrderId);
+        return matchesLocalVenueStopId || matchesLocalStopClientId;
+      });
       if (!hasStopOrder) {
         reduceRequired = true;
         discrepancies.push({
