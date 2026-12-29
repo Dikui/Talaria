@@ -3,7 +3,10 @@
  * Zero dependency on apps/market-hub or its build artifacts.
  */
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
 import type { Duplex } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -11,6 +14,7 @@ import {
   isInstrumentAlertsPaused,
   type BarRecord,
   type DerivativeRecord,
+  type FeedStreamStatus,
   type Instrument,
   type MarketTickEvent,
   type MarketTickerSnapshot,
@@ -32,6 +36,7 @@ import {
   type RemoteHubResumeResetEvent,
   type WebSocketLike,
 } from "../src/feeds-entry.js";
+import { TalariaDataFoundation } from "../src/index.js";
 
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const TOKEN = "remote-hub-test-token-4242";
@@ -1389,5 +1394,135 @@ describe("RemoteHubMarketFeed", () => {
 
     ac.abort();
     await Promise.allSettled([loop]);
+  });
+
+  it("suppresses mid-bar silence STALE when Hub WSS and venue health are healthy, but recovers on missed close or degraded venue", async () => {
+    const t0 = 1_700_000_400_000;
+    let nowTs = t0 + 1_000;
+    const stub = createRfc6455StubHub({ authToken: TOKEN });
+    const { baseUrl } = await stub.listen();
+    cleanups.push(() => stub.close());
+
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), "talaria-rh-wd-"));
+    cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
+
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: baseUrl,
+      authToken: TOKEN,
+      now: () => nowTs,
+    });
+    const df = new TalariaDataFoundation({
+      dataDir,
+      feed,
+      feedMode: "LIVE",
+      autoBackfillOnEmpty: false,
+      barStreamWatchdogIntervalMs: 15,
+      barStreamCloseGraceMs: 10_000,
+      initialBackoffMs: 20,
+      maxBackoffMs: 50,
+      now: () => nowTs,
+    });
+    cleanups.push(async () => {
+      await df.close();
+      await feed.close();
+    });
+
+    const statuses: FeedStreamStatus[] = [];
+    df.onFeedStatus((s) => {
+      if (s.kind === "bars" && s.instrumentId === BINANCE_ID && s.timeframe === "15m") {
+        statuses.push(s);
+      }
+    });
+
+    const received: MarketTickEvent[] = [];
+    const ac = new AbortController();
+    const pump = (async () => {
+      for await (const t of df.subscribeRealtime(BINANCE_ID, "15m", {
+        signal: ac.signal,
+        persistTarget: "viewing",
+        healPreSubscriptionGap: false,
+        healDerivatives: false,
+      })) {
+        received.push(t);
+      }
+    })();
+
+    await waitForCondition(() => feed.isBarTransportAlive(BINANCE_BTC, "15m"));
+    stub.emitEvent(
+      formatBarChannel(BINANCE_ID, "15m"),
+      nowTs,
+      {
+        instrumentId: BINANCE_ID,
+        timeframe: "15m",
+        tsEvent: t0,
+        tsAvailable: nowTs,
+        isBarClosed: false,
+        bar: { ...makeBar(BINANCE_ID, t0, "95000", false, nowTs), timeframe: "15m" },
+      },
+    );
+    await waitForCondition(() => received.length >= 1);
+
+    // 45s mid-bar silence while Hub WSS and binance venue are healthy -> no STALE, no re-subscribe
+    nowTs = t0 + 46_000;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(statuses.filter((s) => s.mode === "STALE")).toEqual([]);
+    expect(stub.receivedFrames.filter((f) => f.type === "subscribe")).toHaveLength(1);
+
+    // Venue degrades -> isBarTransportAlive becomes false -> prolongedSilence fires STALE
+    stub.connections[0]!.sendFrame({
+      type: "health",
+      venues: {
+        binance: {
+          venue: "binance",
+          status: "degraded",
+          connected: false,
+          activeStreams: 0,
+          activeAnomalyCount: 1,
+          degradedNotice: "upstream down",
+        },
+      },
+    });
+    await waitForCondition(() => !feed.isBarTransportAlive(BINANCE_BTC, "15m"));
+    await waitForCondition(() =>
+      statuses.some((s) => s.mode === "STALE" && s.message?.includes("prolonged period")),
+    );
+
+    // Restore venue health and verify hard Missed bar close still triggers even when transport is alive
+    statuses.length = 0;
+    stub.connections[0]!.sendFrame({
+      type: "health",
+      venues: {
+        binance: {
+          venue: "binance",
+          status: "healthy",
+          connected: true,
+          activeStreams: 1,
+          activeAnomalyCount: 0,
+          degradedNotice: null,
+        },
+      },
+    });
+    await waitForCondition(() => feed.isBarTransportAlive(BINANCE_BTC, "15m"));
+    const prevReceived = received.length;
+    stub.emitEvent(
+      formatBarChannel(BINANCE_ID, "15m"),
+      nowTs,
+      {
+        instrumentId: BINANCE_ID,
+        timeframe: "15m",
+        tsEvent: t0,
+        tsAvailable: nowTs,
+        isBarClosed: false,
+        bar: { ...makeBar(BINANCE_ID, t0, "95010", false, nowTs), timeframe: "15m" },
+      },
+    );
+    await waitForCondition(() => received.length > prevReceived);
+    nowTs = t0 + 910_500;
+    await waitForCondition(() =>
+      statuses.some((s) => s.mode === "STALE" && s.message?.includes("Missed bar close")),
+    );
+
+    ac.abort();
+    await Promise.allSettled([pump]);
   });
 });

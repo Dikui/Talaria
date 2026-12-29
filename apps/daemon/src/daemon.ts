@@ -145,8 +145,6 @@ function createReadOnlyScanDataFoundation(dataFoundation: TalariaDataFoundation)
     deleteArchivedDataset: () => forbidWrite("deleteArchivedDataset"),
     ensureRecentHistory: () => forbidWrite("ensureRecentHistory"),
     warmupViewingHistory: () => forbidWrite("warmupViewingHistory"),
-    ingestSynthesizedClosedBar: () => forbidWrite("ingestSynthesizedClosedBar"),
-    recordSynthesizedFormingTick: () => forbidWrite("recordSynthesizedFormingTick"),
     refreshMarketData: () => forbidWrite("refreshMarketData"),
     queryPit: (opts) => shadow.queryPit(opts),
     queryHistoricalRange: (opts) =>

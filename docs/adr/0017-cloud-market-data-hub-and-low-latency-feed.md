@@ -17,7 +17,7 @@ status: accepted
 5. **本机馈送选择与故障隔离**。配置 `TALARIA_HUB_URL` 和 `TALARIA_HUB_TOKEN` 或本地 `market-data-hub.json` 时，守护进程使用 `RemoteHubMarketFeed`，所有行情请求经 Hub。未配置时使用直连 `MultiVenueMarketFeed`。Hub 的 `429 HUB_RATE_LIMITED` 触发整个客户端的 HTTP 退避。上游 `502 UPSTREAM_ERROR`、`451`、`403` 和交易所限流按场所隔离，并发健康探测合并。链路故障上报 `HUB_CONNECTION_LOST`，握手前断线经健康接口识别 `401` 后上报 `HUB_AUTH_FAILED` 并停止重试。
 6. **主动 RFC 6455 Ping/Pong 保活**：两端统一约定 `pongTimeoutMs` 为 **Ping 发出后的等待超时**（默认 `10s` 探测 / `8s` 等待切断，服务端合计 `18s < 20s`；客户端默认 `5s` 等待），及时切断静默半开连接并触发重连回放。
 7. **非阻塞补缺与 REST `451` 保活实时流**：REST 历史补拉遭遇 HTTP `451`、限频或超时时，不阻断既有实时 WebSocket 流与盘中未收盘柱更新；上游场所故障按场所粒度上报，确保单一场所异常不影响其他场所采集。
-8. **成交驱动的盘中合成柱与 `1m` 高周期聚合**：盘中未收盘预览由实时成交流与基础流驱动刷新，高周期（如 `5m / 15m / 1h / 4h`）继续由本机 `Deterministic Core` 基于 `1m` 收盘基础流以定点十进制确定性合成，并严守 `Point-in-Time Snapshot` 防前视口径（与 [ADR-0016](./0016-tiered-market-monitoring-and-watchlist-alerts.md) 保持一致）。
+8. **成交驱动的盘中合成柱与 `1m` 高周期聚合**：盘中未收盘预览由实时成交流与基础流驱动刷新，高周期（如 `5m / 15m / 1h / 4h`）继续由本机 `Deterministic Core` 基于 `1m` 收盘基础流以定点十进制确定性合成，并严守 `Point-in-Time Snapshot` 防前视口径（与 [ADR-0016](./0016-tiered-market-monitoring-and-watchlist-alerts.md) 保持一致）。（注：2026-12-28 已废止，见文末演进修订）
 
 ## Considered Options
 
@@ -37,5 +37,9 @@ status: accepted
 - [ADR-0003](./0003-duckdb-parquet-bitemporal-data-foundation.md)：双时间追加写与防前视数据底座契约
 - [ADR-0006](./0006-venue-data-capability-and-tiered-viewing-storage.md)：平台数据能力与冷热分层存储
 - [ADR-0010](./0010-decoupled-health-monitor-and-data-anomaly-policy.md)：解耦健康监控与分场所异常策略
-- [ADR-0016](./0016-tiered-market-monitoring-and-watchlist-alerts.md)：多流复用、`1m` 本地合成高周期与三层市场监控漏斗
+- [ADR-0016](./0016-tiered-market-monitoring-and-watchlist-alerts.md)：三层市场监控漏斗、多流复用与清单预警（含 2026-12-28 退役本地合成修订）
 - [apps/market-hub/README.md](../../apps/market-hub/README.md)：VPS 选型、HTTP `451` 预检、部署与验收手册
+
+## 演进修订（2026-12-28）
+
+废止正文第 8 条（成交驱动的盘中合成柱与 `1m` 高周期聚合）。盘中未收盘与已收盘 K 线均 100% 取自各交易所原生 K 线频道，不再在本地订阅逐笔成交或盘口头档改写未收盘柱，亦不再由 `1m` 聚合合成高周期 K 线。

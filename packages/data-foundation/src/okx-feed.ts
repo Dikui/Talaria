@@ -174,8 +174,6 @@ export interface CcxtOkxFeedOptions {
   readonly archiveTimeoutMs?: number;
   readonly wsKeepAliveMs?: number;
   readonly wsMaxPingPongMisses?: number;
-  readonly enableTradeFormingBars?: boolean;
-  readonly tradeFormingThrottleMs?: number;
   readonly health?: HealthReporter;
   readonly okxOverloadThreshold?: number;
   readonly okxRateLimitBackoffMs?: number;
@@ -419,8 +417,6 @@ export class CcxtOkxFeed implements MarketFeed {
   private readonly archiveTimeoutMs: number;
   private readonly wsKeepAliveMs: number;
   private readonly wsMaxPingPongMisses: number;
-  private readonly enableTradeFormingBars: boolean;
-  private readonly tradeFormingThrottleMs: number;
   private readonly closeController = new AbortController();
   private readonly health: HealthReporter;
   private readonly okxOverloadThreshold: number;
@@ -455,8 +451,6 @@ export class CcxtOkxFeed implements MarketFeed {
         });
       }, this.wsKeepAliveMs, this.wsMaxPingPongMisses);
     }
-    this.enableTradeFormingBars = options.enableTradeFormingBars ?? true;
-    this.tradeFormingThrottleMs = Math.max(0, options.tradeFormingThrottleMs ?? 50);
     this.health = options.health ?? NOOP_HEALTH_REPORTER;
     this.okxOverloadThreshold = Math.max(1, options.okxOverloadThreshold ?? 2);
     this.okxRateLimitBackoffMs = Math.max(
@@ -1919,6 +1913,10 @@ export class CcxtOkxFeed implements MarketFeed {
     return collected;
   }
 
+  isBarTransportAlive(_instrument: Instrument, _timeframe: Timeframe): boolean {
+    return !this.closed && !this.injectedWsClient && this.wsClient !== null && this.wsKeepAliveMs > 0;
+  }
+
   async *streamBars(
     instrument: Instrument,
     timeframe: Timeframe,
@@ -1939,10 +1937,9 @@ export class CcxtOkxFeed implements MarketFeed {
       if (streamSignal.aborted) return;
       queue.push(tick);
       wake?.();
-    }, this.now, this.tradeFormingThrottleMs);
+    });
 
     // Request the next batch only after the reader drains the previous one.
-    // Trade previews can wake the reader while watchOHLCV is outstanding.
     const readBatch = async (): Promise<void> => {
       try {
         const raced = await raceWithAbort(ws.watchOHLCV(instrument.symbol, timeframe), streamSignal);
@@ -1966,27 +1963,11 @@ export class CcxtOkxFeed implements MarketFeed {
       }
     };
 
-    const watchTrades = this.enableTradeFormingBars ? ws.watchTrades?.bind(ws) : undefined;
-    const readTrades = async (): Promise<void> => {
-      if (!watchTrades) return;
-      while (!streamSignal.aborted) {
-        try {
-          const raced = await raceWithAbort(watchTrades(instrument.symbol), streamSignal);
-          if (raced.aborted) return;
-          if (raced.value.length) bars.onTrades(raced.value, this.now());
-          else await sleepWithAbort(1_000, streamSignal);
-        } catch {
-          if (!streamSignal.aborted) await sleepWithAbort(1_000, streamSignal);
-        }
-      }
-    };
-
     const nextBatch = () => readBatch().finally(() => {
       batch = undefined;
       wake?.();
     });
     let batch: Promise<void> | undefined = nextBatch();
-    const trades = readTrades();
     try {
       while (!streamSignal.aborted) {
         const tick = queue.shift();
@@ -2007,7 +1988,7 @@ export class CcxtOkxFeed implements MarketFeed {
     } finally {
       bars.reset();
       controller.abort();
-      await Promise.allSettled([batch, trades]);
+      await Promise.allSettled([batch]);
       if (isStaleStreamAbort(signal)) await this.resetWsClient(ws);
     }
   }

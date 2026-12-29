@@ -107,6 +107,10 @@ export class MultiVenueMarketFeed implements MarketFeed {
     return this.feedForVenue(instrument.venue).probeBarConnection?.(instrument, timeframe) ?? false;
   }
 
+  isBarTransportAlive(instrument: Instrument, timeframe: Timeframe): boolean {
+    return this.feedForVenue(instrument.venue).isBarTransportAlive?.(instrument, timeframe) ?? false;
+  }
+
   streamDerivatives(
     instrument: Instrument,
     kinds: readonly DerivativeKind[],

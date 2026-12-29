@@ -20,7 +20,7 @@ import {
   mulDec,
 } from "@talaria/types";
 import { BINANCE_EXCHANGE_MARKETS, BINANCE_VENUE } from "./catalog.js";
-import { FormingBarStream, positivePrice } from "./forming-bar.js";
+import { FormingBarStream } from "./forming-bar.js";
 import { BinanceCombinedStreamMux, ControlAckTimeoutError } from "./combined-stream-mux.js";
 import {
   DEFAULT_BATCH_REST_TIMEOUT_MS,
@@ -112,6 +112,8 @@ export interface MarketFeed {
   ): AsyncIterable<MarketTickEvent>;
   /** True while a shared socket is probing/reconnecting on behalf of this stream. */
   probeBarConnection?(instrument: Instrument, timeframe: Timeframe): boolean;
+  /** True when the underlying transport & subscription for this bar stream are actively heartbeat-verified and healthy. */
+  isBarTransportAlive?(instrument: Instrument, timeframe: Timeframe): boolean;
   /** The feed reports and recovers one outage covering all its live subscriptions. */
   isSharedLinkUnavailable?(): boolean;
   streamDerivatives?(
@@ -181,16 +183,8 @@ export interface CcxtRestLike {
   close?(): Promise<void>;
 }
 
-export interface RawTradeEntry {
-  readonly price?: number | string;
-  readonly amount?: number | string;
-  readonly timestamp?: number;
-  readonly symbol?: string;
-}
-
 export interface CcxtWsLike {
   watchOHLCV(symbol: string, timeframe: string): Promise<readonly RawOhlcvTuple[]>;
-  watchTrades?(symbol: string): Promise<readonly RawTradeEntry[]>;
   watchMarkPrice?(symbol: string): Promise<RawFundingRateEntry>;
   watchFundingRate?(symbol: string): Promise<RawFundingRateEntry>;
   close?(): Promise<void>;
@@ -238,9 +232,6 @@ export interface CcxtBinanceUsdmFeedOptions {
   readonly combinedStreamMaxStreams?: number;
   readonly combinedStreamControlPaceMs?: number;
   readonly combinedStreamMaxLifetimeMs?: number;
-  readonly enableTradeFormingBars?: boolean;
-  readonly realtimeQuoteStream?: "aggTrade" | "bookTicker";
-  readonly tradeFormingThrottleMs?: number;
   readonly wsPingIntervalMs?: number;
   readonly wsPongTimeoutMs?: number;
   readonly now?: () => number;
@@ -682,9 +673,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
   private readonly combinedStreamMaxStreams: number | undefined;
   private readonly combinedStreamControlPaceMs: number | undefined;
   private readonly combinedStreamMaxLifetimeMs: number | undefined;
-  private readonly enableTradeFormingBars: boolean;
-  private readonly realtimeQuoteStream: "aggTrade" | "bookTicker";
-  private readonly tradeFormingThrottleMs: number;
   private readonly wsPingIntervalMs: number;
   private readonly wsPongTimeoutMs: number;
   private readonly combinedMuxByScope = new Map<"fapi" | "spot", BinanceCombinedStreamMux>();
@@ -813,9 +801,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     this.combinedStreamMaxStreams = options.combinedStreamMaxStreams;
     this.combinedStreamControlPaceMs = options.combinedStreamControlPaceMs;
     this.combinedStreamMaxLifetimeMs = options.combinedStreamMaxLifetimeMs;
-    this.enableTradeFormingBars = options.enableTradeFormingBars ?? true;
-    this.realtimeQuoteStream = options.realtimeQuoteStream ?? "aggTrade";
-    this.tradeFormingThrottleMs = Math.max(0, options.tradeFormingThrottleMs ?? 50);
     this.wsPingIntervalMs = Math.max(0, options.wsPingIntervalMs ?? DEFAULT_WS_PING_INTERVAL_MS);
     this.wsPongTimeoutMs = Math.max(0, options.wsPongTimeoutMs ?? DEFAULT_WS_PONG_TIMEOUT_MS);
     this.now = options.now ?? (() => Date.now());
@@ -3000,6 +2985,19 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
     return true;
   }
 
+  isBarTransportAlive(instrument: Instrument, timeframe: Timeframe): boolean {
+    if (this.closed || this.wsPingIntervalMs <= 0) return false;
+    const scope = instrument.contractType === "spot" ? "spot" : "fapi";
+    if (this.accessBlockedByScope[scope] !== null) return false;
+    const shouldUseMux =
+      this.useCombinedStreams === true ||
+      (this.useCombinedStreams !== false && this.klineWsFactory === undefined);
+    if (!shouldUseMux) return false;
+    const mux = this.combinedMuxByScope.get(scope);
+    const name = `${toBinanceRawSymbol(instrument).toLowerCase()}@kline_${timeframe}`;
+    return mux?.isStreamTransportAlive(name) ?? false;
+  }
+
   private async *streamBarsViaCombinedMux(
     instrument: Instrument,
     timeframe: Timeframe,
@@ -3036,7 +3034,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       if (signal?.aborted || this.closed) return;
       queue.push(tick);
       notifyWake();
-    }, this.now, this.tradeFormingThrottleMs);
+    });
     const resetPreview = () => bars.reset();
     resets.add(resetPreview);
     const onReconnected = callbacks?.onReconnected;
@@ -3055,34 +3053,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
       return false;
     });
-    const unsubscribeQuote = this.enableTradeFormingBars
-      ? mux.subscribe(`${rawSymbol.toLowerCase()}@${this.realtimeQuoteStream}`, (data) => {
-          try {
-            if (!data || typeof data !== "object") return false;
-            const payload = data as Record<string, unknown>;
-            if (
-              typeof payload.s === "string" &&
-              payload.s.toUpperCase() !== rawSymbol.toUpperCase()
-            ) {
-              return false;
-            }
-            let price = payload.p;
-            if (this.realtimeQuoteStream === "bookTicker") {
-              const bid = positivePrice(payload.b);
-              const ask = positivePrice(payload.a);
-              if (bid === null || ask === null) return false;
-              price = divideExchangeDecimal(addExchangeDecimal(bid, ask), assertDecimalStr("2"));
-            } else if (payload.e !== undefined && payload.e !== "aggTrade") {
-              return false;
-            }
-            const tsAvailable = this.now();
-            const timestamp = parseSafeInt(payload.T) ?? parseSafeInt(payload.E) ?? tsAvailable;
-            return bars.onTrades([{ price, timestamp }], tsAvailable);
-          } catch {
-            return false;
-          }
-        })
-      : null;
     signal?.addEventListener("abort", notifyWake, { once: true });
     this.closeController.signal.addEventListener("abort", notifyWake, { once: true });
 
@@ -3105,7 +3075,6 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       }
     } finally {
       bars.reset();
-      unsubscribeQuote?.();
       unsubscribe();
       scopeListeners.delete(onFatalError);
       resets.delete(resetPreview);
@@ -3150,7 +3119,7 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       if (signal?.aborted || this.closed) return;
       queue.push(tick);
       notifyWake();
-    }, this.now, this.tradeFormingThrottleMs);
+    });
     const onMessage = (event: unknown): void => {
       try {
         const parsed = parseWsMessageJson((event as { data?: unknown })?.data);

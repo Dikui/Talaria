@@ -9,6 +9,7 @@ import {
   FixtureMarketFeed,
   MultiVenueMarketFeed,
   TalariaDataFoundation,
+  ViewingCacheStore,
   type WebSocketLike,
 } from "../src/index.js";
 
@@ -255,7 +256,6 @@ describe("BinanceCombinedStreamMux", () => {
       await vi.advanceTimersByTimeAsync(300);
       expect(next.sent[0]?.payload.params).toEqual([
         "btcusdt@kline_1m",
-        "btcusdt@aggTrade",
         "btcusdt@kline_15m",
         "btcusdt@kline_1h",
         "btcusdt@kline_4h",
@@ -1029,6 +1029,25 @@ describe("warmupViewingHistory", () => {
       fetchStarts.push(Date.now());
       return [];
     };
+    // Middle bar splits the 5-bar target window into 2 separate missing intervals
+    const seedStore = new ViewingCacheStore(dirGap);
+    seedStore.appendBar({
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "1h",
+      tsEvent: baseTs - 3 * hMs,
+      tsAvailable: baseTs - 2 * hMs,
+      open: assertDecimalStr("100"),
+      high: assertDecimalStr("101"),
+      low: assertDecimalStr("99"),
+      close: assertDecimalStr("100"),
+      volume: assertDecimalStr("1"),
+      isClosed: true,
+    });
+    seedStore.recordBarCoverage("BINANCE:BTC-USDT-PERP", "1h", [
+      { startTs: baseTs - 3 * hMs, endTs: baseTs - 2 * hMs },
+    ]);
+    seedStore.close();
+
     const dfGap = new TalariaDataFoundation({
       dataDir: dirGap,
       feed: gapFeed,
@@ -1049,19 +1068,6 @@ describe("warmupViewingHistory", () => {
       priceScale: 1,
       qtyScale: 3,
       active: true,
-    });
-    // Middle bar splits the 5-bar target window into 2 separate missing intervals
-    dfGap.ingestSynthesizedClosedBar({
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "1h",
-      tsEvent: baseTs - 3 * hMs,
-      tsAvailable: baseTs - 2 * hMs,
-      open: assertDecimalStr("100"),
-      high: assertDecimalStr("101"),
-      low: assertDecimalStr("99"),
-      close: assertDecimalStr("100"),
-      volume: assertDecimalStr("1"),
-      isClosed: true,
     });
     await dfGap.warmupViewingHistory("BINANCE:BTC-USDT-PERP", "1h", 5);
     expect(fetchStarts).toHaveLength(2);
@@ -1668,10 +1674,8 @@ describe("warmupViewingHistory", () => {
     await vi.advanceTimersByTimeAsync(20);
     const subscribed = sockets[0]!.sent.flatMap((f) => f.payload.params ?? []);
     expect(subscribed.sort()).toEqual([
-      "btcusdt@aggTrade",
       "btcusdt@kline_1m",
       "btcusdt@markPrice@1s",
-      "ethusdt@aggTrade",
       "ethusdt@kline_1m",
       "ethusdt@markPrice@1s",
     ]);
@@ -1790,18 +1794,27 @@ describe("warmupViewingHistory", () => {
     expect(String(tickerErr)).toMatch(/pong timeout/i);
   });
 
-  it("refreshes unclosed forming bars in DecimalStr from @aggTrade and @bookTicker without polluting closed storage", async () => {
+  it("subscribes only to native exchange kline stream without @aggTrade/@bookTicker and clears forming preview on unsubscribe", async () => {
     vi.useFakeTimers();
     cleanups.push(() => { vi.useRealTimers(); });
-    const t0 = 1_700_000_040_000;
+    const t0 = 1_700_000_400_000;
     let nowTs = t0 + 1_000;
     const sockets: FakeMuxSocket[] = [];
+    const sentFrames: Array<{ method?: string; params?: string[] }> = [];
     const feed = new CcxtBinanceUsdmFeed({
       now: () => nowTs,
       combinedStreamControlPaceMs: 5,
-      tradeFormingThrottleMs: 0,
       combinedStreamWsFactory: (url) => {
         const ws = new FakeMuxSocket(url);
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          try {
+            sentFrames.push(JSON.parse(data) as { method?: string; params?: string[] });
+          } catch {
+            // ignore
+          }
+          origSend(data);
+        };
         sockets.push(ws);
         return ws;
       },
@@ -1823,7 +1836,7 @@ describe("warmupViewingHistory", () => {
     const received: MarketTickEvent[] = [];
     const ac = new AbortController();
     const pump = (async () => {
-      for await (const tick of df.subscribeRealtime(btc.instrumentId, "1m", {
+      for await (const tick of df.subscribeRealtime(btc.instrumentId, "15m", {
         signal: ac.signal,
         persistTarget: "viewing",
         healPreSubscriptionGap: false,
@@ -1837,36 +1850,26 @@ describe("warmupViewingHistory", () => {
     sockets[0]!.open();
     await vi.advanceTimersByTimeAsync(20);
 
-    // Native open 1m kline establishes open/vol/quoteVol
+    const subscribedStreams = sentFrames
+      .filter((f) => f.method === "SUBSCRIBE")
+      .flatMap((f) => f.params ?? []);
+    expect(subscribedStreams).toEqual(["btcusdt@kline_15m"]);
+
+    // Native open 15m kline is exposed in memory on includeLiveFormingBar without persisting
     sockets[0]!.emit("message", {
       data: JSON.stringify({
-        stream: "btcusdt@kline_1m",
+        stream: "btcusdt@kline_15m",
         data: {
           k: {
-            t: t0, T: t0 + 59_999, s: "BTCUSDT", i: "1m",
-            o: "95000", h: "95010", l: "94990", c: "95005",
-            v: "10", q: "950050", V: "4", Q: "380020", x: false,
+            t: t0, T: t0 + 899_999, s: "BTCUSDT", i: "15m",
+            o: "95000", h: "95100", l: "94990", c: "95050",
+            v: "10", q: "950500", V: "4", Q: "380200", x: false,
           },
         },
       }),
     });
-    // Real-time @aggTrade frames refresh close/high/low strictly in memory
-    nowTs = t0 + 1_100;
-    sockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@aggTrade",
-        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "95200.5", q: "0.25" },
-      }),
-    });
-    nowTs = t0 + 1_200;
-    sockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@aggTrade",
-        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "94800.2", q: "0.5" },
-      }),
-    });
-    // Out-of-window trade (>= barCloseTs) must NOT mutate the expired bar
-    nowTs = t0 + 60_500;
+    // Stray @aggTrade frame must never mutate the forming candle
+    nowTs = t0 + 2_000;
     sockets[0]!.emit("message", {
       data: JSON.stringify({
         stream: "btcusdt@aggTrade",
@@ -1875,263 +1878,184 @@ describe("warmupViewingHistory", () => {
     });
     await vi.advanceTimersByTimeAsync(10);
 
-    expect(received).toHaveLength(3);
-    expect(received[2]!.isBarClosed).toBe(false);
-    expect(received[2]!.bar).toMatchObject({
-      open: "95000",
-      high: "95200.5",
-      low: "94800.2",
-      close: "94800.2",
-      volume: "10",
-      quoteVolume: "950050",
-      takerBuyVolume: "4",
-      isClosed: false,
-    });
-
-    // Unclosed trade preview is NEVER persisted to closed storage (hot, cold, or Viewing Cache)
+    expect(received).toHaveLength(1);
+    expect(received[0]!.bar.close).toBe("95050");
     expect(df.getHotStats().hotBarCount).toBe(0);
     expect(df.getViewingCacheStats().barCount).toBe(0);
-    const strictDuring = await df.queryPit({
-      instrumentId: btc.instrumentId,
-      timeframe: "1m",
-      cutoffTs: t0 + 5_000,
-      limitBars: 10,
-      strictCutoff: true,
-      includeDerivatives: false,
-    });
-    expect(strictDuring.bars).toEqual([]);
 
-    // Live query with includeLiveFormingBar sees the refreshed preview
-    nowTs = t0 + 5_000;
     const liveDuring = await df.queryPit({
       instrumentId: btc.instrumentId,
-      timeframe: "1m",
+      timeframe: "15m",
       cutoffTs: nowTs,
       limitBars: 10,
       includeLiveFormingBar: true,
       includeDerivatives: false,
     });
     expect(liveDuring.bars).toHaveLength(1);
-    expect(liveDuring.bars[0]).toMatchObject({
-      close: "94800.2",
-      high: "95200.5",
-      low: "94800.2",
-      isClosed: false,
-    });
+    expect(liveDuring.bars[0]).toMatchObject({ close: "95050", isClosed: false });
 
-    // Authoritative closed kline supersedes preview with exact quoteVolume & takerBuyVolume
-    nowTs = t0 + 60_000;
-    sockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@kline_1m",
-        data: {
-          k: {
-            t: t0, T: t0 + 59_999, s: "BTCUSDT", i: "1m",
-            o: "95000", h: "95200.5", l: "94800.2", c: "95050",
-            v: "25", q: "2376250.75", V: "12.5", Q: "1188125.5", x: true,
-          },
-        },
-      }),
-    });
-    await vi.advanceTimersByTimeAsync(10);
-    expect(df.getViewingCacheStats().barCount).toBe(1);
-    const settled = await df.queryPit({
-      instrumentId: btc.instrumentId,
-      timeframe: "1m",
-      cutoffTs: t0 + 65_000,
-      limitBars: 10,
-      strictCutoff: true,
-      includeDerivatives: false,
-    });
-    expect(settled.bars).toHaveLength(1);
-    expect(settled.bars[0]).toMatchObject({
-      close: "95050",
-      quoteVolume: "2376250.75",
-      takerBuyVolume: "12.5",
-      isClosed: true,
-    });
-
+    // Unsubscribing clears the cached unclosed preview so switching back never flashes a stale bar
     ac.abort();
     await pump;
-
-    // Also verify @bookTicker midpoint in exact DecimalStr
-    const bookSockets: FakeMuxSocket[] = [];
-    let bookNow = t0 + 1_000;
-    const bookFeed = new CcxtBinanceUsdmFeed({
-      now: () => bookNow,
-      combinedStreamControlPaceMs: 5,
-      realtimeQuoteStream: "bookTicker",
-      tradeFormingThrottleMs: 0,
-      combinedStreamWsFactory: (url) => {
-        const ws = new FakeMuxSocket(url);
-        bookSockets.push(ws);
-        return ws;
-      },
-      fetchFn: async () => Response.json([]),
+    const liveAfterUnsub = await df.queryPit({
+      instrumentId: btc.instrumentId,
+      timeframe: "15m",
+      cutoffTs: nowTs,
+      limitBars: 10,
+      includeLiveFormingBar: true,
+      includeDerivatives: false,
     });
-    cleanups.push(() => bookFeed.close());
-    const bookTicks: MarketTickEvent[] = [];
-    const acBook = new AbortController();
-    const bookPump = (async () => {
-      for await (const tick of bookFeed.streamBars(btc, "1m", acBook.signal)) {
-        bookTicks.push(tick);
-      }
-    })();
-    await vi.advanceTimersByTimeAsync(1);
-    bookSockets[0]!.open();
-    await vi.advanceTimersByTimeAsync(20);
-    bookSockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@kline_1m",
-        data: {
-          k: { t: t0, T: t0 + 59_999, s: "BTCUSDT", i: "1m", o: "95000", h: "95000", l: "95000", c: "95000", v: "1", x: false },
-        },
-      }),
-    });
-    bookSockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@bookTicker",
-        data: { s: "BTCUSDT", b: "95000.1", a: "95000.3", T: bookNow },
-      }),
-    });
-    await vi.advanceTimersByTimeAsync(10);
-    expect(bookTicks.at(-1)?.bar.close).toBe("95000.2");
-    expect(bookTicks.at(-1)?.isBarClosed).toBe(false);
-    acBook.abort();
-    await bookPump;
+    expect(liveAfterUnsub.bars).toEqual([]);
   });
 
-  it("never promotes a trade- or quote-mutated forming preview to isClosed=true when the close frame is skipped", async () => {
+  it("never fabricates a closed bar when k.x=true is skipped and suppresses mid-bar STALE on healthy mux shards while still enforcing missed bar close", async () => {
     vi.useFakeTimers();
     cleanups.push(() => { vi.useRealTimers(); });
-    const t0 = Date.UTC(2026, 11, 20, 11, 0, 0);
+    const t0 = 1_700_000_400_000;
     let nowTs = t0 + 1_000;
     const sockets: FakeMuxSocket[] = [];
-
+    const backfillCalls: Array<{ sinceTs?: number; untilTs?: number }> = [];
     const feed = new CcxtBinanceUsdmFeed({
       now: () => nowTs,
       combinedStreamControlPaceMs: 5,
-      tradeFormingThrottleMs: 0,
       combinedStreamWsFactory: (url) => {
         const ws = new FakeMuxSocket(url);
         sockets.push(ws);
         return ws;
       },
-      fetchFn: async () => Response.json([]),
+      fetchFn: async (url) => {
+        const u = new URL(url);
+        const startTime = u.searchParams.get("startTime");
+        const endTime = u.searchParams.get("endTime");
+        backfillCalls.push({
+          sinceTs: startTime ? Number(startTime) : undefined,
+          untilTs: endTime ? Number(endTime) : undefined,
+        });
+        return Response.json([]);
+      },
     });
-    cleanups.push(() => feed.close());
+    vi.spyOn(feed, "streamDerivatives").mockImplementation(async function* (inst, _kinds, signal) {
+      let price = "95000";
+      while (!signal?.aborted) {
+        yield {
+          instrumentId: inst.instrumentId,
+          kind: "mark_price",
+          tsEvent: nowTs,
+          tsAvailable: nowTs,
+          value: assertDecimalStr(price),
+        };
+        price = price === "95000" ? "95250" : "95000";
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          }, 15_000);
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          if (signal?.aborted) {
+            onAbort();
+          } else {
+            signal?.addEventListener("abort", onAbort, { once: true });
+          }
+        });
+      }
+    });
+    const df = new TalariaDataFoundation({
+      dataDir: makeTempDir(),
+      feed,
+      feedMode: "LIVE",
+      autoBackfillOnEmpty: false,
+      barStreamWatchdogIntervalMs: 500,
+      barStreamCloseGraceMs: 10_000,
+      initialBackoffMs: 50,
+      now: () => nowTs,
+    });
+    cleanups.push(async () => {
+      await df.close();
+      await feed.close();
+    });
+    const btc = df.instruments.get("BINANCE:BTC-USDT-PERP")!;
+    const barStatuses: Array<{ mode: string; message?: string }> = [];
+    df.onFeedStatus((s) => {
+      if (s.kind === "bars" && s.instrumentId === btc.instrumentId && s.timeframe === "15m") {
+        barStatuses.push({ mode: s.mode, message: s.message });
+      }
+    });
 
-    const ticks: MarketTickEvent[] = [];
+    const received: MarketTickEvent[] = [];
     const ac = new AbortController();
-    const pump = (async () => {
-      for await (const tick of feed.streamBars(btc, "1m", ac.signal)) {
-        ticks.push(tick);
+    const barPump = (async () => {
+      for await (const tick of df.subscribeRealtime(btc.instrumentId, "15m", {
+        signal: ac.signal,
+        persistTarget: "viewing",
+        healPreSubscriptionGap: false,
+        healDerivatives: false,
+      })) {
+        received.push(tick);
+      }
+    })();
+    const derivPump = (async () => {
+      for await (const _d of df.subscribeDerivatives(btc.instrumentId, ["mark_price"], ac.signal)) {
+        // drain
       }
     })();
 
     await vi.advanceTimersByTimeAsync(1);
     sockets[0]!.open();
     await vi.advanceTimersByTimeAsync(20);
+    expect(feed.isBarTransportAlive(btc, "15m")).toBe(true);
 
-    // Bar t0 opens natively
+    // First send an open 15m candle at t0 (no closed frame emitted)
     sockets[0]!.emit("message", {
       data: JSON.stringify({
-        stream: "btcusdt@kline_1m",
+        stream: "btcusdt@kline_15m",
         data: {
           k: {
-            t: t0, T: t0 + 59_999, s: "BTCUSDT", i: "1m",
-            o: "95000", h: "95010", l: "94990", c: "95005",
-            v: "10", x: false,
-          },
-        },
-      }),
-    });
-    // Trade mutates forming preview of t0
-    nowTs = t0 + 2_000;
-    sockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@aggTrade",
-        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "95300.5", q: "1" },
-      }),
-    });
-    // Close frame (k.x=true) for t0 is skipped; contiguous next bar t0+60s arrives
-    nowTs = t0 + 60_500;
-    sockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@kline_1m",
-        data: {
-          k: {
-            t: t0 + 60_000, T: t0 + 119_999, s: "BTCUSDT", i: "1m",
-            o: "95100", h: "95120", l: "95090", c: "95110",
-            v: "3", x: false,
+            t: t0, T: t0 + 899_999, s: "BTCUSDT", i: "15m",
+            o: "95000", h: "95100", l: "94990", c: "95050",
+            v: "10", q: "950500", V: "4", Q: "380200", x: false,
           },
         },
       }),
     });
     await vi.advanceTimersByTimeAsync(10);
+    expect(received).toHaveLength(1);
+    expect(received[0]!.isBarClosed).toBe(false);
 
-    // t0 MUST NOT be fabricated as closed from the trade-mutated preview
-    expect(ticks.filter((t) => t.tsEvent === t0 && t.isBarClosed)).toHaveLength(0);
-    expect(ticks.some((t) => t.tsEvent === t0 && !t.isBarClosed && t.bar.close === "95300.5")).toBe(true);
-    expect(ticks.some((t) => t.tsEvent === t0 + 60_000 && !t.isBarClosed)).toBe(true);
+    // 40s of mid-bar silence while mark_price keeps moving must NOT emit STALE or reconnect
+    nowTs = t0 + 41_000;
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(barStatuses.filter((s) => s.mode === "STALE")).toEqual([]);
+    expect(sockets).toHaveLength(1);
 
-    // Unmodified bar t0+60s (never trade-mutated) keeps existing behavior when t0+120s arrives
-    nowTs = t0 + 120_500;
+    // Next interval opens directly without k.x=true for t0 -> MUST NOT fabricate isBarClosed:true for t0
+    nowTs = t0 + 901_000;
     sockets[0]!.emit("message", {
       data: JSON.stringify({
-        stream: "btcusdt@kline_1m",
+        stream: "btcusdt@kline_15m",
         data: {
           k: {
-            t: t0 + 120_000, T: t0 + 179_999, s: "BTCUSDT", i: "1m",
-            o: "95110", h: "95130", l: "95100", c: "95120",
-            v: "4", x: false,
+            t: t0 + 900_000, T: t0 + 1_799_999, s: "BTCUSDT", i: "15m",
+            o: "95055", h: "95090", l: "95040", c: "95080",
+            v: "3", q: "285240", V: "1", Q: "95080", x: false,
           },
         },
       }),
     });
-    await vi.advanceTimersByTimeAsync(10);
-    expect(ticks.filter((t) => t.tsEvent === t0 + 60_000 && t.isBarClosed)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(received.some((tick) => tick.tsEvent === t0 && tick.isBarClosed)).toBe(false);
+    expect(backfillCalls.length).toBeGreaterThanOrEqual(1);
 
-    // Authoritative kline frame clears dirtyByTrade so a subsequent unmodified skip closes cleanly
-    nowTs = t0 + 121_000;
-    sockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@aggTrade",
-        data: { e: "aggTrade", E: nowTs, T: nowTs, s: "BTCUSDT", p: "95500", q: "1" },
-      }),
-    });
-    nowTs = t0 + 122_000;
-    sockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@kline_1m",
-        data: {
-          k: {
-            t: t0 + 120_000, T: t0 + 179_999, s: "BTCUSDT", i: "1m",
-            o: "95110", h: "95500", l: "95100", c: "95500",
-            v: "6", x: false,
-          },
-        },
-      }),
-    });
-    nowTs = t0 + 180_500;
-    sockets[0]!.emit("message", {
-      data: JSON.stringify({
-        stream: "btcusdt@kline_1m",
-        data: {
-          k: {
-            t: t0 + 180_000, T: t0 + 239_999, s: "BTCUSDT", i: "1m",
-            o: "95500", h: "95510", l: "95490", c: "95505",
-            v: "1", x: false,
-          },
-        },
-      }),
-    });
-    await vi.advanceTimersByTimeAsync(10);
-    const closedAfterAuth = ticks.filter((t) => t.tsEvent === t0 + 120_000 && t.isBarClosed);
-    expect(closedAfterAuth).toHaveLength(1);
-    expect(closedAfterAuth[0]!.bar.volume).toBe("6");
+    // Advancing past barCloseTs(t0 + 900_000) + closeGraceMs MUST trigger Missed bar close recovery
+    nowTs = t0 + 1_810_500;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(
+      barStatuses.some((s) => s.mode === "STALE" && s.message?.includes("Missed bar close")),
+    ).toBe(true);
 
     ac.abort();
-    await pump;
+    await Promise.all([barPump, derivPump]);
   });
 });

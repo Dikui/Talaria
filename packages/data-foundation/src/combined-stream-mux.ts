@@ -303,6 +303,24 @@ export class BinanceCombinedStreamMux {
     return true;
   }
 
+  isStreamTransportAlive(streamName: string): boolean {
+    if (this.closed || this.wsPingIntervalMs <= 0) return false;
+    const normalized = streamName.trim().toLowerCase();
+    const shard = this.shards.find((s) => s.streams.has(normalized));
+    if (!shard || shard.disposed || !shard.socketOpen || shard.socket === null) return false;
+    if (shard.pendingSub.has(normalized)) return false;
+    for (const req of shard.pendingControlReqs.values()) {
+      if (
+        req.socket === shard.socket &&
+        req.method === "SUBSCRIBE" &&
+        req.params.includes(normalized)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

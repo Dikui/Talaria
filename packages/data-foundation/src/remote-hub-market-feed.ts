@@ -664,6 +664,19 @@ export class RemoteHubMarketFeed implements MarketFeed {
       !!this.subscribers.get(formatBarChannel(instrument.instrumentId, timeframe))?.pending;
   }
 
+  isBarTransportAlive(instrument: Instrument, timeframe: Timeframe): boolean {
+    if (this.closed || !this.isConnected || this.isSharedLinkUnavailable() || this.pingIntervalMs <= 0) {
+      return false;
+    }
+    const sub = this.subscribers.get(formatBarChannel(instrument.instrumentId, timeframe));
+    if (!sub || sub.pending) return false;
+    const vh = this.venueHealthCache.get(instrument.venue.trim().toLowerCase());
+    if (vh !== undefined && (!vh.connected || vh.status !== "healthy")) {
+      return false;
+    }
+    return true;
+  }
+
   streamBars(
     instrument: Instrument,
     timeframe: Timeframe,

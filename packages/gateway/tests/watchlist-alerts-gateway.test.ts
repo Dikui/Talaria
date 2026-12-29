@@ -10,7 +10,7 @@ import {
   type WatchlistAlertBatchEvent,
   type WatchlistAlertRule,
 } from "@talaria/types";
-import { ColdStore, FixtureMarketFeed, TalariaDataFoundation } from "@talaria/data-foundation";
+import { ColdStore, FixtureMarketFeed, TalariaDataFoundation, ViewingCacheStore } from "@talaria/data-foundation";
 import { DeterministicCore, PluginRegistry } from "@talaria/core";
 import { GatewayServer } from "../src/http-server.js";
 import { createMcpServer } from "../src/mcp-server.js";
@@ -358,20 +358,22 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     expect(legacy?.watchlistAlertId).toBeUndefined();
   });
 
-  it("isolates archived warmup & synthesized bars strictly to Viewing Cache and never runs REST backfill on pure-price rules", async () => {
+  it("isolates archived warmup strictly to Viewing Cache and never runs REST backfill on pure-price rules", async () => {
     const dir = makeTempDir();
     const restCalls: Array<{ inst: string; tf: string }> = [];
     const nowTs = 1_700_000_000_000;
     const feed = new FixtureMarketFeed({ bars: [] });
     feed.fetchHistoricalBars = async (inst, tf) => {
       restCalls.push({ inst: inst.instrumentId, tf });
+      const stepMs = tf === "5m" ? 300_000 : 60_000;
+      const alignedEnd = nowTs - (nowTs % stepMs);
       return Array.from({ length: 250 }, (_, idx) => {
-        const tsEvent = nowTs - (250 - idx) * 60_000;
+        const tsEvent = alignedEnd - (250 - idx) * stepMs;
         return {
           instrumentId: inst.instrumentId,
           timeframe: tf,
           tsEvent,
-          tsAvailable: tsEvent + 60_000,
+          tsAvailable: tsEvent + stepMs,
           open: assertDecimalStr("100"),
           high: assertDecimalStr("120"),
           low: assertDecimalStr("90"),
@@ -439,20 +441,9 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     expect(df.getHotStats().hotBarCount).toBe(hotBefore);
     expect(df.getViewingCacheStats().barCount).toBe(250);
 
-    // Synthesized 5m closed bar on archived instrument stays strictly in Viewing Cache
-    const synthTs = nowTs - (nowTs % 300_000) - 300_000;
-    df.ingestSynthesizedClosedBar({
-      instrumentId: "BINANCE:BTC-USDT-PERP",
-      timeframe: "5m",
-      tsEvent: synthTs,
-      tsAvailable: synthTs + 300_000,
-      open: assertDecimalStr("100"),
-      high: assertDecimalStr("105"),
-      low: assertDecimalStr("99"),
-      close: assertDecimalStr("104"),
-      volume: assertDecimalStr("5"),
-      isClosed: true,
-    });
+    // Warmup of 5m bars on an archived instrument stays strictly in Viewing Cache
+    const warmBars = await df.warmupViewingHistory("BINANCE:BTC-USDT-PERP", "5m", 250);
+    expect(warmBars).toBe(250);
     expect(df.getHotStats().hotBarCount).toBe(hotBefore);
     const merged = await df.queryPit({
       instrumentId: "BINANCE:BTC-USDT-PERP",
@@ -462,21 +453,22 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
       includeDerivatives: false,
       localOnly: true,
     });
-    expect(merged.bars.some((b) => b.tsEvent === synthTs)).toBe(true);
+    expect(merged.bars).toHaveLength(10);
 
     // Pure-price watchlist tick evaluation does NOT call REST history even with autoBackfillOnEmpty=true
+    const evalTs = nowTs - (nowTs % 300_000);
     restCalls.length = 0;
     await core.processMarketTick({
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "5m",
-      tsEvent: synthTs + 300_000,
-      tsAvailable: synthTs + 600_000,
+      tsEvent: evalTs,
+      tsAvailable: evalTs + 300_000,
       isBarClosed: true,
       bar: {
         instrumentId: "BINANCE:BTC-USDT-PERP",
         timeframe: "5m",
-        tsEvent: synthTs + 300_000,
-        tsAvailable: synthTs + 600_000,
+        tsEvent: evalTs,
+        tsAvailable: evalTs + 300_000,
         open: assertDecimalStr("104"),
         high: assertDecimalStr("112"),
         low: assertDecimalStr("104"),
@@ -525,13 +517,9 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
       await new Promise<void>(() => {});
     };
 
-    const df = new TalariaDataFoundation({ dataDir: dir, feed, now: () => nowTs });
-    cleanups.push(() => df.close());
-    await df.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
-    const hotBefore = df.getHotStats().hotBarCount;
-
     // Seed an older bar in Viewing Cache so pre-subscription gap would otherwise look like a gap
-    df.ingestSynthesizedClosedBar({
+    const seedStore = new ViewingCacheStore(dir);
+    seedStore.appendBar({
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
       tsEvent: nowTs - 600_000,
@@ -543,6 +531,15 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
       volume: assertDecimalStr("1"),
       isClosed: true,
     });
+    seedStore.recordBarCoverage("BINANCE:BTC-USDT-PERP", "1m", [
+      { startTs: nowTs - 600_000, endTs: nowTs - 540_000 },
+    ]);
+    seedStore.close();
+
+    const df = new TalariaDataFoundation({ dataDir: dir, feed, now: () => nowTs });
+    cleanups.push(() => df.close());
+    await df.promoteToArchivedDataset("BINANCE:BTC-USDT-PERP", "manual_ingest");
+    const hotBefore = df.getHotStats().hotBarCount;
 
     const core = new DeterministicCore({
       dataFoundation: df,

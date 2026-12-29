@@ -320,21 +320,20 @@ describe("WatchlistAlert engine", () => {
       }),
     );
 
-    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:BTC-USDT-PERP:1m"]);
-    expect(core.getBarConsolidator().getTargetTimeframes("BINANCE:BTC-USDT-PERP")).toEqual(["15m"]);
+    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:BTC-USDT-PERP:15m"]);
 
     // Add ETH to watchlist -> auto-mounted
     await core.upsertWatchlist(
       makeWatchlist("wl-1", ["BINANCE:BTC-USDT-PERP", "BINANCE:ETH-USDT-PERP"]),
     );
     expect(core.getManagedStreamKeys()).toEqual([
-      "BINANCE:BTC-USDT-PERP:1m",
-      "BINANCE:ETH-USDT-PERP:1m",
+      "BINANCE:BTC-USDT-PERP:15m",
+      "BINANCE:ETH-USDT-PERP:15m",
     ]);
 
     // Remove BTC from watchlist -> auto-unmounted
     await core.upsertWatchlist(makeWatchlist("wl-1", ["BINANCE:ETH-USDT-PERP"]));
-    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:ETH-USDT-PERP:1m"]);
+    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:ETH-USDT-PERP:15m"]);
 
     // Dynamic Candidate Pool rule auto-mounts SOL when scanner refreshes
     await core.upsertWatchlistAlertRule(
@@ -360,7 +359,7 @@ describe("WatchlistAlert engine", () => {
     core.refreshMarketScannerNow();
     await new Promise((r) => setTimeout(r, 20));
     expect(core.getManagedStreamKeys()).toEqual([
-      "BINANCE:ETH-USDT-PERP:1m",
+      "BINANCE:ETH-USDT-PERP:15m",
       "OKX:SOL-USDT-PERP:1d",
     ]);
 
@@ -368,14 +367,14 @@ describe("WatchlistAlert engine", () => {
     state.tickers = [];
     core.refreshMarketScannerNow();
     await new Promise((r) => setTimeout(r, 20));
-    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:ETH-USDT-PERP:1m"]);
+    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:ETH-USDT-PERP:15m"]);
 
     // Zero promotion to Archived Dataset and zero warmup calls for price_cross_above
     expect(state.promoteCalls).toEqual([]);
     expect(state.warmupCalls).toEqual([]);
   });
 
-  it("triggers 15m WatchlistAlert via local 1m->15m bar consolidation without direct 15m subscription", async () => {
+  it("triggers 15m WatchlistAlert directly from native 15m closed bars without 1m consolidation", async () => {
     const dir = makeTempDir();
     const insts = [makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC")];
     const { df, state } = createStubDataFoundation(insts);
@@ -402,18 +401,16 @@ describe("WatchlistAlert engine", () => {
       }),
     );
 
-    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:BTC-USDT-PERP:1m"]);
+    expect(core.getManagedStreamKeys()).toEqual(["BINANCE:BTC-USDT-PERP:15m"]);
 
     const base = 1_700_000_100_000;
     const aligned = base - (base % 900_000);
-    for (let i = 0; i < 15; i += 1) {
-      const ts = aligned + i * 60_000;
-      const close = i === 14 ? "106" : "100";
-      const high = i === 14 ? "107" : "101";
-      await core.processMarketTick(
-        makeTick("BINANCE:BTC-USDT-PERP", "1m", ts, "100", high, "99", close, true, 60_000),
-      );
-    }
+    await core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "15m", aligned - 900_000, "99", "101", "98", "100", true, 900_000),
+    );
+    await core.processMarketTick(
+      makeTick("BINANCE:BTC-USDT-PERP", "15m", aligned, "100", "107", "99", "106", true, 900_000),
+    );
 
     expect(batches).toHaveLength(1);
     expect(batches[0]!.timeframe).toBe("15m");
@@ -562,12 +559,11 @@ describe("WatchlistAlert engine", () => {
     expect(batches[1]!.hits.map((h) => h.instrumentId)).toEqual(["BINANCE:BTC-USDT-PERP"]);
   });
 
-  it("auto-registers unregistered dynamic candidate perpetuals and persists synthesized closed bars", async () => {
+  it("auto-registers unregistered dynamic candidate perpetuals and triggers alerts from native 15m bars without cold promotion", async () => {
     const dir = makeTempDir();
     const insts = [makeInstrument("BINANCE:BTC-USDT-PERP", "binance", "BTC")];
     const { df, state } = createStubDataFoundation(insts);
     const registered: Instrument[] = [];
-    const synthesizedBars: BarRecord[] = [];
     (df as { discoverVenueInstruments?: DataFoundationPort["discoverVenueInstruments"] }).discoverVenueInstruments =
       async (venue) =>
         venue === "okx"
@@ -580,11 +576,6 @@ describe("WatchlistAlert engine", () => {
       insts.push(inst);
       return inst;
     };
-    (df as { ingestSynthesizedClosedBar?: (bar: BarRecord) => void }).ingestSynthesizedClosedBar = (
-      bar: BarRecord,
-    ) => {
-      synthesizedBars.push(bar);
-    };
 
     const core = new DeterministicCore({
       dataFoundation: df,
@@ -594,6 +585,11 @@ describe("WatchlistAlert engine", () => {
     });
     await core.initialize();
     cleanups.push(() => core.close());
+
+    const batches: WatchlistAlertBatchEvent[] = [];
+    core.eventStream.subscribe((e: CoreEvent) => {
+      if (e.type === "watchlist_alert.triggered") batches.push(e.batch);
+    });
 
     await core.upsertWatchlistAlertRule(
       makeRule({
@@ -622,29 +618,21 @@ describe("WatchlistAlert engine", () => {
     await new Promise((r) => setTimeout(r, 30));
 
     expect(registered.some((i) => i.instrumentId === "OKX:DOGE-USDT-PERP")).toBe(true);
-    expect(core.getManagedStreamKeys()).toContain("OKX:DOGE-USDT-PERP:1m");
+    expect(core.getManagedStreamKeys()).toContain("OKX:DOGE-USDT-PERP:15m");
+    expect(core.getManagedStreamKeys()).not.toContain("OKX:DOGE-USDT-PERP:1m");
     expect(state.promoteCalls).toEqual([]);
 
     const base = 1_700_000_100_000;
     const aligned = base - (base % 900_000);
-    for (let i = 0; i < 15; i += 1) {
-      await core.processMarketTick(
-        makeTick(
-          "OKX:DOGE-USDT-PERP",
-          "1m",
-          aligned + i * 60_000,
-          "100",
-          i === 14 ? "107" : "101",
-          "99",
-          i === 14 ? "106" : "100",
-          true,
-          60_000,
-        ),
-      );
-    }
-    expect(synthesizedBars).toHaveLength(1);
-    expect(synthesizedBars[0]!.timeframe).toBe("15m");
-    expect(synthesizedBars[0]!.instrumentId).toBe("OKX:DOGE-USDT-PERP");
+    await core.processMarketTick(
+      makeTick("OKX:DOGE-USDT-PERP", "15m", aligned - 900_000, "99", "101", "98", "100", true, 900_000),
+    );
+    await core.processMarketTick(
+      makeTick("OKX:DOGE-USDT-PERP", "15m", aligned, "100", "107", "99", "106", true, 900_000),
+    );
+    expect(batches).toHaveLength(1);
+    expect(batches[0]!.timeframe).toBe("15m");
+    expect(batches[0]!.hits[0]!.instrumentId).toBe("OKX:DOGE-USDT-PERP");
     expect(state.promoteCalls).toEqual([]);
   });
 

@@ -1,6 +1,5 @@
 export const CORE_PACKAGE = "@talaria/core" as const;
 
-export * from "./bar-consolidator.js";
 export * from "./catalog-discovery.js";
 export * from "./classic-adapter.js";
 export * from "./core-state-store.js";

@@ -843,7 +843,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     });
   });
 
-  it("consolidates intraday 5m and 15m streams from 1m over RemoteHubMarketFeed deterministically and satisfies Point-in-Time invariants", async () => {
+  it("subscribes focused intraday 5m and 15m streams directly to native channels over RemoteHubMarketFeed and satisfies Point-in-Time invariants", async () => {
     const hubMod = await loadHubModule();
     const binance = new MockUpstreamFeed([BINANCE_BTC]);
     const okx = new MockUpstreamFeed([OKX_BTC]);
@@ -871,59 +871,60 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     await waitForCondition(() => stack.feed.isConnected);
     await new Promise((resolve) => setTimeout(resolve, 40));
 
-    // Only the 1m base stream should be subscribed upstream — no duplicate native 5m or 15m streams.
-    expect(binance.barStreamSubscriptions).toEqual([`${BINANCE_ID}:1m`]);
+    // Native 5m and 15m streams are subscribed directly upstream — no 1m synthesis stream.
+    expect([...binance.barStreamSubscriptions].sort()).toEqual([
+      `${BINANCE_ID}:15m`,
+      `${BINANCE_ID}:5m`,
+    ]);
 
-    // Emit 15 deterministic 1m closed bars covering [BASE_15M_TS, BASE_15M_TS + 15m).
-    const oneMinBars: BarRecord[] = [];
-    for (let i = 0; i < 15; i += 1) {
-      const openPx = `${95000 + i * 10}.0`;
-      const highPx = `${95020 + i * 10}.5`;
-      const lowPx = `${94990 + i * 10}.2`;
-      const closePx = `${95008 + i * 10}.7`;
-      const bar = make1mBar({
-        tsEvent: BASE_15M_TS + i * ONE_MIN_MS,
-        tsAvailable: barCloseTs(BASE_15M_TS + i * ONE_MIN_MS, "1m"),
-        open: openPx,
-        high: highPx,
-        low: lowPx,
-        close: closePx,
-        volume: "2.0",
-        quoteVolume: "190000.25",
-        takerBuyVolume: "1.25",
-      });
-      oneMinBars.push(bar);
-      binance.barQueue(BINANCE_ID, "1m").push(makeTick(bar));
-    }
+    const bar5m0: BarRecord = {
+      instrumentId: BINANCE_ID,
+      timeframe: "5m",
+      tsEvent: BASE_15M_TS,
+      tsAvailable: barCloseTs(BASE_15M_TS, "5m"),
+      open: assertDecimalStr("95000"),
+      high: assertDecimalStr("95060.5"),
+      low: assertDecimalStr("94990.2"),
+      close: assertDecimalStr("95048.7"),
+      volume: assertDecimalStr("10"),
+      quoteVolume: assertDecimalStr("950001.25"),
+      takerBuyVolume: assertDecimalStr("6.25"),
+      isClosed: true,
+    };
+    const bar15m0: BarRecord = {
+      instrumentId: BINANCE_ID,
+      timeframe: "15m",
+      tsEvent: BASE_15M_TS,
+      tsAvailable: barCloseTs(BASE_15M_TS, "15m"),
+      open: assertDecimalStr("95000"),
+      high: assertDecimalStr("95160.5"),
+      low: assertDecimalStr("94990.2"),
+      close: assertDecimalStr("95148.7"),
+      volume: assertDecimalStr("30"),
+      quoteVolume: assertDecimalStr("2850003.75"),
+      takerBuyVolume: assertDecimalStr("18.75"),
+      isClosed: true,
+    };
+    binance.barQueue(BINANCE_ID, "5m").push(makeTick(bar5m0));
+    binance.barQueue(BINANCE_ID, "15m").push(makeTick(bar15m0));
 
     await waitForCondition(async () => {
       const snap5m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "5m", nowTs);
       const snap15m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "15m", nowTs);
-      return snap5m.bars.length === 3 && snap15m.bars.length === 1;
+      return snap5m.bars.length === 1 && snap15m.bars.length === 1;
     });
 
     const full5m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "5m", nowTs);
     const full15m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "15m", nowTs);
-
-    // Verify exact deterministic DecimalStr aggregation for first 5m bucket [0..4].
-    const expected5mVol = addExchangeDecimal(
-      addExchangeDecimal(assertDecimalStr("2.0"), assertDecimalStr("2.0")),
-      addExchangeDecimal(
-        assertDecimalStr("2.0"),
-        addExchangeDecimal(assertDecimalStr("2.0"), assertDecimalStr("2.0")),
-      ),
-    );
     expect(full5m.bars[0]).toMatchObject({
       tsEvent: BASE_15M_TS,
       open: "95000",
       high: "95060.5",
       low: "94990.2",
       close: "95048.7",
-      volume: expected5mVol,
+      volume: "10",
       isClosed: true,
     });
-
-    // Verify exact deterministic DecimalStr aggregation for 15m bucket [0..14].
     expect(full15m.bars[0]).toMatchObject({
       tsEvent: BASE_15M_TS,
       open: "95000",
@@ -934,12 +935,11 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
       isClosed: true,
     });
 
-    // Point-in-Time Snapshot invariance: cutoff right after first 5m bar excludes later 5m and 15m bars.
-    const first5mCutoff = barCloseTs(BASE_15M_TS + 4 * ONE_MIN_MS, "1m");
+    // Point-in-Time Snapshot invariance: cutoff right after first 5m bar excludes later 15m close.
+    const first5mCutoff = barCloseTs(BASE_15M_TS, "5m");
     const pit5m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "5m", first5mCutoff);
     const pit15m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "15m", first5mCutoff);
     expect(pit5m.bars).toHaveLength(1);
-    expect(pit5m.bars[0]!.tsEvent).toBe(BASE_15M_TS);
     expect(pit5m.bars[0]!.close).toBe("95048.7");
     expect(pit15m.bars).toHaveLength(0);
   });

@@ -359,7 +359,6 @@ export class TalariaDataFoundation implements DataFoundation {
   private readonly downloadManager: DownloadManager;
 
   private readonly channels = new Map<string, ChannelState>();
-  private readonly latestSynthesizedFormingTicks = new Map<string, MarketTickEvent>();
   private readonly autoBackfilledKeys = new Set<string>();
   private readonly autoBackfillInFlight = new Map<string, InFlightBackfillEntry>();
   private readonly cancelGuardedBackfillsInFlight = new Set<Promise<unknown>>();
@@ -3204,46 +3203,6 @@ export class TalariaDataFoundation implements DataFoundation {
     }
   }
 
-  recordSynthesizedFormingTick(tick: MarketTickEvent): void {
-    if (this.closed || tick.isBarClosed || tick.bar.isClosed) {
-      return;
-    }
-    const parsedBar = BarRecordSchema.parse(tick.bar);
-    const key = `${tick.instrumentId}:${tick.timeframe}`;
-    this.latestSynthesizedFormingTicks.set(key, {
-      instrumentId: tick.instrumentId,
-      timeframe: tick.timeframe,
-      tsEvent: tick.tsEvent,
-      tsAvailable: tick.tsAvailable,
-      bar: { ...parsedBar, isClosed: false },
-      isBarClosed: false,
-    });
-  }
-
-  ingestSynthesizedClosedBar(bar: BarRecord): void {
-    if (this.closed || !bar.isClosed) {
-      return;
-    }
-    const parsed = BarRecordSchema.parse(bar);
-    const synthKey = `${parsed.instrumentId}:${parsed.timeframe}`;
-    const prevPreview = this.latestSynthesizedFormingTicks.get(synthKey);
-    if (prevPreview && parsed.tsEvent >= prevPreview.tsEvent) {
-      this.latestSynthesizedFormingTicks.delete(synthKey);
-    }
-    // Synthesized bars from watchlist/monitoring ALWAYS stay strictly in Viewing Cache.
-    this.viewingCache.appendBar(parsed);
-    this.viewingCache.recordBarCoverage(
-      parsed.instrumentId,
-      parsed.timeframe,
-      [
-        {
-          startTs: parsed.tsEvent,
-          endTs: parsed.tsEvent + timeframeToMs(parsed.timeframe),
-        },
-      ],
-    );
-  }
-
   private async persistDerivativeForTier(
     record: DerivativeRecord,
     throttleStream: boolean,
@@ -5894,6 +5853,8 @@ export class TalariaDataFoundation implements DataFoundation {
                       return;
                     }
                     const nowTs = self.now();
+                    const transportAlive =
+                      self.feed.isBarTransportAlive?.(instrument, timeframe) === true;
                     if (receivedTickInAttempt) {
                       const deadline =
                         highestSeenBarTsEvent > lastClosedTsEvent
@@ -5918,6 +5879,10 @@ export class TalariaDataFoundation implements DataFoundation {
                           message: "Missed bar close; catching up and reconnecting",
                         });
                         recoverStalledStream();
+                        return;
+                      }
+
+                      if (transportAlive) {
                         return;
                       }
 
@@ -5973,14 +5938,17 @@ export class TalariaDataFoundation implements DataFoundation {
                       }
                     } else {
                       const elapsed = nowTs - attemptStartedAt;
-                      const missedPersistedClose =
-                        lastClosedTsEvent >= 0 &&
-                        elapsed >= self.barStreamInitialTickTimeoutMs &&
-                        nowTs >=
-                          barCloseTs(barCloseTs(lastClosedTsEvent, timeframe), timeframe) +
+                      const expectedFirstCloseDeadline =
+                        lastClosedTsEvent >= 0
+                          ? barCloseTs(barCloseTs(lastClosedTsEvent, timeframe), timeframe) +
+                            self.barStreamCloseGraceMs
+                          : barCloseTs(alignBarOpenFloor(attemptStartedAt, timeframe), timeframe) +
                             self.barStreamCloseGraceMs;
+                      const missedCloseWhileSilent =
+                        elapsed >= self.barStreamInitialTickTimeoutMs &&
+                        nowTs >= expectedFirstCloseDeadline;
                       const silentReconnectThreshold = self.barStreamInitialTickTimeoutMs * 3;
-                      if (missedPersistedClose || elapsed >= silentReconnectThreshold) {
+                      if (missedCloseWhileSilent) {
                         markedStaleInAttempt = true;
                         self.updateFeedStatus(key, {
                           instrumentId,
@@ -5991,27 +5959,42 @@ export class TalariaDataFoundation implements DataFoundation {
                           lastAvailableTs: lastTickAvailableTs,
                           reconnectAttempt,
                           gapCount,
-                          message: missedPersistedClose
-                            ? "Missed bar close while stream was silent; catching up and reconnecting"
-                            : "No live kline ticks received; reconnecting",
+                          message:
+                            "Missed bar close while stream was silent; catching up and reconnecting",
                         });
                         recoverStalledStream();
-                      } else if (
-                        !markedStaleInAttempt &&
-                        elapsed >= self.barStreamInitialTickTimeoutMs
-                      ) {
-                        markedStaleInAttempt = true;
-                        self.updateFeedStatus(key, {
-                          instrumentId,
-                          timeframe,
-                          kind: "bars",
-                          mode: "STALE",
-                          lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
-                          lastAvailableTs: lastTickAvailableTs,
-                          reconnectAttempt,
-                          gapCount,
-                          message: "No live kline ticks received since stream connected",
-                        });
+                      } else if (!transportAlive) {
+                        if (elapsed >= silentReconnectThreshold) {
+                          markedStaleInAttempt = true;
+                          self.updateFeedStatus(key, {
+                            instrumentId,
+                            timeframe,
+                            kind: "bars",
+                            mode: "STALE",
+                            lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
+                            lastAvailableTs: lastTickAvailableTs,
+                            reconnectAttempt,
+                            gapCount,
+                            message: "No live kline ticks received; reconnecting",
+                          });
+                          recoverStalledStream();
+                        } else if (
+                          !markedStaleInAttempt &&
+                          elapsed >= self.barStreamInitialTickTimeoutMs
+                        ) {
+                          markedStaleInAttempt = true;
+                          self.updateFeedStatus(key, {
+                            instrumentId,
+                            timeframe,
+                            kind: "bars",
+                            mode: "STALE",
+                            lastEventTs: lastClosedTsEvent >= 0 ? lastClosedTsEvent : undefined,
+                            lastAvailableTs: lastTickAvailableTs,
+                            reconnectAttempt,
+                            gapCount,
+                            message: "No live kline ticks received since stream connected",
+                          });
+                        }
                       }
                     }
                   }, self.barStreamWatchdogIntervalMs);
@@ -7023,14 +7006,7 @@ export class TalariaDataFoundation implements DataFoundation {
       return view;
     }
     const channelKey = `${parsed.instrumentId}:${parsed.timeframe}`;
-    const channelTick = this.channels.get(channelKey)?.latestTick;
-    const synthTick = this.latestSynthesizedFormingTicks.get(channelKey);
-    const latestTick =
-      channelTick && synthTick
-        ? synthTick.tsAvailable >= channelTick.tsAvailable
-          ? synthTick
-          : channelTick
-        : (channelTick ?? synthTick);
+    const latestTick = this.channels.get(channelKey)?.latestTick;
     if (
       !latestTick ||
       latestTick.isBarClosed ||
@@ -8523,7 +8499,6 @@ export class TalariaDataFoundation implements DataFoundation {
       }
     }
     this.channels.clear();
-    this.latestSynthesizedFormingTicks.clear();
     this.feedStatuses.clear();
     this.streamHealthStates.clear();
     for (const sup of this.marketTickerSupervisors.values()) {

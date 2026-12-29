@@ -159,7 +159,7 @@ sqlite3 ~/.talaria/v2-data/data_manifest.sqlite \
 
 ### 量化达标线
 
-- [ ] **盘中未收盘跳动延迟 `<200ms`**：对比交易所成交/盘口头档时间与本机 `market.tick` 刷新时刻。
+- [ ] **盘中未收盘跳动延迟 `<200ms`**：对比交易所原生 K 线推送时间与本机 `market.tick` 刷新时刻。
 - [ ] **合盖 10 分钟唤醒追平 `<2s`**：本机断网/合盖 10 分钟后恢复网络，观测 `resume(hubBootId, lastSeq)` 回放追平耗时 `<2s`，且无冗余 `/api/v1/bars` REST 补洞风暴。
 - [ ] **24 小时浸泡 `0` 次本机 HTTP `451` / `418`**：核查本机 `~/.talaria/v2-data/health.sqlite`（仅本地）无本机 `EXCHANGE_GEO_BLOCKED` / `RATE_LIMIT_IP_BANNED`。
 - [ ] **Hub 常驻内存 `<150 MB`**：`ps -o rss= -p <hub_pid>`（或 `docker stats`）稳定低于 `150 MB`。
@@ -167,7 +167,7 @@ sqlite3 ~/.talaria/v2-data/data_manifest.sqlite \
 ### 鉴权、心跳与边界核验
 
 - [ ] `GET /api/v1/health` 不带 Token 或错 Token（含 `?token=...`）返回 `401`；携带 `Authorization: Bearer <token>` 返回 `200` 且含 `hubBootId`、`minSeq`、`headSeq` 与分场所状态。
-- [ ] Binance 共享复用连接（`kline_*` + `markPrice@1s` + `@aggTrade`）保持单连接每 `10s` 发送 RFC 6455 Ping，静默丢包时 `<20s` 触发重连。
+- [ ] Binance 共享复用连接（`kline_*` + `markPrice@1s`）保持单连接每 `10s` 发送 RFC 6455 Ping，静默丢包时 `<20s` 触发重连。
 - [ ] OKX `ccxt.pro.okx` `keepAlive: 5000, maxPingPongMisses: 2` 持续收发文本 `ping`/`pong`，静默丢包时 `15–20s` 重连且无限频告警。
 - [ ] 模拟单场所异常（如仅阻断 OKX）：本机 `System Health Monitor` 仅上报 `HUB_VENUE_DEGRADED`（`venue: "okx"`），不误报 `HUB_CONNECTION_LOST`，Binance 正常更新。
 - [ ] 模拟实网 `451` / REST 超时期间，实时流盘中未收盘柱更新不被阻塞。
