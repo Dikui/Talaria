@@ -1,13 +1,14 @@
 import { Decimal } from "decimal.js";
 import { assertDecimalStr, type DecimalStr } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSeriesPoint,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  isBarVisibleInContext,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSeriesPoint,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_PERP_DERIVATIVES_ID = "indicator.perp-derivatives" as const;
@@ -182,7 +183,7 @@ export const perpDerivativesPlugin: TalariaPlugin<PerpDerivativesParams, PluginC
     }
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

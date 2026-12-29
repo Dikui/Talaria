@@ -4,12 +4,13 @@ import {
   type BarRecord,
   type DecimalStr,
 } from "@talaria/types";
-import type {
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  isBarVisibleInContext,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_PA_PULLBACK_ID = "signal.pa-pullback" as const;
@@ -412,7 +413,7 @@ export const paPullbackPlugin: TalariaPlugin<PaPullbackParams, PluginComputedRes
       resolveAndValidateParams(params);
 
     const bars: readonly BarRecord[] = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

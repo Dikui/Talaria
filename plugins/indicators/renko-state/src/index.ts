@@ -1,13 +1,14 @@
 import { Decimal } from "decimal.js";
 import { assertDecimalStr, type BarRecord, type DecimalStr } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSeriesPoint,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  isBarVisibleInContext,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSeriesPoint,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_RENKO_STATE_ID = "indicator.renko-state" as const;
@@ -228,7 +229,7 @@ export const renkoStatePlugin: TalariaPlugin<RenkoStateParams, PluginComputedRes
     const resolved = resolveParams(params);
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

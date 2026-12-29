@@ -1,6 +1,7 @@
 import { assertDecimalStr } from "@talaria/types";
 import {
   findConfirmedSwingPivots,
+  isBarVisibleInContext,
   type ChartOverlayPrimitive,
   type PluginComputedResult,
   type PluginManifest,
@@ -66,7 +67,7 @@ export const swingKeyLevelPlugin: TalariaPlugin<SwingKeyLevelParams, PluginCompu
     validateIntParam("maxLevels", maxLevels, MIN_MAX_LEVELS, MAX_MAX_LEVELS);
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

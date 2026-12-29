@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 import { assertDecimalStr, type BarRecord, type DecimalStr } from "@talaria/types";
 import {
   findConfirmedSwingPivots,
+  isBarVisibleInContext,
   type PluginComputedResult,
   type PluginManifest,
   type PluginReadonlyContext,
@@ -332,7 +333,7 @@ export const marketRegimePlugin: TalariaPlugin<MarketRegimeParams> = {
     const resolved = resolveParams(params);
 
     const closedBars: readonly BarRecord[] = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

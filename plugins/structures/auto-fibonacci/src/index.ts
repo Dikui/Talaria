@@ -5,13 +5,15 @@ import {
   type DecimalStr,
   type Timeframe,
 } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  getContextRecordAvailableTs,
+  isBarVisibleInContext,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_AUTO_FIBONACCI_ID = "structure.auto-fibonacci" as const;
@@ -417,7 +419,10 @@ function cachedLn(val: FinDec): FinDec | null {
   return computed;
 }
 
-function computeFibFeatures(bars: readonly BarRecord[]): FibBarFeature[] {
+function computeFibFeatures(
+  bars: readonly BarRecord[],
+  ctx: Pick<PluginReadonlyContext, "useSourceTsAvailable">,
+): FibBarFeature[] {
   const features: FibBarFeature[] = [];
   const atrLenDec = new FinDecimal(String(ATR_LENGTH));
   const atrDecayDec = new FinDecimal(String(ATR_LENGTH - 1));
@@ -455,7 +460,7 @@ function computeFibFeatures(bars: readonly BarRecord[]): FibBarFeature[] {
     features.push({
       bar,
       tsEvent: bar.tsEvent,
-      tsAvailable: bar.tsAvailable,
+      tsAvailable: getContextRecordAvailableTs(bar, ctx),
       openDec,
       highDec,
       lowDec,
@@ -1188,7 +1193,7 @@ export const autoFibonacciPlugin: TalariaPlugin<
     const resolved = resolveAndValidateParams(params);
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 
@@ -1196,7 +1201,7 @@ export const autoFibonacciPlugin: TalariaPlugin<
       return { overlays: [], signals: [] };
     }
 
-    const features = computeFibFeatures(bars);
+    const features = computeFibFeatures(bars, ctx);
     const displayScale = ctx.instrument.priceScale ?? 2;
     const currentPlan = buildFibPlan(
       features,

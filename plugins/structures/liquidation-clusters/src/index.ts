@@ -1,11 +1,12 @@
 import { Decimal } from "decimal.js";
 import { assertDecimalStr, roundToTick, type DecimalStr } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  TalariaPlugin,
+import {
+  isBarVisibleInContext,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_LIQUIDATION_CLUSTERS_ID = "structure.liquidation-clusters" as const;
@@ -250,7 +251,7 @@ export const liquidationClustersPlugin: TalariaPlugin<
     }
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

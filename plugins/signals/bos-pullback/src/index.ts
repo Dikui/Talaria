@@ -9,6 +9,7 @@ import {
 } from "@talaria/types";
 import {
   detectMarketStructureBreaks,
+  isBarVisibleInContext,
   type MarketStructureBreakDirection,
   type PluginComputedResult,
   type PluginManifest,
@@ -150,7 +151,7 @@ export const bosPullbackPlugin: TalariaPlugin<BosPullbackParams, PluginComputedR
     const { confirmBars, maxPullbackBars, tolerancePctDec } = resolveAndValidateParams(params);
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

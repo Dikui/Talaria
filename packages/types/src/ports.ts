@@ -308,6 +308,11 @@ export interface DeterministicCorePort {
   setFocusedStreams?(
     targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
   ): Promise<void>;
+  freezeEvidenceSnapshot?(
+    options: PitQueryOptions,
+    reason: SnapshotReason,
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
+  ): Promise<EvidenceSnapshot>;
   listPinnedCollectors?(): Promise<readonly string[]>;
   setPinnedCollectors?(instrumentIds: readonly string[]): Promise<readonly string[]>;
   listSystemModeHistory?(filter?: {

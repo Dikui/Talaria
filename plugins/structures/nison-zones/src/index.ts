@@ -1,12 +1,13 @@
 import { Decimal } from "decimal.js";
 import { assertDecimalStr, cmpDec, type BarRecord, type DecimalStr } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  isBarVisibleInContext,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_NISON_ZONES_ID = "structure.nison-zones" as const;
@@ -364,7 +365,7 @@ export const nisonZonesPlugin: TalariaPlugin<NisonZonesParams, PluginComputedRes
     const resolved = resolveParams(params);
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

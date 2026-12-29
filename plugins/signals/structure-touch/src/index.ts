@@ -9,6 +9,7 @@ import {
 } from "@talaria/types";
 import {
   findConfirmedSwingPivots,
+  isBarVisibleInContext,
   type PluginComputedResult,
   type PluginManifest,
   type PluginReadonlyContext,
@@ -250,7 +251,7 @@ export const structureTouchPlugin: TalariaPlugin<StructureTouchParams, PluginCom
     }
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

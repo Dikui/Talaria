@@ -290,4 +290,59 @@ describe("BOS follow-through", () => {
     expect(capped.overlays?.map((o) => o.title)).toEqual(["Bearish CHoCH (90)"]);
     expect(() => bosChochPlugin.compute(ctx, { showFollowThrough: "false" as unknown as boolean })).toThrow(TypeError);
   });
+
+  // Provenance: Round 2 H01 counterexample | Scale: small | Kind: regression
+  it("retains the 10th 1m bar and emits BOS signal on it under useSourceTsAvailable", () => {
+    const ohlc: readonly (readonly [string, string, string, string])[] = [
+      ["100", "101", "99", "100"],
+      ["100", "101", "99", "100"],
+      ["100", "101", "99", "100"],
+      ["100", "101", "99", "100"],
+      ["100", "101", "99", "100"],
+      ["101", "110", "99", "108"], // H1 = 110
+      ["108", "108", "95", "97"],
+      ["97", "100", "90", "92"],   // L1 = 90
+      ["92", "105", "93", "104"],
+      ["104", "115", "103", "112"], // 10th bar breaks above 110
+    ];
+    const bars1m: BarRecord[] = ohlc.map(([open, high, low, close], idx) => {
+      const tsEvent = idx * 60_000;
+      const closeTs = (idx + 1) * 60_000;
+      return {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        timeframe: "1m",
+        tsEvent,
+        sourceTsAvailable: closeTs + 250,
+        tsAvailable: closeTs + 750,
+        open: assertDecimalStr(open),
+        high: assertDecimalStr(high),
+        low: assertDecimalStr(low),
+        close: assertDecimalStr(close),
+        volume: assertDecimalStr("20"),
+        isClosed: true,
+      };
+    });
+    const view: PointInTimeView = {
+      instrument: makeView([]).instrument,
+      timeframe: "1m",
+      cutoffTs: 600_250,
+      bars: bars1m,
+      derivatives: [],
+    };
+
+    const sourceCtx = createPluginReadonlyContext(view, { useSourceTsAvailable: true });
+    expect(sourceCtx.bars).toHaveLength(10);
+    expect(sourceCtx.bars[9]?.sourceTsAvailable).toBe(600_250);
+    expect(sourceCtx.bars[9]?.tsAvailable).toBe(600_750);
+    const sourceRes = bosChochPlugin.compute(sourceCtx, { confirmBars: 1, maxEvents: 20 });
+    expect(sourceRes.overlays).toHaveLength(1);
+    expect(sourceRes.signals).toHaveLength(1);
+    expect(sourceRes.signals?.[0]?.signalName).toBe("bos_bullish");
+    expect(sourceRes.signals?.[0]?.tsEvent).toBe(540_000);
+
+    const localCtx = createPluginReadonlyContext(view);
+    const localRes = bosChochPlugin.compute(localCtx, { confirmBars: 1, maxEvents: 20 });
+    expect(localRes.overlays).toEqual([]);
+    expect(localRes.signals).toEqual([]);
+  });
 });

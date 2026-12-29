@@ -10,6 +10,9 @@ import {
 } from "@talaria/types";
 import {
   createPluginReadonlyContext,
+  getContextRecordAvailableTs,
+  isBarVisibleInContext,
+  isDerivativeVisibleInContext,
   type ChartOverlayPrimitive,
   type PluginComputedResult,
   type PluginSignalSpec,
@@ -433,5 +436,70 @@ describe("@talaria/plugin-sdk contracts", () => {
     expect(sourceCtx.bars[0]?.sourceTsAvailable).toBe(60_100);
     expect(sourceCtx.getDerivatives("funding_rate")).toHaveLength(1);
     expect(sourceCtx.getTimeframeBars("5m")).toHaveLength(1);
+  });
+
+  // Provenance: Round 2 H01 counterexample | Scale: small | Kind: regression
+  it("exposes context visibility helpers matching useSourceTsAvailable for 10 delayed 1m bars and derivatives", () => {
+    const bars = Array.from({ length: 10 }, (_, idx) => {
+      const tsEvent = idx * 60_000;
+      const closeTs = (idx + 1) * 60_000;
+      return {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        timeframe: "1m" as const,
+        tsEvent,
+        sourceTsAvailable: closeTs + 250,
+        tsAvailable: closeTs + 750,
+        open: assertDecimalStr("100"),
+        high: assertDecimalStr("101"),
+        low: assertDecimalStr("99"),
+        close: assertDecimalStr(String(100 + idx)),
+        volume: assertDecimalStr("10"),
+        isClosed: true,
+      };
+    });
+    const derivative = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      kind: "funding_rate" as const,
+      tsEvent: 600_000,
+      sourceTsAvailable: 600_250,
+      tsAvailable: 600_750,
+      value: assertDecimalStr("0.0001"),
+    };
+    const derivativeWithoutSource = {
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      kind: "funding_rate" as const,
+      tsEvent: 600_000,
+      tsAvailable: 600_750,
+      value: assertDecimalStr("0.0002"),
+    };
+    const view: PointInTimeView = {
+      instrument: makeView().instrument,
+      timeframe: "1m",
+      cutoffTs: 600_250,
+      bars,
+      derivatives: [derivative, derivativeWithoutSource],
+    };
+
+    const localCtx = createPluginReadonlyContext(view);
+    const sourceCtx = createPluginReadonlyContext(view, { useSourceTsAvailable: true });
+    const bar10 = bars[9]!;
+    const unclosedBar10 = { ...bar10, isClosed: false };
+
+    expect(localCtx.bars).toHaveLength(9);
+    expect(sourceCtx.bars).toHaveLength(10);
+    expect(sourceCtx.bars[9]?.sourceTsAvailable).toBe(600_250);
+    expect(sourceCtx.bars[9]?.tsAvailable).toBe(600_750);
+
+    expect(getContextRecordAvailableTs(bar10, localCtx)).toBe(600_750);
+    expect(getContextRecordAvailableTs(bar10, sourceCtx)).toBe(600_250);
+    expect(getContextRecordAvailableTs(derivativeWithoutSource, sourceCtx)).toBe(600_750);
+
+    expect(isBarVisibleInContext(bar10, localCtx)).toBe(false);
+    expect(isBarVisibleInContext(bar10, sourceCtx)).toBe(true);
+    expect(isBarVisibleInContext(unclosedBar10, sourceCtx)).toBe(false);
+
+    expect(isDerivativeVisibleInContext(derivative, localCtx)).toBe(false);
+    expect(isDerivativeVisibleInContext(derivative, sourceCtx)).toBe(true);
+    expect(isDerivativeVisibleInContext(derivativeWithoutSource, sourceCtx)).toBe(false);
   });
 });

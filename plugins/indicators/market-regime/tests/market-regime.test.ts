@@ -215,4 +215,44 @@ describe("@talaria/plugin-market-regime", () => {
     expect(res.series?.regimeCode).toHaveLength(2600);
     expect(elapsedMs).toBeLessThan(1500);
   });
+
+  // Provenance: Round 2 H01 counterexample | Scale: small | Kind: regression
+  it("retains the 10th 1m bar and emits its series point under useSourceTsAvailable", () => {
+    const bars: BarRecord[] = Array.from({ length: 10 }, (_, idx) => {
+      const tsEvent = idx * 60_000;
+      const closeTs = (idx + 1) * 60_000;
+      return {
+        instrumentId: "binance_usdm:BTC/USDT:USDT",
+        timeframe: "1m",
+        tsEvent,
+        sourceTsAvailable: closeTs + 250,
+        tsAvailable: closeTs + 750,
+        open: assertDecimalStr((100 + idx).toFixed(2)),
+        high: assertDecimalStr((102 + idx).toFixed(2)),
+        low: assertDecimalStr((99 + idx).toFixed(2)),
+        close: assertDecimalStr((101 + idx).toFixed(2)),
+        volume: assertDecimalStr("100"),
+        isClosed: true,
+      };
+    });
+    const view: PointInTimeView = {
+      instrument: makeViewFromOhlc([]).instrument,
+      timeframe: "1m",
+      cutoffTs: 600_250,
+      bars,
+      derivatives: [],
+    };
+
+    const sourceCtx = createPluginReadonlyContext(view, { useSourceTsAvailable: true });
+    expect(sourceCtx.bars).toHaveLength(10);
+    expect(sourceCtx.bars[9]?.sourceTsAvailable).toBe(600_250);
+    expect(sourceCtx.bars[9]?.tsAvailable).toBe(600_750);
+    const sourceRes = marketRegimePlugin.compute(sourceCtx, {});
+    expect(sourceRes.series?.regimeCode).toHaveLength(10);
+    expect(sourceRes.series?.regimeCode?.[9]?.tsEvent).toBe(540_000);
+
+    const localCtx = createPluginReadonlyContext(view);
+    const localRes = marketRegimePlugin.compute(localCtx, {});
+    expect(localRes.series?.regimeCode).toHaveLength(9);
+  });
 });

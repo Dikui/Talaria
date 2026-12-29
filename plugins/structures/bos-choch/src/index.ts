@@ -2,6 +2,7 @@ import { assertDecimalStr, cmpDec, type DecimalStr } from "@talaria/types";
 import {
   observeBosFollowThrough,
   detectMarketStructureBreaks,
+  isBarVisibleInContext,
   type ChartOverlayPrimitive,
   type MarketStructureBreak,
   type PluginComputedResult,
@@ -145,7 +146,7 @@ export const bosChochPlugin: TalariaPlugin<BosChochParams, PluginComputedResult>
     const { confirmBars, maxEvents } = resolveAndValidateParams(params);
 
     const visibleClosedBars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .sort((a, b) => a.tsEvent - b.tsEvent);
 
     if (visibleClosedBars.length === 0) {

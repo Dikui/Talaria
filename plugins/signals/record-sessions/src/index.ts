@@ -1,12 +1,13 @@
 import { Decimal } from "decimal.js";
 import { assertDecimalStr, type BarRecord, type DecimalStr } from "@talaria/types";
-import type {
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSeriesPoint,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  isBarVisibleInContext,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSeriesPoint,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_RECORD_SESSIONS_ID = "signal.record-sessions" as const;
@@ -196,7 +197,7 @@ export const recordSessionsPlugin: TalariaPlugin<RecordSessionsParams, PluginCom
     const resolved = resolveParams(params);
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

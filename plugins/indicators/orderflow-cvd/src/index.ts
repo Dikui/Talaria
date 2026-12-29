@@ -2,6 +2,7 @@ import { Decimal } from "decimal.js";
 import { assertDecimalStr, type DecimalStr } from "@talaria/types";
 import {
   computeBarCloseTs,
+  isBarVisibleInContext,
   type ChartOverlayPrimitive,
   type PluginComputedResult,
   type PluginManifest,
@@ -73,7 +74,7 @@ export const orderflowCvdPlugin: TalariaPlugin<OrderflowCvdParams, PluginCompute
     }
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

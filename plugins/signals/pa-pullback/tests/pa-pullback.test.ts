@@ -210,4 +210,85 @@ describe("signal.pa-pullback", () => {
       RangeError,
     );
   });
+
+  // Provenance: Round 2 H01 counterexample | Scale: small | Kind: regression
+  it("preserves visibility of the final 1m bar under useSourceTsAvailable and emits signal on that bar", () => {
+    const oneMinMs = 60_000;
+    const bars10: BarRecord[] = Array.from({ length: 10 }, (_, idx) => {
+      const tsEvent = idx * oneMinMs;
+      const closeTs = (idx + 1) * oneMinMs;
+      return {
+        instrumentId: TEST_INSTRUMENT.instrumentId,
+        timeframe: "1m",
+        tsEvent,
+        sourceTsAvailable: closeTs + 250,
+        tsAvailable: closeTs + 750,
+        open: assertDecimalStr("100.00"),
+        high: assertDecimalStr("101.00"),
+        low: assertDecimalStr("99.00"),
+        close: assertDecimalStr((100 + idx * 0.5).toFixed(2)),
+        volume: assertDecimalStr("100"),
+        isClosed: true,
+      };
+    });
+    const ctx10 = createPluginReadonlyContext(
+      {
+        instrument: TEST_INSTRUMENT,
+        timeframe: "1m",
+        cutoffTs: 600_250,
+        bars: bars10,
+        derivatives: [],
+      },
+      { useSourceTsAvailable: true },
+    );
+    expect(ctx10.bars).toHaveLength(10);
+    expect(ctx10.bars[9]?.sourceTsAvailable).toBe(600_250);
+    expect(ctx10.bars[9]?.tsAvailable).toBe(600_750);
+    expect(paPullbackPlugin.compute(ctx10, {})).toEqual({ signals: [] });
+
+    // pa-pullback requires warmup + 12 bars; use 39 1m bars with identical +250/+750ms skew
+    const fullBars = buildBullTrendWithPullback([
+      [146.0, 147.0, 142.0, 142.5], // 36 retreat starts
+      [142.5, 143.0, 137.0, 138.0], // 37 retreat into EMA zone
+      [136.5, 140.5, 135.5, 140.0], // 38 bull armed H1 signal bar
+    ]).map((bar, idx) => {
+      const tsEvent = idx * oneMinMs;
+      const closeTs = (idx + 1) * oneMinMs;
+      return {
+        ...bar,
+        timeframe: "1m" as const,
+        tsEvent,
+        sourceTsAvailable: closeTs + 250,
+        tsAvailable: closeTs + 750,
+      };
+    });
+    const cutoffTs = fullBars[38]!.sourceTsAvailable!;
+    const params = { emaLength: 20, maxTrendBars: 30, emaZoneAtr: assertDecimalStr("1.5") };
+
+    const sourceCtx = createPluginReadonlyContext(
+      {
+        instrument: TEST_INSTRUMENT,
+        timeframe: "1m",
+        cutoffTs,
+        bars: fullBars,
+        derivatives: [],
+      },
+      { useSourceTsAvailable: true },
+    );
+    expect(sourceCtx.bars).toHaveLength(39);
+    const sourceRes = paPullbackPlugin.compute(sourceCtx, params);
+    expect(sourceRes.signals?.some((s) => s.signalName === "pa_h1_bullish" && s.tsEvent === fullBars[38]!.tsEvent)).toBe(true);
+    expect(sourceCtx.bars[38]?.sourceTsAvailable).toBe(cutoffTs);
+    expect(sourceCtx.bars[38]?.tsAvailable).toBe(cutoffTs + 500);
+
+    const localCtx = createPluginReadonlyContext({
+      instrument: TEST_INSTRUMENT,
+      timeframe: "1m",
+      cutoffTs,
+      bars: fullBars,
+      derivatives: [],
+    });
+    expect(localCtx.bars).toHaveLength(38);
+    expect(paPullbackPlugin.compute(localCtx, params).signals).toEqual([]);
+  });
 });

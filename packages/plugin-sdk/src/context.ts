@@ -110,13 +110,27 @@ function binarySearchLatestAtOrBefore<T extends { readonly tsEvent: number }>(
   return match;
 }
 
-function effectiveAvailability(
+export function getContextRecordAvailableTs(
   record: { readonly tsAvailable: number; readonly sourceTsAvailable?: number },
-  useSourceTsAvailable: boolean,
+  ctx: { readonly useSourceTsAvailable?: boolean },
 ): number {
-  return useSourceTsAvailable
+  return ctx.useSourceTsAvailable === true
     ? (record.sourceTsAvailable ?? record.tsAvailable)
     : record.tsAvailable;
+}
+
+export function isBarVisibleInContext(
+  bar: BarRecord,
+  ctx: { readonly cutoffTs: number; readonly useSourceTsAvailable?: boolean },
+): boolean {
+  return bar.isClosed && getContextRecordAvailableTs(bar, ctx) <= ctx.cutoffTs;
+}
+
+export function isDerivativeVisibleInContext(
+  record: DerivativeRecord,
+  ctx: { readonly cutoffTs: number; readonly useSourceTsAvailable?: boolean },
+): boolean {
+  return getContextRecordAvailableTs(record, ctx) <= ctx.cutoffTs;
 }
 
 function latestVisibleByKey<
@@ -133,9 +147,10 @@ function latestVisibleByKey<
   predicate: (record: T) => boolean,
   useSourceTsAvailable = false,
 ): readonly T[] {
+  const ctxFlag = { useSourceTsAvailable };
   const byKey = new Map<string, T>();
   for (const record of records) {
-    const effAvail = effectiveAvailability(record, useSourceTsAvailable);
+    const effAvail = getContextRecordAvailableTs(record, ctxFlag);
     if (effAvail > cutoffTs || !predicate(record)) {
       continue;
     }
@@ -145,7 +160,7 @@ function latestVisibleByKey<
       byKey.set(key, Object.freeze({ ...record }));
       continue;
     }
-    const existingEffAvail = effectiveAvailability(existing, useSourceTsAvailable);
+    const existingEffAvail = getContextRecordAvailableTs(existing, ctxFlag);
     const rev = record.revision ?? 0;
     const existingRev = existing.revision ?? 0;
     if (

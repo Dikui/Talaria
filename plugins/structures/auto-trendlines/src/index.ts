@@ -5,13 +5,15 @@ import {
   type DecimalStr,
   type Timeframe,
 } from "@talaria/types";
-import type {
-  ChartOverlayPrimitive,
-  PluginComputedResult,
-  PluginManifest,
-  PluginReadonlyContext,
-  PluginSignalEmission,
-  TalariaPlugin,
+import {
+  getContextRecordAvailableTs,
+  isBarVisibleInContext,
+  type ChartOverlayPrimitive,
+  type PluginComputedResult,
+  type PluginManifest,
+  type PluginReadonlyContext,
+  type PluginSignalEmission,
+  type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 
 export const PLUGIN_AUTO_TRENDLINES_ID = "structure.auto-trendlines" as const;
@@ -589,6 +591,7 @@ function evalLineAtTs(
 function computeBarFeatures(
   bars: readonly BarRecord[],
   resolved: ResolvedParams,
+  ctx: Pick<PluginReadonlyContext, "useSourceTsAvailable">,
 ): BarFeature[] {
   const features: BarFeature[] = [];
   const atrLenDec = new FinDecimal(String(ATR_LENGTH));
@@ -656,7 +659,7 @@ function computeBarFeatures(
     features.push({
       bar,
       tsEvent: bar.tsEvent,
-      tsAvailable: bar.tsAvailable,
+      tsAvailable: getContextRecordAvailableTs(bar, ctx),
       upperDec,
       lowerDec,
       closeDec: clDec,
@@ -2005,7 +2008,7 @@ export const autoTrendlinesPlugin: TalariaPlugin<
     const resolved = resolveAndValidateParams(params);
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 
@@ -2013,7 +2016,7 @@ export const autoTrendlinesPlugin: TalariaPlugin<
       return { overlays: [], signals: [] };
     }
 
-    const features = computeBarFeatures(bars, resolved);
+    const features = computeBarFeatures(bars, resolved, ctx);
     const overlays: AutoTrendlineOverlayPrimitive[] = [];
     const priorEvaluators: ActiveLineEvaluator[] = [];
 

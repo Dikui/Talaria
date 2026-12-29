@@ -3,6 +3,7 @@ import { assertDecimalStr, type BarRecord, type DecimalStr } from "@talaria/type
 import {
   detectMarketStructureBreaks,
   findConfirmedSwingPivots,
+  isBarVisibleInContext,
   type ConfirmedSwingPivot,
   type MarketStructureBreak,
   type PluginComputedResult,
@@ -251,7 +252,7 @@ export const liquiditySweepPlugin: TalariaPlugin<LiquiditySweepParams, PluginCom
     const resolved = resolveAndValidateParams(params);
 
     const bars = ctx.bars
-      .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs)
+      .filter((bar) => isBarVisibleInContext(bar, ctx))
       .slice()
       .sort((a, b) => a.tsEvent - b.tsEvent);
 

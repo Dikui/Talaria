@@ -9,6 +9,7 @@ import {
 } from "@talaria/types";
 import {
   findConfirmedSwingPivots,
+  isBarVisibleInContext,
   type ChartOverlayPrimitive,
   type PluginComputedResult,
   type PluginDataRequirements,
@@ -287,7 +288,7 @@ export const confluenceBandPlugin: TalariaPlugin<ConfluenceBandParams, PluginCom
     for (const tf of normalized.timeframes) {
       const tfBars = ctx
         .getTimeframeBars(tf)
-        .filter((bar) => bar.isClosed && bar.tsAvailable <= ctx.cutoffTs);
+        .filter((bar) => isBarVisibleInContext(bar, ctx));
       const pivots = findConfirmedSwingPivots(tfBars, normalized.confirmBars);
       for (const pivot of pivots) {
         candidates.push({
