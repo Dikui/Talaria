@@ -87,3 +87,9 @@ status: accepted
 
 - **正面**：回测、模拟盘与受控实盘共享唯一确定性执行内核；资金状态具备原子两阶段借贷守恒保证；人机协作兼顾了新风险计划防漂移审阅与紧急减风险零延迟保护；全成本归因与 `Trade Journal` 打通了数学正确性与交易行为纪律闭环。
 - **约束与成本**：核心包代码量与 SQLite 事务表结构增加（新增 `execution_ledger.sqlite` 与 `agent_replays.sqlite`），需要在 `Permission Gateway`、`apps/daemon`、`apps/desktop` 中严格维护双通道权限校验、`DRAFT_STALE` / `COMMAND_STALE` 状态机及匿名沙箱 MCP 隔离边界。
+
+## 演进修订（2026-12-28）
+
+- **退场 `orderbook_enhanced` 滑点模式**：依 [ADR-0013](./0013-retire-internal-microstructure-recording.md)，回测与 `AgentReplay` 仅保留 `"fixed_bps"` 与 `"impact"` 两种滑点模式；不再录制或消费单所 `orderbook_summary`。
+- **默认锁死 `live` 实盘入口（见 [ADR-0018](./0018-dual-availability-timestamps-replay-modes-and-phase2-sim-scope.md)）**：现阶段聚焦研究与模拟盘（`paper`），`ExecutionEngine` 与 `apps/daemon` 默认 `allowLiveTrading: false` 并在启动阶段强制禁入 `live`；同时仍保持底层核心、两阶段账本、幂等发件箱与 OKX 适配器的安全缺陷修复。
+- **双模式回测时间语义（见 [ADR-0018](./0018-dual-availability-timestamps-replay-modes-and-phase2-sim-scope.md)）**：全成本回测与 `AgentReplay` 显式支持 `availabilityMode: "event_clock" | "strict_pit"`，在缺乏实时录制覆盖且选定 `strict_pit` 时报错 `STRICT_PIT_UNVERIFIABLE`。

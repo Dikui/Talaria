@@ -66,4 +66,5 @@ status: accepted
 
 ## 后续修订
 
-- **市场数据子图扩充为 4 项（新增 `cvd-usd`，红线不变）**：在保持退场单所实时盘口摘要与强平流水录制、零前端直连交易所的前提下，桌面工作台市场数据子图由 `oi` / `rates` / `ratio` 3 项扩至 **4 项**（新增 **`cvd-usd`**）。该子图完全基于标准历史 K 线的 `takerBuyVolume` / `volume` 与 `close` 计算等口径 USD 累计主动买卖差：永续合约自动通过 Permission Gateway 只读拉取同场所同 `baseAsset` 的现货 K 线并绘制双曲线及背离填充带，缺少配对现货数据时静默降级为单标的 `CVD (USD)` 曲线；现货与永续合约均可启用。
+- **市场数据子图扩充为 4 项（新增 `cvd-usd`，红线不变）**：在保持退场单所实时盘口摘要与强平流水录制、零前端直连交易所的前提下，桌面工作台市场数据子图由 `oi` / `rates` / `ratio` 3 项扩至 **4 项**（新增 **`cvd-usd`**）。该子图基于标准历史 K 线的 `takerBuyVolume` / `volume` 与 `close` 计算等口径 USD 累计主动买卖差（依 [ADR-0018](./0018-dual-availability-timestamps-replay-modes-and-phase2-sim-scope.md)，计算下沉至 `Deterministic Core` 同源投影）：永续合约自动对比同场所同 `baseAsset` 的现货 K 线并绘制双曲线及背离填充带，缺少配对现货数据时静默降级为单标的 `CVD (USD)` 曲线；现货与永续合约均可启用。
+- **内置插件与 MCP 工具数量演进（2026-12-28 校准）**：随后续迭代新增结构/指标/信号插件，当前 `plugins/` 内置精确核心插件共 **21 项**（`6` 指标 + `6` 信号 + `9` 结构），连同 `@talaria/classic-indicators` 适配的 **104 项**单标的经典指标（`classicSpecs` 总计 106 项，剔除 2 项双标的 `correlation-*`）合计 **125 项**；`MCP_TOOL_NAMES` 已由本 ADR 落地时的 53 项演进至 **62 项**。

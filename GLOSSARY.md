@@ -43,7 +43,7 @@ _Avoid_: Ticker, coin, symbol string
 _Avoid_: Fetch time, local timestamp
 
 **Available Time（本机可读时间）**:
-某条记录或其后续信息更新首次被本系统合法接收并确认可供下游读取的时刻，是防前视截断的唯一时间依据。
+某条记录或其后续信息更新首次被本系统合法接收并确认可供下游读取的时刻，是防前视截断的唯一时间依据；实时经 Hub 采集的记录同时保留源端接收时刻 `sourceTsAvailable` 与本机落库可读时刻 `tsAvailable`，事后下载的历史冷库如实记录下载墙钟时间（回测与 Agent 盯盘回放通过 `availabilityMode: "event_clock" | "strict_pit"` 显式区分假设）。
 _Avoid_: Claimed publish time, five-timestamp tuple
 
 **Revision（信息更新）**:
@@ -71,7 +71,7 @@ _Avoid_: Hidden scraper, blocking fetch
 _Avoid_: Watchlist only, unbounded background scraper, auto-pinned favorite
 
 **Archived Dataset（归档数据集）**:
-用户主动发起历史下载或显式加入常驻采集的交易标的持久化历史库，进入本地数据集清单并参与断层检测与增量续更；观察清单、动态候选热池与清单预警不自动升格进入归档数据集。
+由用户主动发起历史下载、显式加入常驻采集或开启活跃 `PositionRound` 自动升格（`"position_round"`）而进入持久化历史库的交易标的冷库集合，参与断层检测与增量续更；普通单币 `Alert`、观察清单、动态候选热池与清单预警均保留在 `Viewing Cache` 而不自动升格进入归档数据集（已移除死枚举 `"alert_rule"`）。
 _Avoid_: Viewed history, global cache, raw dump, auto-archived watchlist
 
 **Viewing Cache（临时看盘缓存）**:
@@ -105,7 +105,7 @@ _Avoid_: Live feed mutation, mutable replay mode
 _Avoid_: AI level, AI trendline, author string, CO_PILOT source split
 
 **Chart Overlay（图表标记）**:
-附着在交易标的时间-价格坐标系上的结构化图元集合（含市场结构与注释），处于单一图层并按三类产出来源与几何类型筛选；三类互相可读但不跨来源互删改，人工编辑非本人来源标记时生成来源为人的新版本并保留原来源链，停用操作均做软停用留痕。
+附着在交易标的时间-价格坐标系上的结构化图元集合（含市场结构与注释），处于单一图层并按三类产出来源与几何类型筛选；三类互相可读、原则上不跨来源互删改（唯一授权治理例外：允许 `HUMAN` 软停用 `AI` 图表标记并返回受影响活跃 `overlay_touch` 预警提示；`upsertOverlay` 禁止 `HUMAN` 伪造 `source: "AI"` 原地覆盖），人工编辑非本人来源标记时生成来源为人的新版本并保留原来源链，停用操作均做软停用留痕。
 标记的结构级别独立于分析周期。同一几何对象可同时承担市场结构、交易计划、临时观察等用途，逐项记录依据和失效条件。活跃标记默认显示，休眠标记仍有效并可复核激活，所有用途结束后标记失效。标记状态变化不自动修改预警或订单。
 _Avoid_: Separate AI layer, raw canvas shape
 
@@ -214,11 +214,11 @@ _Avoid_: Freeform note without R attribution
 _Avoid_: Gross-only backtest return, unattributed fee estimate
 
 **Backtest Job（全成本回测任务）**:
-由研究工具异步调度、复用核心同源定仓/风控/两阶段账本与六条诚实仿真法则的历史事件驱动回测任务，支持进度汇报、取消、多组手动参数对比、防过拟合样本外/Walk-Forward/邻域平坦度评估与图表逐笔复盘。
+由研究工具异步调度、复用核心同源定仓/风控/两阶段账本与六条诚实仿真法则的历史事件驱动回测任务，显式支持 `availabilityMode: "event_clock" | "strict_pit"`（默认 `event_clock` 按收盘时刻加固定延迟推进并披露假设，`strict_pit` 缺实时录制覆盖时显式报 `STRICT_PIT_UNVERIFIABLE`），支持进度汇报、取消、多组手动参数对比、防过拟合样本外/Walk-Forward/邻域平坦度评估与图表逐笔复盘。
 _Avoid_: Overfitted grid optimizer, optimistic same-bar fill
 
 **Agent Historical Replay（Agent 历史盯盘回测）**:
-在双时间防前视与同源风控/两阶段账本内核上按历史唤醒点（`cutoffTs`）由智能体逐步决策的事件驱动回测模式，支持 `built_in_stochastic`（多轮蒙特卡洛分布与确定性基线 A/B 对照）、`external_mcp` 与 `llm_endpoint` 三种驱动、决策轨迹持久化于 `agent_replays.sqlite`（零密钥落盘），以及匿名脱敏下仅开放目标会话 3 个步进工具的硬隔离沙箱 MCP 端点（`/mcp?replaySessionId=<id>`）。
+在双时间防前视与同源风控/两阶段账本内核上按历史唤醒点（`cutoffTs`）由智能体逐步决策的事件驱动回测模式，与确定性基线共享 `availabilityMode: "event_clock" | "strict_pit"` 口径（`strict_pit` 缺实时覆盖时拒绝静默完成并报错 `STRICT_PIT_UNVERIFIABLE`），支持 `built_in_stochastic`（多轮蒙特卡洛分布与确定性基线 A/B 对照）、`external_mcp` 与 `llm_endpoint` 三种驱动、决策轨迹持久化于 `agent_replays.sqlite`（零密钥落盘），以及匿名脱敏下仅开放目标会话 3 个步进工具的硬隔离沙箱 MCP 端点（`/mcp?replaySessionId=<id>`）。
 _Avoid_: Look-ahead LLM prompt backtest, unisolated replay MCP
 
 **Latching Stop（单向停止）**:

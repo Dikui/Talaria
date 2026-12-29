@@ -175,7 +175,7 @@ description: >-
    - 若健康与覆盖度均合格且未触及杠杆/连亏/小时与日内开仓次数红线，若已有 `"snap-"` 唤醒快照则直接复用，否则先调用 `freeze_or_get_snapshot` 锁定当前 `snapshotId`，再调用 `preview_position_sizing` 验证 `1R` 数量、综合杠杆贡献（`estimatedLeverage`）、自动推出的下单杠杆（`appliedLeverage`）与强平安全距离；
    - 当目标子账户为 `DRAFT_ONLY` 或 `live` 时，调用 `submit_trade_plan_draft` 提交 `trade_plan` 草稿至桌面端人工收件箱；当目标子账户显式启用 `mode === "paper" && agentAutonomyMode === "PAPER_AUTONOMOUS"` 时，直接调用 `execute_paper_trade_plan` 经七步风控自动执行模拟入场。两者共用以下**顶层必填参数**与 `payload`：
      - 顶层必填：`{ instrumentId, snapshotId, title, rationale, evidenceRefs（非空数组，至少包含焦点闭合 K 线与 indicator.market-regime / 关键位证据索引）, payload }`（可选 `actorId`）
-     - `payload`: `{ subAccountId?, instrumentId, snapshotId?, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop?: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct? ("0.4"~"0.5"), leverage?（默认省略走自动下单杠杆；仅长持或事件窗口时显式压低）, marginMode?: "isolated", validUntilTs, maxPriceDriftBps?, source?: "AI" }`
+     - `payload`: `{ subAccountId?, instrumentId, snapshotId?, direction, entryType ("MARKET" | "LIMIT" | "POST_ONLY" | "STOP_MARKET"), entryPrice?, stopLossPrice, takeProfitTargets?（50% 锚定 1D 墙或留空走移动追踪）, trailingStop?: { enabled: true, callbackPct }, sizingMode: "r_unit", rUnitPct? ("0.4"~"0.5"), leverage?（默认省略走自动下单杠杆；仅长持或事件窗口时显式压低）, marginMode?: "isolated", validUntilTs, maxPriceDriftBps?, source?: "AI" }`
 3. **“位置 + 状态”双重预警闭环（`upsert_alert`）**：
    - **多周期预警分工**：
      - **`1D`**：宏观方向、结构强墙及 `1D` `indicator.market-regime` 的 `plugin_signal` 预警；
@@ -213,7 +213,9 @@ description: >-
      - **`higherTfRegime`**（可选，已严格闭合上位大周期无方向天气，如 `1h` 对应 `4h`、`4h` 对应 `1d`）；
      - **`higherTfBars`**（可选，最多 20 根严格闭合上位大周期 K 线，供核对大周期波段位置与拒绝形态）；
      - **`higherTfStructure`**（可选，严格因果上位大周期方向结构：`trendBias` 取 `"bullish"` / `"bearish"` / `"range"`、最近 `lastBreakKind` / `lastBreakDirection` / `lastBreakLevel`、`recentSwingHigh` / `recentSwingLow` 与 `ema20SlopePct`）；
-     - **`keyLevels`**（可选，因果确认的上下方支撑/阻力/枢轴 `price`、相对 `distancePct`、因果触碰次数 `touchCount` 与形成距今 K 线数 `barsAgo`）。
+     - **`keyLevels`**（可选，因果确认的上下方支撑/阻力/枢轴 `price`、相对 `distancePct`、因果触碰次数 `touchCount` 与形成距今 K 线数 `barsAgo`）；
+     - **`tlbReversalPrice`**（可选，`DecimalStr`，三线突破反转参考价）；
+     - **`auxiliarySignals`**（可选，数组 `{ pluginId, signalName, direction }`，辅助信号列表）。
 2. **六个回放决策动作的价格行为映射准则（每次 `submit_agent_replay_decision` 必须携带非空 `rationale`；沙箱已支持 `takeProfitTargets`、`trailingStop` 含 `{ enabled: false }` 与 `probeRatio`）**：
    - **`OPEN_PLAN`**：
      - 仅在空仓（`activePosition === null`）、`marketRegime` 非 `-2` 铁丝网（或极端收敛边界突破）时评估；

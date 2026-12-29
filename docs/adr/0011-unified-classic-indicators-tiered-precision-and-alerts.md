@@ -68,3 +68,8 @@ status: accepted
 
 - **正面**：消除持续困扰交易员与外部智能体的「仅看盘 vs 核心」割裂，~102 项经典指标一次编写同时覆盖 60fps 图表渲染、7×24 收盘预警、`Evidence Snapshot` 固化、MCP 读取与 `Research Tool` 离线扫描；保留了热路径性能与核心金融/结构精度安全性。
 - **约束与成本**：需在 `scripts/check-boundaries.mjs` 中显式维护 `@talaria/classic-indicators` 的零 I/O / 零 DOM / 统计 `number` 豁免边界，并保持对 `core`、`data-foundation`、`plugin-sdk` 与 `plugins/` 的 `noRawFloat: true` 高压门禁；同时需要在工作台与核心回放中维护多实例参数隔离与向后兼容的快照结构。
+
+## 演进修订（2026-12-28）
+
+- **规格数量口径校准**：当前 `@talaria/classic-indicators` 的 `classicSpecs` 含 **106** 项规格（剔除 2 项双标的 `correlation-*` 后，共 **104** 项单标的规格经统一适配器接入 `Deterministic Core` 与 `Research Tool`；`volume`、`vpvr` 作为前端物理例外位于适配器之外）。
+- **负偏移经典指标后台隔离（见 [ADR-0018](./0018-dual-availability-timestamps-replay-modes-and-phase2-sim-scope.md)）**：一目均衡表迟行线（`-25`）、居中 DPO 等带负偏移或居中的经典指标在看盘画布保留绘制，但在后台桥接（预警、快照与回测）剔除固定负偏移输出序列并钳制/禁用负 `offset` 与 `centered` 参数，保证未来追加不变性。

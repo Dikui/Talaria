@@ -21,18 +21,18 @@ description: >-
 
 ### 模式 B：Talaria MCP 工作台协同与模拟盘自治研判
 
-1. **匿名回放沙箱早退**：If 当前会话仅暴露 `get_agent_replay_session`、`submit_agent_replay_decision`、`cancel_agent_replay_session` 这 3 个工具 → Then 严禁调用主网关工具；直接读取回放载荷里的裸 K 与 `EMA20`，按本技能市场周期 + `H1/H2` + `Initial Risk / MM` 及第 4 节加密 `4H` 纪律决策后提交 `submit_agent_replay_decision`。
+1. **匿名回放沙箱早退**：If 当前会话仅暴露 `get_agent_replay_session`、`submit_agent_replay_decision`、`cancel_agent_replay_session` 这 3 个工具 → Then 严禁调用主网关工具；直接读取回放载荷（`recentBars`、`higherTfBars`、`higherTfStructure.ema20SlopePct`、`keyLevels`、`marketRegime`、`higherTfRegime`、`atr14` 等；注意紧凑沙箱载荷**不含**直接 `EMA20` 价位字段，需要均线值时应基于 `recentBars` / `higherTfBars` 推导），按本技能市场周期 + `H1/H2` + `Initial Risk / MM` 及第 4 节加密 `4H` 纪律决策后提交 `submit_agent_replay_decision`。
 2. **常规唤醒、健康与数据完整性硬门禁**：
    - 仅在唤醒或标的未知时先调 `get_active_wakeup_focus({ markRead: true })` 获取 `wakeupId`、`instrumentId`、`timeframe` 与 `snapshotId`（若外部运行器已把该 `WakeupEvent` 标为 `READ_BY_AGENT`，**禁止**再次调用 `update_wakeup_status` 传 `READ_BY_AGENT`）。
    - 拟单或自主执行前必调 `get_system_health({ status: "active", instrumentId })`，并以返回的实时 `tradingMode` 为权威；同时核验 `coverage.localCoverage.gapWindows` 与 `list_local_datasets`。
-   - If 全局或目标标的 `overallStatus` 为 `degraded` 或 `unhealthy`，或关键周期（`1m` / `15m` / `1h` / `4h` / `1d` 及当前焦点周期）存在未修复内部缺口/尾部缺口 → Then **严禁提出或执行任何新开仓或加仓**；仅允许观望、调 `enqueue_download_job` 补数、维护简报/图元/预警，或对既有持仓执行只减风险干预（`intervene_paper_position` / `trigger_latching_stop`）。
+   - If 全局 `summary.status` 或目标标的 `instrumentHealth.status` 为 `degraded` 或 `unhealthy`，或关键周期（`1m` / `15m` / `1h` / `4h` / `1d` 及当前焦点周期）存在未修复内部缺口/尾部缺口 → Then **严禁提出或执行任何新开仓或加仓**；仅允许观望、调 `enqueue_download_job` 补数、维护简报/图元/预警，或对既有持仓执行只减风险干预（`intervene_paper_position` / `trigger_latching_stop`）。
 3. **口径与标准 `LIVE` 多周期 `pluginInstances`（精简裸 K + 单条 `EMA20`，防 `compact` 截断）**：
    - **实盘（`LIVE`）**显式传 `analysisMode: "LIVE"`，共用以下标准 `pluginInstances`：
      - `"4h"` 主战场（`limitBars: 60`）：`[{"pluginId":"classic.ema","params":{"length":20}},{"pluginId":"classic.average-true-range"},{"pluginId":"classic.bar-overlap-efficiency"},{"pluginId":"structure.swing-key-level"},{"pluginId":"structure.trading-range","params":{"tolerancePct":"1.2"}},{"pluginId":"structure.bos-choch","params":{"confirmBars":5}},{"pluginId":"signal.pa-pullback"},{"pluginId":"indicator.perp-derivatives"}]`
      - `"1d"` 宏观背景（`limitBars: 30`，`includeOverlaysAndAlerts: false, includeDerivatives: false`）：`[{"pluginId":"classic.ema","params":{"length":20}},{"pluginId":"structure.swing-key-level"},{"pluginId":"structure.trading-range","params":{"tolerancePct":"1.2"}},{"pluginId":"structure.bos-choch","params":{"confirmBars":3}}]`
      - `"1h"` 内部路径拆解（`limitBars: 24`，`includeOverlaysAndAlerts: false, includeDerivatives: false`）：`[{"pluginId":"classic.ema","params":{"length":20}},{"pluginId":"structure.bos-choch","params":{"confirmBars":3}}]`
    - **严格历史回测 / 快照复现（`BACKTEST` / `SNAPSHOT_REPLAY`）**：始终显式传 `analysisMode: "BACKTEST"`、`cutoffTs` 与 `includeOverlaysAndAlerts: false`；首轮**省略** `pluginIds` 与 `pluginInstances` 以走快照回放快路径，严禁偷看未来或调用无截断实时账户状态。
-   - **工具边界**：`query_market_data` 不执行插件计算；`classic.choppiness-index` 仅作按需复核，绝不替代裸 K 本身。
+   - **工具边界**：`query_market_data` 不执行插件计算；`signal.pa-pullback` 的 `signalsSchema` 精确输出 4 个信号键：`pa_h1_bullish`、`pa_h2_bullish`、`pa_l1_bearish`、`pa_l2_bearish`；`classic.choppiness-index` 仅作按需复核，绝不替代裸 K 本身。
 4. **三来源隔离与 Phase 2 精确执行契约（`Output Source = "AI"`）**：
    - `HUMAN` 与 `SCRIPT` 图元及预警一律只读，严禁修改或删除；所有写操作统一标注 `source: "AI"`。
    - 拟单前核查账户：`list_execution_sub_accounts`、`get_execution_account_summary`、`list_execution_rounds`（`activeOnly: true`）、`list_trade_journal`。遵守**单向持仓（One-Way）**、**禁止浮亏加仓**、**综合杠杆默认上限 `<= 3.0x`**（与账户限额取严）；默认**省略 `leverage`** 由系统 `resolveMaxSafeIsolatedLeverage` 按止损距离自动推出安全隔离杠杆（保证强平价位于 `stopLossPrice + liqSafetyBufferPct` 外侧，兼容 `8%–10%` 宽止损）；仅在极端事件窗口需人工封顶时显式传 `leverage <= min(10, floor(80 / initStopPct))`。
@@ -184,8 +184,8 @@ description: >-
 ### 4.3 `1.0%` 分级定仓、比例追踪与沃尔玛 `OCO` 防掐断
 
 - **分级定仓（标准 `rUnitPct: "1.0"`）**：仅当 `confirmedTrend1d` 与方向共振、`20D` 未逆向（多 `>= -3.0%` / 空 `<= +3.0%`）、`barsOnSameSideOfEma <= 12`、`barOverlap10 <= 0.46`、`initStopPct <= 3.6%`、`4H ATR% <= 4.5%` **且非亏损后恢复首单**时用全仓 **`1.0R`**（省略 `probeRatio`）；其余合格计划（`1D TRANSITION`、`20D` 逆风、宽止损 `> 3.6%`、极高波动 `ATR% > 4.5%`、逆 `1D` `MTR`/`TR_FADE` 及**上笔亏损后的恢复首单**）强制半仓 **`probeRatio: "0.5"`**（有效风险 `0.5%`，抑制 `2025` 式震荡连亏失血）。止损置真实结构失效点外侧，默认**省略 `leverage`** 交系统按止损距离自动计算安全隔离杠杆（人工封顶 `<= min(10, floor(80 / initStopPct))`）。
-- **`R` 比例紧致追踪**：顺势波段单禁在 `< 2.5R` 近处阻力挂 `TP1`；仅存在 `>= 2.5R` 的 `1D` 强磁铁时可选 `50%` `TP1_1D_WALL` + 余仓追踪。默认 `trailingStop: { enabled: true, activationR: "1.20", callbackPct: clamp(0.65 × initStopPct, 1.20, 3.60) }`（锁住 `+1.2R` 以上利润，消除宽回调 `1.5R` 回吐）。
-- **沃尔玛交易法 `OCO` 在途纪律**：默认 `HOLD` 让硬止损与比例追踪运行；`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` 仅限浮盈 **`>= +1.20R`** 且新止损已达保本或盈利侧；`REDUCE_POSITION`（`50%`）仅限 **`>= +2.20R`** 且本回合未减仓（`reduceCount == 0`）；`-0.85R <= unrealizedR < +1.80R` 期间除非出现第 2 次强反向穿破 `EMA20`（`emaTestCount >= 2`）或 `confirmedTrend1d` 彻底反转，否则**严禁恐慌 `CLOSE_POSITION`**。
+- **`R` 比例紧致追踪**：顺势波段单禁在 `< 2.5R` 近处阻力挂 `TP1`；仅存在 `>= 2.5R` 的 `1D` 强磁铁时可选 `50%` `TP1_1D_WALL` + 余仓追踪。默认 `trailingStop: { enabled: true, activationR: "1.20", callbackPct: "<DecimalStr>" }`（`callbackPct` 按 `clamp(0.65 × initStopPct, 1.20, 3.60)` 计算并格式化为 `DecimalStr` 字符串，如 `"1.20"`–`"3.60"`；锁住 `+1.2R` 以上利润，消除宽回调 `1.5R` 回吐）。
+- **沃尔玛交易法 `OCO` 在途纪律**：默认 `HOLD` 让硬止损与比例追踪运行；`TIGHTEN_STOP` / `MOVE_TO_BREAKEVEN` 仅限浮盈 **`>= +1.20R`** 且新止损已达保本或盈利侧；减半（`50%`）仅限 **`>= +2.20R`** 且本回合未减仓（`reduceCount == 0`）；`-0.85R <= unrealizedR < +1.80R` 期间除非出现第 2 次强反向穿破 `EMA20`（`emaTestCount >= 2`）或 `confirmedTrend1d` 彻底反转，否则**严禁恐慌全平**。注意区分动作枚举：匿名回放沙箱（`submit_agent_replay_decision`）使用 `REDUCE_POSITION` / `CLOSE_POSITION`，模拟盘干预（`intervene_paper_position`）与人工干预（`execution.intervene`）使用 `REDUCE_RATIO` / `CLOSE_ALL`。
 
 ---
 

@@ -40,3 +40,9 @@ status: accepted
 
 - **正面**：协同链路（唤醒 → 查数/补历史 → 直接按来源绘图/设预警/写插件热加载）彻底打通且概念精简；弹窗分类正交且天然兼容未来非永续资产。
 - **约束与成本**：需同步将现有 `OutputSource` 契约、数据库历史行与工作台筛选/弹窗标签从四类迁移至三类与新四功能分类；首期开放 `AI` 直接写非交易内容且暂不引入速率刷爆限制与乐观锁，因此工作台必须保持随时一键按来源隐藏、清理及在下载管理取消任务的控制力，并在热加载用户插件前强制执行静态禁用 I/O/网络/墙钟检查与样本防前视超时校验。
+
+## 演进修订（2026-12-28）
+
+- **唯一授权跨源治理例外（修订第 1 条，见 [ADR-0018](./0018-dual-availability-timestamps-replay-modes-and-phase2-sim-scope.md)）**：保留 `HUMAN` 跨源软停用 `AI` 图表标记与市场简报的最高清理权（目标图元绑定活跃 `overlay_touch` 预警时须返回受影响预警提示），同时封堵 `upsertOverlay` 中 `HUMAN` 伪造 `source: "AI"` 原地覆盖的漏洞。
+- **移除双轨能力徽章（修订第 3 条，见 [ADR-0011](./0011-unified-classic-indicators-tiered-precision-and-alerts.md) §4）**：工作台已取消「仅看盘 / 核心·可预警」徽章，保留四大交易功能 Tab 与 `volume` / `vpvr` / `correlation-*` 自然物理例外。
+- **批量聚合唤醒**：依 [ADR-0016](./0016-tiered-market-monitoring-and-watchlist-alerts.md) 扩展第 2 条，支持 `Watchlist Alert` 跨币短窗口聚合 `Wakeup Event`。

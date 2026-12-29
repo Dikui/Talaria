@@ -26,3 +26,7 @@ status: accepted
 
 - **正面**：研究冷库干净可控，覆盖边界逐项透明，新交易所接入仅需实现下载器与能力声明。
 - **约束与风险**：默认启动标的切换为币安，直连币安受限的网络环境需配置代理或手动切至欧易看盘；已有旧冷库中的欧易等数据平滑保留为既有归档数据集，不自动删除。
+
+## 演进修订（2026-12-28）
+
+依 [ADR-0016](./0016-tiered-market-monitoring-and-watchlist-alerts.md) 与 [ADR-0018](./0018-dual-availability-timestamps-replay-modes-and-phase2-sim-scope.md) 修订第 4 条（并配合 [ADR-0013](./0013-retire-internal-microstructure-recording.md) 退场单所实时强平与盘口深度录制）：普通单币 `Alert`、观察清单、`Dynamic Candidate Pool` 与 `Watchlist Alert` 均停留在 `Viewing Cache` 而不再自动升格进 `Archived Dataset`；仅显式历史下载、显式 `Pinned Collector` 与开启活跃 `PositionRound` 的标的（升格原因 `"position_round"`）进入 L2 `Archived Dataset`，并移除死枚举 `"alert_rule"`。
