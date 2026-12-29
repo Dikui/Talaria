@@ -524,11 +524,22 @@ export function createInMemorySyntheticDataFoundation(
   const instrument =
     options.instrument ??
     createSyntheticInstrument(inferredId, inferPriceDecimals(options.bars));
+  assertSyntheticInstrumentId(instrument.instrumentId, "createInMemorySyntheticDataFoundation");
+
+  const assertBarInstrument = (bar: BarRecord): void => {
+    assertSyntheticInstrumentId(bar.instrumentId, "createInMemorySyntheticDataFoundation");
+    if (bar.instrumentId !== instrument.instrumentId) {
+      throw new RangeError(
+        `createInMemorySyntheticDataFoundation cannot mix instruments: expected ${instrument.instrumentId}, got ${bar.instrumentId}`,
+      );
+    }
+  };
 
   const barsByTimeframe = new Map<Timeframe, BarRecord[]>();
   const appendSorted = (tf: Timeframe, source: readonly BarRecord[]): void => {
     const existing = barsByTimeframe.get(tf) ?? [];
     for (const bar of source) {
+      assertBarInstrument(bar);
       if (bar.timeframe === tf) {
         existing.push(bar);
       }
@@ -539,6 +550,7 @@ export function createInMemorySyntheticDataFoundation(
 
   const baseGrouped = new Map<Timeframe, BarRecord[]>();
   for (const bar of options.bars) {
+    assertBarInstrument(bar);
     const list = baseGrouped.get(bar.timeframe);
     if (list) {
       list.push(bar);

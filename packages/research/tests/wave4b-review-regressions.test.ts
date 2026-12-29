@@ -1218,9 +1218,9 @@ describe("Wave 4B research remediation regressions", () => {
       availCutoffTs: 120_000,
       availabilityMode: "strict_pit",
     });
-    expect(w2.samples).toHaveLength(1);
-    expect(w2.samples[0]!.value).toBe("70");
+    expect(w2.samples).toHaveLength(0);
     expect(w2.lateCrossWindowSamples).toHaveLength(1);
+    expect(w2.lateCrossWindowSamples[0]!.value).toBe("70");
     expect(w2.nextMarkIdx).toBe(1);
   });
 

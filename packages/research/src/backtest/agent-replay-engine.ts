@@ -85,10 +85,15 @@ import {
   collectBarMarkSamples,
   computeAtrDecimal,
   getBacktestAvailabilityAssumption,
+  isLiquidationSampleInterceptedByStop,
+  isRoundAliveAtMarkSample,
+  normalizeHistoricalBackfillDataset,
   resolveEventClockDelayMs,
   resolveStrictDecisionCutoffTs,
   resolveStrictPitMaxDelayMs,
   type FundingBoundarySnapshot,
+  type ObservableMarkSample,
+  type PreloadedRawHistoricalDataset,
 } from "./backtest-engine.js";
 import { BacktestMatchingAdapter, type BacktestSimulatedFill } from "./honest-matching-adapter.js";
 import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
@@ -879,6 +884,7 @@ export class AgentReplayRunStepper {
   private turnoverNotional = dec("0");
   private peakEq: ReturnType<typeof dec>;
   private lastLossCloseTs: number | null = null;
+  private simAvailClockTs = -Infinity;
   private firstClose: DecimalStr;
   private firstCloseLocked = false;
   private transform: PriceTimeTransform;
@@ -1591,6 +1597,7 @@ export class AgentReplayRunStepper {
       barOpenTs: execBar.tsEvent,
       barCloseTs: execCloseTs,
       availCutoffTs: execAvailCutoffTs,
+      simulationStartTs: this.request.startTs,
       availabilityMode: this.availabilityMode,
     });
     this.markIdx = collectedMarks.nextMarkIdx;
@@ -1610,20 +1617,25 @@ export class AgentReplayRunStepper {
         message: `Evaluated late cross-window mark_price sample (effectiveTs=${firstLate.effectiveTs}) upon arrival at bar [${execBar.tsEvent}, ${execCloseTs}] (availCutoffTs=${execAvailCutoffTs})`,
       });
     }
-    const barMarkSamples = collectedMarks.samples;
-    const hasInWindowMark = barMarkSamples.some((s) => s.effectiveTs >= execBar.tsEvent);
+    const inWindowMarkSamples = collectedMarks.samples;
+    const lateMarkSamples = collectedMarks.lateCrossWindowSamples;
     const samplesToCheck =
-      barMarkSamples.length > 0
-        ? hasInWindowMark
-          ? barMarkSamples
-          : [...barMarkSamples, { value: execBar.close, effectiveTs: execCloseTs, isKline: false }]
+      inWindowMarkSamples.length > 0
+        ? inWindowMarkSamples
         : [{ value: execBar.close, effectiveTs: execCloseTs, isKline: false }];
-    for (const s of samplesToCheck) {
+    for (const s of [...lateMarkSamples, ...samplesToCheck]) {
       if (s.effectiveTs >= this.latestMarkPriceTs) {
         this.latestMarkPriceTs = s.effectiveTs;
         this.latestMarkPrice = s.value;
       }
     }
+    const candidateSamples: Array<{
+      readonly sample: ObservableMarkSample;
+      readonly isLate: boolean;
+    }> = [
+      ...lateMarkSamples.map((sample) => ({ sample, isLate: true })),
+      ...samplesToCheck.map((sample) => ({ sample, isLate: false })),
+    ];
 
     for (const round of this.ledger.listRounds({
       subAccountId: this.subAccount.subAccountId,
@@ -1645,7 +1657,17 @@ export class AgentReplayRunStepper {
         liquidationFeeRate: this.effLiqFeeRate,
       });
       let breachSampleTs: number | null = null;
-      for (const sample of samplesToCheck) {
+      for (const { sample, isLate } of candidateSamples) {
+        if (
+          isLate &&
+          !isRoundAliveAtMarkSample({
+            ledger: this.ledger,
+            round,
+            sampleEffectiveTs: sample.effectiveTs,
+          })
+        ) {
+          continue;
+        }
         if (
           !shouldTriggerIsolatedLiquidation({
             direction: round.direction,
@@ -1655,23 +1677,15 @@ export class AgentReplayRunStepper {
         ) {
           continue;
         }
-        const isInterceptedByRestingStop = this.matcher
-          .listOpenOrders(round.roundId)
-          .some((item) => {
-            if (
-              (item.order.purpose !== "HARD_STOP" && item.order.purpose !== "TRAILING_STOP") ||
-              item.order.type !== "STOP_MARKET" ||
-              !item.order.stopPrice ||
-              sample.effectiveTs < item.eligibleTs
-            ) {
-              return false;
-            }
-            const stopPx = dec(item.order.stopPrice);
-            const liqDec = dec(liqPx);
-            return round.direction === "long"
-              ? stopPx.gt(liqDec) && dec(execBar.open).gt(liqDec) && dec(execBar.low).lte(stopPx)
-              : stopPx.lt(liqDec) && dec(execBar.open).lt(liqDec) && dec(execBar.high).gte(stopPx);
-          });
+        const isInterceptedByRestingStop = isLiquidationSampleInterceptedByStop({
+          ledger: this.ledger,
+          matcher: this.matcher,
+          round,
+          liquidationPrice: liqPx,
+          sample,
+          execBar,
+          isLateSample: isLate,
+        });
         if (!isInterceptedByRestingStop) {
           breachSampleTs = sample.effectiveTs;
           break;
@@ -2605,10 +2619,16 @@ export class AgentReplayRunStepper {
         }
         pendingSubBars.push({ tsEvent: ebTs, closeTs: ebClose, settleTs: ebSettleTs });
       }
-      const decisionCutoffTs =
+      const rawDecisionCutoffTs =
         pendingSubBars.length > 0
           ? Math.max(primaryDecisionCutoffTs, maxSubBarAvailTs)
           : primaryDecisionCutoffTs;
+      if (this.availabilityMode === "strict_pit" && rawDecisionCutoffTs < this.simAvailClockTs) {
+        throw new StrictPitUnverifiableError(
+          `Out-of-order bar availability inversion for ${this.request.instrumentId} (${this.request.timeframe}): bar ${bar.tsEvent} decision cutoff ${rawDecisionCutoffTs} precedes monotonic simulation clock ${this.simAvailClockTs}`,
+        );
+      }
+      const decisionCutoffTs = Math.max(this.simAvailClockTs, rawDecisionCutoffTs);
 
       const canWakeHere =
         this.wakeupCount < this.maxWakeups &&
@@ -2649,15 +2669,24 @@ export class AgentReplayRunStepper {
 
       let processed1m = 0;
       for (const sb of pendingSubBars) {
-        const cappedAvailCutoffTs = Math.min(sb.settleTs, decisionCutoffTs);
-        const vis1m = this.exec1mPitTimeline.getVisibleBarsUpTo(cappedAvailCutoffTs, sb.tsEvent);
-        const eb = vis1m.find((b) => b.tsEvent === sb.tsEvent && b.isClosed);
-        if (!eb) continue;
+        const sbAvailCutoffTs = Math.min(sb.settleTs, decisionCutoffTs);
+        if (this.availabilityMode === "strict_pit" && sbAvailCutoffTs < this.simAvailClockTs) {
+          throw new StrictPitUnverifiableError(
+            `Out-of-order bar availability inversion for ${this.request.instrumentId} (1m): sub-bar ${sb.tsEvent} availability cutoff ${sbAvailCutoffTs} precedes monotonic simulation clock ${this.simAvailClockTs}`,
+          );
+        }
+        const cappedAvailCutoffTs = Math.max(this.simAvailClockTs, sbAvailCutoffTs);
+        this.simAvailClockTs = cappedAvailCutoffTs;
+        const eb = this.exec1mPitTimeline.getVisibleBarAtEvent(sb.tsEvent, cappedAvailCutoffTs);
+        if (!eb || !eb.isClosed) continue;
         this.processSettlementOnSubBar(eb, sb.closeTs, cappedAvailCutoffTs);
         processed1m += 1;
       }
       if (processed1m === 0 && settlementBar) {
         this.processSettlementOnSubBar(settlementBar, barEndTs, decisionCutoffTs);
+      }
+      if (decisionCutoffTs > this.simAvailClockTs) {
+        this.simAvailClockTs = decisionCutoffTs;
       }
 
       if (i >= this.warmupBars && settlementBar) {
@@ -3105,15 +3134,18 @@ export class AgentReplayRunStepper {
         };
 
         const cooldownBars = this.request.strategy.consecutiveLossCooldownBars ?? 6;
-        const riskStats = this.ledger.getSubAccountRiskStats(this.subAccount.subAccountId, barEndTs);
+        const riskStats = this.ledger.getSubAccountRiskStats(
+          this.subAccount.subAccountId,
+          decisionCutoffTs,
+        );
         if (
           riskStats.consecutiveLosses >= this.subAccount.maxConsecutiveLosses &&
           this.lastLossCloseTs !== null &&
-          barEndTs - this.lastLossCloseTs >= cooldownBars * timeframeToMs(this.request.timeframe)
+          decisionCutoffTs - this.lastLossCloseTs >= cooldownBars * timeframeToMs(this.request.timeframe)
         ) {
           this.ledger.updateSubAccountRiskStats(this.subAccount.subAccountId, {
             consecutiveLosses: 0,
-            updatedTs: barEndTs,
+            updatedTs: decisionCutoffTs,
           });
         }
 
@@ -3126,7 +3158,7 @@ export class AgentReplayRunStepper {
           principal: "RESEARCH_SCRIPT",
           marketPrice: bar.close,
           markPrice: this.latestMarkPrice,
-          nowTs: barEndTs,
+          nowTs: decisionCutoffTs,
           ledger: this.ledger,
           healthReader: NOOP_HEALTH_READER,
           planIdOverride: `ar-plan-${this.runIndex}-${this.planSeq}`,
@@ -4257,15 +4289,18 @@ export class AgentReplayManager {
   private async runDeterministicBaseline(
     request: AgentReplayRequest,
     options?: {
-      readonly preloadedDataset?: HistoricalRangeDataset;
+      readonly preloadedRawDataset?: PreloadedRawHistoricalDataset;
       readonly resolvedWarmupBars?: number;
     },
   ): Promise<BacktestReport> {
     const availabilityMode = resolveBacktestAvailabilityMode(request);
     const warmupBars =
       options?.resolvedWarmupBars ??
-      (options?.preloadedDataset
-        ? resolveAgentReplayWarmupBars(options.preloadedDataset.bars.length, request.warmupBars)
+      (options?.preloadedRawDataset
+        ? resolveAgentReplayWarmupBars(
+            options.preloadedRawDataset.dataset.bars.length,
+            request.warmupBars,
+          )
         : request.warmupBars);
     const btReq: BacktestRequest = {
       instrumentId: request.instrumentId,
@@ -4294,7 +4329,9 @@ export class AgentReplayManager {
     };
     return this.backtestEngine.run(btReq, {
       skipValidationSuite: true,
-      ...(options?.preloadedDataset ? { preloadedDataset: options.preloadedDataset } : {}),
+      ...(options?.preloadedRawDataset
+        ? { preloadedRawDataset: options.preloadedRawDataset }
+        : {}),
     });
   }
 
@@ -4353,7 +4390,11 @@ export class AgentReplayManager {
             : {}),
           strategy: sanitized.strategy,
         };
-        const dataset = await this.backtestEngine.loadHistoricalDataset(datasetReq);
+        const preloadedRawDataset = await this.backtestEngine.loadRawHistoricalDataset(datasetReq);
+        const dataset = normalizeHistoricalBackfillDataset(
+          preloadedRawDataset.dataset,
+          datasetReq,
+        );
         const resolvedWarmupBars = resolveAgentReplayWarmupBars(
           dataset.bars.length,
           sanitized.warmupBars,
@@ -4364,7 +4405,7 @@ export class AgentReplayManager {
           : { bars: [] as readonly BarRecord[], barRevisions: [] as readonly BarRecord[] };
         if (sanitized.compareWithDeterministicBaseline !== false) {
           entry.baselineReport = await this.runDeterministicBaseline(sanitized, {
-            preloadedDataset: dataset,
+            preloadedRawDataset,
             resolvedWarmupBars,
           });
         }
@@ -4476,7 +4517,11 @@ export class AgentReplayManager {
           : {}),
         strategy: runtimeRequest.strategy,
       };
-      const dataset = await this.backtestEngine.loadHistoricalDataset(datasetReq);
+      const preloadedRawDataset = await this.backtestEngine.loadRawHistoricalDataset(datasetReq);
+      const dataset = normalizeHistoricalBackfillDataset(
+        preloadedRawDataset.dataset,
+        datasetReq,
+      );
       const resolvedWarmupBars = resolveAgentReplayWarmupBars(
         dataset.bars.length,
         entry.request.warmupBars,
@@ -4488,7 +4533,7 @@ export class AgentReplayManager {
 
       if (runtimeRequest.compareWithDeterministicBaseline !== false) {
         entry.baselineReport = await this.runDeterministicBaseline(entry.request, {
-          preloadedDataset: dataset,
+          preloadedRawDataset,
           resolvedWarmupBars,
         });
       }

@@ -79,6 +79,7 @@ export {
   type BacktestSignal,
   type BacktestSignalGenerator,
   type BacktestSimulatedFill,
+  type PreloadedRawHistoricalDataset,
   type StepAdvanceOutcome,
 } from "./backtest/index.js";
 export {

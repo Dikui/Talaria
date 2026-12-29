@@ -50,6 +50,7 @@ function sliceUpToMaxEventTs(
 export class PitBarTimeline {
   private readonly availabilityMode: BacktestAvailabilityMode;
   private readonly sortedRevisions: readonly BarRecord[];
+  private readonly revisionsByEventTs = new Map<number, readonly BarRecord[]>();
   private readonly indexByEventTs = new Map<number, number>();
   private orderedVisible: BarRecord[] = [];
   private cursor = 0;
@@ -72,6 +73,53 @@ export class PitBarTimeline {
           (a.revision ?? 1) - (b.revision ?? 1) ||
           a.tsEvent - b.tsEvent,
       );
+    const grouped = new Map<number, BarRecord[]>();
+    for (const rev of source) {
+      const bucket = grouped.get(rev.tsEvent);
+      if (bucket) {
+        bucket.push(rev);
+      } else {
+        grouped.set(rev.tsEvent, [rev]);
+      }
+    }
+    for (const [tsEvent, bucket] of grouped.entries()) {
+      if (bucket.length > 1) {
+        bucket.sort(
+          (a, b) =>
+            getEffectiveAvailableTs(a, this.availabilityMode) -
+              getEffectiveAvailableTs(b, this.availabilityMode) ||
+            (a.revision ?? 1) - (b.revision ?? 1) ||
+            a.tsAvailable - b.tsAvailable,
+        );
+      }
+      this.revisionsByEventTs.set(tsEvent, bucket);
+    }
+  }
+
+  /**
+   * Returns the latest revision for `tsEvent` visible as of `cutoffTs`
+   * (`effectiveTsAvailable <= cutoffTs`), or `undefined` if none is visible.
+   */
+  getVisibleBarAtEvent(tsEvent: number, cutoffTs: number): BarRecord | undefined {
+    const revs = this.revisionsByEventTs.get(tsEvent);
+    if (!revs || revs.length === 0) {
+      return undefined;
+    }
+    if (revs.length === 1) {
+      const only = revs[0]!;
+      return getEffectiveAvailableTs(only, this.availabilityMode) <= cutoffTs ? only : undefined;
+    }
+    let lo = 0;
+    let hi = revs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (getEffectiveAvailableTs(revs[mid]!, this.availabilityMode) <= cutoffTs) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo > 0 ? revs[lo - 1] : undefined;
   }
 
   /**
