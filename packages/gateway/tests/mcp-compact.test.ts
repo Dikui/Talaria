@@ -267,6 +267,8 @@ describe("mcp-compact unit helpers", () => {
             { id: "classic.ema", kind: "indicator", displayName: "EMA", classic: true },
             { id: "indicator.market-regime", kind: "indicator", displayName: "Market Regime" },
           ] as never[],
+          marketDataSeries: { points: series } as never,
+          aggregatedSignals: series as never,
           seriesByPlugin: { "indicator.market-regime": series as never },
           seriesMetaByPlugin: { "indicator.market-regime": { a: { label: "x".repeat(4500) } } as never },
           seriesByInstance: { "inst-1": series as never },
@@ -291,6 +293,10 @@ describe("mcp-compact unit helpers", () => {
     );
     expect(ctx.bars).toHaveLength(60);
     expect(ctx.barsTruncatedFrom).toBe(70);
+    expect(ctx.plugins.marketDataSeries?.points).toEqual(series.slice(-30));
+    expect(ctx.plugins.aggregatedSignals).toEqual(series.slice(-30));
+    expect(ctx.plugins.marketDataPointsTruncatedFrom).toBe(45);
+    expect(ctx.plugins.aggregatedSignalsTruncatedFrom).toBe(45);
     expect(ctx.plugins.activePluginsSummary).toEqual({
       totalRegistered: 2,
       classicCount: 1,

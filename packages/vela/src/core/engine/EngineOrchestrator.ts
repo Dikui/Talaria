@@ -689,8 +689,8 @@ export class EngineOrchestrator implements IndicatorController, PaneController, 
     }
 
     /** A snapshot of the raw loaded OHLCV bars in ascending time order. */
-    getBarsSnapshot(): readonly OHLCV[] {
-        return this.rawBars.slice();
+    getBarsSnapshot(from?: number, toExclusive?: number): readonly OHLCV[] {
+        return this.rawBars.slice(from, toExclusive);
     }
 
     /** Clear empty-result cooldowns for left-pan backfill so newly arrived history can be fetched immediately. */

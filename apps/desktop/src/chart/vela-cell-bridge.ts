@@ -1,3 +1,4 @@
+import { thesisAt, type AggregatedSignalCluster } from "@talaria/types";
 import { matchesOverlayView, type OverlayView } from "./overlay-lifecycle.js";
 import type {
   Background,
@@ -589,6 +590,11 @@ type SavedLiveChartIndicator =
     };
 
 export interface CellOverlaySnapshot {
+  readonly displayOverlays?: readonly ChartOverlay[];
+  readonly clusters?: readonly AggregatedSignalCluster[];
+  readonly cutoffTs?: number | null;
+  readonly instrumentId?: string;
+  readonly timeframe?: Timeframe;
   readonly cellId: string;
   readonly overlays: readonly ChartOverlay[];
   readonly selectedOverlayIds: readonly string[];
@@ -635,6 +641,8 @@ interface CellBindingRecord {
   };
   restoringLiveIndicators?: boolean;
   persistedOverlays: readonly ChartOverlay[];
+  displayOverlays?: readonly ChartOverlay[];
+  clusters?: readonly AggregatedSignalCluster[];
   projectedOverlays: readonly ChartOverlay[];
   visibleEditableOverlays: readonly ChartOverlay[];
   selectedOverlayIds: readonly string[];
@@ -1075,6 +1083,11 @@ export class VelaCellBridgeCoordinator {
     return {
       cellId: binding.cell.id,
       overlays: binding.visibleEditableOverlays,
+      instrumentId: binding.instrumentId,
+      timeframe: binding.timeframe,
+      displayOverlays: binding.displayOverlays,
+      clusters: binding.readOnly ? this.activeSnapshotPayload?.aggregatedSignals : binding.clusters,
+      cutoffTs: binding.readOnly ? this.snapshotReplayState.snapshot?.cutoffTs : binding.barReplayCutoffTs,
       selectedOverlayIds: binding.selectedOverlayIds,
     };
   }
@@ -2039,7 +2052,7 @@ export class VelaCellBridgeCoordinator {
             : {}),
         });
 
-        this.syncBindingOverlays(binding, nextSnapshotOverlays);
+        this.syncBindingOverlays(binding, nextSnapshotOverlays, payload.snapshot.cutoffTs);
 
         if (
           this.destroyed ||
@@ -2670,6 +2683,7 @@ export class VelaCellBridgeCoordinator {
       ) {
         return;
       }
+      record.clusters = chartState.cutoffTs <= cutoffTs ? chartState.aggregatedSignals : [];
       record.projectedOverlays = chartState.overlays;
       this.projectionController.syncChartState(record.cell.id, chartState);
       if (chartState.marketDataSeries !== undefined) {
@@ -2749,6 +2763,7 @@ export class VelaCellBridgeCoordinator {
               ...draftList,
             ];
             binding.persistedOverlays = overlayList;
+            binding.clusters = chartState.aggregatedSignals;
             binding.projectedOverlays = chartState.overlays;
 
             this.projectionController.syncChartState(cellId, chartState);
@@ -3211,6 +3226,7 @@ export class VelaCellBridgeCoordinator {
             record.instrumentId = nextInstrumentId;
             record.timeframe = nextTimeframe;
             record.bars = [];
+            record.clusters = [];
             record.projectedOverlays = [];
             record.lastLiveBarOpenTs = undefined;
             record.fallbackEndTs = lastChartBarTime(record.cell.chart);
@@ -3270,6 +3286,8 @@ export class VelaCellBridgeCoordinator {
                 : expectedBarCloseTs(effectiveCursorTs, record.timeframe)
               : prevCutoffTs;
           record.barReplayActive = true;
+          // Do not offer live signal details while the strict replay request is in flight.
+          record.clusters = [];
           record.barReplayCursorTs = effectiveCursorTs;
           record.barReplayCutoffTs = nextCutoffTs;
           this.syncDrawingReadOnly(record);
@@ -3290,6 +3308,7 @@ export class VelaCellBridgeCoordinator {
           if (record.readOnly) return;
           this.clearLiveSyncTimer(record);
           record.barReplayActive = true;
+          record.clusters = [];
           record.barReplayCursorTs = cursorTime;
           record.barReplayCutoffTs =
             Number.isFinite(cursorTime) && cursorTime > NO_CLOSED_REPLAY_BAR_TS
@@ -3312,6 +3331,7 @@ export class VelaCellBridgeCoordinator {
           this.projectionController.setChartBarReplayCursor(cell.id, null);
           this.syncZoneEnd(record, lastChartBarTime(cell.chart));
           if (wasInBarReplay && !record.readOnly) {
+            record.clusters = [];
             this.syncBindingOverlays(record);
             void this.syncCell(cell.id);
           }
@@ -3462,6 +3482,7 @@ export class VelaCellBridgeCoordinator {
       record.instrumentId = nextInstrumentId;
       record.timeframe = nextTimeframe;
       record.bars = [];
+      record.clusters = [];
       record.projectedOverlays = [];
       record.lastLiveBarOpenTs = undefined;
       record.fallbackEndTs = lastChartBarTime(record.cell.chart);
@@ -3474,6 +3495,7 @@ export class VelaCellBridgeCoordinator {
       }
       if (instrumentChanged) {
         record.persistedOverlays = [];
+        record.clusters = [];
         record.projectedOverlays = [];
         record.derivatives = [];
         record.drawingBridge.onInstrumentChanged(nextInstrumentId);
@@ -3504,6 +3526,7 @@ export class VelaCellBridgeCoordinator {
     record.instrumentId = nextInstrumentId;
     record.timeframe = nextTimeframe;
     record.bars = [];
+    record.clusters = [];
     record.projectedOverlays = [];
     record.barReplayActive = false;
     record.barReplayCursorTs = null;
@@ -3521,6 +3544,7 @@ export class VelaCellBridgeCoordinator {
     }
     if (instrumentChanged) {
       record.persistedOverlays = [];
+      record.clusters = [];
       record.projectedOverlays = [];
       record.derivatives = [];
       record.drawingBridge.onInstrumentChanged(nextInstrumentId);
@@ -4036,6 +4060,7 @@ export class VelaCellBridgeCoordinator {
   ): void {
     for (const binding of this.cellBindings.values()) {
       if (binding.instrumentId !== instrumentId || binding.readOnly) continue;
+      if (overlay.lifecycle?.evaluationTimeframe && overlay.lifecycle.evaluationTimeframe !== binding.timeframe) continue;
       if (
         options?.ignoreReplayBindings &&
         (binding.barReplayActive ||
@@ -4059,6 +4084,7 @@ export class VelaCellBridgeCoordinator {
   private syncBindingOverlays(
     record: CellBindingRecord,
     snapshotOverlaysOverride?: readonly ChartOverlay[],
+    overrideCutoffTs?: number,
   ): void {
     const context = this.buildDrawingContext(
       record.instrumentId,
@@ -4066,7 +4092,7 @@ export class VelaCellBridgeCoordinator {
       record.cell.chart,
     );
     if (record.readOnly) {
-      const snapshotCutoffTs = this.snapshotReplayState.snapshot?.cutoffTs;
+      const snapshotCutoffTs = overrideCutoffTs ?? this.activeSnapshotPayload?.snapshot.cutoffTs ?? this.snapshotReplayState.snapshot?.cutoffTs;
       const rawSnapshotOverlays = snapshotOverlaysOverride ?? this.activeSnapshotOverlays;
       const pitSnapshotOverlays =
         snapshotCutoffTs !== undefined && Number.isFinite(snapshotCutoffTs)
@@ -4078,10 +4104,11 @@ export class VelaCellBridgeCoordinator {
             })
           : rawSnapshotOverlays;
       const filteredSnapshot = capDormantBoxOverlays(
-        filterChartOverlays(pitSnapshotOverlays, this.overlayFilter, record.timeframe),
+        filterChartOverlays(pitSnapshotOverlays.map(o => thesisAt(o, snapshotCutoffTs ?? 0)), this.overlayFilter, record.timeframe),
       );
+      record.displayOverlays = filteredSnapshot;
       record.visibleEditableOverlays = [];
-      record.drawingBridge.syncOverlays([], context);
+      record.drawingBridge.syncSnapshotDrawings(filteredSnapshot.filter(o => o.kind === "drawing"), context);
       this.projectionController.syncOverlays(record.cell.id, filteredSnapshot);
       this.notifyCellOverlayListeners(record.cell.id);
       return;
@@ -4118,6 +4145,7 @@ export class VelaCellBridgeCoordinator {
     const filtered = capDormantBoxOverlays(
       filterChartOverlays(replayProjected, this.overlayFilter, record.timeframe),
     );
+    record.displayOverlays = filtered;
     const editable = filtered.filter((ov) => isEditableDrawingOverlay(ov));
     const readOnlyProjected = filtered.filter((ov) => !isEditableDrawingOverlay(ov));
 

@@ -265,6 +265,8 @@ export interface PricePaneViewportMetrics {
     readonly logScale: boolean;
     readonly priceMin: number;
     readonly priceMax: number;
+    readonly timeToX?: (time: number) => number;
+    readonly yToPrice?: (y: number) => number;
     readonly priceToY: (price: number) => number | null;
 }
 

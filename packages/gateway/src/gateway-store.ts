@@ -45,6 +45,7 @@ export interface DraftReviewUpdate {
   readonly expectedContentHash?: string;
   readonly executionPlanId?: string;
   readonly executionRoundId?: string;
+  readonly editedTradePlan?: ProposalDraft["editedTradePlan"];
   readonly deliberationMs?: number;
 }
 
@@ -82,6 +83,7 @@ interface DraftRow {
   readonly title: string;
   readonly rationale: string;
   readonly evidence_refs_json: string;
+  readonly edited_plan_json: string | null;
   readonly payload_json: string;
   readonly status: string;
   readonly version: number | null;
@@ -196,6 +198,9 @@ function rowToProposalDraft(row: DraftRow): ProposalDraft {
     rationale: row.rationale,
     evidenceRefs: JSON.parse(row.evidence_refs_json),
     payload: JSON.parse(row.payload_json),
+    ...(row.edited_plan_json ? {
+      adoptedWithHumanEdits: true, editedTradePlan: JSON.parse(row.edited_plan_json),
+    } : {}),
     status: row.status,
     ...(row.version !== null && row.version !== undefined ? { version: row.version } : {}),
     ...(row.content_hash !== null && row.content_hash !== undefined
@@ -381,6 +386,7 @@ export class GatewayStore {
       ["content_hash", "TEXT"],
       ["execution_plan_id", "TEXT"],
       ["execution_round_id", "TEXT"],
+      ["edited_plan_json", "TEXT"],
       ["deliberation_ms", "INTEGER"],
     ];
     for (const [col, ddl] of additions) {
@@ -566,6 +572,7 @@ export class GatewayStore {
              version = COALESCE(version, 1) + 1,
              execution_plan_id = COALESCE(?, execution_plan_id),
              execution_round_id = COALESCE(?, execution_round_id),
+             edited_plan_json = ?,
              deliberation_ms = COALESCE(?, deliberation_ms)
          WHERE draft_id = ?
            AND status = 'PENDING_REVIEW'
@@ -579,6 +586,7 @@ export class GatewayStore {
         update.reviewNote ?? null,
         update.executionPlanId ?? null,
         update.executionRoundId ?? null,
+        update.editedTradePlan ? JSON.stringify(update.editedTradePlan) : null,
         update.deliberationMs ?? null,
         draftId,
         expectedVersion,

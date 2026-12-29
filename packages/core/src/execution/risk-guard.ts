@@ -451,9 +451,11 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
   // An add-on does not amend the round's hard stop. Size and approve against
   // the same protection that the execution engine will use for the combined qty.
   const existing = activeRounds.find((r) => r.instrumentId === instrument.instrumentId);
-  const stopLossPrice = isAddOn && existing?.direction === plan.direction
-    ? existing.stopLossPrice
-    : plan.stopLossPrice;
+  const exits = isAddOn && existing?.direction === plan.direction ? existing : plan;
+  // Without a shared target the proposed target still has to pass the existing
+  // minimum-R gate, but cannot create a TP order on an already open round.
+  const targets = exits.takeProfitTargets?.length ? exits.takeProfitTargets : plan.takeProfitTargets;
+  const stopLossPrice = exits.stopLossPrice;
   const stopDec = dec(stopLossPrice);
   for (const price of new Set([plan.stopLossPrice, stopLossPrice])) {
     const stop = dec(price);
@@ -469,7 +471,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
       );
     }
   }
-  for (const tp of plan.takeProfitTargets ?? []) {
+  for (const tp of targets ?? []) {
     const tpDec = dec(tp.price);
     if (plan.direction === "long" && tpDec.lte(entryDec)) {
       return deny(1, "system_mode_and_geometry", "INVALID_TP_GEOMETRY", "Long take-profit must be above entry");
@@ -482,8 +484,8 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
 
   // Step 2: Sizing, maxSingleRPct, composite leverage redline, and Instrument spec bounds
   const primaryTpPrice =
-    plan.takeProfitTargets && plan.takeProfitTargets.length > 0
-      ? plan.takeProfitTargets[0]!.price
+    targets && targets.length > 0
+      ? targets[0]!.price
       : undefined;
   const makerEntry = plan.entryType === "POST_ONLY" || plan.entryType === "LIMIT";
   const slippageBps = input.slippageBps ?? assertDecimalStr("5");
@@ -584,6 +586,8 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     approvedQty = sizing.qty;
     effectiveRiskAmount = dec(sizing.riskAmount);
   }
+
+  sizing = { ...sizing, riskPct: fmtDec(effectiveRiskAmount.dividedBy(equityDec).times(dec("100"))) };
 
   if (subAccount.mode === "live" && source === "SCRIPT" && !plan.draftId && plan.strategyId && plan.strategyVersionHash) {
     const auth = ledger.findScriptAuthorization(
@@ -828,11 +832,11 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
   });
 
   // Step 5: Full-cost net R:R gate
-  if (plan.takeProfitTargets && plan.takeProfitTargets.length > 0) {
+  if (targets && targets.length > 0) {
     let weightedNetRR = dec("0");
     let totalRatio = dec("0");
     let minTargetNetRR: ReturnType<typeof dec> | null = null;
-    for (const tp of plan.takeProfitTargets) {
+    for (const tp of targets) {
       const ratio = dec(tp.ratioPct);
       totalRatio = totalRatio.plus(ratio);
       const reward =
@@ -852,8 +856,8 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
         dec(spec.defaultTakerFeeRate).plus(bpsToRate(slippageBps)),
       );
       const fundIntervals =
-        plan.maxHoldingMs && instrument.fundingIntervalHours
-          ? Math.ceil(plan.maxHoldingMs / (instrument.fundingIntervalHours * 3_600_000))
+        exits.maxHoldingMs && instrument.fundingIntervalHours
+          ? Math.ceil(exits.maxHoldingMs / (instrument.fundingIntervalHours * 3_600_000))
           : 0;
       const fundingDragPerUnit =
         fundIntervals > 0
@@ -870,7 +874,8 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
       weightedNetRR = weightedNetRR.plus(rr.times(ratio));
     }
     const finalNetRR = totalRatio.gt("0") ? weightedNetRR.dividedBy(totalRatio) : dec("0");
-    if (plan.trailingStop?.enabled === true && totalRatio.gt("0") && totalRatio.lt(dec("100"))) {
+    sizing = { ...sizing, netRR: exits.takeProfitTargets?.length ? fmtDec(finalNetRR) : undefined };
+    if (exits.trailingStop?.enabled === true && totalRatio.gt("0") && totalRatio.lt(dec("100"))) {
       const floorNetRR = minTargetNetRR ?? dec("0");
       if (!floorNetRR.gt("0")) {
         return deny(
@@ -986,6 +991,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     source,
     principal,
     ...(plan.snapshotId ? { snapshotId: plan.snapshotId } : {}),
+    ...(plan.originDraftId ? { originDraftId: plan.originDraftId } : {}),
     ...(plan.draftId ? { draftId: plan.draftId } : {}),
     ...(plan.strategyId ? { strategyId: plan.strategyId } : {}),
     ...(plan.strategyVersionHash ? { strategyVersionHash: plan.strategyVersionHash } : {}),
@@ -994,9 +1000,9 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     exitBarriers: {
       stopLossPrice,
       stopOrderType: "STOP_MARKET" as const,
-      takeProfitTargets: [...(plan.takeProfitTargets ?? [])],
-      ...(plan.trailingStop ? { trailingStop: plan.trailingStop } : {}),
-      ...(plan.maxHoldingMs !== undefined ? { maxHoldingMs: plan.maxHoldingMs } : {}),
+      takeProfitTargets: [...(exits.takeProfitTargets ?? [])],
+      ...(exits.trailingStop ? { trailingStop: exits.trailingStop } : {}),
+      ...(exits.maxHoldingMs !== undefined ? { maxHoldingMs: exits.maxHoldingMs } : {}),
     },
     pendingTransferId,
     ledgerSeq,

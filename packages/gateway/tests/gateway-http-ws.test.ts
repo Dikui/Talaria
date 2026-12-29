@@ -155,6 +155,25 @@ async function setupServer(options?: {
 }
 
 describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
+  // canvas-ai-collaboration 01. HTTP must honor the earlier requested window too.
+  it("clips AI chart analytics at the requested window in a historical context", async () => {
+    const { descriptor, baseTs } = await setupServer({ withPlugins: true });
+    const end = baseTs + 60_000;
+    const res = await fetch(descriptor.baseUrl + "/api/context", {
+      method: "POST",
+      headers: { authorization: "Bearer " + descriptor.tokens.HUMAN, "content-type": "application/json" },
+      body: JSON.stringify({ instrumentId:"BTC-USDT-PERP", timeframe:"1m", analysisMode:"BACKTEST",
+        cutoffTs:baseTs+180_000, anchorTs:end, afterBars:0 }),
+    });
+    expect(res.status).toBe(200);
+    const { plugins, bars, anchorBar } = await res.json() as import("../src/agent-context-service.js").AggregatedContextResult;
+    expect(bars.map(b => b.tsEvent)).toEqual([baseTs]);
+    expect(anchorBar?.tsAvailable).toBeLessThanOrEqual(end);
+    expect(plugins.climateSummary?.cutoffTs).toBeLessThanOrEqual(end);
+    expect(plugins.marketDataSeries?.points.every(p=>p.tsEvent<=end)).toBe(true);
+    expect(plugins.aggregatedSignals?.every(p=>p.tsEvent<=end)).toBe(true);
+  });
+
   it("binds 127.0.0.1, writes 0600 service-descriptor.json, and deletes it on stop()", async () => {
     const { dir, server, descriptor } = await setupServer();
     const descriptorPath = path.join(dir, "runtime", "service-descriptor.json");

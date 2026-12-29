@@ -1,3 +1,4 @@
+import { expectedBarCloseTs as barCloseTs } from "./chart-analytics.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { Decimal } from "decimal.js";
@@ -17,6 +18,7 @@ import {
   resolveAlertTriggerOnce,
   resolveWatchlistAlertStatus,
   subDec,
+  thesisAt,
   type AggregatedSignalCluster,
   type AlertCondition,
   type AlertRule,
@@ -751,6 +753,8 @@ export class DeterministicCore implements DeterministicCorePort {
       return;
     }
     this.isClosed = true;
+    for (const timer of this.thesisTimers.values()) clearTimeout(timer);
+    this.thesisTimers.clear();
     this.stop();
     if (this.executionRoundUnsubscribe !== null) {
       try {
@@ -1265,16 +1269,206 @@ export class DeterministicCore implements DeterministicCorePort {
     return this.store.getOverlay(overlayId);
   }
 
+  private readonly thesisTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  private thesisInfo(item: ChartOverlay | MarketBriefing, fallback?: Timeframe) {
+    const overlay = "overlayId" in item;
+    const rule = overlay ? item.lifecycle : item;
+    if (!rule || item.source !== "AI" || !item.active || (rule.status && rule.status !== "active")) return;
+    const { invalidation, validUntilTs } = rule;
+    if (!invalidation && validUntilTs === undefined) return;
+    const parent = overlay ? undefined : item.inheritedOverlay;
+    const updated = overlay ? item.updatedTs : parent?.updatedTs ?? item.contentUpdatedTs ?? item.updatedTs;
+    const id = overlay ? item.overlayId : item.briefingId;
+    const tf = invalidation?.timeframe ?? item.timeframe ?? fallback ??
+      this.focusedStreamTargets.find(t => t.instrumentId === item.instrumentId)?.timeframe;
+    const key = JSON.stringify([item.instrumentId, overlay || !!parent, parent?.id ?? id,
+      updated, tf, invalidation?.kind, invalidation?.price]);
+    return { key, id, updated, tf, invalidation, validUntilTs };
+  }
+
+  private observeCrossing(info: NonNullable<ReturnType<DeterministicCore["thesisInfo"]>>, bar: BarRecord,
+    replay?: Map<string, {barTs: number; closeTs: number; availableTs: number}>) {
+    const { key, tf, invalidation, updated } = info;
+    if (!tf || !invalidation || !bar.isClosed || tf !== bar.timeframe) return;
+    const close = barCloseTs(bar.tsEvent, tf);
+    if (close <= updated || close > bar.tsAvailable) return;
+    const cmp = cmpDec(bar.close, invalidation.price);
+    if (invalidation.kind === "close_below" ? cmp < 0 : cmp > 0) {
+      if (!replay) this.store.recordBreach(key, bar.tsEvent, close, bar.tsAvailable);
+      else if ((replay.get(key)?.closeTs ?? Infinity) > close)
+        replay.set(key, {barTs: bar.tsEvent, closeTs: close, availableTs: bar.tsAvailable});
+      return true;
+    }
+  }
+
+  // Projection time is separate from the candle coordinate. Never mutate an alert's geometry.
+  private projectThesis<T extends ChartOverlay | MarketBriefing>(
+    item: T, timeframe?: Timeframe, cutoff?: number,
+    replay?: Map<string, {barTs: number; closeTs: number; availableTs: number}>,
+  ): T {
+    const info = this.thesisInfo(item, timeframe);
+    if (!info) return item;
+    const { key, id, validUntilTs, invalidation } = info;
+    const now = cutoff ?? this.now();
+    const breaches = invalidation ? this.store.breaches(key).filter(b => b.availableTs <= now) : [];
+    const observed = replay?.get(key);
+    if (observed && observed.closeTs < (breaches[0]?.closeTs ?? Infinity)) breaches.unshift(observed);
+    const first = breaches[0];
+    const overlay = "overlayId" in item;
+    const scoped = !item.timeframe && !invalidation?.timeframe && !!invalidation;
+    const timerKey = JSON.stringify([overlay, id, item.updatedTs, validUntilTs, scoped ? info.tf : undefined]);
+    if (scoped && cutoff === undefined && timeframe === undefined && validUntilTs !== undefined) {
+      for (const target of this.focusedStreamTargets) {
+        if (target.instrumentId === item.instrumentId && target.timeframe !== info.tf)
+          this.projectThesis(item, target.timeframe);
+      }
+    }
+    if (!first && (validUntilTs === undefined || validUntilTs > now)) {
+      if (cutoff === undefined && validUntilTs !== undefined && !this.thesisTimers.has(timerKey)) {
+        const timer = setTimeout(() => {
+          this.thesisTimers.delete(timerKey);
+          const current = overlay ? this.store.getOverlay(id) : this.store.getBriefing(id);
+          if (current?.active && current.updatedTs === item.updatedTs) {
+            this.notifyThesis(current, info.tf);
+            void this.refreshManagedStreams();
+          }
+        }, Math.min(2_147_483_647, validUntilTs - now));
+        timer.unref();
+        this.thesisTimers.set(timerKey, timer);
+      }
+      return item;
+    }
+    const timer = this.thesisTimers.get(timerKey);
+    if (cutoff === undefined && timer) {
+      clearTimeout(timer);
+      this.thesisTimers.delete(timerKey);
+    }
+    const state = { ...(scoped && info.tf ? { evaluationTimeframe: info.tf } : {}), status: "dormant" as const, dormantAtTs: first?.closeTs ?? validUntilTs!,
+      dormantReason: first ? invalidation!.kind : "expired" as const, breaches };
+    return thesisAt(overlay ? { ...item, lifecycle: { ...item.lifecycle!, ...state } } : { ...item, ...state }, now);
+  }
+
+  private notifyThesis(item: ChartOverlay | MarketBriefing, tf?: Timeframe): void {
+    const projected = this.projectThesis(item, tf);
+    if (projected === item) return;
+    const tsUtc = this.now();
+    if ("overlayId" in projected) {
+      this.eventStreamImpl.emit({ type: "overlay.updated", tsUtc, overlay: projected });
+    } else {
+      this.eventStreamImpl.emit({ type: "briefing.updated", tsUtc, briefing: projected });
+    }
+  }
+
+  private observeTheses(bar: BarRecord) {
+    if (!bar.isClosed) return;
+    const changed: (ChartOverlay | MarketBriefing)[] = [];
+    const items = this.store.priceTheses(bar.instrumentId).filter(item =>
+      item.timeframe || ("overlayId" in item ? item.lifecycle : item)?.invalidation?.timeframe ||
+      this.focusedStreamTargets.some(t => t.instrumentId === item.instrumentId && t.timeframe === bar.timeframe));
+    for (const item of items) {
+      const info = this.thesisInfo(item, bar.timeframe);
+      if (!info || info.tf !== bar.timeframe) continue;
+      const first = this.store.breaches(info.key)[0];
+      if (first && first.barTs <= bar.tsEvent) continue;
+      this.observeCrossing(info, bar);
+      if (this.store.breaches(info.key)[0]?.barTs === bar.tsEvent) changed.push(item);
+    }
+    if (changed.length) {
+      // A briefing and its overlay can share the same revision.
+      for (const item of items) {
+        const info = this.thesisInfo(item, bar.timeframe);
+        if (info?.tf === bar.timeframe && this.store.breaches(info.key)[0]?.barTs === bar.tsEvent)
+          this.notifyThesis(item, bar.timeframe);
+      }
+      void this.refreshManagedStreams();
+    }
+  }
+
+  private async projectTheses<T extends ChartOverlay | MarketBriefing>(
+    items: readonly T[], timeframe?: Timeframe, cutoff?: number,
+  ): Promise<readonly T[]> {
+    type Info = NonNullable<ReturnType<DeterministicCore["thesisInfo"]>>;
+    const grouped = new Map<string, { instrumentId: string; tf: Timeframe; rules: Map<string, Info> }>();
+    const cutoffTs = cutoff ?? this.now();
+    const replay = cutoff === undefined ? undefined : new Map<string, {barTs: number; closeTs: number; availableTs: number}>();
+    for (const item of items) {
+      const info = this.thesisInfo(item, timeframe);
+      if (!info?.invalidation || !info.tf) continue;
+      const { instrumentId } = item;
+      const key = JSON.stringify([instrumentId, info.tf]);
+      const group = grouped.get(key) ?? { instrumentId, tf: info.tf, rules: new Map<string, Info>() };
+      group.rules.set(info.key, info);
+      grouped.set(key, group);
+    }
+    for (const { instrumentId, tf, rules } of grouped.values()) {
+      // Earlier candles may have arrived since the last read, even for dormant rules.
+      const since = Math.min(...Array.from(rules.values(), r => r.updated));
+      let beforeTs = cutoffTs;
+      while (beforeTs > since) {
+        const view = await this.dataFoundation.queryPit({
+          instrumentId, timeframe: tf, cutoffTs, beforeTs,
+          limitBars: 1000, includeDerivatives: false, strictCutoff: true, localOnly: true,
+        }).catch(() => null);
+        if (this.isClosed) return [];
+        if (!view?.bars.length) break;
+        const bars = view.bars.filter(b => b.isClosed && b.tsAvailable <= cutoffTs &&
+          barCloseTs(b.tsEvent, tf) <= cutoffTs);
+        for (const info of rules.values()) {
+          let available = Infinity;
+          for (const bar of bars) {
+            if (bar.tsAvailable >= available) continue;
+            if (this.observeCrossing(info, bar, replay)) available = bar.tsAvailable;
+          }
+        }
+        const earliest = view.bars[0]!.tsEvent;
+        if (view.bars.length < 1000 || earliest >= beforeTs) break;
+        beforeTs = earliest;
+      }
+    }
+    return items.map(item => this.projectThesis(item, timeframe, cutoff, replay));
+  }
+
+  async replayBriefings(instrumentId: string, timeframe: Timeframe, cutoff: number) {
+    const rows = this.store.listBriefings({ instrumentId, timeframe, includeInactive: true });
+    const visible = rows.flatMap(b => {
+      const updatedTs = b.contentUpdatedTs ?? b.updatedTs;
+      if (b.createdTs > cutoff || updatedTs > cutoff || (b.cutoffTs ?? 0) > cutoff) return [];
+      if (b.active) return [b];
+      if (!b.deactivatedTs || b.deactivatedTs <= cutoff) return [];
+      const { deactivatedTs, ...version } = b;
+      return [{ ...version, updatedTs, active: true }];
+    });
+    return this.projectTheses(visible, timeframe, cutoff);
+  }
+
+  async replayOverlays(instrumentId: string, timeframe: Timeframe, cutoff: number) {
+    const items = this.store.listOverlays(instrumentId, timeframe, { includeInactive: true })
+      .flatMap(o => {
+        if (o.createdTs > cutoff) return [];
+        if (o.updatedTs <= cutoff) return o.active ? [o] : [];
+        if (o.source !== "AI") return [];
+        const history = o.history?.filter(h => h.updatedTs <= cutoff) ?? [];
+        const revision = history.pop();
+        if (!revision?.active) return [];
+        return [{ ...o, ...revision, timeframe: revision.timeframe, lifecycle: revision.lifecycle, snapshotId: revision.snapshotId,
+          kind: revision.geometry.kind, lineage: [], history }];
+      });
+    return this.projectTheses(items, timeframe, cutoff);
+  }
+
   async listOverlays(
     instrumentId: string,
     timeframe?: Timeframe,
     filter?: OverlayListFilter,
   ): Promise<readonly ChartOverlay[]> {
-    return this.store.listOverlays(instrumentId, timeframe, filter);
+    return this.projectTheses(this.store.listOverlays(instrumentId, timeframe, filter), timeframe);
   }
 
   async upsertOverlay(overlay: ChartOverlay, editedBy = "human"): Promise<ChartOverlay> {
-    const saved = this.store.upsertOverlay(overlay, editedBy);
+    const old = this.store.getOverlay(overlay.overlayId);
+    const saved = this.projectThesis(this.store.upsertOverlay(overlay, editedBy));
+    if (old?.lifecycle?.invalidation || saved.lifecycle?.invalidation) await this.refreshManagedStreams();
     this.eventStreamImpl.emit({
       type: "overlay.updated",
       tsUtc: this.now(),
@@ -1311,6 +1505,7 @@ export class DeterministicCore implements DeterministicCorePort {
       tsUtc: this.now(),
       overlay: deactivated,
     });
+    if (deactivated.lifecycle?.invalidation) await this.refreshManagedStreams();
     return deactivated;
   }
 
@@ -1323,15 +1518,17 @@ export class DeterministicCore implements DeterministicCorePort {
     timeframe?: Timeframe,
     filter?: Omit<BriefingListFilter, "instrumentId" | "timeframe">,
   ): Promise<readonly MarketBriefing[]> {
-    return this.store.listBriefings({
+    return this.projectTheses(this.store.listBriefings({
       ...(instrumentId !== undefined ? { instrumentId } : {}),
       ...(timeframe !== undefined ? { timeframe } : {}),
       ...filter,
-    });
+    }), timeframe);
   }
 
   async upsertBriefing(briefing: MarketBriefing): Promise<MarketBriefing> {
-    const saved = this.store.upsertBriefing(briefing);
+    const old = this.store.getBriefing(briefing.briefingId);
+    const saved = this.projectThesis(this.store.upsertBriefing(briefing));
+    if (old?.invalidation || saved.invalidation) await this.refreshManagedStreams();
     this.eventStreamImpl.emit({
       type: "briefing.updated",
       tsUtc: this.now(),
@@ -1350,6 +1547,7 @@ export class DeterministicCore implements DeterministicCorePort {
       tsUtc: this.now(),
       briefing: deactivated,
     });
+    if (deactivated.invalidation) await this.refreshManagedStreams();
     return deactivated;
   }
 
@@ -1359,6 +1557,7 @@ export class DeterministicCore implements DeterministicCorePort {
   }> {
     const nowTs = this.now();
     const res = this.store.deactivateAiOutputs(nowTs, instrumentId);
+    await this.refreshManagedStreams();
     for (const overlay of res.overlays) {
       this.eventStreamImpl.emit({
         type: "overlay.updated",
@@ -1746,6 +1945,13 @@ export class DeterministicCore implements DeterministicCorePort {
     targets: readonly { readonly instrumentId: string; readonly timeframe: Timeframe }[],
   ): Promise<void> {
     this.focusedStreamTargets = [...targets];
+    for (const { instrumentId, timeframe } of targets) {
+      for (const item of this.store.priceTheses(instrumentId)) {
+        const rule = "overlayId" in item ? item.lifecycle : item;
+        if (rule?.validUntilTs !== undefined && !item.timeframe && !rule.invalidation?.timeframe)
+          this.projectThesis(item, timeframe);
+      }
+    }
     await this.refreshManagedStreams();
   }
 
@@ -1850,6 +2056,12 @@ export class DeterministicCore implements DeterministicCorePort {
       string,
       { readonly instrumentId: string; readonly timeframe: Timeframe }
     >();
+    for (const item of this.store.priceTheses()) {
+      const info = this.thesisInfo(item);
+      if (!info?.tf || !this.dataFoundation.instruments.get(item.instrumentId) ||
+          this.store.breaches(info.key).length || (info.validUntilTs ?? Infinity) <= this.now()) continue;
+      desiredBars.set(`${item.instrumentId}:${info.tf}`, { instrumentId: item.instrumentId, timeframe: info.tf });
+    }
     for (const t of this.focusedStreamTargets) {
       if (this.dataFoundation.instruments.get(t.instrumentId)) {
         desiredBars.set(`${t.instrumentId}:${t.timeframe}`, t);
@@ -2251,7 +2463,8 @@ export class DeterministicCore implements DeterministicCorePort {
         Readonly<Record<string, PluginSeriesRenderMeta>>
       > = {};
       const instances: SnapshotReplayInstance[] = [];
-      const overlays: ChartOverlay[] = [];
+      const overlays: ChartOverlay[] = (await this.replayOverlays(snapshot.instrumentId, snapshot.timeframe, snapshot.cutoffTs))
+        .filter(o => o.source === "AI");
       const signals: SnapshotReplaySignal[] = [];
 
       for (const entry of validReplayPlugins) {
@@ -2416,6 +2629,7 @@ export class DeterministicCore implements DeterministicCorePort {
         seriesByInstance,
         seriesMetaByInstance,
         overlays,
+        briefings: await this.replayBriefings(instrumentId, timeframe, cutoffTs),
         signals,
         climateSummary,
         aggregatedSignals,
@@ -3650,6 +3864,7 @@ export class DeterministicCore implements DeterministicCorePort {
     const streamKey = `${tick.instrumentId}:${tick.timeframe}`;
     const prevCloseTs = this.lastCloseTsByStream.get(streamKey);
     if (prevCloseTs !== undefined && tick.tsEvent < prevCloseTs) {
+      if (tick.isBarClosed) this.observeTheses(tick.bar);
       // Late historical/out-of-order bar is persisted in Viewing Cache only; never evaluate or broadcast as live.
       return [];
     }
@@ -3680,6 +3895,9 @@ export class DeterministicCore implements DeterministicCorePort {
       evaluatedView = computed.evaluatedView;
     }
 
+    if (tick.isBarClosed && tick.bar.isClosed) {
+      this.observeTheses(tick.bar);
+    }
     const triggered = await this.evaluateAlertsForTick(tick, projection, evaluatedView);
     await this.evaluateWatchlistAlertsForTick(tick, projection, evaluatedView);
     const isFreshOrEqual = prevCloseTs === undefined || tick.tsEvent >= prevCloseTs;

@@ -117,6 +117,7 @@ export class PositionRoundMachine {
             marginMode: plan.marginMode,
             status: "PENDING_ENTRY",
             source: plan.source,
+            ...(plan.originDraftId ? { originDraftId: plan.originDraftId } : {}),
             ...(plan.draftId ? { draftId: plan.draftId } : {}),
             ...(plan.snapshotId ? { snapshotId: plan.snapshotId } : {}),
             ...(plan.strategyId ? { strategyId: plan.strategyId } : {}),
@@ -166,6 +167,7 @@ export class PositionRoundMachine {
         side: plan.direction === "long" ? "BUY" : "SELL",
         type: plan.entryType,
         purpose: isAddOn ? "ADD_ON" : "ENTRY",
+        ...(plan.originDraftId ? { originDraftId: plan.originDraftId } : {}),
         status: "OPEN",
         ...(plan.entryType === "STOP_MARKET"
           ? { stopPrice: plan.entryPrice }
@@ -303,7 +305,14 @@ export class PositionRoundMachine {
           ...round,
           status: nextStatus,
           entryAvgPrice: fmtDec(nextAvg),
-          ...(order.purpose === "ADD_ON" && fillQtyDec.gt("0") ? { hasAddOnFill: true } : {}),
+          ...(order.purpose === "ADD_ON" && fillQtyDec.gt("0") ? {
+            hasAddOnFill: true,
+            ...(order.originDraftId ? {
+              source: "HUMAN" as const,
+              originDraftId: round.originDraftId ?? order.originDraftId,
+              editedAddOnDraftIds: [...new Set([...(round.editedAddOnDraftIds ?? []), order.originDraftId])],
+            } : {}),
+          } : {}),
           currentQty: fmtDec(nextQty),
           peakQty: dec(round.peakQty).gt(nextQty) ? round.peakQty : fmtDec(nextQty),
           lastEntrySliceQty: fillQtyDec.gt("0") ? fmtDec(fillQtyDec) : round.lastEntrySliceQty,
@@ -413,6 +422,8 @@ export class PositionRoundMachine {
             instrumentId: updatedRound.instrumentId,
             direction: updatedRound.direction,
             source: updatedRound.source,
+            ...(updatedRound.editedAddOnDraftIds ? { editedAddOnDraftIds: updatedRound.editedAddOnDraftIds } : {}),
+            ...(updatedRound.originDraftId ? { originDraftId: updatedRound.originDraftId } : {}),
             ...(updatedRound.draftId ? { draftId: updatedRound.draftId } : {}),
             ...(updatedRound.snapshotId ? { snapshotId: updatedRound.snapshotId } : {}),
             complianceStatus: updatedRound.complianceStatus,

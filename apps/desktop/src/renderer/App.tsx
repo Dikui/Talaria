@@ -76,6 +76,7 @@ import {
   type TradeJournalEntry,
   type TradeJournalSummary,
   type TradePlanPayload,
+  TradePlanPayloadSchema,
   type TriggerWakeupInput,
   type TriggerWakeupResult,
   type UpdateScannerConfigInput,
@@ -207,6 +208,7 @@ interface MarketRuntimeState {
 }
 
 interface ReplayRuntimeState extends ChartPaneReplayBinding {
+  readonly briefings: readonly MarketBriefing[];
   readonly bars: readonly BarRecord[];
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly seriesMetaByPlugin: Readonly<
@@ -295,6 +297,7 @@ function buildReplayState(
     seriesByPlugin: payload.seriesByPlugin,
     seriesMetaByPlugin: payload.seriesMetaByPlugin,
     overlays: payload.overlays,
+    briefings: payload.briefings ?? [],
     triggerOverlay,
     latestDerivatives,
     derivatives: payload.derivatives ?? [],
@@ -386,6 +389,13 @@ function filterOverlays(
   return overlays.filter(
     (ov) => ov.active && activeSources.includes(ov.source) && allowedKinds.has(ov.kind),
   );
+}
+
+function ignoresOlderWakeup(current: WakeupEvent | undefined, incoming: WakeupEvent) {
+  if (!current || current.wakeupId !== incoming.wakeupId) return false;
+  const rank = { WAITING_AGENT: 0, READ_BY_AGENT: 1, COMPLETED: 2 };
+  return rank[current.status] > rank[incoming.status] ||
+    (rank[current.status] === rank[incoming.status] && current.updatedTs >= incoming.updatedTs);
 }
 
 function pickLatestWebhookState(
@@ -999,7 +1009,14 @@ export function App({
   const [pendingTrajectoryFocus, setPendingTrajectoryFocus] =
     useState<PendingTrajectoryFocus | null>(null);
   const trajectoryFocusSeqRef = useRef<number>(0);
-  const [drafts, setDrafts] = useState<readonly ProposalDraft[]>([]);
+  const [editingDraftId, setEditingDraftId] = useState<string>();
+  const [allDrafts, setDrafts] = useState<readonly ProposalDraft[]>([]);
+  const drafts = useMemo(() => allDrafts.filter(d => {
+    if (d.kind !== "trade_plan") return true;
+    const parsed = TradePlanPayloadSchema.safeParse(d.payload);
+    return parsed.success && (parsed.data.subAccountId ?? "paper-default") === activeSubAccountId;
+  }), [allDrafts, activeSubAccountId]);
+  const draftFetchSeq = useRef(0);
   const [alerts, setAlerts] = useState<readonly AlertRule[]>([]);
   const [triggers, setTriggers] = useState<readonly AlertTriggerEvent[]>([]);
   const [snapshots, setSnapshots] = useState<readonly EvidenceSnapshot[]>([]);
@@ -1819,6 +1836,7 @@ export function App({
         : Promise.resolve();
       void localDatasetsPromise;
 
+      const draftRequest = ++draftFetchSeq.current;
       const [
         venueList,
         venueCapabilityList,
@@ -2020,7 +2038,7 @@ export function App({
       if (sysModeIntervalsRes) {
         setSystemModeIntervals(sysModeIntervalsRes);
       }
-      setDrafts(draftList);
+      if (draftRequest === draftFetchSeq.current) setDrafts(draftList);
       setAlerts(alertList);
       setTriggers(triggerList);
       setSnapshots(snapshotList);
@@ -2112,6 +2130,13 @@ export function App({
       prevLoaded.instrumentId !== activeMarket.instrumentId ||
       prevLoaded.timeframe !== activeMarket.timeframe
     ) {
+      const { instrumentId, timeframe } = activeMarket;
+      setBriefings([]);
+      void gatewayClient.listBriefings?.({ instrumentId, timeframe, includeInactive: briefingsIncludeArchivedRef.current })
+        .then(list => {
+          const current = activeMarketRef.current;
+          if (current.instrumentId === instrumentId && current.timeframe === timeframe) setBriefings(list);
+        }).catch(() => {});
       const instrumentChanged = prevLoaded?.instrumentId !== activeMarket.instrumentId;
       void refreshActiveMarket(
         activeMarket.instrumentId,
@@ -2481,6 +2506,7 @@ export function App({
         } else if (event.type === "briefing.updated") {
           if (!replaying) {
             const brief = event.briefing;
+            if (brief.evaluationTimeframe && brief.evaluationTimeframe !== market.timeframe) return;
             const matchesMarket =
               brief.instrumentId === market.instrumentId &&
               (!brief.timeframe || brief.timeframe === market.timeframe);
@@ -2496,6 +2522,12 @@ export function App({
             });
           }
         } else if (event.type === "conclusion.recorded") {
+          if (event.conclusion.draftId && gatewayClient.listDrafts) {
+            const request = ++draftFetchSeq.current;
+            void gatewayClient.listDrafts(undefined, "PENDING_REVIEW").then(list => {
+              if (request === draftFetchSeq.current) setDrafts(list);
+            }).catch(() => {});
+          }
           setConclusions((prev) => {
             if (prev.some((c) => c.conclusionId === event.conclusion.conclusionId)) {
               return prev;
@@ -2510,6 +2542,7 @@ export function App({
           }
         } else if (event.type === "wakeup.created") {
           setRecentWakeups((prev) => {
+            if (ignoresOlderWakeup(prev.find(w => w.wakeupId === event.wakeup.wakeupId), event.wakeup)) return prev;
             const next = [event.wakeup, ...prev.filter((w) => w.wakeupId !== event.wakeup.wakeupId)].slice(
               0,
               100,
@@ -2536,13 +2569,15 @@ export function App({
           }
         } else if (event.type === "wakeup.updated") {
           setRecentWakeups((prev) => {
-            const exists = prev.some((w) => w.wakeupId === event.wakeup.wakeupId);
+            const exists = prev.find(w => w.wakeupId === event.wakeup.wakeupId);
+            if (ignoresOlderWakeup(exists, event.wakeup)) return prev;
             const next = exists
               ? prev.map((w) => (w.wakeupId === event.wakeup.wakeupId ? event.wakeup : w))
               : [event.wakeup, ...prev].slice(0, 100);
             setWakeupFocus((cur) => {
               const nextActive =
-                cur.activeWakeup?.wakeupId === event.wakeup.wakeupId
+                cur.activeWakeup?.wakeupId === event.wakeup.wakeupId ||
+                (event.wakeup.source === "HUMAN" && !exists && event.wakeup.createdTs >= (cur.activeWakeup?.createdTs ?? 0))
                   ? event.wakeup
                   : cur.activeWakeup;
               return {
@@ -3077,7 +3112,9 @@ export function App({
             timeframe: market.timeframe,
             ...(include ? { includeInactive: true } : {}),
           })
-          .then(setBriefings)
+          .then(list => {
+            if (activeMarketRef.current === market && include === briefingsIncludeArchivedRef.current) setBriefings(list);
+          })
           .catch(() => {});
       }
     },
@@ -3234,14 +3271,17 @@ export function App({
       }
       setErrorBanner(null);
       try {
+        if (decision === "APPROVED" && ((!options?.fromCanvas && editingDraftId === draftId) ||
+            activeSubAccountIdRef.current !== activeSubAccountId)) return;
         await gatewayClient.reviewDraft(draftId, decision, options);
         const market = activeMarketRef.current;
+        const draftRequest = ++draftFetchSeq.current;
         const [draftList, auditList, overlayList] = await Promise.all([
           gatewayClient.listDrafts(undefined, "PENDING_REVIEW"),
           fetchMergedAudits(),
           gatewayClient.listOverlays(market.instrumentId, market.timeframe),
         ]);
-        setDrafts(draftList);
+        if (draftRequest === draftFetchSeq.current) setDrafts(draftList);
         setAudits(auditList);
         setMarketData((cur) => ({
           ...cur,
@@ -3250,12 +3290,12 @@ export function App({
         void refreshExecutionState();
       } catch (error) {
         setErrorBanner(error instanceof Error ? error.message : String(error));
-        if (error instanceof GatewayHttpError && error.code === "DRAFT_STALE") {
+        if (options?.fromCanvas || (error instanceof GatewayHttpError && error.code === "DRAFT_STALE")) {
           throw error;
         }
       }
     },
-    [fetchMergedAudits, gatewayClient, refreshExecutionState],
+    [fetchMergedAudits, gatewayClient, refreshExecutionState, editingDraftId, activeSubAccountId],
   );
 
   const createAlertRule = useCallback(
@@ -3559,9 +3599,11 @@ export function App({
       return;
     }
     const market = activeMarketRef.current;
+    setBriefingsIncludeArchivedAction(briefingsIncludeArchivedRef.current);
     void refreshActiveMarket(market.instrumentId, market.timeframe, true);
   }, [
     bumpReplayIntentEpoch,
+    setBriefingsIncludeArchivedAction,
     refreshActiveMarket,
     setReplayExitFailedLockSync,
     setReplayTransitionPhaseSync,
@@ -4595,8 +4637,9 @@ export function App({
           payload: { ...input.payload, snapshotId: snap.snapshotId },
           source: "HUMAN",
         });
+        const draftRequest = ++draftFetchSeq.current;
         const draftList = await gatewayClient.listDrafts(undefined, "PENDING_REVIEW");
-        setDrafts(draftList);
+        if (draftRequest === draftFetchSeq.current) setDrafts(draftList);
       });
       return created;
     },
@@ -5206,15 +5249,18 @@ export function App({
       }
       const res = await gatewayClient.triggerWakeup(input);
       setRecentWakeups((prev) => {
+        // A fast agent can finish via WebSocket before the creation request returns.
+        const existing = prev.find(w => w.wakeupId === res.wakeup.wakeupId);
+        if (ignoresOlderWakeup(existing, res.wakeup)) return prev;
         const next = [res.wakeup, ...prev.filter((w) => w.wakeupId !== res.wakeup.wakeupId)].slice(
           0,
           50,
         );
-        setWakeupFocus({
+        setWakeupFocus(cur => (cur.activeWakeup?.createdTs ?? 0) > res.wakeup.createdTs ? cur : ({
           status: res.wakeup.status,
           activeWakeup: res.wakeup,
           waitingCount: next.filter((w) => w.status === "WAITING_AGENT").length,
-        });
+        }));
         return next;
       });
       if (gatewayClient.listSnapshots) {
@@ -5363,7 +5409,7 @@ export function App({
     activeSources,
     activeKindGroups,
     plugins,
-    briefings,
+    briefings: focusedReplay?.briefings ?? briefings,
     briefingsIncludeArchived,
     conclusions,
     conclusionsTotalCount,
@@ -5408,6 +5454,7 @@ export function App({
     exportConclusions,
     clearAiOutputs,
     reviewDraft,
+    editingDraftId, setEditingDraftId,
     createAlertRule,
     openIndicatorAlertComposer,
     clearIndicatorAlertPrefill,

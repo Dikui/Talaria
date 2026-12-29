@@ -188,6 +188,7 @@ export const TradePlanPayloadSchema = z.object({
   strategyId: z.string().min(1).optional(),
   strategyVersionHash: z.string().min(1).optional(),
   source: OutputSourceSchema.optional(),
+  originDraftId: z.string().min(1).optional(),
   draftId: z.string().min(1).optional(),
   snapshotId: z.string().min(1).optional(),
   note: z.string().optional(),
@@ -195,6 +196,8 @@ export const TradePlanPayloadSchema = z.object({
 export type TradePlanPayload = z.infer<typeof TradePlanPayloadSchema>;
 
 export const SizingPreviewRequestSchema = z.object({
+  /** Request the same full risk checks as approval, without reserving funds. */
+  plan: TradePlanPayloadSchema.optional(),
   subAccountId: z.string().min(1).optional(),
   instrumentId: z.string().min(1),
   direction: TradeDirectionSchema,
@@ -215,6 +218,9 @@ export const SizingPreviewRequestSchema = z.object({
 export type SizingPreviewRequest = z.infer<typeof SizingPreviewRequestSchema>;
 
 export const SizingDecisionSchema = z.object({
+  riskPct: DecimalStrSchema.optional(),
+  denial: z.string().optional(),
+  denialCode: z.string().optional(),
   instrumentId: z.string().min(1),
   direction: TradeDirectionSchema,
   sizingMode: SizingModeSchema,
@@ -282,6 +288,7 @@ export const ApprovedExecutionPlanSchema = z.object({
   source: OutputSourceSchema,
   principal: z.enum(["HUMAN", "EXTERNAL_AGENT", "RESEARCH_SCRIPT"]),
   snapshotId: z.string().min(1).optional(),
+  originDraftId: z.string().min(1).optional(),
   draftId: z.string().min(1).optional(),
   strategyId: z.string().min(1).optional(),
   strategyVersionHash: z.string().min(1).optional(),
@@ -391,6 +398,7 @@ export const SubAccountSummarySchema = z.object({
 export type SubAccountSummary = z.infer<typeof SubAccountSummarySchema>;
 
 export const ExecutionOrderSchema = z.object({
+  originDraftId: z.string().optional(),
   orderId: z.string().min(1),
   clientOrderId: z.string().min(1),
   exchangeOrderId: z.string().min(1).optional(),
@@ -439,6 +447,7 @@ export const ExecutionFillSchema = z.object({
 export type ExecutionFill = z.infer<typeof ExecutionFillSchema>;
 
 export const PositionRoundSchema = z.object({
+  editedAddOnDraftIds: z.array(z.string()).optional(),
   roundId: z.string().min(1),
   subAccountId: z.string().min(1),
   instrumentId: z.string().min(1),
@@ -447,6 +456,7 @@ export const PositionRoundSchema = z.object({
   marginMode: MarginModeSchema,
   status: PositionRoundStatusSchema,
   source: OutputSourceSchema,
+  originDraftId: z.string().min(1).optional(),
   draftId: z.string().min(1).optional(),
   snapshotId: z.string().min(1).optional(),
   strategyId: z.string().min(1).optional(),
@@ -625,12 +635,14 @@ export const ReconciliationReportSchema = z.object({
 export type ReconciliationReport = z.infer<typeof ReconciliationReportSchema>;
 
 export const TradeJournalEntrySchema = z.object({
+  editedAddOnDraftIds: z.array(z.string()).optional(),
   journalId: z.string().min(1),
   subAccountId: z.string().min(1),
   roundId: z.string().min(1),
   instrumentId: z.string().min(1),
   direction: TradeDirectionSchema,
   source: OutputSourceSchema,
+  originDraftId: z.string().min(1).optional(),
   draftId: z.string().optional(),
   snapshotId: z.string().optional(),
   complianceStatus: TradeJournalComplianceStatusSchema,

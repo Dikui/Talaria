@@ -1,3 +1,4 @@
+import { thesisAt } from "@talaria/types";
 import { overlayCaption, levelWidth, statusColor, withColorAlpha } from "./overlay-lifecycle.js";
 import type {
   Background,
@@ -1602,7 +1603,8 @@ export function projectOverlaysForBarReplayCursor(
         ? safeReplayCutoffTs(cursorTs, options.timeframe)
         : cursorTs;
   const result: ChartOverlay[] = [];
-  for (const overlay of overlays) {
+  for (const raw of overlays) {
+    const overlay = thesisAt(raw, pitCutoffTs);
     if (overlay.source === "HUMAN" || overlay.source === "AI") {
       if (!Number.isFinite(overlay.createdTs) || overlay.createdTs > pitCutoffTs) {
         continue;
@@ -1715,11 +1717,28 @@ function projectOverlaysToNativePrimitives(
     const baseColor = SOURCE_COLORS[overlay.source];
     const color = statusColor(overlay, baseColor);
     const width = levelWidth(overlay);
-    const caption = overlayCaption(overlay, overlay.source === "SCRIPT"
+    const stop = overlay.lifecycle?.dormantAtTs;
+    const caption = (stop !== undefined ? "✕ " : "") + overlayCaption(overlay, overlay.source === "SCRIPT"
       ? localizePluginOverlayTitle(overlay.title, projectionRegistry.locale) : overlay.title);
-    const g = overlay.geometry;
+    // Stop the rendered line at the close without changing the saved anchors.
+    const lineEnd = (from: { ts: number; price: string }, to: { ts: number; price: string },
+      extend?: boolean, scale?: "log" | "linear") => {
+      if (stop === undefined || (!extend && stop >= to.ts)) return to;
+      const price = projectLineNumericPrice(from.ts, Number(from.price), to.ts, Number(to.price), stop, scale ?? "linear");
+      return price === null ? to : { ts: stop, price };
+    };
+    const geom = overlay.geometry;
+    const g = stop !== undefined && (geom.kind === "zone" || geom.kind === "confluence_band")
+      ? { ...geom, endTs: Math.min(geom.endTs ?? stop, stop) } : geom;
     switch (g.kind) {
       case "key_level": {
+        if (stop !== undefined) {
+          lines.push({ id: overlay.overlayId, paneId: "price", xloc: "bar_time",
+            x1: g.startTs, x2: stop, y1: Number(g.price), y2: Number(g.price),
+            extend: "none", color, invisible: false, width: 1, style: "dashed",
+            arrowLeft: false, arrowRight: false, ...(forceOverlay ? { overlay: true } : {}) });
+          break;
+        }
         const isAutoFib = overlay.pluginId === "structure.auto-fibonacci";
         const isFibExt = isAutoFib && overlay.overlayId.includes(":ext:");
         const isFibKey =
@@ -1832,7 +1851,8 @@ function projectOverlaysToNativePrimitives(
         const isChannelRail =
           isAutoTrendline && overlay.overlayId.includes(":channel_");
         const startPriceNum = Number(g.start.price);
-        const endPriceNum = Number(g.end.price);
+        const endpoint = lineEnd(g.start, g.end, g.extendRight, g.priceScaleMode);
+        const endPriceNum = Number(endpoint.price);
         const scaleMode = g.priceScaleMode;
         lines.push({
           id: overlay.overlayId,
@@ -1840,9 +1860,9 @@ function projectOverlaysToNativePrimitives(
           xloc: "bar_time",
           x1: g.start.ts,
           y1: startPriceNum,
-          x2: g.end.ts,
+          x2: endpoint.ts,
           y2: endPriceNum,
-          extend: g.extendRight ? "right" : "none",
+          extend: g.extendRight && stop === undefined ? "right" : "none",
           ...(scaleMode !== undefined ? { priceScaleMode: scaleMode } : {}),
           color,
           invisible: false,
@@ -1888,7 +1908,9 @@ function projectOverlaysToNativePrimitives(
         }
         break;
       }
-      case "channel":
+      case "channel": {
+        const upper = lineEnd(g.upperStart, g.upperEnd, g.extendRight, g.priceScaleMode);
+        const lower = lineEnd(g.lowerStart, g.lowerEnd, g.extendRight, g.priceScaleMode);
         lines.push(
           {
             id: `${overlay.overlayId}:upper`,
@@ -1896,9 +1918,9 @@ function projectOverlaysToNativePrimitives(
             xloc: "bar_time",
             x1: g.upperStart.ts,
             y1: Number(g.upperStart.price),
-            x2: g.upperEnd.ts,
-            y2: Number(g.upperEnd.price),
-            extend: g.extendRight ? "right" : "none",
+            x2: upper.ts,
+            y2: Number(upper.price),
+            extend: g.extendRight && stop === undefined ? "right" : "none",
             ...(g.priceScaleMode !== undefined ? { priceScaleMode: g.priceScaleMode } : {}),
             color,
             invisible: false,
@@ -1914,9 +1936,9 @@ function projectOverlaysToNativePrimitives(
             xloc: "bar_time",
             x1: g.lowerStart.ts,
             y1: Number(g.lowerStart.price),
-            x2: g.lowerEnd.ts,
-            y2: Number(g.lowerEnd.price),
-            extend: g.extendRight ? "right" : "none",
+            x2: lower.ts,
+            y2: Number(lower.price),
+            extend: g.extendRight && stop === undefined ? "right" : "none",
             ...(g.priceScaleMode !== undefined ? { priceScaleMode: g.priceScaleMode } : {}),
             color,
             invisible: false,
@@ -1928,6 +1950,7 @@ function projectOverlaysToNativePrimitives(
           },
         );
         break;
+      }
       case "annotation": {
         const isTrigger = overlay.overlayId.startsWith("replay-trigger:");
         const follow = isBosFollowThrough(overlay);
@@ -1939,7 +1962,7 @@ function projectOverlaysToNativePrimitives(
           x: g.anchor.ts,
           y: Number(g.anchor.price),
           yloc: "price",
-          text: follow ? localizePluginOverlayTitle(g.text, projectionRegistry.locale) : g.text,
+          text: follow ? localizePluginOverlayTitle(g.text, projectionRegistry.locale) : (stop === undefined ? "" : "✕ ") + g.text,
           ...(follow ? { tooltip: localizePluginOverlayTitle(overlay.title, projectionRegistry.locale) } : {}),
           style: isShort ? "label_down" : "label_up",
           color: isTrigger ? "#f59e0b" : color,
@@ -2786,7 +2809,7 @@ function buildSnapshotReplayNativeDescriptor(): NativeIndicatorDescriptor {
       const emitNow = () => {
         if (!ctx || suspended) return;
         const entry = projectionRegistry.findEntryForNativeContext(ctx);
-        if (!entry || !entry.readOnly) {
+        if (!entry) {
           ctx.emit({ series: [] });
           return;
         }
@@ -2795,6 +2818,7 @@ function buildSnapshotReplayNativeDescriptor(): NativeIndicatorDescriptor {
         );
         const unassignedOverlays = entry.overlays.filter((ov) => {
           if (!ov.active) return false;
+          if (!entry.readOnly) return !ov.pluginId && !isEditableDrawingOverlay(ov);
           if (!ov.pluginId || ov.overlayId.startsWith("replay-trigger:")) return true;
           return !mountedReplayPluginIds.has(ov.pluginId);
         });
@@ -4156,6 +4180,13 @@ export class VelaCoreProjectionController {
     if (!entry) return;
     entry.overlays = overlays;
     entry.hasOverlayFilterSync = true;
+    // The hidden price-pane handle also owns unassigned read-only live overlays.
+    if (!entry.readOnly && this.autoManageNativeHandles && typeof entry.chart.addNativeIndicator === "function") {
+      const handle = this.findChartHandleByNativeType(entry.chart, SNAPSHOT_REPLAY_NATIVE_TYPE);
+      const needed = overlays.some(o => o.active && !o.pluginId && !isEditableDrawingOverlay(o));
+      if (needed && !handle) this.withSyncGuard(entry, () => { entry.chart.addNativeIndicator(SNAPSHOT_REPLAY_NATIVE_TYPE); });
+      if (!needed && handle) this.withSyncGuard(entry, () => { handle.remove(); });
+    }
     this.emitCoreInstances(entry);
     this.emitReplayInstances(entry);
   }

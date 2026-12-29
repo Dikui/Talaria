@@ -217,6 +217,7 @@ interface OverlayRow {
 }
 
 interface BriefingRow {
+  readonly thesis_json: string | null;
   readonly briefing_id: string;
   readonly instrument_id: string;
   readonly timeframe: string | null;
@@ -314,6 +315,7 @@ function rowToOverlay(row: OverlayRow): ChartOverlay {
 
 function rowToBriefing(row: BriefingRow): MarketBriefing {
   return MarketBriefingSchema.parse({
+    ...(row.thesis_json ? JSON.parse(row.thesis_json) : {}),
     briefingId: row.briefing_id,
     instrumentId: row.instrument_id,
     ...(row.timeframe !== null ? { timeframe: row.timeframe } : {}),
@@ -600,6 +602,10 @@ export class CoreStateStore {
         created_ts INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS thesis_observations (
+        revision TEXT NOT NULL, bar_ts INTEGER NOT NULL, closed_ts INTEGER NOT NULL,
+        available_ts INTEGER NOT NULL, PRIMARY KEY(revision, closed_ts)
+      );
       CREATE TABLE IF NOT EXISTS market_briefings (
         briefing_id TEXT PRIMARY KEY,
         instrument_id TEXT NOT NULL,
@@ -673,6 +679,9 @@ export class CoreStateStore {
       name: string;
     }>;
     const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("thesis_json")) {
+      this.db.exec("ALTER TABLE market_briefings ADD COLUMN thesis_json TEXT;");
+    }
     if (!colNames.has("wakeup_id")) {
       this.db.exec("ALTER TABLE market_briefings ADD COLUMN wakeup_id TEXT;");
     }
@@ -1026,13 +1035,13 @@ export class CoreStateStore {
       delete overlay.lifecycle;
     }
     if (previous) {
-      const { title, geometry, lifecycle, active, updatedTs, snapshotId } = previous;
-      const changed = active !== overlay.active || title !== overlay.title ||
+      const { title, geometry, lifecycle, active, updatedTs, snapshotId, timeframe } = previous;
+      const changed = timeframe !== overlay.timeframe || active !== overlay.active || title !== overlay.title ||
         JSON.stringify(geometry) !== JSON.stringify(overlay.geometry) ||
         JSON.stringify(lifecycle) !== JSON.stringify(overlay.lifecycle);
       if (changed) {
         overlay.history = [...(previous.history ?? []), {
-          title, geometry, active, updatedTs, ...(lifecycle && { lifecycle }), ...(snapshotId && { snapshotId }),
+          title, geometry, active, updatedTs, timeframe, ...(lifecycle && { lifecycle }), ...(snapshotId && { snapshotId }),
         }];
       } else if (previous.history) overlay.history = previous.history;
     }
@@ -1376,6 +1385,37 @@ export class CoreStateStore {
     return row ? rowToBriefing(row) : null;
   }
 
+  // Fetch only live AI theses with a price rule, never deserialize unrelated chart history per tick.
+  priceTheses(instrumentId?: string): (ChartOverlay | MarketBriefing)[] {
+    const scope = instrumentId ? "instrument_id = ? AND " : "";
+    const args = instrumentId ? [instrumentId] : [];
+    const rows = (table: string, column: string) => this.db.prepare(
+      `SELECT * FROM ${table} WHERE ${scope}source = 'AI' AND active = 1 AND json_extract(${column}, '$.invalidation') IS NOT NULL`,
+    ).all(...args);
+    return [
+      ...(rows("chart_overlays", "lifecycle_json") as unknown as OverlayRow[]).map(rowToOverlay),
+      ...(rows("market_briefings", "thesis_json") as unknown as BriefingRow[]).map(rowToBriefing),
+    ];
+  }
+
+  recordBreach(revision: string, barTs: number, closeTs: number, availableTs: number): void {
+    this.db.prepare(`INSERT INTO thesis_observations VALUES (?, ?, ?, ?)
+      ON CONFLICT(revision,closed_ts) DO UPDATE SET available_ts = MIN(available_ts,excluded.available_ts)`)
+      .run(revision, barTs, closeTs, availableTs);
+  }
+
+  breaches(revision: string) {
+    const rows = this.db.prepare(`SELECT bar_ts AS barTs, closed_ts AS closeTs, available_ts AS availableTs
+      FROM thesis_observations WHERE revision = ? ORDER BY closed_ts`).all(revision) as unknown as
+      { barTs: number; closeTs: number; availableTs: number }[];
+    let earliest = Infinity;
+    return rows.filter(row => {
+      if (row.availableTs >= earliest) return false;
+      earliest = row.availableTs;
+      return true;
+    });
+  }
+
   listBriefings(filter: BriefingListFilter = {}): readonly MarketBriefing[] {
     const conditions: string[] = [];
     const params: Array<string | number> = [];
@@ -1416,9 +1456,10 @@ export class CoreStateStore {
            briefing_id, instrument_id, timeframe, source, title, summary,
            key_findings_json, rationale, evidence_refs_json, snapshot_id,
            wakeup_id, analysis_mode, cutoff_ts,
-           created_by, created_ts, updated_ts, content_updated_ts, deactivated_ts, active
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           created_by, created_ts, updated_ts, content_updated_ts, deactivated_ts, active, thesis_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(briefing_id) DO UPDATE SET
+           thesis_json = excluded.thesis_json,
            instrument_id = excluded.instrument_id,
            timeframe = excluded.timeframe,
            source = excluded.source,
@@ -1457,6 +1498,7 @@ export class CoreStateStore {
         briefing.contentUpdatedTs ?? briefing.updatedTs,
         briefing.deactivatedTs ?? null,
         briefing.active ? 1 : 0,
+        JSON.stringify({ invalidation: briefing.invalidation, validUntilTs: briefing.validUntilTs, inheritedOverlay: briefing.inheritedOverlay }),
       );
   }
 

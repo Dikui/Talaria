@@ -22,6 +22,7 @@ import {
   ExecutionInterventionSchema,
   FreezeEvidenceSnapshotOptionsSchema,
   MarketBriefingSchema,
+  ThesisConditionSchema,
   NOOP_HEALTH_READER,
   NOOP_HEALTH_REPORTER,
   OutputSourceSchema,
@@ -307,6 +308,7 @@ export interface SubmitDraftInput {
 }
 
 export interface ReviewDraftInput {
+  readonly editedTradePlan?: TradePlanPayload;
   readonly decision: "APPROVED" | "REJECTED";
   readonly reviewNote?: string;
   readonly expectedVersion?: number;
@@ -334,7 +336,7 @@ export interface ReviewDraftResult {
   readonly executionResult?: unknown;
 }
 
-export interface PublishBriefingInput {
+export interface PublishBriefingInput extends z.infer<typeof ThesisConditionSchema> {
   readonly briefingId?: string;
   readonly instrumentId: string;
   readonly timeframe?: Timeframe;
@@ -649,6 +651,7 @@ const AiOverlayPatchSchema = z.object({
 });
 
 const PublishBriefingInputSchema = z.object({
+  ...ThesisConditionSchema.shape,
   briefingId: z.string().min(1).optional(),
   instrumentId: z.string().min(1),
   timeframe: TimeframeSchema.optional(),
@@ -2502,13 +2505,20 @@ export class PermissionGateway {
         kind: raw.kind ?? geomKind,
         source: "AI",
         lineage: raw.lineage ?? [],
-        createdTs: typeof raw.createdTs === "number" ? raw.createdTs : nowTs,
-        updatedTs: typeof raw.updatedTs === "number" ? raw.updatedTs : nowTs,
+        createdTs: nowTs,
+        updatedTs: nowTs,
         active: typeof raw.active === "boolean" ? raw.active : true,
       };
       const parsed = ChartOverlaySchema.safeParse(candidate);
       if (!parsed.success) {
         this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsed.error.message, snapRef);
+      }
+      if (parsed.data.lifecycle) {
+        delete parsed.data.lifecycle.dormantAtTs;
+        delete parsed.data.lifecycle.dormantReason;
+        delete parsed.data.lifecycle.breaches;
+        delete parsed.data.lifecycle.breachBarTs;
+        delete parsed.data.lifecycle.evaluationTimeframe;
       }
       const existing = this.core.getOverlay(parsed.data.overlayId);
       if (existing && existing.source !== "AI") {
@@ -2553,7 +2563,9 @@ export class PermissionGateway {
       try {
         saved = await this.core.upsertOverlay({
           ...parsed.data,
-          ...(parsed.data.lifecycle && { active: parsed.data.lifecycle.status !== "invalid", updatedTs: nowTs }),
+          createdTs: existing?.createdTs ?? nowTs,
+          updatedTs: nowTs,
+          ...(parsed.data.lifecycle && { active: parsed.data.lifecycle.status !== "invalid" }),
         }, ctx.actorId);
       } catch (error) {
         this.recordUnexpectedFailureAudit(ctx, "overlay.write", `overlay:${parsed.data.overlayId}`, error, snapshot.snapshotId);
@@ -3517,7 +3529,23 @@ export class PermissionGateway {
     const cutoffTs = parsed.data.cutoffTs ?? linkedWakeup?.cutoffTs ?? snapshot.cutoffTs;
 
     const nowTs = this.now();
+    const condition = ThesisConditionSchema.parse(parsed.data);
+    let inheritedOverlay: MarketBriefing["inheritedOverlay"];
+    // An unambiguous AI overlay reference can supply the briefing's missing rule.
+    const refs = parsed.data.evidenceRefs?.filter(ref => ref.startsWith("overlay:"));
+    if (resolvedSource === "AI" && refs?.length === 1 && !condition.invalidation && condition.validUntilTs === undefined) {
+      const target = this.core.getOverlay(refs[0]!.slice("overlay:".length));
+      if (target?.source === "AI" && target.active && target.instrumentId === parsed.data.instrumentId &&
+          (analysisMode === "LIVE" || target.updatedTs <= cutoffTs) && target.lifecycle?.status === "active") {
+        inheritedOverlay = { id: target.overlayId, updatedTs: target.updatedTs };
+        const rule = target.lifecycle.invalidation;
+        if (rule) condition.invalidation = { ...rule, timeframe: rule.timeframe ?? target.timeframe };
+        condition.validUntilTs = target.lifecycle.validUntilTs;
+      }
+    }
     const briefing: MarketBriefing = MarketBriefingSchema.parse({
+      ...condition,
+      inheritedOverlay,
       briefingId,
       instrumentId: parsed.data.instrumentId,
       ...(parsed.data.timeframe !== undefined ? { timeframe: parsed.data.timeframe } : {}),
@@ -4023,6 +4051,10 @@ export class PermissionGateway {
     }
 
     const anchorEndTs = parsed.data.anchor.endTs;
+    const focus = parsed.data.anchor.focus;
+    if (focus && (focus.anchorTs < parsed.data.anchor.startTs || focus.anchorTs > anchorEndTs)) {
+      this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "Focus lies outside its wakeup anchor");
+    }
     const requestedCutoffTs = parsed.data.cutoffTs;
     const resolvedCutoffTs =
       parsed.data.analysisMode === "BACKTEST"
@@ -4945,6 +4977,7 @@ export class PermissionGateway {
           snapshot,
         );
       }
+      delete parsedTradePlan.data.originDraftId;
       validatedPayload = parsedTradePlan.data;
     }
 
@@ -5068,12 +5101,17 @@ export class PermissionGateway {
       );
     }
 
+    if (review.editedTradePlan !== undefined &&
+        (ctx.principal !== "HUMAN" || review.decision !== "APPROVED" || existing.kind !== "trade_plan")) {
+      this.denyGate(ctx, "draft.review", resource, "FORBIDDEN", 403, "Only human trade plan approval can edit prices");
+    }
     this.inFlightDraftReviews.add(draftId);
     try {
       const reviewedTs = this.now();
       let promotedOverlay: ChartOverlay | undefined;
       let riskVerdict: ExecutionRiskResult | undefined;
       let executionResult: unknown;
+      let editedTradePlan: TradePlanPayload | undefined;
       let executionPlanId: string | undefined;
       let executionRoundId: string | undefined;
       let deliberationMs: number | undefined;
@@ -5153,6 +5191,67 @@ export class PermissionGateway {
           );
         }
 
+        // Always check drift and expiry against the original, even after a drag.
+        const original = parsedPlan.data;
+        const executionPlan: TradePlanPayload = {
+          ...original,
+          source: existing.source,
+          draftId,
+          snapshotId: existing.snapshotId,
+        };
+        delete executionPlan.originDraftId;
+        if (review.editedTradePlan !== undefined) {
+          const edited = TradePlanPayloadSchema.safeParse(review.editedTradePlan);
+          if (!edited.success) {
+            this.denyGate(
+              ctx,
+              "trade_plan.approve",
+              approveResource,
+              "INVALID_TRADE_PLAN",
+              400,
+              edited.error.message,
+            );
+          }
+          const fixedTerms = (plan: TradePlanPayload) => ({
+            ...plan,
+            entryPrice: plan.entryPrice !== undefined,
+            stopLossPrice: true,
+            takeProfitTargets: plan.takeProfitTargets?.map((target) => ({ ...target, price: true })),
+          });
+          if (
+            JSON.stringify(fixedTerms(original)) !== JSON.stringify(fixedTerms(edited.data)) ||
+            (original.entryType === "MARKET" && original.entryPrice !== edited.data.entryPrice) ||
+            (original.isAddOn && (original.stopLossPrice !== edited.data.stopLossPrice ||
+              JSON.stringify(original.takeProfitTargets) !== JSON.stringify(edited.data.takeProfitTargets)))
+          ) {
+            this.denyGate(
+              ctx,
+              "trade_plan.approve",
+              approveResource,
+              "INVALID_TRADE_PLAN",
+              400,
+              "Only entry, stop and target prices may change",
+            );
+          }
+          const next = edited.data;
+          if (
+            (next.entryPrice && cmpDec(next.entryPrice, original.entryPrice!) !== 0) ||
+            cmpDec(next.stopLossPrice, original.stopLossPrice) !== 0 ||
+            next.takeProfitTargets?.some(
+              (tp, i) => cmpDec(tp.price, original.takeProfitTargets![i]!.price) !== 0,
+            )
+          ) {
+            editedTradePlan = {
+              ...executionPlan,
+              entryPrice: next.entryPrice,
+              stopLossPrice: next.stopLossPrice,
+              takeProfitTargets: next.takeProfitTargets,
+              source: "HUMAN",
+              originDraftId: draftId,
+            };
+          }
+        }
+
         if (parsedPlan.data.validUntilTs <= reviewedTs) {
           this.store.markDraftExpired(
             draftId,
@@ -5183,7 +5282,7 @@ export class PermissionGateway {
 
         deliberationMs = review.deliberationMs ?? Math.max(0, reviewedTs - existing.createdTs);
         riskVerdict = await seam.evaluateRisk({
-          plan: parsedPlan.data,
+          plan: editedTradePlan ?? executionPlan,
           principal: ctx.principal,
           ...(latestPrice ? { marketPrice: latestPrice } : {}),
           allowResize: true,
@@ -5271,6 +5370,7 @@ export class PermissionGateway {
       let updatedDraft: ProposalDraft;
       try {
         updatedDraft = this.store.updateDraftReview(draftId, {
+          editedTradePlan,
           status: review.decision,
           reviewedTs,
           reviewedBy: ctx.actorId,
@@ -5314,7 +5414,7 @@ export class PermissionGateway {
           : "draft.review",
         `draft:${draftId}`,
         "ALLOW",
-        `${review.decision} draft ${draftId}${promotedOverlay ? ` -> overlay ${promotedOverlay.overlayId}` : ""}${executionPlanId ? ` -> plan ${executionPlanId} round ${executionRoundId}` : ""}`,
+        `${review.decision} draft ${draftId}${editedTradePlan ? " (HUMAN price edits)" : ""}${promotedOverlay ? ` -> overlay ${promotedOverlay.overlayId}` : ""}${executionPlanId ? ` -> plan ${executionPlanId} round ${executionRoundId}` : ""}`,
         existing.snapshotId,
       );
 
@@ -5691,6 +5791,7 @@ export class PermissionGateway {
 
     const trimmedTitle = input.title.trim();
     const trimmedRationale = input.rationale.trim();
+    delete parsedTradePlan.data.originDraftId;
     const draftPayload: TradePlanPayload = {
       ...parsedTradePlan.data,
       subAccountId: subAccount.subAccountId,
@@ -7066,6 +7167,28 @@ export class PermissionGateway {
       );
     }
     try {
+      const plan = parsed.data.plan;
+      if (plan) {
+        if (ctx.principal !== "HUMAN" || plan.instrumentId !== parsed.data.instrumentId ||
+            (plan.subAccountId ?? "paper-default") !== (parsed.data.subAccountId ?? "paper-default")) {
+          throw new Error("Invalid plan preview scope");
+        }
+        const draft = plan.draftId ? this.store.getDraft(plan.draftId) : null;
+        if (plan.draftId && (!draft || draft.status !== "PENDING_REVIEW" || draft.instrumentId !== plan.instrumentId))
+          throw new Error("DRAFT_STALE");
+        if (plan.validUntilTs <= this.now()) throw new Error("DRAFT_EXPIRED");
+        const snapshot = draft ? await this.dataFoundation.getEvidenceSnapshot(draft.snapshotId) : null;
+        const bar = snapshot?.view?.bars.at(-1);
+        const cutoff = snapshot && Math.max(snapshot.cutoffTs, bar ? barCloseTs(bar.tsEvent, snapshot.timeframe) : 0);
+        const marketPrice = await this.resolveCurrentExecutionPrice(plan.instrumentId, this.now(),
+          plan.entryType === "MARKET" ? snapshot?.timeframe : "1m", cutoff ?? undefined);
+        if (!marketPrice) throw new Error("NO_MARKET_PRICE");
+        const verdict = await this.core.executionSeam.evaluateRisk({
+          plan, principal: ctx.principal, marketPrice, allowResize: true, createPendingReserve: false,
+        });
+        if (!("sizing" in verdict) || !verdict.sizing) throw new Error("reason" in verdict ? verdict.reason : verdict.status);
+        return { ...verdict.sizing, ...(!verdict.approvedPlan ? { denial: verdict.reason, denialCode: verdict.code } : {}) };
+      }
       const decision = await fn.call(this.core.executionSeam, parsed.data);
       this.recordAudit(
         ctx,

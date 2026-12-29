@@ -343,7 +343,47 @@ function makeZoneOverlay(
   };
 }
 
+import { DrawingBridge } from "../src/chart/drawing-bridge.js";
+
 describe("vela-ui-projections-upgrade", () => {
+  it("renders a dormant unassigned AI zone and removes its hidden handle after clearing", async () => {
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", makeOhlcv(4));
+    await h.chart.ready();
+    const controller = new VelaCoreProjectionController({ instruments: INSTRUMENTS });
+    try {
+      const overlay = makeZoneOverlay("direct", {source:"AI", status:"dormant"});
+      delete overlay.pluginId;
+      overlay.lifecycle!.dormantAtTs = BASE_TS + STEP_MS;
+      controller.bindChart("direct", h.chart, {instrumentId: overlay.instrumentId, timeframe:"1h"});
+      controller.syncOverlays("direct", [overlay]);
+      expect(h.chart.indicators().some(i=>i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(true);
+      await vi.waitFor(() => expect(Array.from(h.mountedModels.values()).flatMap(m=>m.boxes ?? [])).toMatchObject([
+        {id:"direct", right:BASE_TS + STEP_MS},
+      ]));
+      controller.syncOverlays("direct", []);
+      expect(h.chart.indicators().some(i=>i.nativeType === SNAPSHOT_REPLAY_NATIVE_TYPE)).toBe(false);
+    } finally { controller.destroy(); h.dispose(); }
+  });
+
+  it("restores a locked snapshot drawing and releases the lock on live replacement", async () => {
+    const h = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", makeOhlcv(4));
+    await h.chart.ready();
+    const context = {instrumentId:"BINANCE:BTC-USDT-PERP", priceScale:1, priceTick:"0.1"};
+    const bridge = new DrawingBridge(context);
+    try {
+      bridge.attach(h.chart, context);
+      const drawing: ChartOverlay = {...makeZoneOverlay("a",{source:"AI"}), kind:"drawing", geometry:{
+        kind:"drawing", drawingType:"fibretracement", anchors:[
+          {ts:BASE_TS,price:assertDecimalStr("49900")},{ts:BASE_TS+STEP_MS,price:assertDecimalStr("50100")},
+        ]}};
+      bridge.syncSnapshotDrawings([drawing], context);
+      expect(h.chart.drawings.all()).toMatchObject([{locked:true}]);
+      bridge.setReadOnly(false);
+      bridge.syncOverlays([drawing], context);
+      expect(h.chart.drawings.all()).toMatchObject([{locked:false}]);
+    } finally { bridge.detach(); h.dispose(); }
+  });
+
   afterEach(() => {
     unregisterTalariaNativeIndicators();
     document.body.innerHTML = "";
@@ -1989,6 +2029,14 @@ describe("vela-ui-projections-upgrade", () => {
             instrumentId,
             timeframe,
             cutoffTs: cutoffTs ?? Date.now(),
+            aggregatedSignals: [{
+              id: String(cutoffTs), tsEvent: b0.time, direction: "bullish" as const,
+              tier: 2 as const, signalCount: 2, familyCount: 1, families: ["test"],
+              anchorPrice: assertDecimalStr("100"), items: ["a", "b"].map(signalName => ({
+                pluginId: "test", signalName, direction: "bullish" as const, family: "test",
+                price: assertDecimalStr("100"),
+              })),
+            }],
             seriesByPlugin: {},
             seriesMetaByPlugin: {},
             overlays: [],
@@ -2045,10 +2093,15 @@ describe("vela-ui-projections-upgrade", () => {
       : undefined;
     expect(b1Point?.value ?? null).toBeNull();
 
+    // canvas-ai-collaboration 01: suppress stale actions until the strict response arrives.
+    const clusters = () => bridge.getCellOverlaySnapshot("c-replay")?.clusters;
+    expect(clusters()?.[0]?.id).toBe(String(b0.time + STEP_MS));
     // replay:step advances to b1 and triggers cutoff query at b1 close
     replayState.cursorTime = b1.time;
     emitChart("replay:step", { cursorTime: b1.time, remaining: 1 });
+    expect(clusters()).toEqual([]);
     await new Promise((r) => setTimeout(r, 10));
+    expect(clusters()?.[0]?.id).toBe(String(b1.time + STEP_MS));
     expect(chartStateCalls).toEqual([
       { cutoffTs: b0.time + STEP_MS },
       { cutoffTs: b1.time + STEP_MS },

@@ -279,6 +279,8 @@ export interface WorkbenchContextValue {
   readonly recentWakeups?: readonly WakeupEvent[];
   readonly webhookState?: WebhookState | null;
   readonly subAccounts?: readonly SubAccountConfig[];
+  readonly editingDraftId?: string;
+  setEditingDraftId?(id: string | undefined): void;
   readonly activeSubAccountId?: string;
   readonly setActiveSubAccountId?: (subAccountId: string) => void;
   readonly accountSummary?: SubAccountSummary | null;

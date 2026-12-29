@@ -1724,6 +1724,34 @@ describe("Trade Journal plan and compliance attribution", () => {
     expect(entry?.complianceLeakageR).toBeNull();
   });
 
+  it("checks inherited exit barriers when the add-on draft omits the shared target", async () => {
+    const { engine, bar, round } = await openPaperRound({
+      takeProfitTargets: [{ price: assertDecimalStr("120"), ratioPct: assertDecimalStr("100") }],
+    });
+    await bar("119");
+    const verdict = await engine.evaluateRisk({ principal: "HUMAN", createPendingReserve: false,
+      plan: makePlan({ instrumentId: round.instrumentId, isAddOn: true, targetRoundId: round.roundId,
+        entryType: "MARKET", entryPrice: assertDecimalStr("119"), stopLossPrice: assertDecimalStr("95"),
+        fixedQty: assertDecimalStr("1"), leverage: 2, takeProfitTargets: [] }),
+    });
+    expectDeniedWithCode(verdict, "INSUFFICIENT_NET_RR");
+  });
+
+  it.each([true, false])("attributes a human-edited add-on only after fill (%s)", async filled => {
+    const { engine, bar, add, round, now } = await openPaperRound({source:"AI",draftId:"opening"});
+    await bar("110");
+    const approved = expectApprovedPlan(await add(filled ? "110" : "109", "95", filled ? "MARKET" : "LIMIT"));
+    const submitted = await engine.submitApprovedPlan({ ...approved, source:"HUMAN", originDraftId:"adjusted" });
+    if (!filled) await engine.intervene({
+      commandId:"cancel", subAccountId:round.subAccountId, roundId:round.roundId,
+      kind:"CANCEL_ENTRY", basedOnLedgerSeq:submitted.round.ledgerSeq, actorId:"human", tsUtc:now(),
+    });
+    await bar("95");
+    const [journal] = await engine.listJournalEntries();
+    expect(journal?.source).toBe(filled ? "HUMAN" : "AI");
+    expect(journal?.editedAddOnDraftIds).toEqual(filled ? ["adjusted"] : undefined);
+  });
+
   it("does not project the original take-profit over an unpriced add-on", async () => {
     const { engine, bar, add, round } = await openPaperRound({
       takeProfitTargets: [{ price: assertDecimalStr("150"), ratioPct: assertDecimalStr("100") }],

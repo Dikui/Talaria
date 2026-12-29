@@ -1034,7 +1034,7 @@ export const plugin = {
       analysisMode: string;
       cutoffTs: number;
       bars: BarRecord[];
-      plugins: { signals: Array<{ pluginId: string; signal: { signalName: string } }> };
+      plugins: import("../src/agent-context-service.js").AggregatedContextResult["plugins"];
       annotations: {
         overlaysBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] };
         alertsBySource: { HUMAN: unknown[]; SCRIPT: unknown[]; AI: unknown[] };
@@ -1048,6 +1048,24 @@ export const plugin = {
     };
     expect(ctxPayload.analysisMode).toBe("BACKTEST");
     expect(ctxPayload.cutoffTs).toBe(backtestCutoff);
+    const earlier = await client.callTool({
+      name: "get_aggregated_context",
+      arguments: { wakeupId: wakeup.wakeupId, anchorTs: baseTs + 60_000, afterBars: 0 },
+    });
+    expect(earlier.isError).toBeFalsy();
+    expect(parseTextContent(earlier as never)).toMatchObject({ wakeup: null, snapshot: null });
+    const otherTf = await client.callTool({
+      name: "get_aggregated_context",
+      arguments: { wakeupId: wakeup.wakeupId, timeframe: "1h", limitBars: 1 },
+    });
+    expect(otherTf.isError).toBeFalsy();
+    expect(parseTextContent(otherTf as never)).toMatchObject({
+      timeframe: "1h", snapshot: null, plugins: { source: "CORE_COMPUTE" },
+    });
+    const analytics = ctxPayload.plugins;
+    expect(analytics.marketDataSeries?.points.every(p => p.tsEvent <= backtestCutoff)).toBe(true);
+    expect(analytics.aggregatedSignals?.every(s => s.tsEvent <= backtestCutoff)).toBe(true);
+    expect(analytics.climateSummary?.cutoffTs).toBeLessThanOrEqual(backtestCutoff);
     expect(ctxPayload.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
     expect(ctxPayload.bars.some((b) => b.tsEvent === baseTs + 180_000)).toBe(false);
     expect(
@@ -1762,6 +1780,10 @@ export const plugin = {
       };
     };
     expect(livePayload.bars).toHaveLength(1);
+    expect(livePayload.plugins).toMatchObject({
+      climateSummary: expect.any(Object), aggregatedSignals: expect.any(Array),
+      marketDataSeries: { points: expect.any(Array) },
+    });
     const liveSeries = livePayload.plugins.seriesByPlugin["indicator.market-regime"];
     expect(liveSeries).toHaveLength(1);
     expect(liveSeries?.[0]?.values.regimeCode).not.toBeNull();

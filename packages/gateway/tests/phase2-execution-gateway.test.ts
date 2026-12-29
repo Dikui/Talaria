@@ -14,6 +14,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertDecimalStr,
+  thesisAt, TradePlanPayloadSchema,
   buildAnomalyFingerprint,
   type AnomalyListFilter,
   type AnomalyReportInput,
@@ -460,6 +461,169 @@ describe("Trade plan price drift", () => {
       env.setClock(tick.tsAvailable);
     }
   }
+
+  // canvas-ai-collaboration 05: the original is immutable even after review.
+  it.each([true, false])("attributes the approved plan when human price edits = %s", async edited => {
+    const env = await setupTrade();
+    const { gateway, plan } = env;
+    const draft = await gateway.submitDraft(agent, plan);
+    const editedTradePlan = {
+      ...plan.payload, stopLossPrice: edited ? "51900" : "52000.0",
+    } as import("@talaria/types").TradePlanPayload;
+    await expect(gateway.reviewDraft(agent, draft.draftId, { decision: "APPROVED", editedTradePlan })).rejects.toThrow();
+    await expect(gateway.reviewDraft(human, draft.draftId, { decision: "APPROVED",
+      editedTradePlan: { ...editedTradePlan, leverage: 42 } })).rejects.toMatchObject({ code: "INVALID_TRADE_PLAN" });
+    await emitFreshQuoteTick(env, "50000");
+    const result = await gateway.reviewDraft(human, draft.draftId, { decision: "APPROVED", editedTradePlan });
+    expect(result.riskVerdict).toMatchObject({ approvedPlan: {
+      source: edited ? "HUMAN" : "AI", draftId: draft.draftId,
+      ...(edited ? { originDraftId: draft.draftId } : {}),
+    }});
+    expect(result.draft.payload).toEqual(draft.payload);
+    expect(Boolean(result.draft.adoptedWithHumanEdits)).toBe(edited);
+    if (edited) expect(result.draft.editedTradePlan?.stopLossPrice).toBe("51900");
+  });
+
+  it("checks edited prices against the original draft drift and expiry limits", async () => {
+    const env = await setupTrade();
+    const { gateway, plan } = env;
+    const draft = await gateway.submitDraft(agent, plan);
+    const editedTradePlan = { ...plan.payload, entryPrice:"50100" } as import("@talaria/types").TradePlanPayload;
+    await emitFreshQuoteTick(env, "50750");
+    await expect(gateway.reviewDraft(human, draft.draftId, { decision:"APPROVED", editedTradePlan }))
+      .rejects.toMatchObject({code:"DRAFT_STALE"});
+    env.setClock(plan.payload.validUntilTs);
+    await expect(gateway.reviewDraft(human, draft.draftId, { decision:"APPROVED", editedTradePlan }))
+      .rejects.toMatchObject({code:"DRAFT_EXPIRED"});
+  });
+
+  it("recovers the first closed breach from local bars missed while disconnected", async () => {
+    const env = await setupTrade();
+    const { snapshot, gateway, core, df } = env;
+    const t = env.getClock();
+    await gateway.publishBriefing(agent, {
+      instrumentId:snapshot.instrumentId, snapshotId:snapshot.snapshotId, timeframe:"1m",
+      title:"Resistance",summary:"Test",keyFindings:[],
+      invalidation:{kind:"close_above",price:assertDecimalStr("50000")}
+    });
+    await df.ingestBar(makeBar(t,"50001","1m"));
+    await df.ingestBar(makeBar(t+60000,"49999","1m"));
+    env.setClock(t+120000);
+    expect((await core.listBriefings(snapshot.instrumentId,"1m"))[0]).toMatchObject({
+      status:"dormant",dormantReason:"close_above",dormantAtTs:t+60000
+    });
+  });
+
+  it("previews the weighted risk verdict without consuming the reservation", async () => {
+    const env = await setupTrade();
+    await emitFreshQuoteTick(env, "50000");
+    const { gateway, plan } = env;
+    const payload = TradePlanPayloadSchema.parse({ ...plan.payload, takeProfitTargets: [
+      { price: "50000", ratioPct: "50" }, { price: "47000", ratioPct: "50" },
+    ] });
+    const draft = await gateway.submitDraft(agent, { ...plan, payload });
+    const preview = await gateway.previewSizing(human, { ...payload, entryPrice: payload.entryPrice!, plan: { ...payload, draftId: draft.draftId } });
+    expect(preview.denial).toBeUndefined();
+    expect(Number(preview.netRR)).toBeGreaterThan(1.5);
+    expect(Number(preview.riskPct)).toBeGreaterThan(0);
+    const reviewed = await gateway.reviewDraft(human, draft.draftId, { decision: "APPROVED" });
+    expect(reviewed.riskVerdict).toMatchObject({ sizing: { qty: preview.qty, riskPct: preview.riskPct, netRR: preview.netRR } });
+  });
+
+  it("keeps the hourly expiry after a one-minute breach of an unscoped briefing", async () => {
+    const env = await setupTrade();
+    const { core, gateway, snapshot, setClock, getClock } = env;
+    const { instrumentId, snapshotId } = snapshot;
+    const t = getClock();
+    await core.setFocusedStreams([{ instrumentId, timeframe:"1m" }, { instrumentId, timeframe:"1h" }]);
+    const seen: CoreEvent[] = [];
+    const stop = core.eventStream.subscribe(e => seen.push(e));
+    vi.useFakeTimers({toFake:["setTimeout","clearTimeout"]});
+    try {
+      await gateway.publishBriefing(agent, { instrumentId, snapshotId, title:"Scoped", summary:"Test", keyFindings:[],
+        invalidation:{kind:"close_below",price:assertDecimalStr("50000")},validUntilTs:t+120000 });
+      setClock(t+60000);
+      await core.processMarketTick(makeTick(t,"49900"));
+      expect(seen).toContainEqual(expect.objectContaining({type:"briefing.updated",
+        briefing:expect.objectContaining({dormantReason:"close_below",evaluationTimeframe:"1m"})}));
+      expect((await core.replayBriefings(instrumentId,"1h",t+60000))[0]?.dormantAtTs).toBeUndefined();
+      setClock(t+120000);
+      await vi.advanceTimersByTimeAsync(120000);
+      expect(seen).toContainEqual(expect.objectContaining({type:"briefing.updated",
+        briefing:expect.objectContaining({dormantReason:"expired",evaluationTimeframe:"1h"})}));
+    } finally { stop(); vi.useRealTimers(); }
+  });
+
+  it("projects only available breaches across real snapshots and late backfill", async () => {
+    const { core, gateway, getClock, setClock, df, snapshot } = await setupTrade();
+    const t = getClock(), instrumentId = snapshot.instrumentId;
+    const price = assertDecimalStr("50000");
+    await core.upsertOverlay({ instrumentId, timeframe: "1m", title: "Level", source: "AI", overlayId: "late",
+      kind: "key_level", geometry: { kind: "key_level", price, startTs: t }, lineage: [],
+      createdTs: t, updatedTs: t, active: true, lifecycle: { status: "active", reason: "level",
+        purposes: [{ kind: "structure", description: "test" }], invalidation: { kind: "close_below", price } } });
+    const freeze = (cutoffTs: number) => df.freezeEvidenceSnapshot({
+      instrumentId, timeframe: "1m", cutoffTs, limitBars: 10, includeDerivatives: false,
+    }, "MANUAL_VIEW");
+    setClock(t+120000);
+    await df.ingestBar(makeBar(t+60000, "49998", "1m"));
+    const first = await freeze(t+120000);
+    const get = async (id: string) => (await gateway.replaySnapshot(human, id)).overlays.find(o=>o.overlayId==="late");
+    expect((await get(first.snapshotId))?.lifecycle?.dormantAtTs).toBe(t+120000);
+    setClock(t+180000);
+    await df.ingestBar({ ...makeBar(t, "49999", "1m"), tsAvailable: t+180000 });
+    const live = (await core.listOverlays(instrumentId, "1m")).find(o=>o.overlayId==="late")!;
+    expect(live.lifecycle?.dormantAtTs).toBe(t+60000);
+    expect(thesisAt(live, t+60000).lifecycle?.status).toBe("active");
+    expect(thesisAt(live, t+120000).lifecycle?.dormantAtTs).toBe(t+120000);
+    expect((await get(first.snapshotId))?.lifecycle?.dormantAtTs).toBe(t+120000);
+    expect((await get(snapshot.snapshotId))?.lifecycle?.status).toBe("active");
+    const brief = await gateway.publishBriefing(agent, { instrumentId, timeframe: "1m", snapshotId:snapshot.snapshotId,
+      title:"Later", summary:"Linked", keyFindings:[], evidenceRefs:["overlay:late"] });
+    expect(brief.dormantAtTs).toBe(t+60000);
+    const frozen = await freeze(t+180000);
+    setClock(t+240000);
+    await core.deactivateBriefing(brief.briefingId);
+    const historical = (await gateway.replaySnapshot(human, frozen.snapshotId)).briefings?.find(b=>b.briefingId===brief.briefingId);
+    expect(historical).toMatchObject({active:true, status:"dormant", dormantAtTs:t+60000});
+    expect(historical?.deactivatedTs).toBeUndefined();
+    await core.upsertOverlay({...core.getOverlay("late")!,timeframe:"1h",updatedTs:t+240000});
+    expect((await get(first.snapshotId))?.timeframe).toBe("1m");
+    expect((await get(first.snapshotId))?.lifecycle?.dormantAtTs).toBe(t+120000);
+  });
+
+  // canvas-ai-collaboration 03
+  it("archives AI analysis on the first closed breach and leaves the original overlay active", async () => {
+    const env = await setupTrade();
+    const { core, gateway, plan, getClock } = env;
+    const t = getClock();
+    const common = { instrumentId: plan.instrumentId, snapshotId: plan.snapshotId,
+      timeframe: "1m" as const, title: "Support" };
+    const invalidation = { kind: "close_below" as const, price: assertDecimalStr("50000") };
+    await core.upsertOverlay({ ...common, kind: "zone", overlayId: "support", source: "AI",
+      geometry: { kind: "zone", lowerPrice: invalidation.price, upperPrice: assertDecimalStr("50100"), startTs: t },
+      lineage: [], lifecycle: { status: "active", invalidation, reason: "test",
+        purposes: [{kind: "structure", description: "support"}] }, createdTs: t, updatedTs: t, active: true });
+    await gateway.publishBriefing(agent, { ...common, evidenceRefs: ["overlay:support"], summary: "Test", keyFindings: [] });
+    const overlay = async () => (await core.listOverlays(plan.instrumentId, "1m")).find(o => o.overlayId === "support");
+    const expiring = await gateway.publishBriefing(agent, {
+      ...common, title:"Deadline",validUntilTs: t+30000,summary:"Expiry",keyFindings:[]
+    });
+    const wick = makeTick(t,"49999");
+    await core.processMarketTick({ ...wick, isBarClosed:false, bar: { ...wick.bar, isClosed:false } });
+    await emitFreshQuoteTick(env,"50000");
+    expect((await overlay())?.lifecycle?.status).toBe("active");
+    await emitFreshQuoteTick(env,"49999");
+    await emitFreshQuoteTick(env,"49998");
+    const expected = { status: "dormant", dormantAtTs: t + 120000, dormantReason: "close_below" };
+    expect((await overlay())?.lifecycle).toMatchObject(expected);
+    const briefs = await core.listBriefings(plan.instrumentId,"1m");
+    expect(briefs.find(b=>b.title==="Support")).toMatchObject(expected);
+    expect(briefs.find(b=>b.briefingId===expiring.briefingId)).toMatchObject({
+      status:"dormant", dormantAtTs:t+30000, dormantReason:"expired"
+    });
+    expect(core.getOverlay("support")).toMatchObject({active:true, lifecycle:{status:"active"}});
+  });
 
   it.each(["LIMIT", "POST_ONLY"])("rests a distant %s at its own price at exactly 50 bps of drift", async (entryType) => {
     const env = await setupTrade();

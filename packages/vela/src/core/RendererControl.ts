@@ -108,6 +108,10 @@ export class RendererControl {
         return this.renderer.getPricePaneMetrics?.() ?? null;
     }
 
+    getVisibleLogicalRange(): { from: number; to: number } | null {
+        return this.renderer.getVisibleLogicalRange?.() ?? null;
+    }
+
     /**
      * Export the current chart as a PNG data URL, or null if the active renderer
      * doesn't support it (warns). DOM overlays (tables, legend) are not included.

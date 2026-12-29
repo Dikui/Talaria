@@ -246,6 +246,14 @@ export class DrawingBridge {
     if (ids.size) this.chart.drawings.syncBoxEndTimes(ids, previous, next);
   }
 
+  syncSnapshotDrawings(overlays: readonly ChartOverlay[], context: DrawingBridgeContext): void {
+    this.context = context;
+    this.setReadOnly(true);
+    this.loadFullOverlaySet(overlays, true);
+    // Force the next live sync to replace the locked snapshot copies.
+    this.hasInitialLoad = false;
+  }
+
   syncOverlays(overlays: readonly ChartOverlay[], context: DrawingBridgeContext): void {
     const prevInstrumentId = this.context.instrumentId;
     if (prevInstrumentId === context.instrumentId) this.syncFallbackEndTs(context.fallbackEndTs);
@@ -631,7 +639,7 @@ export class DrawingBridge {
     };
   }
 
-  private loadFullOverlaySet(editable: readonly ChartOverlay[]): void {
+  private loadFullOverlaySet(editable: readonly ChartOverlay[], locked = false): void {
     if (!this.chart) return;
     this.drawingIdToOverlayId.clear();
     this.overlayIdToDrawingId.clear();
@@ -644,7 +652,7 @@ export class DrawingBridge {
     for (const ov of editable) {
       const serialized = overlayToSerializedDrawing(ov, this.toDrawingOptions());
       if (!serialized) continue;
-      drawings.push(serialized);
+      drawings.push(locked ? { ...serialized, locked: true } : serialized);
       this.drawingIdToOverlayId.set(serialized.id, ov.overlayId);
       this.overlayIdToDrawingId.set(ov.overlayId, serialized.id);
       this.knownOverlayByDrawingId.set(serialized.id, ov);

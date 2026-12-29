@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CanvasLinks } from "./CanvasCollaboration.js";
+import { canvasCopy } from "../lib/canvas-copy.js";
+import { useContext, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PricePaneViewportMetrics } from "@talaria/vela";
 import type {
@@ -479,7 +481,9 @@ export function MultiTfClimateHudOverlay({
               ...(normalizedCutoff !== null ? { strictCutoff: true } : {}),
             },
           );
-          const summary = chartState?.climateSummary ?? null;
+          const candidate = chartState?.climateSummary;
+          const summary = candidate && (normalizedCutoff === null || (candidate.cutoffTs <= normalizedCutoff &&
+            candidate.rows.every(row => row.asOfTs === null || row.asOfTs <= normalizedCutoff))) ? candidate : null;
           return { summary, hasFailure: summary === null };
         } catch {
           return { summary: null as ClimateSummaryProjection | null, hasFailure: true };
@@ -590,6 +594,7 @@ export function MultiTfClimateHudOverlay({
     pluginConfigVersion,
   ]);
 
+  const links = useContext(CanvasLinks);
   const isSnapshotMatching =
     snapshot !== null &&
     snapshot.cellId === effectiveCellId &&
@@ -617,7 +622,8 @@ export function MultiTfClimateHudOverlay({
       data-vela-screenshot="over"
       aria-label={copy.ariaLabel}
       style={{
-        top: `${topPx}px`,
+        maxWidth: "min(360px, calc(100% - " + (rightAxisWidth + HUD_RIGHT_MARGIN_PX + 48) + "px))",
+        top: String(topPx) + "px",
         right: `${rightAxisWidth + HUD_RIGHT_MARGIN_PX}px`,
       }}
     >
@@ -694,6 +700,11 @@ export function MultiTfClimateHudOverlay({
               ))}
             </tbody>
           </table>
+          {activeSnapshot && links?.climate && links.instrumentId === instrumentId && (
+            <button className="brief-review" onClick={() => links.climate?.(rows.map(row =>
+              [row.label, copy.climate[row.climate], copy.driver[row.driver], "BFTR", formatFixedDecimalDisplay(row.bftr)].join(" ")
+            ).join(" · "))}>⚡ {canvasCopy[locale].climate}</button>
+          )}
           {!showLoading && activeSnapshot && !activeSnapshot.hasPairedSpot && (
             <div className="multi-tf-hud-note">{copy.noSpotHint}</div>
           )}

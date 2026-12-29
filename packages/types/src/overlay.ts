@@ -139,7 +139,26 @@ export type ChartOverlayGeometry = z.infer<typeof ChartOverlayGeometrySchema>;
 
 export const OverlayStatusSchema = z.enum(["active", "dormant", "invalid"]);
 export const OverlayPurposeKindSchema = z.enum(["structure", "trade", "observation"]);
+export const InvalidationRuleSchema = z.object({
+  kind: z.enum(["close_below", "close_above"]),
+  price: DecimalStrSchema,
+  timeframe: TimeframeSchema.optional(),
+});
+export type InvalidationRule = z.infer<typeof InvalidationRuleSchema>;
+export const ThesisConditionSchema = z.object({
+  invalidation: InvalidationRuleSchema.optional(),
+  validUntilTs: z.number().int().nonnegative().optional(),
+});
+const thesisFields = {
+  ...ThesisConditionSchema.shape,
+  evaluationTimeframe: TimeframeSchema.optional(),
+  breachBarTs: z.number().int().nonnegative().optional(),
+  breaches: z.array(z.object({ barTs: z.number(), closeTs: z.number(), availableTs: z.number() })).optional(),
+  dormantAtTs: z.number().int().nonnegative().optional(),
+  dormantReason: z.enum(["expired", "close_below", "close_above"]).optional(),
+};
 export const OverlayLifecycleSchema = z.object({
+  ...thesisFields,
   level: TimeframeSchema.optional(),
   role: z.string().trim().min(1).optional(),
   status: OverlayStatusSchema,
@@ -157,6 +176,7 @@ export type OverlayLifecycle = z.infer<typeof OverlayLifecycleSchema>;
 export type OverlayStatus = z.infer<typeof OverlayStatusSchema>;
 
 const OverlayRevisionSchema = z.object({
+  timeframe: TimeframeSchema.optional(),
   title: z.string(),
   geometry: ChartOverlayGeometrySchema,
   lifecycle: OverlayLifecycleSchema.optional(),
@@ -191,6 +211,9 @@ export function overlayStatus(overlay: ChartOverlay): OverlayStatus {
 }
 
 export const MarketBriefingSchema = z.object({
+  ...thesisFields,
+  status: OverlayStatusSchema.optional(),
+  inheritedOverlay: z.object({ id: z.string(), updatedTs: z.number() }).optional(),
   briefingId: z.string().min(1),
   instrumentId: z.string().min(1),
   timeframe: TimeframeSchema.optional(),
@@ -214,6 +237,28 @@ export const MarketBriefingSchema = z.object({
 });
 
 export type MarketBriefing = z.infer<typeof MarketBriefingSchema>;
+
+/** Erase only automatic dormancy beyond the historical close. Manual status is preserved. */
+export function thesisAt<T extends ChartOverlay | MarketBriefing>(item: T, cutoffTs: number): T {
+  const state = "overlayId" in item ? item.lifecycle : item as MarketBriefing;
+  if (state?.dormantAtTs === undefined) return item;
+  const { dormantAtTs, dormantReason, breaches, breachBarTs, ...rest } = state;
+  if (!breaches && dormantAtTs <= cutoffTs) return item;
+  // A later backfill can move the first crossing left. Keep the earlier observation
+  // until that backfill itself is available. Never return future evidence to callers.
+  const visible = breaches?.filter(b => b.availableTs <= cutoffTs && b.closeTs <= cutoffTs);
+  const first = visible?.[0];
+  const expiry = rest.validUntilTs ?? Infinity;
+  const projection = first && first.closeTs <= expiry
+    ? { status: "dormant", dormantReason: rest.invalidation?.kind, dormantAtTs: first.closeTs,
+        breachBarTs: first.barTs, breaches: visible }
+    : expiry <= cutoffTs && Number.isFinite(expiry)
+      ? { status: "dormant", dormantReason: "expired", dormantAtTs: expiry }
+      : { status: "active" };
+  return ("overlayId" in item
+    ? { ...item, lifecycle: { ...rest, ...projection } }
+    : { ...rest, ...projection }) as T;
+}
 
 export const PluginConfigSchema = z.object({
   pluginId: z.string().min(1),

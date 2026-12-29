@@ -383,8 +383,8 @@ export class Vela {
     }
 
     /** Current loaded OHLCV bar snapshot in ascending time order. */
-    bars(): readonly OHLCV[] {
-        return this.orchestrator.getBarsSnapshot();
+    bars(from?: number, toExclusive?: number): readonly OHLCV[] {
+        return this.orchestrator.getBarsSnapshot(from, toExclusive);
     }
 
     /** Clear empty-result cooldowns for left-pan backfill so newly available history can load. */

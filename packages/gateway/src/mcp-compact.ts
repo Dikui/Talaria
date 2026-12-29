@@ -63,9 +63,12 @@ export interface CompactAggregatedContextOptions {
   readonly maxSeriesMetaChars?: number;
 }
 
-export interface CompactAggregatedContextPlugins {
+export interface CompactAggregatedContextPlugins extends Pick<AggregatedContextResult["plugins"],
+  "climateSummary" | "marketDataSeries" | "aggregatedSignals"> {
   readonly source: AggregatedContextResult["plugins"]["source"];
   readonly parameterSource?: AggregatedContextResult["plugins"]["parameterSource"];
+  readonly marketDataPointsTruncatedFrom?: number;
+  readonly aggregatedSignalsTruncatedFrom?: number;
   readonly activePluginsSummary: CompactActivePluginsSummary;
   readonly seriesByPlugin: AggregatedContextResult["plugins"]["seriesByPlugin"];
   readonly seriesTruncatedFromByPlugin?: Readonly<Record<string, number>>;
@@ -331,6 +334,17 @@ export function compactAggregatedContextResult(
     coverage: result.coverage,
     plugins: {
       source: result.plugins.source,
+      climateSummary: result.plugins.climateSummary,
+      ...(result.plugins.marketDataSeries && {
+        marketDataSeries: { ...result.plugins.marketDataSeries, points: result.plugins.marketDataSeries.points.slice(-maxSeriesPoints) },
+        ...(result.plugins.marketDataSeries.points.length > maxSeriesPoints &&
+          { marketDataPointsTruncatedFrom: result.plugins.marketDataSeries.points.length }),
+      }),
+      ...(result.plugins.aggregatedSignals && {
+        aggregatedSignals: result.plugins.aggregatedSignals.slice(-maxSignals),
+        ...(result.plugins.aggregatedSignals.length > maxSignals &&
+          { aggregatedSignalsTruncatedFrom: result.plugins.aggregatedSignals.length }),
+      }),
       ...(result.plugins.parameterSource !== undefined
         ? { parameterSource: result.plugins.parameterSource }
         : {}),

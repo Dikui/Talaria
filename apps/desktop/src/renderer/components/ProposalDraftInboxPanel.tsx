@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { BriefingChips, CanvasLinks } from "./CanvasCollaboration.js";
+import { canvasCopy } from "../lib/canvas-copy.js";
+import { thesisAt } from "@talaria/types";
+import { useEffect, useContext, useRef, useState } from "react";
 import { Bot, Layers, Sparkles } from "lucide-react";
 import { OUTPUT_SOURCES, TradePlanPayloadSchema } from "@talaria/types";
 import { useWorkbench } from "../context/WorkbenchContext.js";
@@ -25,7 +28,7 @@ export function ProposalDraftInboxPanel({
     briefings = [],
     briefingsIncludeArchived,
     setBriefingsIncludeArchived,
-    drafts,
+    drafts, editingDraftId,
     inspectedSnapshot,
     focusedReplay = null,
     inBarReplay = false,
@@ -90,9 +93,21 @@ export function ProposalDraftInboxPanel({
     }
   };
 
-  const visibleBriefings = briefings.filter(
-    (brief) => (effectiveIncludeArchived || brief.active) && activeSources.includes(brief.source),
-  );
+  const links = useContext(CanvasLinks);
+  const copy = canvasCopy[locale];
+  const cards = useRef<HTMLDivElement>(null);
+  const selected = links?.selected;
+  const cutoff = links?.cutoff;
+  const visibleBriefings = briefings
+    .filter(b => !links || (b.instrumentId === links.instrumentId && (!b.timeframe || b.timeframe === links.timeframe)))
+    .filter(b => cutoff == null || (
+      b.createdTs <= cutoff && (b.contentUpdatedTs ?? b.updatedTs) <= cutoff && (b.cutoffTs ?? 0) <= cutoff))
+    .map(b => cutoff == null ? b : thesisAt(b, cutoff))
+    .filter(b => (effectiveIncludeArchived || b.active) && activeSources.includes(b.source))
+    .filter(b => !links || !b.status || !b.dormantAtTs || links.showDormant);
+  useEffect(() => {
+    if (selected) cards.current?.querySelector(".brief-linked")?.scrollIntoView?.({ block:"nearest", behavior:"smooth" });
+  }, [selected]);
   const activeOverlays = overlays.filter((ov) => ov.active);
   const aiOutputCount =
     activeOverlays.filter((ov) => ov.source === "AI").length +
@@ -166,10 +181,11 @@ export function ProposalDraftInboxPanel({
             <span>{t.emptyBriefings}</span>
           </div>
         ) : (
-          <div className="card-stack">
+          <div className="card-stack" ref={cards}>
             {visibleBriefings.map((brief) => (
               <article
-                className="item-card briefing-card"
+                className={["item-card briefing-card", brief.status === "dormant" && "brief-dormant",
+                  selected && links?.citations(brief).some(c => c.overlayId === selected) && "brief-linked"].filter(Boolean).join(" ")}
                 key={brief.briefingId}
                 data-testid={`briefing-card-${brief.briefingId}`}
               >
@@ -191,6 +207,10 @@ export function ProposalDraftInboxPanel({
                   <span className="mono-small">{brief.instrumentId}</span>
                 </div>
 
+                {brief.status === "dormant" && <span className="kind-badge wrap-anywhere">
+                  ✕ {copy.dormant} · {brief.dormantReason && copy[brief.dormantReason]} {brief.dormantReason !== "expired" && brief.invalidation?.price}
+                </span>}
+                <BriefingChips brief={brief} />
                 <h4 className="item-title wrap-anywhere">{brief.title}</h4>
                 <p className="draft-rationale wrap-anywhere">{brief.summary}</p>
                 {brief.keyFindings.length > 0 && (
@@ -398,6 +418,7 @@ export function ProposalDraftInboxPanel({
                   </div>
                 )}
 
+                {links?.warning?.id === draft.draftId && <div className="is-down wrap-anywhere">{links.warning.message}</div>}
                 {staleDraftIds[draft.draftId] && (
                   <div
                     className="item-card mono-small"
@@ -410,7 +431,7 @@ export function ProposalDraftInboxPanel({
                       type="button"
                       className="btn-danger-outline btn-xs"
                       data-testid="draft-stale-ack-btn"
-                      disabled={isAnyReplayActive}
+                      disabled={isAnyReplayActive || editingDraftId === draft.draftId}
                       onClick={() => void approveWithConcurrency(draft, true)}
                     >
                       {t.executionPanel.draftStaleAckBtn}
@@ -443,7 +464,7 @@ export function ProposalDraftInboxPanel({
                   <button
                     type="button"
                     className="btn-primary btn-xs"
-                    disabled={isAnyReplayActive}
+                    disabled={isAnyReplayActive || editingDraftId === draft.draftId}
                     onClick={() => void approveWithConcurrency(draft, false)}
                   >
                     {t.confirmPromoteBtn}

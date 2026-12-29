@@ -62,6 +62,8 @@ export const ProposalDraftSchema = z.object({
   rationale: z.string().min(1),
   evidenceRefs: z.array(z.string().min(1)).min(1),
   payload: ProposalDraftPayloadSchema,
+  adoptedWithHumanEdits: z.boolean().optional(),
+  editedTradePlan: TradePlanPayloadSchema.optional(),
   status: ProposalDraftStatusSchema,
   version: z.number().int().positive().optional(),
   contentHash: z.string().min(1).optional(),

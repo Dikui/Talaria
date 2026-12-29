@@ -872,16 +872,19 @@ export class ExecutionEngine implements ExecutionSeam {
             : rawBar.price
           : rawMark?.price) ??
         marketPrice;
+      const preview = candidate.createPendingReserve === false;
       if (
-        !this.getLatestIndependentQuote(parsedPlan.instrumentId) &&
+        !preview && !this.getLatestIndependentQuote(parsedPlan.instrumentId) &&
         !this.valuationFallbackByInstrument.has(parsedPlan.instrumentId)
       ) {
         this.valuationFallbackByInstrument.set(parsedPlan.instrumentId, marketPrice);
         this.paperAdapter.updateMarketPrice(parsedPlan.instrumentId, marketPrice);
       }
       const nowTs = this.now();
-      await this.sweepExpiredPendingReservesInternal(nowTs);
-      this.prunePendingNewEntries(nowTs);
+      if (!preview) {
+        await this.sweepExpiredPendingReservesInternal(nowTs);
+        this.prunePendingNewEntries(nowTs);
+      }
 
       const entryKey = `${subAccountId}::${parsedPlan.instrumentId}`;
       if (parsedPlan.isAddOn) {
@@ -950,8 +953,8 @@ export class ExecutionEngine implements ExecutionSeam {
         ...(hourlyAutonomousTradesCount !== undefined ? { hourlyAutonomousTradesCount } : {}),
         createPendingReserve: candidate.createPendingReserve,
       });
-      if (verdict.approvedPlan) {
-        if (!verdict.approvedPlan.isAddOn && candidate.createPendingReserve !== false) {
+      if (!preview && verdict.approvedPlan) {
+        if (!verdict.approvedPlan.isAddOn) {
           this.pendingNewEntryByKey.set(entryKey, {
             planId: verdict.approvedPlan.planId,
             pendingTransferId: verdict.approvedPlan.pendingTransferId,

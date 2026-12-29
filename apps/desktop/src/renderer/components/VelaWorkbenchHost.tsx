@@ -119,6 +119,7 @@ import {
   AgentTrajectoryOverlayBadges,
 } from "./AgentTrajectoryInspector.js";
 import { AnnotationLabelOverlay } from "./AnnotationLabelOverlay.js";
+import { CanvasCollaboration } from "./CanvasCollaboration.js";
 import { MultiTfClimateHudOverlay } from "./MultiTfClimateHudOverlay.js";
 import { AlertsAuditPanel } from "./AlertsAuditPanel.js";
 import { ExecutionAccountPanel } from "./ExecutionAccountPanel.js";
@@ -3416,7 +3417,22 @@ export const VelaWorkbenchHost = forwardRef<VelaWorkbenchHostHandle, VelaWorkben
     />
   );
 
+  const workspace = workspaceRef.current;
+  const canvasCell = snapshotReplayState.active
+    ? workspace?.cells().find(cell => cell.id === snapshotReplayState.cellId)
+    : workspace?.active ?? workspace?.cells()[0];
   return (
+    <CanvasCollaboration
+      cell={mountedMode === "vela" && !snapshotReplayState.chartOccluded &&
+        snapshotReplayState.phase !== "entering" && snapshotReplayState.phase !== "exiting" &&
+        Boolean(effectiveSnapshotId) === snapshotReplayState.active ? canvasCell : undefined}
+      bridge={bridgeRef.current}
+      replay={replayState.active || snapshotReplayState.active || Boolean(workbenchCtx?.activeBacktestReplay)}
+      cutoff={activeReplayCutoffTs}
+      snapshotId={snapshotReplayState.snapshotId ?? undefined}
+      blocked={() => Boolean(isReplayLocked || workspaceRef.current?.replay.state.active ||
+        snapshotReplayStateRef.current.active || workbenchCtx?.isAnyReplayActive)}
+      openInbox={() => { if (workspace?.root) openTalariaSidePanel(workspace.root, TALARIA_SIDE_PANEL_IDS.drafts, true); }}>
     <section
       className={`vela-workbench-host theme-${theme}`}
       data-testid="vela-workbench-host"
@@ -3575,7 +3591,7 @@ export const VelaWorkbenchHost = forwardRef<VelaWorkbenchHostHandle, VelaWorkben
             />
           ))}
 
-        {mountedMode === "vela" && !replayState.active && (() => {
+        {mountedMode === "vela" && (() => {
           if (
             snapshotReplayState.phase === "entering" ||
             snapshotReplayState.phase === "exiting" ||
@@ -3608,7 +3624,10 @@ export const VelaWorkbenchHost = forwardRef<VelaWorkbenchHostHandle, VelaWorkben
               : activeInstrumentId;
           const hudCutoffTs = snapshotReplayState.active
             ? (snapshotReplayState.snapshot?.cutoffTs ?? null)
-            : activeReplayCutoffTs;
+            : replayState.active
+              ? bridgeRef.current?.getCellOverlaySnapshot?.(hudCell.id)?.cutoffTs ?? null
+              : activeReplayCutoffTs;
+          if (replayState.active && hudCutoffTs === null) return null;
           if (snapshotReplayState.active && (!hudInstrumentId || hudCutoffTs === null)) {
             return null;
           }
@@ -4027,5 +4046,6 @@ export const VelaWorkbenchHost = forwardRef<VelaWorkbenchHostHandle, VelaWorkben
         />
       )}
     </section>
+    </CanvasCollaboration>
   );
 });

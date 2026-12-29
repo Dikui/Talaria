@@ -31,9 +31,17 @@ export const WAKEUP_ANCHOR_KINDS = ["single_bar", "bar_range", "overlay"] as con
 export const WakeupAnchorKindSchema = z.enum(WAKEUP_ANCHOR_KINDS);
 export type WakeupAnchorKind = z.infer<typeof WakeupAnchorKindSchema>;
 
+const focus = z.object({
+  kind: z.enum(["climate", "resonance", "breach"]),
+  summary: z.string().trim().min(1),
+  signalNames: z.array(z.string()).optional(),
+  anchorTs: z.number().int().nonnegative(),
+}).optional();
+
 export const WakeupAnchorSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("single_bar"),
+    focus,
     startTs: z.number().int().nonnegative(),
     endTs: z.number().int().nonnegative(),
     barCount: z.literal(1).optional(),
@@ -42,6 +50,7 @@ export const WakeupAnchorSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("bar_range"),
+    focus,
     startTs: z.number().int().nonnegative(),
     endTs: z.number().int().nonnegative(),
     barCount: z.number().int().positive().optional(),
@@ -49,6 +58,7 @@ export const WakeupAnchorSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("overlay"),
+    focus,
     overlayId: z.string().min(1),
     overlayTitle: z.string().min(1),
     overlaySource: OutputSourceSchema,

@@ -441,8 +441,10 @@ export interface FreezeSnapshotInput {
 }
 
 export interface ReviewDraftOptions {
+  readonly fromCanvas?: boolean;
   readonly reviewNote?: string;
   readonly expectedVersion?: number;
+  readonly editedTradePlan?: import("@talaria/types").TradePlanPayload;
   readonly expectedContentHash?: string;
   readonly acknowledgeStale?: boolean;
   readonly deliberationMs?: number;
@@ -1184,6 +1186,7 @@ export class HttpGatewayClient implements TalariaGatewayClient {
         decision,
         ...(opts.reviewNote ? { reviewNote: opts.reviewNote } : {}),
         ...(opts.expectedVersion !== undefined ? { expectedVersion: opts.expectedVersion } : {}),
+        ...(opts.editedTradePlan ? { editedTradePlan: opts.editedTradePlan } : {}),
         ...(opts.expectedContentHash !== undefined
           ? { expectedContentHash: opts.expectedContentHash }
           : {}),

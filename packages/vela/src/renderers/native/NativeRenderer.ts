@@ -2776,6 +2776,8 @@ export class NativeRenderer implements IChartRenderer {
             logScale: Boolean(scale.log),
             priceMin: scale.min,
             priceMax: scale.max,
+            timeToX: (time: number) => this.coords.timeToX(time),
+            yToPrice: (y: number) => this.coords.yToPrice(y, scale, bounds),
             priceToY: (price: number) => {
                 if (!Number.isFinite(price)) return null;
                 const y = this.coords.priceToY(price, scale, bounds);

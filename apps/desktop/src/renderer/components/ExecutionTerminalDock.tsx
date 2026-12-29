@@ -57,7 +57,7 @@ export function ExecutionTerminalDock({
     activeSubAccountId = "paper-default",
     accountSummary = null,
     executionRounds = [],
-    drafts = [],
+    drafts = [], editingDraftId,
     focusedReplay = null,
     inBarReplay = false,
     activeBacktestReplay = null,
@@ -657,7 +657,7 @@ export function ExecutionTerminalDock({
                               type="button"
                               className="btn-primary btn-xs"
                               data-testid={`dock-approve-draft-${draft.draftId}`}
-                              disabled={isAnyReplayActive}
+                              disabled={isAnyReplayActive || editingDraftId === draft.draftId}
                               onClick={() => void handleApproveDraft(draft)}
                             >
                               {t.confirmPromoteBtn}
@@ -667,7 +667,7 @@ export function ExecutionTerminalDock({
                                 type="button"
                                 className="btn-danger-outline btn-xs"
                                 data-testid={`dock-ack-stale-${draft.draftId}`}
-                                disabled={isAnyReplayActive}
+                                disabled={isAnyReplayActive || editingDraftId === draft.draftId}
                                 onClick={() => void handleApproveDraft(draft, true)}
                               >
                                 {ep.draftStaleAckBtn}

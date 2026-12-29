@@ -260,7 +260,7 @@ export function isEditableDrawingOverlay(overlay: ChartOverlay): boolean {
   if (!overlay.active) {
     return false;
   }
-  if (overlay.source === "SCRIPT" && overlayStatus(overlay) === "dormant") {
+  if ((overlay.source === "SCRIPT" || (overlay.source === "AI" && overlay.lifecycle?.dormantAtTs !== undefined && overlay.kind !== "drawing")) && overlayStatus(overlay) === "dormant") {
     return false;
   }
   if (overlay.kind === "confluence_band" || isBosFollowThrough(overlay)) {
@@ -519,7 +519,15 @@ export function overlayToSerializedDrawing(
       const style = buildSerializedDrawingStyle(g.drawingType, g.style, baseStyle);
       if (width) style.lineWidth = width;
       if (overlay.lifecycle && overlay.source !== "HUMAN") style.lineColor = baseStyle.lineColor;
-      const text = g.text ? toVelaDrawingText(g.text) : undefined;
+      const stop = overlay.lifecycle?.dormantAtTs;
+      if (stop !== undefined) {
+        for (const anchor of anchors) anchor.time = Math.min(anchor.time, stop);
+        style.extendRight = false;
+        style.fillOpacity = 0.06;
+      }
+      const text = stop !== undefined
+        ? toVelaDrawingText({ ...g.text, value: "✕ " + (g.text?.value ?? overlay.title) })
+        : g.text ? toVelaDrawingText(g.text) : undefined;
       const props = clonePlainJsonRecord(g.props);
       return {
         id,

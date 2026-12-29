@@ -14,6 +14,7 @@ import {
   resolveAlertSource,
   resolveAlertStatus,
   overlayStatus,
+  thesisAt,
   subDec,
   type AlertRule,
   type AlertTriggerEvent,
@@ -221,6 +222,9 @@ export interface AggregatedContextResult {
   readonly anchorBar: BarRecord | null;
   readonly coverage: CoverageReport;
   readonly plugins: {
+    readonly climateSummary?: ChartStateProjection["climateSummary"];
+    readonly marketDataSeries?: ChartStateProjection["marketDataSeries"];
+    readonly aggregatedSignals?: ChartStateProjection["aggregatedSignals"];
     readonly source: "SNAPSHOT_REPLAY" | "CORE_COMPUTE" | "SKIPPED";
     readonly parameterSource?: SnapshotReplayParameterSource;
     readonly activePlugins: readonly PluginDescriptor[];
@@ -506,7 +510,8 @@ async function resolveLocalCoverage(
     const raw = await dataFoundation.getLocalTimeframeCoverage(instrument.instrumentId, timeframe);
     if (analysisMode === "BACKTEST") {
       const clippedIntervals = clipCoverageToCutoff(raw.coveredIntervals, hardCutoffTs);
-      const clippedGaps = raw.gapWindows.filter((g) => g.startTs <= hardCutoffTs);
+      const clippedGaps = raw.gapWindows.filter(g => g.startTs <= hardCutoffTs)
+        .map(g => ({...g, endTs: Math.min(g.endTs, hardCutoffTs)}));
       const barIntervals = deriveCoverageFromBars(returnedBars);
       const merged = mergeCoverageIntervals([...clippedIntervals, ...barIntervals]);
       const latestReturned = returnedBars[returnedBars.length - 1]?.tsEvent ?? null;
@@ -514,6 +519,7 @@ async function resolveLocalCoverage(
         raw.latestBarTs !== null && raw.latestBarTs <= hardCutoffTs ? raw.latestBarTs : latestReturned;
       return {
         ...raw,
+        barCount: merged.reduce((sum, span) => sum + Math.ceil((span.endTs - span.startTs) / timeframeToMs(timeframe)), 0),
         earliestBarTs: raw.earliestBarTs !== null && raw.earliestBarTs <= hardCutoffTs
           ? raw.earliestBarTs
           : (returnedBars[0]?.tsEvent ?? null),
@@ -569,11 +575,13 @@ async function resolveLocalCoverage(
         analysisMode === "BACKTEST" && tfSummary.latestBarTs > hardCutoffTs
           ? (returnedBars[returnedBars.length - 1]?.tsEvent ?? null)
           : tfSummary.latestBarTs,
-      barCount: tfSummary.barCount,
+      barCount: analysisMode === "BACKTEST"
+        ? finalIntervals.reduce((sum, span) => sum + Math.ceil((span.endTs - span.startTs) / timeframeToMs(timeframe)), 0)
+        : tfSummary.barCount,
       coveredIntervals: finalIntervals,
       gapWindows:
         analysisMode === "BACKTEST"
-          ? tfSummary.gapWindows.filter((g) => g.startTs <= hardCutoffTs)
+          ? tfSummary.gapWindows.filter(g => g.startTs <= hardCutoffTs).map(g => ({...g, endTs: Math.min(g.endTs, hardCutoffTs)}))
           : tfSummary.gapWindows,
     };
   }
@@ -991,6 +999,7 @@ export async function getAggregatedContextForGateway(
 
   const anchorTs =
     requestedAnchor ??
+    initialScope.wakeup?.anchor.focus?.anchorTs ??
     initialScope.wakeup?.anchor.endTs ??
     initialScope.wakeup?.cutoffTs ??
     initialScope.hardCutoffTs;
@@ -1028,6 +1037,8 @@ export async function getAggregatedContextForGateway(
     }
   }
 
+  const historical = initialScope.analysisMode === "BACKTEST" || effectiveEndTs < initialScope.hardCutoffTs ||
+    (input.cutoffTs !== undefined && input.cutoffTs < host.now());
   const limitBars = input.limitBars ?? input.beforeBars ?? DEFAULT_CONTEXT_LIMIT_BARS;
   const includePlugins = input.includePlugins ?? true;
   const includeDerivatives = input.includeDerivatives ?? true;
@@ -1036,11 +1047,11 @@ export async function getAggregatedContextForGateway(
   const view = await host.dataFoundation.queryPit({
     instrumentId: initialScope.instrument.instrumentId,
     timeframe: initialScope.timeframe,
-    cutoffTs: initialScope.hardCutoffTs,
+    cutoffTs: effectiveEndTs,
     limitBars,
     maxEventTs: effectiveEndTs,
     includeDerivatives,
-    ...(initialScope.analysisMode === "BACKTEST"
+    ...(historical
       ? { strictCutoff: true }
       : { awaitTailCatchup: true }),
   });
@@ -1050,7 +1061,7 @@ export async function getAggregatedContextForGateway(
   ): T[] => {
     if (!rows) return [];
     return rows.filter((r) => {
-      if (initialScope.analysisMode === "BACKTEST" && r.tsAvailable > initialScope.hardCutoffTs) {
+      if (historical && r.tsAvailable > effectiveEndTs) {
         return false;
       }
       return r.tsEvent <= effectiveEndTs;
@@ -1071,8 +1082,8 @@ export async function getAggregatedContextForGateway(
     initialScope.instrument,
     initialScope.timeframe,
     bars,
-    initialScope.analysisMode,
-    initialScope.hardCutoffTs,
+    historical ? "BACKTEST" : initialScope.analysisMode,
+    effectiveEndTs,
   );
   const coverage = buildCoverageReport({
     instrument: initialScope.instrument,
@@ -1085,6 +1096,36 @@ export async function getAggregatedContextForGateway(
   });
 
   let snapshotMeta: AggregatedContextResult["snapshot"] = null;
+  const analytics = (
+    state: Pick<ChartStateProjection, "climateSummary" | "marketDataSeries" | "aggregatedSignals">,
+  ) => {
+    const { climateSummary, marketDataSeries, aggregatedSignals } = state;
+    return {
+      ...(climateSummary && climateSummary.cutoffTs <= effectiveEndTs
+        ? {
+            climateSummary: {
+              ...climateSummary,
+              rows: climateSummary.rows.filter(
+                (row) => row.asOfTs === null || row.asOfTs <= effectiveEndTs,
+              ),
+            },
+          }
+        : {}),
+      ...(marketDataSeries
+        ? {
+            marketDataSeries: {
+              ...marketDataSeries,
+              points: marketDataSeries.points
+                .filter((p) => p.tsEvent <= effectiveEndTs)
+                .slice(-limitBars),
+            },
+          }
+        : {}),
+      ...(aggregatedSignals
+        ? { aggregatedSignals: aggregatedSignals.filter((s) => s.tsEvent <= effectiveEndTs) }
+        : {}),
+    };
+  };
   let pluginsResult: AggregatedContextResult["plugins"] = {
     source: "SKIPPED",
     activePlugins: [],
@@ -1095,9 +1136,12 @@ export async function getAggregatedContextForGateway(
   };
 
   const wakeupSnapshotId = initialScope.wakeup?.snapshotId;
-  const frozenSnapshot = wakeupSnapshotId
+  const candidateSnapshot = wakeupSnapshotId
     ? await host.dataFoundation.getEvidenceSnapshot(wakeupSnapshotId).catch(() => null)
     : null;
+  const frozenSnapshot = candidateSnapshot?.instrumentId === initialScope.instrument.instrumentId &&
+    candidateSnapshot.timeframe === initialScope.timeframe && candidateSnapshot.cutoffTs <= effectiveEndTs
+    ? candidateSnapshot : null;
   if (frozenSnapshot) {
     snapshotMeta = {
       snapshotId: frozenSnapshot.snapshotId,
@@ -1122,7 +1166,7 @@ export async function getAggregatedContextForGateway(
       !hasExplicitPluginRequest &&
       initialScope.analysisMode === "BACKTEST" &&
       frozenSnapshot &&
-      frozenSnapshot.cutoffTs === initialScope.hardCutoffTs &&
+      frozenSnapshot.cutoffTs === effectiveEndTs &&
       limitBars <= frozenSnapshot.barCount
     ) {
       const replayed = await host.core.computeSnapshotReplay(frozenSnapshot);
@@ -1132,6 +1176,7 @@ export async function getAggregatedContextForGateway(
       };
       pluginsResult = {
         source: "SNAPSHOT_REPLAY",
+        ...analytics(replayed),
         parameterSource: replayed.parameterSource,
         activePlugins,
         seriesByPlugin: replayed.seriesByPlugin,
@@ -1155,12 +1200,13 @@ export async function getAggregatedContextForGateway(
       const chartState: ChartStateProjection = await host.core.computeChartState(
         initialScope.instrument.instrumentId,
         initialScope.timeframe,
-        initialScope.hardCutoffTs,
+        effectiveEndTs,
         {
+          includeClimate: true,
           limitBars: pluginLimitBars,
           includeDerivatives,
           persistOverlays: false,
-          strictCutoff: initialScope.analysisMode === "BACKTEST",
+          strictCutoff: historical,
           ...(requestedPluginInstances !== undefined
             ? { instances: requestedPluginInstances }
             : requestedPluginIds !== undefined
@@ -1187,6 +1233,7 @@ export async function getAggregatedContextForGateway(
       }));
       pluginsResult = {
         source: "CORE_COMPUTE",
+        ...analytics(chartState),
         activePlugins,
         seriesByPlugin: trimSeriesRecord(chartState.seriesByPlugin),
         seriesMetaByPlugin: chartState.seriesMetaByPlugin ?? {},
@@ -1226,61 +1273,49 @@ export async function getAggregatedContextForGateway(
 
   if (includeOverlaysAndAlerts) {
     const [allOverlays, allBriefings, allAlerts, allTriggers] = await Promise.all([
-      host.core.listOverlays(initialScope.instrument.instrumentId, initialScope.timeframe),
-      host.core.listBriefings(initialScope.instrument.instrumentId, initialScope.timeframe, {
-        includeInactive: initialScope.analysisMode === "BACKTEST",
-      }),
+      historical
+        ? host.core.replayOverlays(initialScope.instrument.instrumentId, initialScope.timeframe, effectiveEndTs)
+        : host.core.listOverlays(initialScope.instrument.instrumentId, initialScope.timeframe),
+      historical
+        ? host.core.replayBriefings(initialScope.instrument.instrumentId, initialScope.timeframe, effectiveEndTs)
+        : host.core.listBriefings(initialScope.instrument.instrumentId, initialScope.timeframe),
       host.core.listAlertRules(initialScope.instrument.instrumentId),
       host.core.listAlertTriggers(50),
     ]);
 
-    const visibleOverlays = allOverlays.filter(o =>
+    const visibleOverlays = allOverlays.map(o => thesisAt(o, effectiveEndTs)).filter(o =>
       overlayStatus(o) === "active" &&
-      (initialScope.analysisMode !== "BACKTEST" ||
-        (o.createdTs <= initialScope.hardCutoffTs && o.updatedTs <= initialScope.hardCutoffTs &&
-          !o.history?.some(revision => revision.updatedTs > initialScope.hardCutoffTs))));
+      (!historical ||
+        (o.createdTs <= effectiveEndTs && o.updatedTs <= effectiveEndTs &&
+          !o.history?.some(revision => revision.updatedTs > effectiveEndTs))));
 
-    const visibleBriefings =
-      initialScope.analysisMode === "BACKTEST"
-        ? allBriefings.filter((b) => {
-            const contentTs = b.contentUpdatedTs ?? b.updatedTs;
-            const notCreatedAfter = b.createdTs <= initialScope.hardCutoffTs;
-            const notMutatedAfter = contentTs <= initialScope.hardCutoffTs;
-            const cutoffWithinBound =
-              b.cutoffTs === undefined || b.cutoffTs <= initialScope.hardCutoffTs;
-            const activeAtCutoff =
-              b.deactivatedTs !== undefined
-                ? b.deactivatedTs > initialScope.hardCutoffTs
-                : b.active;
-            return notCreatedAfter && notMutatedAfter && cutoffWithinBound && activeAtCutoff;
-          })
-        : allBriefings;
+    const visibleBriefings = allBriefings;
     const visibleAlerts =
-      initialScope.analysisMode === "BACKTEST"
+      historical
         ? allAlerts.filter(
-            (a) => resolveAlertStatus(a) !== "deactivated" && a.createdTs <= initialScope.hardCutoffTs,
+            (a) => resolveAlertStatus(a) !== "deactivated" && a.createdTs <= effectiveEndTs && a.updatedTs <= effectiveEndTs,
           )
         : allAlerts.filter((a) => resolveAlertStatus(a) !== "deactivated");
     recentAlertTriggers = allTriggers.filter(
       (t) =>
         t.instrumentId === initialScope.instrument.instrumentId &&
-        (initialScope.analysisMode === "LIVE" || t.tsTriggered <= initialScope.hardCutoffTs),
+        (!historical || t.tsTriggered <= effectiveEndTs),
     );
 
     overlaysBySource = groupBySource(visibleOverlays, (o) => o.source);
-    briefingsBySource = groupBySource(visibleBriefings, (b) => b.source);
+    briefingsBySource = groupBySource(visibleBriefings.map(b => thesisAt(b, effectiveEndTs)), (b) => b.source);
     alertsBySource = groupBySource(visibleAlerts, (a) => resolveAlertSource(a));
   }
 
   const liveDerivs =
-    initialScope.analysisMode === "LIVE" && includeDerivatives && host.dataFoundation.getLatestDerivatives
+    !historical && includeDerivatives && host.dataFoundation.getLatestDerivatives
       ? host.dataFoundation.getLatestDerivatives(initialScope.instrument.instrumentId)
       : null;
   const derivativesSummary = summarizeDerivatives(
     derivatives,
     liveDerivs,
-    initialScope.analysisMode,
-    initialScope.hardCutoffTs,
+    historical ? "BACKTEST" : initialScope.analysisMode,
+    effectiveEndTs,
   );
 
   host.recordAudit(
@@ -1305,7 +1340,9 @@ export async function getAggregatedContextForGateway(
     cutoffTs: initialScope.hardCutoffTs,
     anchorTs,
     truncatedToCutoff,
-    wakeup: initialScope.wakeup,
+    wakeup: initialScope.wakeup && initialScope.wakeup.cutoffTs <= effectiveEndTs &&
+      initialScope.wakeup.instrumentId === initialScope.instrument.instrumentId &&
+      initialScope.wakeup.timeframe === initialScope.timeframe ? initialScope.wakeup : null,
     snapshot: snapshotMeta,
     bars,
     anchorBar,

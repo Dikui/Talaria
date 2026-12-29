@@ -11,7 +11,7 @@ import {
   type Timeframe,
 } from "./market.js";
 import { OutputSourceSchema, type OutputSource } from "./output-source.js";
-import type { ChartOverlay, PluginSignalDirection } from "./overlay.js";
+import type { ChartOverlay, MarketBriefing, PluginSignalDirection } from "./overlay.js";
 
 export const PitQueryOptionsSchema = z.object({
   instrumentId: z.string().min(1),
@@ -248,6 +248,7 @@ export interface MarketDataSeriesProjection {
 }
 
 export interface SnapshotReplayPayload {
+  readonly briefings?: readonly MarketBriefing[];
   readonly snapshot: EvidenceSnapshot;
   readonly parameterSource: SnapshotReplayParameterSource;
   readonly bars: readonly BarRecord[];
