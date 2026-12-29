@@ -3,7 +3,9 @@ export type BoundaryViolationRule =
   | "BANNED_PACKAGE"
   | "ZERO_IO_VIOLATION"
   | "WALL_CLOCK_VIOLATION"
-  | "PRECISION_VIOLATION";
+  | "NON_DETERMINISM_VIOLATION"
+  | "PRECISION_VIOLATION"
+  | "UNCLASSIFIED_PACKAGE";
 
 export interface BoundaryViolation {
   readonly rule: BoundaryViolationRule;

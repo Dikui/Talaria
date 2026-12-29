@@ -1,9 +1,10 @@
 #!/bin/sh
 # 先用 safe-push 扫描未推送的提交，有阻断项（任务单、代理工作目录、密钥等）就拒绝推送。
-# 再看版本号：推送到默认分支时，前两位（主版本、次版本）变化才运行全量测试；只升修订号或不改版本时直接放行。
+# 再看版本号：推送到默认分支时，前两位（主版本、次版本）变化运行边界检查、类型检查与全量测试；只升修订号或不改版本时运行边界检查与类型检查。
 # 由 setup-dikui-skills 生成：按项目修改下面几行。
 DEFAULT_BRANCH='main'
 VERSION_FILE='VERSION'
+PATCH_CHECKS='if [ -f package.json ]; then pnpm check:boundaries && pnpm typecheck; else echo "pre-push：当前尚无 package.json，跳过边界与类型检查" >&2; fi'
 FULL_TEST='if [ -f package.json ]; then pnpm test; else echo "pre-push：当前尚无 package.json，跳过全量测试" >&2; fi'
 # safe-push 的 scan.sh；留空时依次在 Claude、Codex、Grok 的插件目录里找最新版。
 SAFE_PUSH_SCAN=''
@@ -77,12 +78,17 @@ if [ -n "$push_refs" ]; then
     new=$(version_at "$local_sha")
     old=''
     [ "$remote_sha" = "$zero" ] || old=$(version_at "$remote_sha")
-    [ -n "$new" ] && [ "${new%.*}" = "${old%.*}" ] && continue
-    echo "pre-push：版本 ${old:-无} → ${new:-无}，前两位变化，运行全量测试：$FULL_TEST" >&2
     if [ "$local_sha" != "$(git rev-parse HEAD)" ]; then
-      echo "pre-push：推送的提交不是当前 HEAD，检出它后再推送，全量测试才测得到这份代码" >&2
+      echo "pre-push：推送的提交不是当前 HEAD，检出它后再推送，检查才测得到这份代码" >&2
       exit 1
     fi
+    if [ -n "$new" ] && [ "${new%.*}" = "${old%.*}" ]; then
+      echo "pre-push：版本 ${old:-无} → ${new:-无}，前两位未变化，运行边界与类型检查：$PATCH_CHECKS" >&2
+      sh -c "$PATCH_CHECKS"
+      continue
+    fi
+    echo "pre-push：版本 ${old:-无} → ${new:-无}，前两位变化，运行边界、类型检查与全量测试：$PATCH_CHECKS && $FULL_TEST" >&2
+    sh -c "$PATCH_CHECKS"
     sh -c "$FULL_TEST"
   done
 fi

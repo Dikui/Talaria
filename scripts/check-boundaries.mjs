@@ -2,11 +2,13 @@
 /**
  * Static architecture & precision boundary gate for Talaria v2.
  * Enforces:
- *   1. Strict 6-module DAG import & package dependency rules
- *   2. Zero Node I/O & zero Date.now() wall-clock calls in L0 packages and plugins
+ *   1. Strict 6-module DAG import & package dependency rules (including desktop renderer/main split,
+ *      market-hub subpath-only data-foundation imports, vela providers/* ban, and unclassified packages)
+ *   2. Zero Node I/O, zero wall-clock calls (Date.now / performance.now / process.hrtime / zero-arg Date),
+ *      and zero random APIs (Math.random / randomUUID) in L0 packages and plugins
  *   3. Zero raw floating-point literals, parseFloat(), Number() price coercions,
- *      or new Decimal(<number>) in precision-critical packages
- *   4. Zero banned AGPL dependencies (@luxalgo/vela-pinets) anywhere
+ *      or signed/unsigned new Decimal(<number>) in precision-critical packages
+ *   4. Zero banned external packages (@luxalgo/vela-pinets, @luxalgo/vela) anywhere, including optionalDependencies
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { builtinModules } from "node:module";
@@ -151,8 +153,8 @@ const MODULE_RULES = [
       "@talaria/health",
       "@talaria/data-foundation",
     ]),
-    forbiddenInternalSpecifiers: new Set([
-      "@talaria/data-foundation",
+    allowedInternalSubpaths: new Map([
+      ["@talaria/data-foundation", new Set(["@talaria/data-foundation/feeds"])],
     ]),
     forbiddenExternal: new Set([
       "@duckdb/node-api",
@@ -174,11 +176,33 @@ const MODULE_RULES = [
     pkgName: "@talaria/vela",
     relPrefix: "packages/vela",
     allowedInternal: new Set(["@talaria/vela-ui", "@talaria/classic-indicators"]),
+    forbiddenSpecifierPatterns: [/(?:^|\/)providers(?:\/|$)/],
     zeroIo: false,
     noRawFloat: false,
   },
   {
-    id: "desktop",
+    id: "desktop-renderer",
+    pkgName: "@talaria/desktop",
+    relPrefix: "apps/desktop",
+    filePrefixes: ["apps/desktop/src/renderer/", "apps/desktop/src/chart/"],
+    allowedInternal: new Set([
+      "@talaria/types",
+      "@talaria/vela",
+      "@talaria/vela-ui",
+    ]),
+    forbiddenExternal: new Set([
+      "@duckdb",
+      "ccxt",
+      "ws",
+      "@luxalgo/vela",
+    ]),
+    forbiddenRelativePrefixes: ["apps/desktop/src/electron/"],
+    forbidNodeBuiltins: true,
+    zeroIo: false,
+    noRawFloat: false,
+  },
+  {
+    id: "desktop-main",
     pkgName: "@talaria/desktop",
     relPrefix: "apps/desktop",
     allowedInternal: new Set([
@@ -189,8 +213,7 @@ const MODULE_RULES = [
     ]),
     forbiddenExternal: new Set([
       "node:sqlite",
-      "@duckdb/node-api",
-      "@duckdb/node-bindings",
+      "@duckdb",
       "ccxt",
       "@luxalgo/vela",
     ]),
@@ -225,7 +248,7 @@ const ZERO_IO_BANNED_MODULES = new Set([
   "ws",
 ]);
 
-const GLOBAL_BANNED_PACKAGES = new Set(["@luxalgo/vela-pinets"]);
+const GLOBAL_BANNED_PACKAGES = new Set(["@luxalgo/vela-pinets", "@luxalgo/vela"]);
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"]);
 
 function toPosix(p) {
@@ -235,6 +258,7 @@ function toPosix(p) {
 function findModuleRule(relDir) {
   const norm = toPosix(relDir).replace(/\/+$/, "");
   for (const rule of MODULE_RULES) {
+    if (rule.filePrefixes) continue;
     if (rule.relPrefix.endsWith("/")) {
       if (norm.startsWith(rule.relPrefix)) {
         return rule;
@@ -246,12 +270,24 @@ function findModuleRule(relDir) {
   return null;
 }
 
+function findSourceFileRule(relFile, pkgRule) {
+  const norm = toPosix(relFile);
+  for (const rule of MODULE_RULES) {
+    if (!rule.filePrefixes) continue;
+    if (rule.filePrefixes.some((prefix) => norm.startsWith(prefix))) {
+      return rule;
+    }
+  }
+  return pkgRule;
+}
+
 function discoverPackages(workspaceRoot) {
   const dirs = [];
   const collectSingleLevel = (baseRel) => {
     const abs = path.join(workspaceRoot, baseRel);
     if (!existsSync(abs)) return;
     for (const entry of readdirSync(abs)) {
+      if (entry === "node_modules") continue;
       const childAbs = path.join(abs, entry);
       if (statSync(childAbs).isDirectory() && existsSync(path.join(childAbs, "package.json"))) {
         dirs.push(toPosix(path.join(baseRel, entry)));
@@ -263,13 +299,19 @@ function discoverPackages(workspaceRoot) {
 
   const pluginsAbs = path.join(workspaceRoot, "plugins");
   if (existsSync(pluginsAbs)) {
-    for (const kindDir of readdirSync(pluginsAbs)) {
-      const kindAbs = path.join(pluginsAbs, kindDir);
-      if (!statSync(kindAbs).isDirectory()) continue;
-      for (const pluginDir of readdirSync(kindAbs)) {
-        const pluginAbs = path.join(kindAbs, pluginDir);
+    for (const entry of readdirSync(pluginsAbs)) {
+      if (entry === "node_modules") continue;
+      const entryAbs = path.join(pluginsAbs, entry);
+      if (!statSync(entryAbs).isDirectory()) continue;
+      if (existsSync(path.join(entryAbs, "package.json"))) {
+        dirs.push(toPosix(path.join("plugins", entry)));
+        continue;
+      }
+      for (const pluginDir of readdirSync(entryAbs)) {
+        if (pluginDir === "node_modules") continue;
+        const pluginAbs = path.join(entryAbs, pluginDir);
         if (statSync(pluginAbs).isDirectory() && existsSync(path.join(pluginAbs, "package.json"))) {
-          dirs.push(toPosix(path.join("plugins", kindDir, pluginDir)));
+          dirs.push(toPosix(path.join("plugins", entry, pluginDir)));
         }
       }
     }
@@ -453,9 +495,10 @@ function extractModuleSpecifiers(commentStripped) {
     regex.lastIndex = 0;
     let match;
     while ((match = regex.exec(commentStripped)) !== null) {
+      const leading = match[0].match(/^[\s;]+/)?.[0].length ?? 0;
       results.push({
         specifier: match[1],
-        line: lineNumberAt(commentStripped, match.index),
+        line: lineNumberAt(commentStripped, match.index + leading),
       });
     }
   }
@@ -481,6 +524,7 @@ function checkSpecifierAgainstRule({
   specifier,
   line,
   relFile,
+  workspaceRootAbs,
   pkgRootAbs,
   fileAbs,
   rule,
@@ -494,19 +538,28 @@ function checkSpecifierAgainstRule({
       line,
       message: `Forbidden package '${bannedGlobal}' referenced via '${specifier}'`,
     });
-    return;
   }
+
+  const isNodeBuiltin =
+    specifier.startsWith("node:") || NODE_BUILTIN_MODULES.has(specifier);
 
   if (
     rule.zeroIo &&
     (ZERO_IO_BANNED_MODULES.has(specifier) ||
-      (rule.forbidNodeBuiltins && (specifier.startsWith("node:") || NODE_BUILTIN_MODULES.has(specifier))))
+      (rule.forbidNodeBuiltins && isNodeBuiltin))
   ) {
     violations.push({
       rule: "ZERO_IO_VIOLATION",
       file: relFile,
       line,
       message: `Zero-I/O module '${rule.id}' must not import '${specifier}'`,
+    });
+  } else if (rule.forbidNodeBuiltins && isNodeBuiltin) {
+    violations.push({
+      rule: "DAG_VIOLATION",
+      file: relFile,
+      line,
+      message: `Module '${rule.id}' must not import Node built-in '${specifier}'`,
     });
   }
 
@@ -523,16 +576,39 @@ function checkSpecifierAgainstRule({
     }
   }
 
-  if (fileAbs && rule.forbiddenInternalSpecifiers?.has(specifier)) {
-    violations.push({
-      rule: "DAG_VIOLATION",
-      file: relFile,
-      line,
-      message: `Module '${rule.id}' must not import root specifier '${specifier}' (use an allowed subpath export)`,
-    });
+  const resolvedAbs =
+    fileAbs && specifier.startsWith(".")
+      ? path.resolve(path.dirname(fileAbs), specifier)
+      : null;
+
+  if (rule.forbiddenSpecifierPatterns) {
+    const resolvedRelToPkg =
+      resolvedAbs !== null ? toPosix(path.relative(pkgRootAbs, resolvedAbs)) : null;
+    for (const pattern of rule.forbiddenSpecifierPatterns) {
+      if (pattern.test(specifier) || (resolvedRelToPkg !== null && pattern.test(resolvedRelToPkg))) {
+        violations.push({
+          rule: "DAG_VIOLATION",
+          file: relFile,
+          line,
+          message: `Module '${rule.id}' must not import '${specifier}' (matches forbidden pattern ${pattern})`,
+        });
+      }
+    }
   }
 
   const internalPkg = normalizeInternalPackage(specifier);
+  if (fileAbs && internalPkg && rule.allowedInternalSubpaths?.has(internalPkg)) {
+    const allowedSpecifiers = rule.allowedInternalSubpaths.get(internalPkg);
+    if (!allowedSpecifiers.has(specifier)) {
+      violations.push({
+        rule: "DAG_VIOLATION",
+        file: relFile,
+        line,
+        message: `Module '${rule.id}' may only import '${[...allowedSpecifiers].join("', '")}' from '${internalPkg}' (got '${specifier}')`,
+      });
+    }
+  }
+
   if (internalPkg && !rule.allowedInternal.has(internalPkg)) {
     violations.push({
       rule: "DAG_VIOLATION",
@@ -542,9 +618,8 @@ function checkSpecifierAgainstRule({
     });
   }
 
-  if (fileAbs && specifier.startsWith(".")) {
-    const resolved = path.resolve(path.dirname(fileAbs), specifier);
-    const relativeToPkg = path.relative(pkgRootAbs, resolved);
+  if (resolvedAbs !== null) {
+    const relativeToPkg = path.relative(pkgRootAbs, resolvedAbs);
     if (relativeToPkg.startsWith("..") || path.isAbsolute(relativeToPkg)) {
       violations.push({
         rule: "DAG_VIOLATION",
@@ -552,6 +627,20 @@ function checkSpecifierAgainstRule({
         line,
         message: `Relative import '${specifier}' escapes package boundary`,
       });
+    }
+    if (rule.forbiddenRelativePrefixes) {
+      const relToWorkspace = toPosix(path.relative(workspaceRootAbs, resolvedAbs));
+      for (const prefix of rule.forbiddenRelativePrefixes) {
+        const barePrefix = prefix.replace(/\/+$/, "");
+        if (relToWorkspace === barePrefix || relToWorkspace.startsWith(prefix)) {
+          violations.push({
+            rule: "DAG_VIOLATION",
+            file: relFile,
+            line,
+            message: `Module '${rule.id}' must not import from '${prefix}' via '${specifier}'`,
+          });
+        }
+      }
     }
   }
 }
@@ -564,7 +653,15 @@ export function checkBoundaries(workspaceRoot) {
 
   for (const pkgRel of packageDirs) {
     const rule = findModuleRule(pkgRel);
-    if (!rule) continue;
+    if (!rule) {
+      violations.push({
+        rule: "UNCLASSIFIED_PACKAGE",
+        file: `${pkgRel}/package.json`,
+        line: 1,
+        message: `Workspace package '${pkgRel}' does not match any MODULE_RULES entry`,
+      });
+      continue;
+    }
 
     const pkgAbs = path.join(rootAbs, pkgRel);
     const pkgJsonRel = `${pkgRel}/package.json`;
@@ -573,6 +670,7 @@ export function checkBoundaries(workspaceRoot) {
       ...(pkgJson.dependencies ?? {}),
       ...(pkgJson.devDependencies ?? {}),
       ...(pkgJson.peerDependencies ?? {}),
+      ...(pkgJson.optionalDependencies ?? {}),
     };
 
     for (const depName of Object.keys(allDeps)) {
@@ -580,6 +678,7 @@ export function checkBoundaries(workspaceRoot) {
         specifier: depName,
         line: 1,
         relFile: pkgJsonRel,
+        workspaceRootAbs: rootAbs,
         pkgRootAbs: pkgAbs,
         fileAbs: null,
         rule,
@@ -591,6 +690,7 @@ export function checkBoundaries(workspaceRoot) {
     for (const fileAbs of sourceFiles) {
       checkedFiles += 1;
       const relFile = toPosix(path.relative(rootAbs, fileAbs));
+      const fileRule = findSourceFileRule(relFile, rule);
       const raw = readFileSync(fileAbs, "utf8");
       const rawLines = raw.split(/\r?\n/);
       const commentStripped = stripComments(raw);
@@ -602,27 +702,39 @@ export function checkBoundaries(workspaceRoot) {
           specifier,
           line,
           relFile,
+          workspaceRootAbs: rootAbs,
           pkgRootAbs: pkgAbs,
           fileAbs,
-          rule,
+          rule: fileRule,
           violations,
         });
       }
 
-      if (rule.zeroIo) {
+      if (fileRule.zeroIo) {
         maskedLines.forEach((lineText, idx) => {
-          if (/\b(?:Date\.now|performance\.now|process\.hrtime)\s*\(/.test(lineText)) {
+          if (
+            /\b(?:Date\.now|performance\.now|process\.hrtime(?:\.bigint)?)\s*\(/.test(lineText) ||
+            /(?<![.\w$])(?:new\s+)?(?:(?:globalThis|window|self)\.)?Date\s*\(\s*\)(?!\s*\{)/.test(lineText)
+          ) {
             violations.push({
               rule: "WALL_CLOCK_VIOLATION",
               file: relFile,
               line: idx + 1,
-              message: `Zero-I/O module '${rule.id}' must not call non-deterministic wall-clock APIs`,
+              message: `Zero-I/O module '${fileRule.id}' must not call non-deterministic wall-clock APIs`,
+            });
+          }
+          if (/\b(?:Math\.random|randomUUID)\s*\(/.test(lineText)) {
+            violations.push({
+              rule: "NON_DETERMINISM_VIOLATION",
+              file: relFile,
+              line: idx + 1,
+              message: `Zero-I/O module '${fileRule.id}' must not call non-deterministic random APIs (Math.random / randomUUID)`,
             });
           }
         });
       }
 
-      if (rule.zeroIo || rule.noNetwork) {
+      if (fileRule.zeroIo || fileRule.noNetwork) {
         maskedLines.forEach((lineText, idx) => {
           if (
             /(?:(?<![.\w$])|\b(?:globalThis|window|self)\.)(?:fetch\s*\(|WebSocket\b|XMLHttpRequest\b|EventSource\b)|\bnavigator\s*\.\s*sendBeacon\b/.test(
@@ -633,13 +745,13 @@ export function checkBoundaries(workspaceRoot) {
               rule: "ZERO_IO_VIOLATION",
               file: relFile,
               line: idx + 1,
-              message: `Module '${rule.id}' must not use global network APIs`,
+              message: `Module '${fileRule.id}' must not use global network APIs`,
             });
           }
         });
       }
 
-      if (rule.noRawFloat) {
+      if (fileRule.noRawFloat) {
         maskedLines.forEach((lineText, idx) => {
           const rawLine = rawLines[idx] ?? "";
           if (rawLine.includes("@talaria-allow-number:")) {
@@ -661,7 +773,7 @@ export function checkBoundaries(workspaceRoot) {
               message: "Raw Number() coercion is banned in precision-critical modules",
             });
           }
-          if (/\bnew\s+Decimal\s*\(\s*\d/.test(lineText)) {
+          if (/\bnew\s+Decimal\s*\(\s*[+-]?\s*\d/.test(lineText)) {
             violations.push({
               rule: "PRECISION_VIOLATION",
               file: relFile,
