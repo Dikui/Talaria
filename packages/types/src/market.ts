@@ -141,6 +141,7 @@ export const BarRecordSchema = z.object({
   timeframe: TimeframeSchema,
   tsEvent: z.number().int().nonnegative(),
   tsAvailable: z.number().int().nonnegative(),
+  sourceTsAvailable: z.number().int().nonnegative().optional(),
   open: DecimalStrSchema,
   high: DecimalStrSchema,
   low: DecimalStrSchema,
@@ -178,6 +179,7 @@ export const DerivativeRecordSchema = z.object({
   granularity: z.string().min(1).optional(),
   tsEvent: z.number().int().nonnegative(),
   tsAvailable: z.number().int().nonnegative(),
+  sourceTsAvailable: z.number().int().nonnegative().optional(),
   value: DecimalStrSchema,
   nextFundingTs: z.number().int().nonnegative().optional(),
   fundingIntervalHours: z.number().int().positive().optional(),
@@ -415,7 +417,7 @@ export type IncrementalSyncResult = z.infer<typeof IncrementalSyncResultSchema>;
 
 export const ARCHIVE_PROMOTION_REASONS = [
   "download_job",
-  "alert_rule",
+  "position_round",
   "pinned_collector",
   "legacy_migration",
   "manual_ingest",

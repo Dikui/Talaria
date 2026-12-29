@@ -5,6 +5,15 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  AgentReplayAnonymizeConfigSchema,
+  AgentReplayMonteCarloSummarySchema,
+  AgentReplayRequestSchema,
+  AgentReplaySessionSummarySchema,
+  BACKTEST_AVAILABILITY_MODES,
+  BacktestAvailabilityModeSchema,
+  BacktestReportSchema,
+  BacktestRequestSchema,
+  DEFAULT_BACKTEST_AVAILABILITY_MODE,
   MAX_RESEARCH_PARAMETER_SETS,
   RESEARCH_SCAN_JOB_STATUSES,
   ResearchScanJobRecordSchema,
@@ -12,6 +21,7 @@ import {
   ResearchScanJobStatusSchema,
   ResearchScanJobSummarySchema,
   ResearchScanParameterSetSchema,
+  resolveBacktestAvailabilityMode,
 } from "../src/index.js";
 
 describe("@talaria/types research scan job schemas", () => {
@@ -193,5 +203,162 @@ describe("@talaria/types research scan job schemas", () => {
     });
     expect(record.sets).toHaveLength(1);
     expect(record.sets[0]?.report.hits[0]?.mfePct).toBe("1.5");
+  });
+
+  it("validates BacktestAvailabilityMode, optional availabilityMode/disclosure fields, and rejects zero anonymize timeOffsetMs", () => {
+    expect(BACKTEST_AVAILABILITY_MODES).toEqual(["event_clock", "strict_pit"]);
+    expect(BacktestAvailabilityModeSchema.parse("event_clock")).toBe("event_clock");
+    expect(BacktestAvailabilityModeSchema.parse("strict_pit")).toBe("strict_pit");
+    expect(BacktestAvailabilityModeSchema.safeParse("legacy").success).toBe(false);
+    expect(DEFAULT_BACKTEST_AVAILABILITY_MODE).toBe("event_clock");
+    expect(resolveBacktestAvailabilityMode({})).toBe("event_clock");
+    expect(resolveBacktestAvailabilityMode({ availabilityMode: "strict_pit" })).toBe("strict_pit");
+
+    const baseBtReq = {
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_086_400_000,
+      strategy: {},
+    };
+    const parsedBtDefault = BacktestRequestSchema.parse(baseBtReq);
+    expect(resolveBacktestAvailabilityMode(parsedBtDefault)).toBe("event_clock");
+    expect(
+      BacktestRequestSchema.parse({ ...baseBtReq, availabilityMode: "strict_pit" })
+        .availabilityMode,
+    ).toBe("strict_pit");
+
+    const baseReplayReq = {
+      ...baseBtReq,
+      driverMode: "external_mcp" as const,
+    };
+    expect(resolveBacktestAvailabilityMode(AgentReplayRequestSchema.parse(baseReplayReq))).toBe(
+      "event_clock",
+    );
+    expect(
+      AgentReplayRequestSchema.parse({
+        ...baseReplayReq,
+        availabilityMode: "strict_pit",
+        anonymize: { enabled: true, timeOffsetMs: 86_400_000 },
+      }).availabilityMode,
+    ).toBe("strict_pit");
+
+    // enabled: true with timeOffsetMs === 0 must fail on both direct schema and AgentReplayRequestSchema
+    expect(
+      AgentReplayAnonymizeConfigSchema.safeParse({ enabled: true, timeOffsetMs: 0 }).success,
+    ).toBe(false);
+    expect(
+      AgentReplayRequestSchema.safeParse({
+        ...baseReplayReq,
+        anonymize: { enabled: true, timeOffsetMs: 0 },
+      }).success,
+    ).toBe(false);
+    expect(
+      AgentReplayAnonymizeConfigSchema.safeParse({ enabled: false, timeOffsetMs: 0 }).success,
+    ).toBe(true);
+    expect(
+      AgentReplayAnonymizeConfigSchema.safeParse({ enabled: true }).success,
+    ).toBe(true);
+
+    const parsedReport = BacktestReportSchema.parse({
+      runId: "run-1",
+      deterministicDigest: "digest-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_086_400_000,
+      initialCapital: "10000",
+      finalEquity: "10000",
+      waterfall: {
+        grossTheoreticalPnl: "0",
+        latencyDriftCost: "0",
+        slippageCost: "0",
+        tradingFees: "0",
+        netFunding: "0",
+        liquidationPenalty: "0",
+        netPnl: "0",
+        identityResidual: "0",
+      },
+      metrics: {
+        netPnl: "0",
+        netReturnPct: "0",
+        cagrPct: "0",
+        maxDrawdown: "0",
+        maxDrawdownPct: "0",
+        maxUnderwaterMs: 0,
+        calmarRatio: "0",
+        sharpeRatio: "0",
+        sortinoRatio: "0",
+        profitFactor: "0",
+        totalRounds: 0,
+        wins: 0,
+        losses: 0,
+        even: 0,
+        winRatePct: "0",
+        payoffRatio: "0",
+        meanR: "0",
+        medianR: "0",
+        maxConsecutiveLosses: 0,
+        meanMfePct: "0",
+        meanMaePct: "0",
+        meanHoldingMs: 0,
+        costToGrossRatio: "0",
+        turnoverNotional: "0",
+        buyHoldReturnPct: "0",
+        buyHoldPnl: "0",
+        outperformancePct: "0",
+      },
+      trades: [],
+      equityCurve: [],
+      warnings: [],
+      availabilityMode: "event_clock",
+      availabilityAssumption: "bar_close + 0ms delay",
+    });
+    expect(parsedReport.availabilityMode).toBe("event_clock");
+    expect(parsedReport.availabilityAssumption).toBe("bar_close + 0ms delay");
+
+    const parsedSummary = AgentReplaySessionSummarySchema.parse({
+      sessionId: "sess-1",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      timeframe: "15m",
+      startTs: 1_700_000_000_000,
+      endTs: 1_700_086_400_000,
+      driverMode: "external_mcp",
+      status: "completed",
+      progress: {
+        currentRunIndex: 0,
+        totalRuns: 1,
+        wakeupsProcessed: 0,
+        barsProcessed: 10,
+        totalBars: 10,
+        percent: 100,
+      },
+      createdTs: 1_700_090_000_000,
+      anonymized: true,
+      plannedRuns: 1,
+      completedRuns: 1,
+      availabilityMode: "strict_pit",
+      availabilityAssumption: "sourceTsAvailable ?? tsAvailable",
+    });
+    expect(parsedSummary.availabilityMode).toBe("strict_pit");
+
+    const parsedMc = AgentReplayMonteCarloSummarySchema.parse({
+      completedRuns: 1,
+      plannedRuns: 1,
+      medianReturnPct: "0",
+      meanReturnPct: "0",
+      p10ReturnPct: "0",
+      p90ReturnPct: "0",
+      bestReturnPct: "0",
+      worstReturnPct: "0",
+      medianMaxDrawdownPct: "0",
+      worstMaxDrawdownPct: "0",
+      medianSharpe: "0",
+      meanTradesPerRun: "0",
+      decisionAgreementRatePct: "100",
+      availabilityMode: "event_clock",
+      availabilityAssumption: "bar_close + 0ms delay",
+    });
+    expect(parsedMc.availabilityAssumption).toBe("bar_close + 0ms delay");
   });
 });

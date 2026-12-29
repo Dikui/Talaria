@@ -67,6 +67,8 @@ export interface FreezeEvidenceSnapshotOptions {
   readonly pluginContext?: readonly SnapshotPluginContextEntry[];
   readonly pluginInstances?: readonly PluginInstanceDescriptor[];
   readonly instanceParams?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly evaluatedView?: PointInTimeView;
+  readonly extraTimeframeBars?: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>>;
 }
 
 export interface MarketDataRefreshResult {

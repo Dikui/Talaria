@@ -9,9 +9,12 @@ import {
   AlertConditionSchema,
   AlertRuleSchema,
   AlertRuleStatusSchema,
+  ARCHIVE_PROMOTION_REASONS,
+  ArchivePromotionReasonSchema,
   assertDecimalStr,
   AuditRecordSchema,
   BarGapWindowSchema,
+  BarRecordSchema,
   ChartOverlaySchema,
   ClearViewingCacheResultSchema,
   CreateDownloadJobInputSchema,
@@ -25,6 +28,7 @@ import {
   FeedStreamStatusSchema,
   FreezeEvidenceSnapshotOptionsSchema,
   IncrementalSyncResultSchema,
+  IndependentMarketQuoteSchema,
   IndicatorAlertConditionSchema,
   IndicatorOperandSchema,
   InstrumentSchema,
@@ -56,10 +60,16 @@ import {
   VenueDataCapabilitySchema,
   ViewingCacheStatsSchema,
   type CoreEvent,
+  type AggregatedSignalCluster,
+  type ClimateSummaryProjection,
   type DataFoundationPort,
   type DeterministicCorePort,
   type ExecutionSeam,
+  type FreezeEvidenceSnapshotOptions,
+  type IndependentMarketQuote,
+  type MarketDataSeriesProjection,
   type PointInTimeView,
+  type SnapshotReplayPayload,
   type SystemTradingMode,
 } from "../src/index.js";
 
@@ -1003,5 +1013,213 @@ describe("@talaria/types domain contracts and schemas", () => {
       reason: "Missing or invalid bearer token",
     });
     expect(audit.principal).toBe("ANONYMOUS");
+  });
+
+  it("replaces alert_rule with position_round in ARCHIVE_PROMOTION_REASONS and accepts optional sourceTsAvailable", () => {
+    expect(ARCHIVE_PROMOTION_REASONS).toContain("position_round");
+    expect(ARCHIVE_PROMOTION_REASONS).not.toContain("alert_rule");
+    expect(ArchivePromotionReasonSchema.safeParse("position_round").success).toBe(true);
+    expect(ArchivePromotionReasonSchema.safeParse("alert_rule").success).toBe(false);
+
+    const barWithSourceTs = BarRecordSchema.parse({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_000_900_120,
+      sourceTsAvailable: 1_700_000_900_050,
+      open: "50000",
+      high: "50100",
+      low: "49900",
+      close: "50050",
+      volume: "100",
+      isClosed: true,
+    });
+    expect(barWithSourceTs.sourceTsAvailable).toBe(1_700_000_900_050);
+
+    const barLegacy = BarRecordSchema.parse({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      timeframe: "15m",
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_000_900_120,
+      open: "50000",
+      high: "50100",
+      low: "49900",
+      close: "50050",
+      volume: "100",
+      isClosed: true,
+    });
+    expect(barLegacy.sourceTsAvailable).toBeUndefined();
+
+    expect(() =>
+      BarRecordSchema.parse({
+        ...barLegacy,
+        sourceTsAvailable: -1,
+      }),
+    ).toThrow();
+
+    const derivWithSourceTs = DerivativeRecordSchema.parse({
+      instrumentId: "binance_usdm:BTC/USDT:USDT",
+      kind: "funding_rate",
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_000_005_200,
+      sourceTsAvailable: 1_700_000_005_000,
+      value: "0.0001",
+    });
+    expect(derivWithSourceTs.sourceTsAvailable).toBe(1_700_000_005_000);
+    expect(() =>
+      DerivativeRecordSchema.parse({
+        ...derivWithSourceTs,
+        sourceTsAvailable: 1.5,
+      }),
+    ).toThrow();
+  });
+
+  it("validates IndependentMarketQuote, optional extraTimeframeBars on freeze options, and Core projection contracts", () => {
+    const quote: IndependentMarketQuote = IndependentMarketQuoteSchema.parse({
+      instrumentId: "okx:BTC/USDT:USDT",
+      price: "50123.4",
+      source: "mark_price",
+      tsAvailable: 1_700_000_900_000,
+    });
+    expect(quote.price).toBe("50123.4");
+    expect(() =>
+      IndependentMarketQuoteSchema.parse({
+        ...quote,
+        source: "",
+      }),
+    ).toThrow();
+
+    const htfBar = BarRecordSchema.parse({
+      instrumentId: "okx:BTC/USDT:USDT",
+      timeframe: "4h",
+      tsEvent: 1_700_000_000_000,
+      tsAvailable: 1_700_014_400_000,
+      open: "50000",
+      high: "50500",
+      low: "49800",
+      close: "50200",
+      volume: "500",
+      isClosed: true,
+    });
+    const parsedFreezeOpts = FreezeEvidenceSnapshotOptionsSchema.parse({
+      extraTimeframeBars: { "4h": [htfBar] },
+    });
+    expect(parsedFreezeOpts.extraTimeframeBars?.["4h"]).toHaveLength(1);
+
+    const view: PointInTimeView = {
+      instrument: InstrumentSchema.parse({
+        instrumentId: "okx:BTC/USDT:USDT",
+        venue: "okx",
+        symbol: "BTC/USDT:USDT",
+        baseAsset: "BTC",
+        quoteAsset: "USDT",
+        contractType: "perpetual",
+        priceTick: "0.1",
+        qtyStep: "0.01",
+        priceScale: 1,
+        qtyScale: 2,
+        active: true,
+      }),
+      timeframe: "15m",
+      cutoffTs: 1_700_014_400_000,
+      bars: [htfBar],
+      derivatives: [],
+      extraTimeframeBars: { "4h": [htfBar] },
+    };
+    const portFreezeOpts: FreezeEvidenceSnapshotOptions = {
+      evaluatedView: view,
+      extraTimeframeBars: { "4h": [htfBar] },
+    };
+    expect(portFreezeOpts.evaluatedView?.cutoffTs).toBe(1_700_014_400_000);
+
+    const climateSummary: ClimateSummaryProjection = {
+      instrumentId: view.instrument.instrumentId,
+      cutoffTs: view.cutoffTs,
+      pairedSpotInstrumentId: "okx:BTC/USDT",
+      rows: [
+        {
+          timeframe: "4h",
+          ema20: assertDecimalStr("50100"),
+          ema50: assertDecimalStr("49900"),
+          maSpreadPct: assertDecimalStr("0.4008"),
+          bftr: assertDecimalStr("0.62"),
+          volRatio: assertDecimalStr("1.1"),
+          regimeCode: 1,
+          climate: "bullish",
+          volState: "normal",
+          driver: "spot",
+          asOfTs: 1_700_014_400_000,
+        },
+      ],
+    };
+    const aggregatedSignals: readonly AggregatedSignalCluster[] = [
+      {
+        id: "agg-sig:1700014400000:bullish",
+        tsEvent: 1_700_014_400_000,
+        direction: "bullish",
+        tier: 3,
+        signalCount: 2,
+        familyCount: 2,
+        families: ["structure", "momentum"],
+        anchorPrice: assertDecimalStr("50200"),
+        items: [
+          {
+            pluginId: "structure.bos-choch",
+            signalName: "bos_bullish",
+            direction: "bullish",
+            family: "structure",
+            price: assertDecimalStr("50200"),
+          },
+          {
+            pluginId: "classic.rsi",
+            signalName: "rsi_cross_50",
+            direction: "bullish",
+            family: "momentum",
+            price: assertDecimalStr("50200"),
+          },
+        ],
+      },
+    ];
+    const marketDataSeries: MarketDataSeriesProjection = {
+      pairedSpotInstrumentId: "okx:BTC/USDT",
+      cvdMode: "paired",
+      points: [
+        {
+          tsEvent: 1_700_014_400_000,
+          cvdUsd: assertDecimalStr("12345.67"),
+          spotCvdUsd: assertDecimalStr("8000"),
+          perpCvdUsd: assertDecimalStr("4345.67"),
+          basis: assertDecimalStr("0.0005"),
+          basisBps: assertDecimalStr("5"),
+        },
+      ],
+    };
+    const replayPayload: SnapshotReplayPayload = {
+      snapshot: EvidenceSnapshotSchema.parse({
+        snapshotId: "snap-1",
+        instrumentId: view.instrument.instrumentId,
+        timeframe: "15m",
+        cutoffTs: view.cutoffTs,
+        reason: "MANUAL_VIEW",
+        sha256: "a".repeat(64),
+        createdTs: view.cutoffTs,
+        barCount: 1,
+        derivativeCount: 0,
+      }),
+      parameterSource: "SNAPSHOT_CONTEXT",
+      bars: [htfBar],
+      derivatives: [],
+      extraTimeframeBars: { "4h": [htfBar] },
+      seriesByPlugin: {},
+      seriesMetaByPlugin: {},
+      overlays: [],
+      signals: [],
+      climateSummary,
+      aggregatedSignals,
+      marketDataSeries,
+    };
+    expect(replayPayload.climateSummary?.rows[0]?.climate).toBe("bullish");
+    expect(replayPayload.aggregatedSignals?.[0]?.tier).toBe(3);
+    expect(replayPayload.marketDataSeries?.points[0]?.cvdUsd).toBe("12345.67");
   });
 });

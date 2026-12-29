@@ -122,6 +122,36 @@ function isFillOnlyAnchorPlot(plot: ClassicPlot): boolean {
     );
 }
 
+function hasNegativeOffset(plot: ClassicPlot): boolean {
+    return plot.offset !== undefined && Math.trunc(plot.offset) < 0;
+}
+
+function assertSingleSymbolSupported(
+    spec: ClassicIndicatorSpec,
+    inputs: Record<string, InputValue>,
+): void {
+    if (spec.type === 'ichimoku-cloud') {
+        const sym = typeof inputs.symbol === 'string' ? inputs.symbol.trim() : '';
+        if (sym.length > 0) {
+            throw new Error(
+                `Classic indicator '${spec.type}' does not support external symbol '${sym}' in the single-symbol backend bridge`,
+            );
+        }
+    }
+}
+
+const OFFSET_INT_KEY_PATTERN = /(?:^offset|Offset)$/;
+
+const OPTIONAL_PLOT_SCHEMA_OVERRIDES: Readonly<Record<string, Readonly<Record<string, InputValue>>>> = {
+    vwap: { band1: true, band2: true, band3: true },
+    'pivot-points': { kind: 'Camarilla' },
+    '52-week-high-low': { showAllTime: true },
+    'on-balance-volume': { smoothing: true },
+    'price-volume-trend': { showSignal: true },
+    'ulcer-index': { showDrawdown: true },
+    'moving-average': { showMa2: true },
+};
+
 function toSeriesEntry(spec: ClassicIndicatorSpec, plot: ClassicPlot): ClassicSeriesSchemaEntry {
     const label = resolveClassicMessageText(plot.displayTitle ?? plot.title);
     const pane: 'price' | 'subpane' = (plot.overlay ?? spec.overlay) ? 'price' : 'subpane';
@@ -137,10 +167,15 @@ export function toClassicInputValues(
 ): Record<string, InputValue> {
     const resolved: Record<string, InputValue> = {};
     for (const inp of spec.inputs) {
+        if (spec.type === 'detrended-price-oscillator' && inp.key === 'centered') {
+            resolved[inp.key] = false;
+            continue;
+        }
         const raw = params[inp.key] === undefined ? inp.defval : params[inp.key];
         if (inp.type === 'int') {
             const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN;
-            resolved[inp.key] = Number.isFinite(n) ? Math.trunc(n) : (inp.defval as number);
+            const intVal = Number.isFinite(n) ? Math.trunc(n) : (inp.defval as number);
+            resolved[inp.key] = OFFSET_INT_KEY_PATTERN.test(inp.key) ? Math.max(0, intVal) : intVal;
         } else if (inp.type === 'float' || inp.type === 'price') {
             const n = typeof raw === 'number' ? raw : typeof raw === 'string' ? Number(raw) : Number.NaN;
             resolved[inp.key] = Number.isFinite(n) ? n : (inp.defval as number);
@@ -217,11 +252,21 @@ export function describeClassicSeriesSchema(
     spec: ClassicIndicatorSpec,
     params: Readonly<Record<string, unknown>> = {},
 ): Readonly<Record<string, ClassicSeriesSchemaEntry>> {
-    const out = spec.compute([], toClassicInputValues(spec, params));
+    const resolved = toClassicInputValues(spec, params);
+    assertSingleSymbolSupported(spec, resolved);
+    const out = spec.compute([], resolved);
     const schema: Record<string, ClassicSeriesSchemaEntry> = {};
     for (const plot of out.plots) {
-        if (isFillOnlyAnchorPlot(plot)) continue;
+        if (isFillOnlyAnchorPlot(plot) || hasNegativeOffset(plot)) continue;
         schema[plot.key] = toSeriesEntry(spec, plot);
+    }
+    const optionalOverrides = OPTIONAL_PLOT_SCHEMA_OVERRIDES[spec.type];
+    if (optionalOverrides) {
+        const expanded = spec.compute([], { ...resolved, ...optionalOverrides });
+        for (const plot of expanded.plots) {
+            if (plot.key in schema || isFillOnlyAnchorPlot(plot) || hasNegativeOffset(plot)) continue;
+            schema[plot.key] = toSeriesEntry(spec, plot);
+        }
     }
     return schema;
 }
@@ -232,6 +277,8 @@ export function evaluateClassicSpecFromStrings(
     bars: readonly StringBarInput[],
     params: Readonly<Record<string, unknown>> = {},
 ): ClassicStringEvaluationResult {
+    const resolved = toClassicInputValues(spec, params);
+    assertSingleSymbolSupported(spec, resolved);
     const ohlcv: OHLCV[] = bars.map((b) => ({
         time: b.time,
         open: Number(b.open),
@@ -241,12 +288,12 @@ export function evaluateClassicSpecFromStrings(
         ...(b.volume !== undefined ? { volume: Number(b.volume) } : {}),
     }));
 
-    const out = spec.compute(ohlcv, toClassicInputValues(spec, params));
+    const out = spec.compute(ohlcv, resolved);
     const seriesSchema: Record<string, ClassicSeriesSchemaEntry> = {};
     const plots: ClassicStringPlot[] = [];
 
     for (const plot of out.plots) {
-        if (isFillOnlyAnchorPlot(plot)) continue;
+        if (isFillOnlyAnchorPlot(plot) || hasNegativeOffset(plot)) continue;
         const entry = toSeriesEntry(spec, plot);
         seriesSchema[plot.key] = entry;
         const shift = Math.trunc(plot.offset ?? 0);

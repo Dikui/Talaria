@@ -176,6 +176,18 @@ export const ResearchScanJobRecordSchema = ResearchScanJobSummarySchema.extend({
 });
 export type ResearchScanJobRecord = z.infer<typeof ResearchScanJobRecordSchema>;
 
+export const BACKTEST_AVAILABILITY_MODES = ["event_clock", "strict_pit"] as const;
+export const BacktestAvailabilityModeSchema = z.enum(BACKTEST_AVAILABILITY_MODES);
+export type BacktestAvailabilityMode = z.infer<typeof BacktestAvailabilityModeSchema>;
+
+export const DEFAULT_BACKTEST_AVAILABILITY_MODE: BacktestAvailabilityMode = "event_clock";
+
+export function resolveBacktestAvailabilityMode(input: {
+  readonly availabilityMode?: BacktestAvailabilityMode;
+}): BacktestAvailabilityMode {
+  return input.availabilityMode ?? DEFAULT_BACKTEST_AVAILABILITY_MODE;
+}
+
 export const BACKTEST_SLIPPAGE_MODES = ["fixed_bps", "impact"] as const;
 export const BacktestSlippageModeSchema = z.enum(BACKTEST_SLIPPAGE_MODES);
 export type BacktestSlippageMode = z.infer<typeof BacktestSlippageModeSchema>;
@@ -256,6 +268,7 @@ export const BacktestRequestSchema = z
     initialCapital: DecimalStrSchema.optional(),
     warmupBars: z.number().int().nonnegative().optional(),
     orderLatencyMs: z.number().int().nonnegative().optional(),
+    availabilityMode: BacktestAvailabilityModeSchema.optional(),
     makerFeeRate: DecimalStrSchema.optional(),
     takerFeeRate: DecimalStrSchema.optional(),
     liquidationFeeRate: DecimalStrSchema.optional(),
@@ -415,6 +428,8 @@ export const BacktestReportSchema = z.object({
   equityCurve: z.array(BacktestEquityPointSchema),
   warnings: z.array(ResearchCoverageWarningSchema),
   validation: BacktestValidationSummarySchema.optional(),
+  availabilityMode: BacktestAvailabilityModeSchema.optional(),
+  availabilityAssumption: z.string().min(1).optional(),
 });
 export type BacktestReport = z.infer<typeof BacktestReportSchema>;
 
@@ -500,12 +515,22 @@ export const AGENT_REPLAY_OUTCOMES = [
 export const AgentReplayExecutionOutcomeSchema = z.enum(AGENT_REPLAY_OUTCOMES);
 export type AgentReplayExecutionOutcome = z.infer<typeof AgentReplayExecutionOutcomeSchema>;
 
-export const AgentReplayAnonymizeConfigSchema = z.object({
-  enabled: z.boolean(),
-  aliasSymbol: z.string().min(1).optional(),
-  timeOffsetMs: z.number().int().optional(),
-  normalizePriceBase: DecimalStrSchema.optional(),
-});
+export const AgentReplayAnonymizeConfigSchema = z
+  .object({
+    enabled: z.boolean(),
+    aliasSymbol: z.string().min(1).optional(),
+    timeOffsetMs: z.number().int().optional(),
+    normalizePriceBase: DecimalStrSchema.optional(),
+  })
+  .superRefine((value, ctx) => {
+    if (value.enabled && value.timeOffsetMs === 0) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["timeOffsetMs"],
+        message: "timeOffsetMs must be non-zero when anonymize.enabled is true",
+      });
+    }
+  });
 export type AgentReplayAnonymizeConfig = z.infer<typeof AgentReplayAnonymizeConfigSchema>;
 
 export const AgentReplayLlmEndpointConfigSchema = z.object({
@@ -533,6 +558,7 @@ export const AgentReplayRequestSchema = z
     maxWakeups: z.number().int().min(1).max(1000).optional(),
     thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
     orderLatencyMs: z.number().int().nonnegative().optional(),
+    availabilityMode: BacktestAvailabilityModeSchema.optional(),
     makerFeeRate: DecimalStrSchema.optional(),
     takerFeeRate: DecimalStrSchema.optional(),
     liquidationFeeRate: DecimalStrSchema.optional(),
@@ -777,6 +803,8 @@ export const AgentReplayMonteCarloSummarySchema = z.object({
   meanTradesPerRun: DecimalStrSchema,
   decisionAgreementRatePct: DecimalStrSchema,
   baselineComparison: AgentReplayBaselineComparisonSchema.optional(),
+  availabilityMode: BacktestAvailabilityModeSchema.optional(),
+  availabilityAssumption: z.string().min(1).optional(),
 });
 export type AgentReplayMonteCarloSummary = z.infer<typeof AgentReplayMonteCarloSummarySchema>;
 
@@ -806,6 +834,8 @@ export const AgentReplaySessionSummarySchema = z.object({
   plannedRuns: z.number().int().positive(),
   completedRuns: z.number().int().nonnegative(),
   medianReturnPct: DecimalStrSchema.optional(),
+  availabilityMode: BacktestAvailabilityModeSchema.optional(),
+  availabilityAssumption: z.string().min(1).optional(),
   error: z.string().optional(),
 });
 export type AgentReplaySessionSummary = z.infer<typeof AgentReplaySessionSummarySchema>;

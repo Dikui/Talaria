@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { DecimalStr } from "./decimal.js";
 import type { CoreIndicatorPoint, PluginSeriesRenderMeta } from "./events.js";
 import {
+  BarRecordSchema,
+  DecimalStrSchema,
   TimeframeSchema,
   type BarRecord,
   type DerivativeRecord,
@@ -87,6 +89,7 @@ export const FreezeEvidenceSnapshotOptionsSchema = z.object({
   pluginContext: z.array(SnapshotPluginContextEntrySchema).readonly().optional(),
   pluginInstances: z.array(PluginInstanceDescriptorSchema).readonly().optional(),
   instanceParams: InstanceParamsMapSchema.optional(),
+  extraTimeframeBars: z.partialRecord(TimeframeSchema, z.array(BarRecordSchema).readonly()).optional(),
 });
 
 export const EvidenceSnapshotSchema = z.object({
@@ -135,11 +138,110 @@ export interface SnapshotReplayInstance {
   readonly signals: readonly SnapshotReplaySignal[];
 }
 
+export const IndependentMarketQuoteSchema = z.object({
+  instrumentId: z.string().min(1),
+  price: DecimalStrSchema,
+  source: z.string().min(1),
+  tsAvailable: z.number().int().nonnegative(),
+});
+
+export type IndependentMarketQuote = z.infer<typeof IndependentMarketQuoteSchema>;
+
+export const CLIMATE_CODES = [
+  "expansion",
+  "bullish",
+  "bearish",
+  "range",
+  "squeeze",
+  "chop",
+  "unknown",
+] as const;
+export const ClimateCodeSchema = z.enum(CLIMATE_CODES);
+export type ClimateCode = z.infer<typeof ClimateCodeSchema>;
+
+export const CLIMATE_VOLATILITY_STATES = ["compressed", "normal", "expanded", "unknown"] as const;
+export const ClimateVolatilityStateSchema = z.enum(CLIMATE_VOLATILITY_STATES);
+export type ClimateVolatilityState = z.infer<typeof ClimateVolatilityStateSchema>;
+
+export const CLIMATE_FLOW_DRIVERS = ["spot", "perp", "balanced", "unavailable"] as const;
+export const ClimateFlowDriverSchema = z.enum(CLIMATE_FLOW_DRIVERS);
+export type ClimateFlowDriver = z.infer<typeof ClimateFlowDriverSchema>;
+
+export interface ClimateTimeframeSummary {
+  readonly timeframe: Timeframe;
+  readonly ema20: DecimalStr | null;
+  readonly ema50: DecimalStr | null;
+  readonly maSpreadPct: DecimalStr | null;
+  readonly bftr: DecimalStr | null;
+  readonly volRatio: DecimalStr | null;
+  readonly regimeCode: number | null;
+  readonly climate: ClimateCode;
+  readonly volState: ClimateVolatilityState;
+  readonly driver: ClimateFlowDriver;
+  readonly asOfTs: number | null;
+}
+
+export interface ClimateSummaryProjection {
+  readonly instrumentId: string;
+  readonly cutoffTs: number;
+  readonly pairedSpotInstrumentId?: string;
+  readonly rows: readonly ClimateTimeframeSummary[];
+}
+
+export type SignalTier = 1 | 2 | 3;
+
+export type AggregatedSignalAlertCategory = "overheat" | "whipsaw" | "compression";
+
+export interface AggregatedSignalItem {
+  readonly pluginId: string;
+  readonly instanceId?: string;
+  readonly signalName: string;
+  readonly direction: PluginSignalDirection;
+  readonly family: string;
+  readonly price: DecimalStr;
+  readonly metadata?: Readonly<Record<string, string | boolean | DecimalStr>>;
+}
+
+export interface AggregatedSignalCluster {
+  readonly id: string;
+  readonly tsEvent: number;
+  readonly direction: PluginSignalDirection;
+  readonly tier: SignalTier;
+  readonly signalCount: number;
+  readonly familyCount: number;
+  readonly families: readonly string[];
+  readonly anchorPrice: DecimalStr;
+  readonly items: readonly AggregatedSignalItem[];
+  readonly alertCategory?: AggregatedSignalAlertCategory;
+  readonly hasCoreSignal?: boolean;
+}
+
+export type MarketDataCvdMode = "paired" | "single" | "unavailable";
+
+export interface MarketDataSeriesPoint {
+  readonly tsEvent: number;
+  readonly cvdUsd?: DecimalStr | null;
+  readonly spotCvdUsd?: DecimalStr | null;
+  readonly perpCvdUsd?: DecimalStr | null;
+  readonly basis?: DecimalStr | null;
+  readonly basisBps?: DecimalStr | null;
+  readonly fundingBps?: DecimalStr | null;
+  readonly openInterestUsd?: DecimalStr | null;
+  readonly topTraderLsRatio?: DecimalStr | null;
+}
+
+export interface MarketDataSeriesProjection {
+  readonly pairedSpotInstrumentId?: string;
+  readonly cvdMode: MarketDataCvdMode;
+  readonly points: readonly MarketDataSeriesPoint[];
+}
+
 export interface SnapshotReplayPayload {
   readonly snapshot: EvidenceSnapshot;
   readonly parameterSource: SnapshotReplayParameterSource;
   readonly bars: readonly BarRecord[];
   readonly derivatives: readonly DerivativeRecord[];
+  readonly extraTimeframeBars?: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>>;
   readonly seriesByPlugin: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly seriesMetaByPlugin: Readonly<
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
@@ -151,6 +253,9 @@ export interface SnapshotReplayPayload {
   >;
   readonly overlays: readonly ChartOverlay[];
   readonly signals: readonly SnapshotReplaySignal[];
+  readonly climateSummary?: ClimateSummaryProjection;
+  readonly aggregatedSignals?: readonly AggregatedSignalCluster[];
+  readonly marketDataSeries?: MarketDataSeriesProjection;
   readonly pluginWarnings?: readonly string[];
 }
 
