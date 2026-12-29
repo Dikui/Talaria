@@ -105,6 +105,12 @@ export function formatDerivativeChannel(instrumentId: string, kind: DerivativeKi
   return `derivatives:${instrumentId}:${kind}`;
 }
 
+/**
+ * Formats the ephemeral `tickers:<venue>` broadcast channel.
+ * Ticker snapshots are transient fan-out events backed by `hub_latest_tickers`
+ * (throttled snapshot persistence only) and are NOT appended to `hub_events`
+ * or replayed on `(hubBootId, lastSeq)` resume.
+ */
 export function formatTickersChannel(venue: string): string {
   return `tickers:${venue.trim().toLowerCase()}`;
 }

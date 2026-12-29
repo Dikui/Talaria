@@ -591,8 +591,8 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     expect(derivs.filter((d) => d.kind === "taker_buy_volume")).toHaveLength(101);
   });
 
-  // Scale: medium | Kind: regression | Provenance: okx-1m-archive-cache-and-8h-aggregation
-  it("triggers OKX module=2 1m ZIP archive with URL caching on <30d chunks and aggregates 4h into exact 8h bars", async () => {
+  // Scale: medium | Kind: regression | Provenance: okx-1m-archive-cache-and-reject-8h
+  it("triggers OKX module=2 1m ZIP archive with URL caching on <30d chunks and rejects unsupported 8h bars", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);
     const okxBtc = catalog.get("OKX:BTC-USDT-PERP")!;
@@ -608,8 +608,8 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
 
     let zipDownloads = 0;
     let historyCandles1mCalls = 0;
+    let historyCandles4hCalls = 0;
 
-    const fourHourMs = 14_400_000;
     const eightHourMs = 28_800_000;
     const t8h = Math.floor((nowTs - 2 * eightHourMs) / eightHourMs) * eightHourMs;
 
@@ -632,16 +632,8 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
           return jsonResponse({ code: "0", data: [] });
         }
         if (barParam === "4H") {
-          return jsonResponse({
-            code: "0",
-            data: [
-              // Complete 8h bucket [t8h, t8h + 4h]
-              [String(t8h + fourHourMs), "105", "120", "102", "115", "200", "2", "220", "1"],
-              [String(t8h), "100", "110", "95", "105", "100", "1", "105", "1"],
-              // Incomplete second 8h bucket (only 1 of 2 4h bars) -> must not emit
-              [String(t8h + eightHourMs), "115", "118", "112", "116", "50", "0.5", "58", "1"],
-            ],
-          });
+          historyCandles4hCalls += 1;
+          return jsonResponse({ code: "0", data: [] });
         }
       }
       return jsonResponse({ code: "0", data: [] });
@@ -662,22 +654,16 @@ describe("OKX & Binance Deep Connectors + MultiVenue Router (Ticket 02)", () => 
     expect(zipDownloads).toBe(1);
     expect(historyCandles1mCalls).toBe(0);
 
-    const bars8h = await feed.fetchHistoricalBars(okxBtc, "8h", {
-      sinceTs: t8h,
-      untilTs: t8h + eightHourMs,
-    });
-    expect(bars8h).toHaveLength(1);
-    expect(bars8h[0]).toMatchObject({
-      timeframe: "8h",
-      tsEvent: t8h,
-      open: "100",
-      high: "120",
-      low: "95",
-      close: "115",
-      volume: "3",
-      quoteVolume: "325",
-      isClosed: true,
-    });
+    await expect(
+      feed.fetchHistoricalBarsWithMeta(okxBtc, "8h", {
+        sinceTs: t8h,
+        untilTs: t8h + eightHourMs,
+      }),
+    ).rejects.toThrow(/8h|OKX_DATA_CAPABILITY/i);
+
+    const stream = feed.streamBars(okxBtc, "8h")[Symbol.asyncIterator]();
+    await expect(stream.next()).rejects.toThrow(/8h|OKX_DATA_CAPABILITY/i);
+    expect(historyCandles4hCalls).toBe(0);
   });
 
   // Scale: medium | Kind: regression | Provenance: explicit-granularity-okx-and-binance-derivatives

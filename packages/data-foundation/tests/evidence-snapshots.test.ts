@@ -657,4 +657,183 @@ describe("EvidenceSnapshot single freeze & integrity verification (Seam 5)", () 
     );
     await readFoundation.close();
   });
+
+  it("freezes pre-evaluated views with extraTimeframeBars, validates PIT invariants, preserves sourceTsAvailable, and rejects unknown legacy record_type", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const m15 = 900_000;
+    const cutoff = t0 + 3_600_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      now: () => cutoff + 500,
+    });
+
+    await foundation.ingestBar({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m",
+      tsEvent: t0,
+      tsAvailable: t0 + m15 + 1_000,
+      sourceTsAvailable: t0 + m15 + 200,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50100"),
+      low: assertDecimalStr("49900"),
+      close: assertDecimalStr("50050"),
+      volume: assertDecimalStr("10"),
+      isClosed: true,
+    });
+
+    const queryOptions = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "15m" as const,
+      cutoffTs: cutoff,
+      limitBars: 10,
+      includeDerivatives: false,
+    };
+
+    const evaluatedView = await foundation.queryPit(queryOptions);
+    const extra1hBar = {
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1h" as const,
+      tsEvent: t0,
+      tsAvailable: cutoff,
+      sourceTsAvailable: cutoff - 100,
+      open: assertDecimalStr("50000"),
+      high: assertDecimalStr("50200"),
+      low: assertDecimalStr("49800"),
+      close: assertDecimalStr("50150"),
+      volume: assertDecimalStr("40"),
+      isClosed: true,
+      revision: 1,
+    };
+
+    // Baseline without extraTimeframeBars has identical SHA-256 to empty extraTimeframeBars: {}
+    const baseSnap = await foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+      evaluatedView,
+    });
+    const emptyExtraSnap = await foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+      evaluatedView,
+      extraTimeframeBars: {},
+    });
+    expect(emptyExtraSnap.sha256).toBe(baseSnap.sha256);
+
+    // Rejects future bar inside evaluatedView or extraTimeframeBars
+    await expect(
+      foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+        evaluatedView: {
+          ...evaluatedView,
+          bars: [{ ...evaluatedView.bars[0]!, tsAvailable: cutoff + 1 }],
+        },
+      }),
+    ).rejects.toThrow(/cutoffTs/i);
+    await expect(
+      foundation.freezeEvidenceSnapshot(queryOptions, "MANUAL_VIEW", {
+        evaluatedView,
+        extraTimeframeBars: { "1h": [{ ...extra1hBar, tsAvailable: cutoff + 1 }] },
+      }),
+    ).rejects.toThrow(/extraTimeframeBars/i);
+
+    // Persists extraTimeframeBars + sourceTsAvailable and verifies round-trip & SHA-256 change
+    const withExtraSnap = await foundation.freezeEvidenceSnapshot(queryOptions, "ALERT_TRIGGER", {
+      evaluatedView,
+      extraTimeframeBars: { "1h": [extra1hBar] },
+    });
+    expect(withExtraSnap.sha256).not.toBe(baseSnap.sha256);
+    const verifiedExtra = await foundation.getEvidenceSnapshot(withExtraSnap.snapshotId);
+    expect(verifiedExtra?.sha256).toBe(withExtraSnap.sha256);
+    expect(verifiedExtra?.view?.bars[0]?.sourceTsAvailable).toBe(t0 + m15 + 200);
+    expect(verifiedExtra?.view?.extraTimeframeBars?.["1h"]).toEqual([extra1hBar]);
+    await foundation.close();
+
+    // Rewrite Parquet with a known retired legacy row kind ("liquidation") -> allowed
+    const { DuckDbSession, sha256File, sqlStringLiteral } = await import("../src/duckdb-session.js");
+    const session = new DuckDbSession();
+    const retiredParquetPath = path.join(dataDir, "snapshots", "legacy-retired.parquet");
+    const unknownParquetPath = path.join(dataDir, "snapshots", "legacy-unknown.parquet");
+    await session.withConnection(async (conn) => {
+      await conn.run(
+        `COPY (
+          SELECT * FROM read_parquet(${sqlStringLiteral(baseSnap.parquetPath!)})
+          UNION ALL
+          (
+            SELECT
+              'liquidation' AS record_type,
+              999 AS seq,
+              instrument_id, timeframe, kind, ts_event, ts_available, source_ts_available,
+              open, high, low, close, volume, quote_volume, taker_buy_volume, taker_buy_quote_volume,
+              is_closed, deriv_value, next_funding_ts, funding_interval_hours, revision, granularity
+            FROM read_parquet(${sqlStringLiteral(baseSnap.parquetPath!)})
+            LIMIT 1
+          )
+        ) TO ${sqlStringLiteral(retiredParquetPath)} (FORMAT PARQUET, COMPRESSION ZSTD)`,
+      );
+      await conn.run(
+        `COPY (
+          SELECT * FROM read_parquet(${sqlStringLiteral(baseSnap.parquetPath!)})
+          UNION ALL
+          (
+            SELECT
+              'bogus_record_type' AS record_type,
+              999 AS seq,
+              instrument_id, timeframe, kind, ts_event, ts_available, source_ts_available,
+              open, high, low, close, volume, quote_volume, taker_buy_volume, taker_buy_quote_volume,
+              is_closed, deriv_value, next_funding_ts, funding_interval_hours, revision, granularity
+            FROM read_parquet(${sqlStringLiteral(baseSnap.parquetPath!)})
+            LIMIT 1
+          )
+        ) TO ${sqlStringLiteral(unknownParquetPath)} (FORMAT PARQUET, COMPRESSION ZSTD)`,
+      );
+    });
+
+    const db = new DatabaseSync(path.join(dataDir, "snapshots.sqlite"));
+    const srcRow = db
+      .prepare("SELECT * FROM evidence_snapshots WHERE snapshot_id = ?")
+      .get(baseSnap.snapshotId) as Record<string, unknown>;
+    const insertSnap = db.prepare(`
+      INSERT INTO evidence_snapshots (
+        snapshot_id, instrument_id, timeframe, cutoff_ts, reason,
+        sha256, parquet_sha256, created_ts, bar_count, derivative_count,
+        parquet_path, instrument_json, plugin_context_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertSnap.run(
+      "snap-legacy-retired",
+      srcRow.instrument_id as string,
+      srcRow.timeframe as string,
+      srcRow.cutoff_ts as number,
+      srcRow.reason as string,
+      srcRow.sha256 as string,
+      sha256File(retiredParquetPath),
+      srcRow.created_ts as number,
+      srcRow.bar_count as number,
+      srcRow.derivative_count as number,
+      "snapshots/legacy-retired.parquet",
+      srcRow.instrument_json as string,
+      null,
+    );
+    insertSnap.run(
+      "snap-legacy-unknown",
+      srcRow.instrument_id as string,
+      srcRow.timeframe as string,
+      srcRow.cutoff_ts as number,
+      srcRow.reason as string,
+      srcRow.sha256 as string,
+      sha256File(unknownParquetPath),
+      srcRow.created_ts as number,
+      srcRow.bar_count as number,
+      srcRow.derivative_count as number,
+      "snapshots/legacy-unknown.parquet",
+      srcRow.instrument_json as string,
+      null,
+    );
+    db.close();
+
+    const roStore = new SnapshotStore(dataDir, session, { readOnly: true });
+    const retiredLoaded = await roStore.getVerified("snap-legacy-retired");
+    expect(retiredLoaded?.barCount).toBe(1);
+    await expect(roStore.getVerified("snap-legacy-unknown")).rejects.toThrow(
+      /Unknown snapshot record_type "bogus_record_type"/,
+    );
+    roStore.close();
+  });
 });

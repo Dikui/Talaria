@@ -57,6 +57,7 @@ export class HotStore {
         timeframe TEXT NOT NULL,
         ts_event INTEGER NOT NULL,
         ts_available INTEGER NOT NULL,
+        source_ts_available INTEGER,
         open TEXT NOT NULL,
         high TEXT NOT NULL,
         low TEXT NOT NULL,
@@ -78,6 +79,7 @@ export class HotStore {
         granularity TEXT,
         ts_event INTEGER NOT NULL,
         ts_available INTEGER NOT NULL,
+        source_ts_available INTEGER,
         value TEXT NOT NULL,
         next_funding_ts INTEGER,
         funding_interval_hours INTEGER,
@@ -89,8 +91,10 @@ export class HotStore {
       DROP TABLE IF EXISTS hot_liquidations;
       DROP TABLE IF EXISTS hot_orderbook_summaries;
     `);
+    this.ensureColumn("hot_bars", "source_ts_available", "INTEGER");
     this.ensureColumn("hot_bars", "taker_buy_volume", "TEXT");
     this.ensureColumn("hot_bars", "taker_buy_quote_volume", "TEXT");
+    this.ensureColumn("hot_derivatives", "source_ts_available", "INTEGER");
     this.ensureColumn("hot_derivatives", "granularity", "TEXT");
     this.ensureColumn("hot_derivatives", "funding_interval_hours", "INTEGER");
   }
@@ -109,16 +113,17 @@ export class HotStore {
     }
     const stmt = this.db.prepare(`
       INSERT INTO hot_bars (
-        instrument_id, timeframe, ts_event, ts_available,
+        instrument_id, timeframe, ts_event, ts_available, source_ts_available,
         open, high, low, close, volume, quote_volume,
         taker_buy_volume, taker_buy_quote_volume, is_closed, revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
     `);
     const result = stmt.run(
       parsed.instrumentId,
       parsed.timeframe,
       parsed.tsEvent,
       parsed.tsAvailable,
+      parsed.sourceTsAvailable ?? null,
       parsed.open,
       parsed.high,
       parsed.low,
@@ -148,10 +153,10 @@ export class HotStore {
     try {
       const stmt = this.db.prepare(`
         INSERT INTO hot_bars (
-          instrument_id, timeframe, ts_event, ts_available,
+          instrument_id, timeframe, ts_event, ts_available, source_ts_available,
           open, high, low, close, volume, quote_volume,
           taker_buy_volume, taker_buy_quote_volume, is_closed, revision
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
       `);
       for (const parsed of parsedBars) {
         stmt.run(
@@ -159,6 +164,7 @@ export class HotStore {
           parsed.timeframe,
           parsed.tsEvent,
           parsed.tsAvailable,
+          parsed.sourceTsAvailable ?? null,
           parsed.open,
           parsed.high,
           parsed.low,
@@ -182,9 +188,9 @@ export class HotStore {
     const parsed = DerivativeRecordSchema.parse(record);
     const stmt = this.db.prepare(`
       INSERT INTO hot_derivatives (
-        instrument_id, kind, granularity, ts_event, ts_available,
+        instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
         value, next_funding_ts, funding_interval_hours, revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const result = stmt.run(
       parsed.instrumentId,
@@ -192,6 +198,7 @@ export class HotStore {
       parsed.granularity ?? null,
       parsed.tsEvent,
       parsed.tsAvailable,
+      parsed.sourceTsAvailable ?? null,
       parsed.value,
       parsed.nextFundingTs ?? null,
       parsed.fundingIntervalHours ?? null,
@@ -212,9 +219,9 @@ export class HotStore {
     try {
       const stmt = this.db.prepare(`
         INSERT INTO hot_derivatives (
-          instrument_id, kind, granularity, ts_event, ts_available,
+          instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
           value, next_funding_ts, funding_interval_hours, revision
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const parsed of parsedRecords) {
         stmt.run(
@@ -223,6 +230,7 @@ export class HotStore {
           parsed.granularity ?? null,
           parsed.tsEvent,
           parsed.tsAvailable,
+          parsed.sourceTsAvailable ?? null,
           parsed.value,
           parsed.nextFundingTs ?? null,
           parsed.fundingIntervalHours ?? null,
@@ -411,7 +419,7 @@ export class HotStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, timeframe, ts_event, ts_available,
+        SELECT row_id, instrument_id, timeframe, ts_event, ts_available, source_ts_available,
                open, high, low, close, volume, quote_volume,
                taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM hot_bars
@@ -433,7 +441,7 @@ export class HotStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, timeframe, ts_event, ts_available,
+        SELECT row_id, instrument_id, timeframe, ts_event, ts_available, source_ts_available,
                open, high, low, close, volume, quote_volume,
                taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM hot_bars
@@ -449,7 +457,7 @@ export class HotStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available,
+        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM hot_derivatives
         WHERE instrument_id = ? AND ts_available <= ?
@@ -464,7 +472,7 @@ export class HotStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, timeframe, ts_event, ts_available,
+        SELECT row_id, instrument_id, timeframe, ts_event, ts_available, source_ts_available,
                open, high, low, close, volume, quote_volume,
                taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM hot_bars
@@ -479,7 +487,7 @@ export class HotStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available,
+        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM hot_derivatives
         ORDER BY row_id ASC
@@ -631,10 +639,10 @@ export class HotStore {
         if (params.bars.length > 0) {
           const barStmt = this.db.prepare(`
             INSERT INTO main.hot_bars (
-              instrument_id, timeframe, ts_event, ts_available,
+              instrument_id, timeframe, ts_event, ts_available, source_ts_available,
               open, high, low, close, volume, quote_volume,
               taker_buy_volume, taker_buy_quote_volume, is_closed, revision
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
           `);
           for (const b of params.bars) {
             const parsed = BarRecordSchema.parse(b);
@@ -643,6 +651,7 @@ export class HotStore {
               parsed.timeframe,
               parsed.tsEvent,
               parsed.tsAvailable,
+              parsed.sourceTsAvailable ?? null,
               parsed.open,
               parsed.high,
               parsed.low,
@@ -659,9 +668,9 @@ export class HotStore {
         if (params.derivatives.length > 0) {
           const derivStmt = this.db.prepare(`
             INSERT INTO main.hot_derivatives (
-              instrument_id, kind, granularity, ts_event, ts_available,
+              instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
               value, next_funding_ts, funding_interval_hours, revision
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
           for (const d of params.derivatives) {
             const parsed = DerivativeRecordSchema.parse(d);
@@ -671,6 +680,7 @@ export class HotStore {
               parsed.granularity ?? null,
               parsed.tsEvent,
               parsed.tsAvailable,
+              parsed.sourceTsAvailable ?? null,
               parsed.value,
               parsed.nextFundingTs ?? null,
               parsed.fundingIntervalHours ?? null,
@@ -729,6 +739,9 @@ function mapHotBarRow(row: Record<string, unknown>): HotBarRow {
     timeframe: row.timeframe as Timeframe,
     tsEvent: row.ts_event,
     tsAvailable: row.ts_available,
+    ...(typeof row.source_ts_available === "number"
+      ? { sourceTsAvailable: row.source_ts_available }
+      : {}),
     open: row.open,
     high: row.high,
     low: row.low,
@@ -763,6 +776,9 @@ function mapHotDerivativeRow(row: Record<string, unknown>): HotDerivativeRow {
       : {}),
     tsEvent: row.ts_event,
     tsAvailable: row.ts_available,
+    ...(typeof row.source_ts_available === "number"
+      ? { sourceTsAvailable: row.source_ts_available }
+      : {}),
     value: row.value,
     ...(row.next_funding_ts !== null && row.next_funding_ts !== undefined
       ? { nextFundingTs: row.next_funding_ts }

@@ -32,6 +32,14 @@ export function mapDuckBarRow(row: Record<string, unknown>, labelPrefix: string)
     timeframe: row.timeframe as Timeframe,
     tsEvent: bigintToSafeInt(row.ts_event, `${labelPrefix}.ts_event`),
     tsAvailable: bigintToSafeInt(row.ts_available, `${labelPrefix}.ts_available`),
+    ...(row.source_ts_available !== null && row.source_ts_available !== undefined
+      ? {
+          sourceTsAvailable: bigintToSafeInt(
+            row.source_ts_available,
+            `${labelPrefix}.source_ts_available`,
+          ),
+        }
+      : {}),
     open: normalizeDecimalStr(row.open as string),
     high: normalizeDecimalStr(row.high as string),
     low: normalizeDecimalStr(row.low as string),
@@ -64,6 +72,14 @@ export function mapDuckDerivativeRow(
       : {}),
     tsEvent: bigintToSafeInt(row.ts_event, `${labelPrefix}.ts_event`),
     tsAvailable: bigintToSafeInt(row.ts_available, `${labelPrefix}.ts_available`),
+    ...(row.source_ts_available !== null && row.source_ts_available !== undefined
+      ? {
+          sourceTsAvailable: bigintToSafeInt(
+            row.source_ts_available,
+            `${labelPrefix}.source_ts_available`,
+          ),
+        }
+      : {}),
     value: normalizeDecimalStr(row[valueField] as string),
     ...(row.next_funding_ts !== null && row.next_funding_ts !== undefined
       ? {

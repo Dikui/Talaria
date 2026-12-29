@@ -29,11 +29,10 @@ export interface HubCollectorCallbacks {
   readonly onPersistableEvent: (event: {
     readonly channel: string;
     readonly venue: string;
-    readonly kind: "bar" | "derivative" | "ticker";
+    readonly kind: "bar" | "derivative";
     readonly tsEvent: number;
     readonly tsAvailable: number;
     readonly payload: unknown;
-    readonly tickerSnapshots?: readonly MarketTickerSnapshot[];
   }) => void;
   readonly onEphemeralEvent: (event: {
     readonly channel: string;
@@ -535,7 +534,7 @@ export class MarketHubCollector {
     this.emitHealthSnapshot();
     if (status !== null) {
       const code = status === 451 ? "EXCHANGE_GEO_BLOCKED" : "EXCHANGE_ACCESS_FORBIDDEN";
-      this.healthMonitor.reportAnomaly({ ...common, code, category: "network", severity: "critical" });
+      this.healthMonitor.reportAnomaly({ ...common, code, category: "network", severity: "error" });
       return { status, code, message };
     }
     const rate = parseRateLimitErrorInfo(err, ts);

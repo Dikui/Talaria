@@ -241,10 +241,102 @@ class AsyncPushQueue<T> {
   }
 }
 
-type Watermark = Pick<BarRecord, "tsEvent" | "tsAvailable">;
+interface EventWatermark {
+  readonly tsEvent: number;
+  readonly tsAvailable: number;
+  readonly sourceTsAvailable?: number;
+  readonly revision?: number;
+}
 
-function compareTime(a: Watermark, b: Watermark): number {
-  return a.tsEvent - b.tsEvent || a.tsAvailable - b.tsAvailable;
+const MAX_SEEN_EVENT_WATERMARKS = 1_024;
+
+function stampLocalBarReceipt(bar: BarRecord, localReceiptTs: number): BarRecord {
+  const sourceTsAvailable = bar.sourceTsAvailable ?? bar.tsAvailable;
+  return {
+    ...bar,
+    tsAvailable: localReceiptTs,
+    sourceTsAvailable,
+  };
+}
+
+function stampLocalDerivativeReceipt(
+  record: DerivativeRecord,
+  localReceiptTs: number,
+): DerivativeRecord {
+  const sourceTsAvailable = record.sourceTsAvailable ?? record.tsAvailable;
+  return {
+    ...record,
+    tsAvailable: localReceiptTs,
+    sourceTsAvailable,
+  };
+}
+
+function toBarEventWatermark(bar: Pick<BarRecord, "tsEvent" | "tsAvailable" | "sourceTsAvailable" | "revision">): EventWatermark {
+  return {
+    tsEvent: bar.tsEvent,
+    tsAvailable: bar.tsAvailable,
+    ...(bar.sourceTsAvailable !== undefined ? { sourceTsAvailable: bar.sourceTsAvailable } : {}),
+    ...(bar.revision !== undefined ? { revision: bar.revision } : {}),
+  };
+}
+
+function toEventWatermark(
+  payload: MarketTickEvent | DerivativeRecord,
+): EventWatermark {
+  if ("bar" in payload) {
+    return toBarEventWatermark({
+      tsEvent: payload.tsEvent,
+      tsAvailable: payload.tsAvailable,
+      sourceTsAvailable: payload.bar.sourceTsAvailable,
+      revision: payload.bar.revision,
+    });
+  }
+  return {
+    tsEvent: payload.tsEvent,
+    tsAvailable: payload.tsAvailable,
+    ...(payload.sourceTsAvailable !== undefined
+      ? { sourceTsAvailable: payload.sourceTsAvailable }
+      : {}),
+    ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
+  };
+}
+
+/**
+ * Compares two versions of the same `tsEvent`.
+ * When both carry `sourceTsAvailable` (Hub receipt time), `(sourceTsAvailable, revision)`
+ * uniquely identifies the Hub version so local HTTP/WS re-delivery at a later wall clock
+ * deduplicates cleanly while any Hub revision still passes.
+ */
+function compareSameEventVersion(a: EventWatermark, b: EventWatermark): number {
+  if (a.sourceTsAvailable !== undefined && b.sourceTsAvailable !== undefined) {
+    if (a.sourceTsAvailable !== b.sourceTsAvailable) {
+      return a.sourceTsAvailable - b.sourceTsAvailable;
+    }
+    return (a.revision ?? 1) - (b.revision ?? 1);
+  }
+  if (a.tsAvailable !== b.tsAvailable) {
+    return a.tsAvailable - b.tsAvailable;
+  }
+  return (a.revision ?? 1) - (b.revision ?? 1);
+}
+
+function compareTime(a: EventWatermark, b: EventWatermark): number {
+  return a.tsEvent - b.tsEvent || compareSameEventVersion(a, b);
+}
+
+function recordEventWatermark(map: Map<number, EventWatermark>, wm: EventWatermark): void {
+  map.set(wm.tsEvent, wm);
+  if (map.size > MAX_SEEN_EVENT_WATERMARKS) {
+    let oldestKey: number | undefined;
+    for (const key of map.keys()) {
+      if (oldestKey === undefined || key < oldestKey) {
+        oldestKey = key;
+      }
+    }
+    if (oldestKey !== undefined) {
+      map.delete(oldestKey);
+    }
+  }
 }
 
 interface ChannelDispatchEntry {
@@ -263,10 +355,11 @@ interface PendingBackfill {
 interface ChannelSubscription {
   readonly parsed: ParsedHubChannel;
   readonly entries: Set<ChannelDispatchEntry>;
-  seen?: Watermark;
+  seen?: EventWatermark;
+  readonly seenByEvent: Map<number, EventWatermark>;
   pending?: PendingBackfill;
   // A failed standalone repair must survive later live ticks and a new resume.
-  gap?: { sinceTs: number; after?: Watermark; before?: Watermark };
+  gap?: { sinceTs: number; after?: EventWatermark; before?: EventWatermark };
 }
 
 function historicalQuery(instrument: Instrument, options?: HistoricalQueryOptions): URLSearchParams {
@@ -281,6 +374,7 @@ function parseTickPayload(
   raw: unknown,
   expectedInstrumentId: string,
   expectedTimeframe: Timeframe,
+  localReceiptTs: number,
 ): MarketTickEvent | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
@@ -290,26 +384,21 @@ function parseTickPayload(
   if (!barParsed.success) {
     return null;
   }
-  const bar = barParsed.data;
-  if (bar.instrumentId !== expectedInstrumentId || bar.timeframe !== expectedTimeframe) {
+  const rawBar = barParsed.data;
+  if (rawBar.instrumentId !== expectedInstrumentId || rawBar.timeframe !== expectedTimeframe) {
     return null;
   }
   const tsEvent =
     typeof obj.tsEvent === "number" && Number.isSafeInteger(obj.tsEvent) && obj.tsEvent >= 0
       ? obj.tsEvent
-      : bar.tsEvent;
-  const tsAvailable =
-    typeof obj.tsAvailable === "number" &&
-    Number.isSafeInteger(obj.tsAvailable) &&
-    obj.tsAvailable >= 0
-      ? obj.tsAvailable
-      : bar.tsAvailable;
+      : rawBar.tsEvent;
+  const bar = stampLocalBarReceipt(rawBar, localReceiptTs);
   const isBarClosed = typeof obj.isBarClosed === "boolean" ? obj.isBarClosed : bar.isClosed;
   return {
     instrumentId: expectedInstrumentId,
     timeframe: expectedTimeframe,
     tsEvent,
-    tsAvailable,
+    tsAvailable: localReceiptTs,
     bar,
     isBarClosed,
   };
@@ -593,13 +682,14 @@ export class RemoteHubMarketFeed implements MarketFeed {
       `${HUB_API_PATHS.bars}?${qs.toString()}`,
       options?.signal,
     );
+    const localReceiptTs = this.now();
     const bars: BarRecord[] = [];
     for (const item of res.bars ?? []) {
       const parsed = BarRecordSchema.safeParse(item);
       if (parsed.success && parsed.data.instrumentId === instrument.instrumentId &&
           parsed.data.timeframe === timeframe &&
           (!options?.strictSince || options.sinceTs === undefined || parsed.data.tsEvent >= options.sinceTs)) {
-        bars.push(parsed.data);
+        bars.push(stampLocalBarReceipt(parsed.data, localReceiptTs));
       }
     }
     return {
@@ -631,12 +721,13 @@ export class RemoteHubMarketFeed implements MarketFeed {
       `${HUB_API_PATHS.derivatives}?${qs.toString()}`,
       options?.signal,
     );
+    const localReceiptTs = this.now();
     const out: DerivativeRecord[] = [];
     for (const item of res.derivatives ?? []) {
       const parsed = DerivativeRecordSchema.safeParse(item);
       if (parsed.success && parsed.data.instrumentId === instrument.instrumentId &&
           (!kinds.length || kinds.includes(parsed.data.kind))) {
-        out.push(parsed.data);
+        out.push(stampLocalDerivativeReceipt(parsed.data, localReceiptTs));
       }
     }
     return { derivatives: out, degraded: res.degraded };
@@ -742,7 +833,7 @@ export class RemoteHubMarketFeed implements MarketFeed {
         if (!sub) {
           const parsed = parseHubChannel(channel);
           if (!parsed) throw new Error(`Invalid Hub channel: ${channel}`);
-          sub = { parsed, entries: new Set() };
+          sub = { parsed, entries: new Set(), seenByEvent: new Map() };
           this.subscribers.set(channel, sub);
           added.push(channel);
         } else {
@@ -780,14 +871,14 @@ export class RemoteHubMarketFeed implements MarketFeed {
     const { parsed } = sub;
     let payload: HubReplayPayload;
     if (parsed.kind === "bars") {
-      const tick = parseTickPayload(raw, parsed.instrumentId, parsed.timeframe);
+      const tick = parseTickPayload(raw, parsed.instrumentId, parsed.timeframe, this.now());
       if (!tick) return;
       payload = tick;
     } else if (parsed.kind === "derivatives") {
       const row = DerivativeRecordSchema.safeParse(raw);
       if (!row.success || row.data.instrumentId !== parsed.instrumentId ||
           row.data.kind !== parsed.derivativeKind) return;
-      payload = row.data;
+      payload = stampLocalDerivativeReceipt(row.data, this.now());
     } else {
       payload = parseTickersPayload(raw, parsed.venue);
       if (!payload.length) return;
@@ -798,15 +889,26 @@ export class RemoteHubMarketFeed implements MarketFeed {
 
   private dispatch(sub: ChannelSubscription, payload: HubReplayPayload, recovering = false): void {
     if ("tsEvent" in payload) {
-      const { tsEvent, tsAvailable } = payload;
+      const { tsEvent } = payload;
       const forming = "bar" in payload && (!payload.isBarClosed || !payload.bar.isClosed);
       const latest = sub.seen;
-      if (recovering && latest && (forming ? tsEvent <= latest.tsEvent : compareTime(payload, latest) <= 0)) {
-        return;
-      }
-      if (!forming && (!latest || compareTime(payload, latest) > 0)) {
-        sub.seen = { tsEvent, tsAvailable };
-        if (sub.gap) sub.gap.before ??= sub.seen;
+      if (forming) {
+        if (recovering && latest && tsEvent <= latest.tsEvent) {
+          return;
+        }
+      } else {
+        const wm = toEventWatermark(payload);
+        const prevForEvent = sub.seenByEvent.get(tsEvent);
+        if (recovering && prevForEvent && compareSameEventVersion(wm, prevForEvent) <= 0) {
+          return;
+        }
+        if (!prevForEvent || compareSameEventVersion(wm, prevForEvent) > 0) {
+          recordEventWatermark(sub.seenByEvent, wm);
+        }
+        if (!latest || compareTime(wm, latest) > 0) {
+          sub.seen = wm;
+          if (sub.gap) sub.gap.before ??= sub.seen;
+        }
       }
     }
     for (const entry of sub.entries) entry.dispatch(payload);
@@ -1152,7 +1254,16 @@ export class RemoteHubMarketFeed implements MarketFeed {
         // The Data Foundation channel already merges, persists and retries gaps.
         const last = await entry.onReplayGap(sinceTs);
         if (signal.aborted) return;
-        if (last && (!sub.seen || compareTime(last, sub.seen) > 0)) sub.seen = last;
+        if (last) {
+          const lastWm = toBarEventWatermark(last);
+          const prevForEvent = sub.seenByEvent.get(lastWm.tsEvent);
+          if (!prevForEvent || compareSameEventVersion(lastWm, prevForEvent) > 0) {
+            recordEventWatermark(sub.seenByEvent, lastWm);
+          }
+          if (!sub.seen || compareTime(lastWm, sub.seen) > 0) {
+            sub.seen = lastWm;
+          }
+        }
       } else if (parsed.kind === "bars") {
         const result = await this.fetchHistoricalBarsWithMeta(entry.instrument!, parsed.timeframe, {
           sinceTs, strictSince: true, signal,
@@ -1172,18 +1283,15 @@ export class RemoteHubMarketFeed implements MarketFeed {
       if (parsed.kind !== "tickers") {
         for (const payload of pending.buffered) history.push(payload);
         pending.buffered.length = 0;
-        history.sort((a, b) => "tsEvent" in a && "tsEvent" in b ? compareTime(a, b) : 0);
+        history.sort((a, b) =>
+          "tsEvent" in a && "tsEvent" in b
+            ? compareTime(toEventWatermark(a), toEventWatermark(b))
+            : 0,
+        );
       }
-      const gap = sub.gap;
       this.resolveGap(sub, "history_recovered");
       for (const payload of history) {
-        if (gap?.before && "tsEvent" in payload && compareTime(payload, gap.before) < 0 &&
-            (!gap.after || compareTime(payload, gap.after) > 0)) {
-          this.dispatch(sub, payload);
-          gap.after = payload;
-        } else {
-          this.dispatch(sub, payload, true);
-        }
+        this.dispatch(sub, payload, true);
       }
     } catch (error) {
       if (signal.aborted) return;

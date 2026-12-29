@@ -1631,4 +1631,50 @@ describe("MarketHubServer", () => {
     expect(body.tickers[0]!.lastPrice).toBe("950010.25");
     expect(hub2.store.getStats().bufferedEvents).toBe(0);
   });
+
+  it("downgrades single-venue 451/403 anomalies to severity 'error' so one geo-blocked venue leaves overall Hub status degraded", async () => {
+    const dir = makeTempDir();
+    const externalHealth = new SystemHealthMonitor({ dbPath: ":memory:", now: () => 1_700_000_000_000 });
+    const okxFeed = new FakeVenueFeed("okx", [OKX_BTC]);
+    okxFeed.historicalBarsHandler = async () => {
+      throw new ExchangeAccessBlockedError({
+        venue: "okx",
+        scope: "rest:bars",
+        status: 451,
+        code: "EXCHANGE_GEO_BLOCKED",
+        message: "HTTP 451 restricted location",
+      });
+    };
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: dir,
+      healthMonitor: externalHealth,
+      venueFeeds: {
+        binance: new FakeVenueFeed("binance", [BINANCE_BTC]),
+        okx: okxFeed,
+      },
+      now: () => 1_700_000_000_000,
+    });
+    cleanups.push(() => hub.close());
+    cleanups.push(() => externalHealth.close());
+
+    const res = await fetch(`${hub.baseUrl}/api/v1/bars?instrumentId=${OKX_ID}&timeframe=1m`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    expect(res.status).toBe(451);
+
+    const active = externalHealth.listAnomalies({ status: "active" });
+    const geoAnomaly = active.find((a) => a.venue === "okx" && a.code === "EXCHANGE_GEO_BLOCKED");
+    expect(geoAnomaly).toBeDefined();
+    expect(geoAnomaly?.severity).toBe("error");
+
+    const healthRes = await fetch(`${hub.baseUrl}/api/v1/health`, {
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    });
+    const healthBody = (await healthRes.json()) as HubHealthResponse;
+    expect(healthBody.status).toBe("degraded");
+    expect(healthBody.venues.binance?.status).toBe("healthy");
+    expect(healthBody.venues.okx?.status).toBe("unhealthy");
+  });
 });

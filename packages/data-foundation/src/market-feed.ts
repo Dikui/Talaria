@@ -271,10 +271,6 @@ const BINANCE_SPOT_WS_BASE = "wss://stream.binance.com:9443/ws";
 const BINANCE_VISION_BASE = "https://data.binance.vision";
 const THIRTY_DAYS_MS = 30 * 86_400_000;
 const DAY_MS = 86_400_000;
-const THREE_DAYS_MS = 259_200_000;
-const WEEK_MS = 604_800_000;
-const BINANCE_3D_EPOCH_OFFSET_MS = 86_400_000;
-const BINANCE_1W_EPOCH_OFFSET_MS = 345_600_000;
 const MIN_VISION_METRICS_TS = Date.UTC(2020, 8, 1); // 2020-09-01T00:00:00Z
 const MICROSECOND_TS_THRESHOLD = 100_000_000_000_000;
 const BINANCE_ZIP_CACHE_LIMIT = 24;
@@ -1712,7 +1708,9 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
                 byTs.set(bar.tsEvent, bar);
               }
             }
-            if (page === 0 && byTs.size === 0) {
+            const hasNativeVisionArchive =
+              isSpot || BINANCE_VISION_DIRECT_TIMEFRAMES.has(timeframe);
+            if (page === 0 && byTs.size === 0 && hasNativeVisionArchive) {
               const detail =
                 fetchError instanceof Error
                   ? fetchError.message
@@ -1966,117 +1964,8 @@ export class CcxtBinanceUsdmFeed implements MarketFeed {
       return loadDirectVisionBars(timeframe, windowStart, untilTs);
     }
 
-    const bucketOpenForDaily = (dayTs: number): number => {
-      if (timeframe === "3d") {
-        return (
-          Math.floor((dayTs - BINANCE_3D_EPOCH_OFFSET_MS) / THREE_DAYS_MS) * THREE_DAYS_MS +
-          BINANCE_3D_EPOCH_OFFSET_MS
-        );
-      }
-      if (timeframe === "1w") {
-        return (
-          Math.floor((dayTs - BINANCE_1W_EPOCH_OFFSET_MS) / WEEK_MS) * WEEK_MS +
-          BINANCE_1W_EPOCH_OFFSET_MS
-        );
-      }
-      const d = new Date(dayTs);
-      return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
-    };
-
-    if (strictSince && sinceBound !== undefined && sinceBound >= currentUtcDayStartTs) {
-      return [];
-    }
-
-    const maxBars = Math.min(limit ?? 200, 72);
-    const daysPerBar = timeframe === "3d" ? 3 : timeframe === "1w" ? 7 : 31;
-    const defaultStart = Math.max(0, untilTs - (maxBars + 2) * daysPerBar * DAY_MS);
-    const rawStart =
-      strictSince && sinceBound !== undefined
-        ? sinceBound
-        : limit !== undefined && sinceBound !== undefined
-          ? Math.min(sinceBound, defaultStart)
-          : (sinceBound ?? defaultStart);
-    const alignedStart = bucketOpenForDaily(rawStart);
-    const dailyBars = await loadDirectVisionBars("1d", alignedStart, untilTs);
-    if (dailyBars.length === 0) {
-      return [];
-    }
-    const rollupReceiptTs = this.now();
-
-    const grouped = new Map<number, BarRecord[]>();
-    for (const bar of dailyBars) {
-      const bOpen = bucketOpenForDaily(bar.tsEvent);
-      let bucket = grouped.get(bOpen);
-      if (!bucket) {
-        bucket = [];
-        grouped.set(bOpen, bucket);
-      }
-      bucket.push(bar);
-    }
-
-    const rolledUp: BarRecord[] = [];
-    const sortedBucketKeys = Array.from(grouped.keys()).sort((a, b) => a - b);
-    for (const bucketOpen of sortedBucketKeys) {
-      if ((strictSince || limit === undefined) && sinceBound !== undefined && bucketOpen < sinceBound) continue;
-      if (bucketOpen > untilTs) continue;
-      const closeTs = barCloseTs(bucketOpen, timeframe);
-      if (closeTs > rollupReceiptTs) continue;
-      const group = grouped.get(bucketOpen)!;
-      group.sort((a, b) => a.tsEvent - b.tsEvent);
-      const expectedDays = Math.floor((closeTs - bucketOpen) / DAY_MS);
-      if (group.length < expectedDays) continue;
-
-      let high = group[0]!.high;
-      let low = group[0]!.low;
-      let volume = assertDecimalStr("0");
-      let quoteVolume: DecimalStr | undefined;
-      let takerBuyVolume: DecimalStr | undefined;
-      let takerBuyQuoteVolume: DecimalStr | undefined;
-
-      for (const b of group) {
-        if (cmpDec(b.high, high) > 0) high = b.high;
-        if (cmpDec(b.low, low) < 0) low = b.low;
-        volume = addExchangeDecimal(volume, b.volume);
-        if (b.quoteVolume !== undefined) {
-          quoteVolume =
-            quoteVolume === undefined
-              ? b.quoteVolume
-              : addExchangeDecimal(quoteVolume, b.quoteVolume);
-        }
-        if (b.takerBuyVolume !== undefined) {
-          takerBuyVolume =
-            takerBuyVolume === undefined
-              ? b.takerBuyVolume
-              : addExchangeDecimal(takerBuyVolume, b.takerBuyVolume);
-        }
-        if (b.takerBuyQuoteVolume !== undefined) {
-          takerBuyQuoteVolume =
-            takerBuyQuoteVolume === undefined
-              ? b.takerBuyQuoteVolume
-              : addExchangeDecimal(takerBuyQuoteVolume, b.takerBuyQuoteVolume);
-        }
-      }
-
-      rolledUp.push(
-        BarRecordSchema.parse({
-          instrumentId: instrument.instrumentId,
-          timeframe,
-          tsEvent: bucketOpen,
-          tsAvailable: rollupReceiptTs,
-          open: group[0]!.open,
-          high,
-          low,
-          close: group[group.length - 1]!.close,
-          volume,
-          ...(quoteVolume !== undefined ? { quoteVolume } : {}),
-          ...(takerBuyVolume !== undefined ? { takerBuyVolume } : {}),
-          ...(takerBuyQuoteVolume !== undefined ? { takerBuyQuoteVolume } : {}),
-          isClosed: true,
-        }),
-      );
-    }
-
-    return rolledUp;
+    // Never synthesize futures 3d/1w/1M candles from Vision 1d archives.
+    return [];
   }
 
   async fetchHistoricalDerivatives(

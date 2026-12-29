@@ -1546,4 +1546,135 @@ describe("Bitemporal Cold-Hot Storage & Point-in-Time Query (Seam 3 & Seam 4)", 
     });
     await foundation2.close();
   });
+
+  it("preserves sourceTsAvailable across hot SQLite, cold Parquet, compaction, and filters retired manifest data_kinds", async () => {
+    const dataDir = makeTempDataDir();
+    const t0 = 1_700_000_000_000;
+    const hMs = 3_600_000;
+    const hubAvail = t0 + hMs + 500;
+    const localAvail = t0 + hMs + 12_000;
+
+    const foundation = new TalariaDataFoundation({
+      dataDir,
+      flushThreshold: 100,
+      now: () => localAvail,
+    });
+
+    await foundation.ingestBar({
+      ...makeBar({
+        timeframe: "1h",
+        tsEvent: t0,
+        tsAvailable: localAvail,
+        sourceTsAvailable: hubAvail,
+        close: assertDecimalStr("50123.5"),
+      }),
+    });
+    await foundation.ingestDerivative({
+      ...makeDeriv({
+        kind: "funding_rate",
+        tsEvent: t0,
+        tsAvailable: localAvail,
+        sourceTsAvailable: hubAvail,
+        value: "0.000125",
+      }),
+    });
+
+    // Hot read preserves sourceTsAvailable
+    const hotView = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: localAvail + 1_000,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+    expect(hotView.bars[0]?.tsAvailable).toBe(localAvail);
+    expect(hotView.bars[0]?.sourceTsAvailable).toBe(hubAvail);
+    expect(hotView.derivatives[0]?.tsAvailable).toBe(localAvail);
+    expect(hotView.derivatives[0]?.sourceTsAvailable).toBe(hubAvail);
+
+    // Flush to cold Parquet and verify round-trip preserves sourceTsAvailable
+    await foundation.flushColdStore();
+    const coldView = await foundation.queryPit({
+      instrumentId: "BTC-USDT-PERP",
+      timeframe: "1h",
+      cutoffTs: localAvail + 1_000,
+      limitBars: 10,
+      includeDerivatives: true,
+    });
+    expect(coldView.bars[0]?.tsAvailable).toBe(localAvail);
+    expect(coldView.bars[0]?.sourceTsAvailable).toBe(hubAvail);
+    expect(coldView.derivatives[0]?.tsAvailable).toBe(localAvail);
+    expect(coldView.derivatives[0]?.sourceTsAvailable).toBe(hubAvail);
+
+    await foundation.close();
+
+    // Inject retired microstructure rows into data_manifest.sqlite and confirm ManifestStore filters them out
+    const manifestDb = new DatabaseSync(path.join(dataDir, "data_manifest.sqlite"));
+    manifestDb
+      .prepare(
+        `
+        INSERT INTO cold_partitions (
+          partition_id, data_kind, venue, instrument_id, sub_key, month_key,
+          file_path, row_count, min_ts_event, max_ts_event,
+          min_ts_available, max_ts_available, sha256, file_size_bytes, created_ts, active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      `,
+      )
+      .run(
+        "legacy-liq-1",
+        "liquidations",
+        "binance",
+        "LEGACY:RETIRED-PERP",
+        "all",
+        "2023-11",
+        "cold/legacy/liq.parquet",
+        5,
+        t0,
+        t0,
+        t0,
+        t0,
+        "0".repeat(64),
+        4096,
+        t0,
+      );
+    manifestDb
+      .prepare(
+        `
+        INSERT INTO cold_partitions (
+          partition_id, data_kind, venue, instrument_id, sub_key, month_key,
+          file_path, row_count, min_ts_event, max_ts_event,
+          min_ts_available, max_ts_available, sha256, file_size_bytes, created_ts, active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+      `,
+      )
+      .run(
+        "legacy-ob-1",
+        "orderbook_summaries",
+        "binance",
+        "BTC-USDT-PERP",
+        "l2",
+        "2023-11",
+        "cold/legacy/ob.parquet",
+        5,
+        t0,
+        t0,
+        t0,
+        t0,
+        "1".repeat(64),
+        null,
+        t0,
+      );
+    manifestDb.close();
+
+    const manifestStore = new ManifestStore(dataDir);
+    const activeParts = manifestStore.listActivePartitions();
+    expect(activeParts.every((p) => p.dataKind === "bars" || p.dataKind === "derivatives")).toBe(
+      true,
+    );
+    expect(manifestStore.listStoredInstrumentIds()).toEqual(["BTC-USDT-PERP"]);
+    const coverage = manifestStore.getCoverageSummary("BTC-USDT-PERP");
+    expect(coverage.filePaths.some((fp) => fp.includes("ob.parquet"))).toBe(false);
+    expect(coverage.unknownSizeFilePaths.some((fp) => fp.includes("ob.parquet"))).toBe(false);
+    manifestStore.close();
+  });
 });

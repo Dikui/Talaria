@@ -327,6 +327,7 @@ export class ColdStore {
           timeframe VARCHAR,
           ts_event BIGINT,
           ts_available BIGINT,
+          source_ts_available BIGINT,
           open DECIMAL(18, ${priceScale}),
           high DECIMAL(18, ${priceScale}),
           low DECIMAL(18, ${priceScale}),
@@ -350,6 +351,7 @@ export class ColdStore {
         timeframe VARCHAR,
         ts_event BIGINT,
         ts_available BIGINT,
+        source_ts_available BIGINT,
         open VARCHAR,
         high VARCHAR,
         low VARCHAR,
@@ -371,6 +373,11 @@ export class ColdStore {
         appender.appendVarchar(b.timeframe);
         appender.appendBigInt(BigInt(b.tsEvent));
         appender.appendBigInt(BigInt(b.tsAvailable));
+        if (b.sourceTsAvailable !== undefined) {
+          appender.appendBigInt(BigInt(b.sourceTsAvailable));
+        } else {
+          appender.appendNull();
+        }
         appender.appendVarchar(b.open);
         appender.appendVarchar(b.high);
         appender.appendVarchar(b.low);
@@ -409,6 +416,7 @@ export class ColdStore {
         timeframe,
         ts_event,
         ts_available,
+        source_ts_available,
         CAST(open AS DECIMAL(18, ${priceScale})) AS open,
         CAST(high AS DECIMAL(18, ${priceScale})) AS high,
         CAST(low AS DECIMAL(18, ${priceScale})) AS low,
@@ -550,12 +558,16 @@ export class ColdStore {
           const tbqvExpr = colNames.has("taker_buy_quote_volume")
             ? `CAST(taker_buy_quote_volume AS DECIMAL(38, ${qScale}))`
             : `CAST(NULL AS DECIMAL(38, ${qScale}))`;
+          const srcTaExpr = colNames.has("source_ts_available")
+            ? "CAST(source_ts_available AS BIGINT)"
+            : "CAST(NULL AS BIGINT)";
           selectSql = `
             SELECT
               CAST(instrument_id AS VARCHAR) AS instrument_id,
               CAST(timeframe AS VARCHAR) AS timeframe,
               CAST(ts_event AS BIGINT) AS ts_event,
               CAST(ts_available AS BIGINT) AS ts_available,
+              ${srcTaExpr} AS source_ts_available,
               CAST(open AS DECIMAL(18, ${priceScale})) AS open,
               CAST(high AS DECIMAL(18, ${priceScale})) AS high,
               CAST(low AS DECIMAL(18, ${priceScale})) AS low,
@@ -581,6 +593,9 @@ export class ColdStore {
           const fihExpr = colNames.has("funding_interval_hours")
             ? "CAST(funding_interval_hours AS INTEGER)"
             : "CAST(NULL AS INTEGER)";
+          const srcTaExpr = colNames.has("source_ts_available")
+            ? "CAST(source_ts_available AS BIGINT)"
+            : "CAST(NULL AS BIGINT)";
           selectSql = `
             SELECT
               CAST(instrument_id AS VARCHAR) AS instrument_id,
@@ -588,6 +603,7 @@ export class ColdStore {
               ${granExpr} AS granularity,
               CAST(ts_event AS BIGINT) AS ts_event,
               CAST(ts_available AS BIGINT) AS ts_available,
+              ${srcTaExpr} AS source_ts_available,
               CAST(value AS DECIMAL(18, ${scale})) AS value,
               ${nftExpr} AS next_funding_ts,
               ${fihExpr} AS funding_interval_hours,
@@ -700,6 +716,7 @@ export class ColdStore {
             granularity VARCHAR,
             ts_event BIGINT,
             ts_available BIGINT,
+            source_ts_available BIGINT,
             value VARCHAR,
             next_funding_ts BIGINT,
             funding_interval_hours INTEGER,
@@ -719,6 +736,11 @@ export class ColdStore {
             }
             appender.appendBigInt(BigInt(r.tsEvent));
             appender.appendBigInt(BigInt(r.tsAvailable));
+            if (r.sourceTsAvailable !== undefined) {
+              appender.appendBigInt(BigInt(r.sourceTsAvailable));
+            } else {
+              appender.appendNull();
+            }
             appender.appendVarchar(r.value);
             if (r.nextFundingTs !== undefined) {
               appender.appendBigInt(BigInt(r.nextFundingTs));
@@ -745,6 +767,7 @@ export class ColdStore {
               granularity,
               ts_event,
               ts_available,
+              source_ts_available,
               CAST(value AS DECIMAL(18, ${scale})) AS value,
               next_funding_ts,
               funding_interval_hours,
@@ -793,6 +816,7 @@ export class ColdStore {
           timeframe VARCHAR,
           ts_event BIGINT,
           ts_available BIGINT,
+          source_ts_available BIGINT,
           open DECIMAL(18, ${priceScale}),
           high DECIMAL(18, ${priceScale}),
           low DECIMAL(18, ${priceScale}),
@@ -817,7 +841,7 @@ export class ColdStore {
       `);
       barSources.push(`
         SELECT
-          instrument_id, timeframe, ts_event, ts_available,
+          instrument_id, timeframe, ts_event, ts_available, source_ts_available,
           open, high, low, close, volume, quote_volume,
           taker_buy_volume, taker_buy_quote_volume, is_closed, revision, source_rank
         FROM stage_cold_bars
@@ -832,7 +856,7 @@ export class ColdStore {
       await this.stageBarsTable(conn, "stage_hot_bars", instrument, filteredHotBars, true);
       barSources.push(`
         SELECT
-          instrument_id, timeframe, ts_event, ts_available,
+          instrument_id, timeframe, ts_event, ts_available, source_ts_available,
           open, high, low, close, volume, quote_volume,
           taker_buy_volume, taker_buy_quote_volume, is_closed, revision, source_rank
         FROM stage_hot_bars
@@ -852,6 +876,7 @@ export class ColdStore {
           timeframe VARCHAR,
           ts_event BIGINT,
           ts_available BIGINT,
+          source_ts_available BIGINT,
           open DECIMAL(18, ${priceScale}),
           high DECIMAL(18, ${priceScale}),
           low DECIMAL(18, ${priceScale}),
@@ -872,7 +897,7 @@ export class ColdStore {
 
     const unionSql = barSources.join("\nUNION ALL\n");
     const castColumnsSql = `
-      instrument_id, timeframe, ts_event, ts_available,
+      instrument_id, timeframe, ts_event, ts_available, source_ts_available,
       CAST(open AS VARCHAR) AS open,
       CAST(high AS VARCHAR) AS high,
       CAST(low AS VARCHAR) AS low,
@@ -892,7 +917,7 @@ export class ColdStore {
       ),
       latest_rev AS (
         SELECT
-          instrument_id, timeframe, ts_event, ts_available,
+          instrument_id, timeframe, ts_event, ts_available, source_ts_available,
           open, high, low, close, volume, quote_volume,
           taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM combined
@@ -918,7 +943,7 @@ export class ColdStore {
         ),
         dedup_revisions AS (
           SELECT
-            instrument_id, timeframe, ts_event, ts_available,
+            instrument_id, timeframe, ts_event, ts_available, source_ts_available,
             open, high, low, close, volume, quote_volume,
             taker_buy_volume, taker_buy_quote_volume, is_closed, revision
           FROM combined
@@ -1066,6 +1091,7 @@ export class ColdStore {
           granularity VARCHAR,
           ts_event BIGINT,
           ts_available BIGINT,
+          source_ts_available BIGINT,
           value DECIMAL(38, 12),
           next_funding_ts BIGINT,
           funding_interval_hours INTEGER,
@@ -1098,6 +1124,7 @@ export class ColdStore {
             granularity VARCHAR,
             ts_event BIGINT,
             ts_available BIGINT,
+            source_ts_available BIGINT,
             value DECIMAL(38, 12),
             next_funding_ts BIGINT,
             funding_interval_hours INTEGER,
@@ -1112,7 +1139,7 @@ export class ColdStore {
             AND ts_event < ${windowStartTs};
           INSERT INTO stage_cold_derivs
           SELECT
-            instrument_id, kind, granularity, ts_event, ts_available,
+            instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
             value, next_funding_ts, funding_interval_hours, revision, source_rank
           FROM stage_cold_derivs_anchor
           QUALIFY ROW_NUMBER() OVER (
@@ -1124,7 +1151,7 @@ export class ColdStore {
       }
       derivSources.push(`
         SELECT
-          instrument_id, kind, granularity, ts_event, ts_available,
+          instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
           value, next_funding_ts, funding_interval_hours, revision, source_rank
         FROM stage_cold_derivs
       `);
@@ -1140,6 +1167,7 @@ export class ColdStore {
           granularity VARCHAR,
           ts_event BIGINT,
           ts_available BIGINT,
+          source_ts_available BIGINT,
           value DECIMAL(38, 12),
           next_funding_ts BIGINT,
           funding_interval_hours INTEGER,
@@ -1162,6 +1190,7 @@ export class ColdStore {
             granularity VARCHAR,
             ts_event BIGINT,
             ts_available BIGINT,
+            source_ts_available BIGINT,
             value VARCHAR,
             next_funding_ts BIGINT,
             funding_interval_hours INTEGER,
@@ -1182,6 +1211,11 @@ export class ColdStore {
             }
             appender.appendBigInt(BigInt(r.tsEvent));
             appender.appendBigInt(BigInt(r.tsAvailable));
+            if (r.sourceTsAvailable !== undefined) {
+              appender.appendBigInt(BigInt(r.sourceTsAvailable));
+            } else {
+              appender.appendNull();
+            }
             appender.appendVarchar(r.value);
             if (r.nextFundingTs !== undefined) {
               appender.appendBigInt(BigInt(r.nextFundingTs));
@@ -1209,6 +1243,7 @@ export class ColdStore {
             granularity,
             ts_event,
             ts_available,
+            source_ts_available,
             CAST(CAST(value AS DECIMAL(18, ${kindScale})) AS DECIMAL(38, 12)),
             next_funding_ts,
             funding_interval_hours,
@@ -1220,7 +1255,7 @@ export class ColdStore {
       }
       derivSources.push(`
         SELECT
-          instrument_id, kind, granularity, ts_event, ts_available,
+          instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
           value, next_funding_ts, funding_interval_hours, revision, source_rank
         FROM stage_hot_derivs
         WHERE ts_available <= ${options.cutoffTs}
@@ -1260,7 +1295,7 @@ export class ColdStore {
       ),
       dedup_raw_derivs AS (
         SELECT
-          instrument_id, kind, granularity, ts_event, ts_available,
+          instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
           value, next_funding_ts, funding_interval_hours, revision
         FROM combined_derivs
         QUALIFY ROW_NUMBER() OVER (
@@ -1357,7 +1392,7 @@ export class ColdStore {
       ),
       dedup_derivs AS (
         SELECT
-          d.instrument_id, d.kind, d.granularity, d.ts_event, d.ts_available,
+          d.instrument_id, d.kind, d.granularity, d.ts_event, d.ts_available, d.source_ts_available,
           d.value, d.next_funding_ts, d.funding_interval_hours, d.revision
         FROM scoped_derivs d
         QUALIFY ROW_NUMBER() OVER (
@@ -1392,6 +1427,7 @@ export class ColdStore {
           d.granularity,
           d.ts_event,
           d.ts_available,
+          d.source_ts_available,
           CAST(d.value AS VARCHAR) AS value,
           d.next_funding_ts,
           d.funding_interval_hours,
@@ -1406,6 +1442,7 @@ export class ColdStore {
           d.granularity,
           d.ts_event,
           d.ts_available,
+          d.source_ts_available,
           CAST(d.value AS VARCHAR) AS value,
           d.next_funding_ts,
           d.funding_interval_hours,
@@ -1422,6 +1459,7 @@ export class ColdStore {
           d.granularity,
           d.ts_event,
           d.ts_available,
+          d.source_ts_available,
           CAST(d.value AS VARCHAR) AS value,
           d.next_funding_ts,
           d.funding_interval_hours,
@@ -1437,7 +1475,7 @@ export class ColdStore {
         ) = 1
       )
       SELECT DISTINCT
-        instrument_id, kind, granularity, ts_event, ts_available,
+        instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
         value, next_funding_ts, funding_interval_hours, revision
       FROM aligned
       ORDER BY ts_event ASC, kind ASC

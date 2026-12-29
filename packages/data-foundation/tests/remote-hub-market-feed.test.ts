@@ -1525,4 +1525,164 @@ describe("RemoteHubMarketFeed", () => {
     ac.abort();
     await Promise.allSettled([pump]);
   });
+
+  it("stamps local tsAvailable while preserving Hub sourceTsAvailable and keeps late revisions of earlier bars", async () => {
+    const t0 = 1_700_000_000_000;
+    const t1 = t0 + 60_000;
+    const hubAvailA1 = t0 + 1_000;
+    const hubAvailB1 = t1 + 1_000;
+    const hubAvailA2 = t1 + 5_000;
+    let localNow = t0 + 10_000;
+
+    const ch = formatBarChannel(BINANCE_ID, "1m");
+    const derivCh = formatDerivativeChannel(BINANCE_ID, "funding_rate");
+    let releaseBackfill!: () => void;
+    let backfillStarted!: () => void;
+    const backfillStartedPromise = new Promise<void>((resolve) => {
+      backfillStarted = resolve;
+    });
+    let holdBackfill = false;
+    const stub = createRfc6455StubHub({
+      authToken: TOKEN,
+      onHttp: (req, res, url, defaultHandle) => {
+        if (holdBackfill && url.pathname === HUB_API_PATHS.bars) {
+          backfillStarted();
+          void new Promise<void>((resolve) => {
+            releaseBackfill = resolve;
+          }).then(() => {
+            res.statusCode = 200;
+            res.setHeader("content-type", "application/json");
+            res.end(
+              JSON.stringify({
+                instrumentId: BINANCE_ID,
+                timeframe: "1m",
+                bars: [{ ...makeBar(BINANCE_ID, t1, "95100.0", true, hubAvailB1), revision: 1 }],
+                coveredRanges: [],
+                degraded: false,
+                updatedTs: hubAvailB1,
+              }),
+            );
+          });
+          return;
+        }
+        defaultHandle();
+      },
+    });
+    stub.setHistoricalBars([
+      makeBar(BINANCE_ID, t0, "95000.0", true, hubAvailA1),
+    ]);
+    stub.setHistoricalDerivatives([
+      {
+        instrumentId: BINANCE_ID,
+        kind: "funding_rate",
+        tsEvent: t0,
+        tsAvailable: hubAvailA1,
+        value: assertDecimalStr("0.0001"),
+      },
+    ]);
+    const { baseUrl } = await stub.listen();
+    cleanups.push(() => stub.close());
+
+    const feed = new RemoteHubMarketFeed({
+      hubUrl: baseUrl,
+      authToken: TOKEN,
+      reconnectBaseMs: 30,
+      reconnectMaxMs: 60,
+      now: () => localNow,
+    });
+    cleanups.push(() => feed.close());
+
+    // HTTP bars & derivatives preserve Hub tsAvailable as sourceTsAvailable and stamp localNow
+    const httpBars = await feed.fetchHistoricalBarsWithMeta(BINANCE_BTC, "1m");
+    expect(httpBars.bars[0]?.sourceTsAvailable).toBe(hubAvailA1);
+    expect(httpBars.bars[0]?.tsAvailable).toBe(localNow);
+
+    const httpDerivs = await feed.fetchHistoricalDerivatives(BINANCE_BTC, ["funding_rate"]);
+    expect(httpDerivs[0]?.sourceTsAvailable).toBe(hubAvailA1);
+    expect(httpDerivs[0]?.tsAvailable).toBe(localNow);
+
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const receivedBars: MarketTickEvent[] = [];
+    const receivedDerivs: DerivativeRecord[] = [];
+    const barPump = (async () => {
+      for await (const tick of feed.streamBars(BINANCE_BTC, "1m", ac.signal)) {
+        receivedBars.push(tick);
+      }
+    })();
+    const derivPump = (async () => {
+      for await (const rec of feed.streamDerivatives(BINANCE_BTC, ["funding_rate"], ac.signal)) {
+        receivedDerivs.push(rec);
+      }
+    })();
+
+    await waitForCondition(() => feed.isConnected && stub.connections.length === 1);
+    await waitForCondition(() => stub.connections[0]!.subscriptions.size === 2);
+
+    // 1. Live bar A (rev 1) arrives at localNow = t0 + 10_000
+    stub.emitEvent(ch, hubAvailA1, makeTick(BINANCE_ID, t0, "95000.0", true, hubAvailA1));
+    stub.emitEvent(derivCh, hubAvailA1, {
+      instrumentId: BINANCE_ID,
+      kind: "funding_rate",
+      tsEvent: t0,
+      tsAvailable: hubAvailA1,
+      value: assertDecimalStr("0.0001"),
+    });
+    await waitForCondition(() => receivedBars.length === 1 && receivedDerivs.length === 1);
+    expect(receivedBars[0]!.tsAvailable).toBe(t0 + 10_000);
+    expect(receivedBars[0]!.bar.tsAvailable).toBe(t0 + 10_000);
+    expect(receivedBars[0]!.bar.sourceTsAvailable).toBe(hubAvailA1);
+    expect(receivedDerivs[0]!.tsAvailable).toBe(t0 + 10_000);
+    expect(receivedDerivs[0]!.sourceTsAvailable).toBe(hubAvailA1);
+
+    // 2. Live bar B (newer tsEvent) arrives at localNow = t1 + 10_000
+    localNow = t1 + 10_000;
+    stub.emitEvent(ch, hubAvailB1, makeTick(BINANCE_ID, t1, "95100.0", true, hubAvailB1));
+    await waitForCondition(() => receivedBars.length === 2);
+
+    // 3. Reconnect with seq_evicted backfill while WS recovery buffer delivers:
+    //    - exact duplicate of A rev 1 (must be deduplicated even though localNow is later!)
+    //    - late revision A rev 2 with higher sourceTsAvailable (must NOT be dropped by B's cursor!)
+    localNow = t1 + 20_000;
+    holdBackfill = true;
+    const firstConn = stub.connections[0]!;
+    stub.setEvictedThroughSeq(10);
+    firstConn.destroy();
+
+    await backfillStartedPromise;
+    await waitForCondition(
+      () => stub.connections.length === 1 && stub.connections[0] !== firstConn,
+    );
+    await waitForCondition(() => stub.connections[0]!.subscriptions.has(ch));
+
+    stub.emitEvent(ch, hubAvailA1, {
+      ...makeTick(BINANCE_ID, t0, "95000.0", true, hubAvailA1),
+      bar: { ...makeBar(BINANCE_ID, t0, "95000.0", true, hubAvailA1), revision: 1 },
+    });
+    stub.emitEvent(ch, hubAvailA2, {
+      ...makeTick(BINANCE_ID, t0, "95005.0", true, hubAvailA2),
+      bar: { ...makeBar(BINANCE_ID, t0, "95005.0", true, hubAvailA2), revision: 2 },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    releaseBackfill();
+    stub.connections[0]!.destroy();
+
+    await waitForCondition(() => receivedBars.length === 3);
+    expect(
+      receivedBars.map((tick) => [
+        tick.tsEvent,
+        tick.bar.close,
+        tick.bar.revision ?? 1,
+        tick.bar.sourceTsAvailable,
+        tick.bar.tsAvailable,
+      ]),
+    ).toEqual([
+      [t0, "95000.0", 1, hubAvailA1, t0 + 10_000],
+      [t1, "95100.0", 1, hubAvailB1, t1 + 10_000],
+      [t0, "95005.0", 2, hubAvailA2, t1 + 20_000],
+    ]);
+
+    ac.abort();
+    await Promise.allSettled([barPump, derivPump]);
+  });
 });

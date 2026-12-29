@@ -73,6 +73,7 @@ export class ViewingCacheStore {
         timeframe TEXT NOT NULL,
         ts_event INTEGER NOT NULL,
         ts_available INTEGER NOT NULL,
+        source_ts_available INTEGER,
         open TEXT NOT NULL,
         high TEXT NOT NULL,
         low TEXT NOT NULL,
@@ -98,6 +99,7 @@ export class ViewingCacheStore {
         granularity TEXT,
         ts_event INTEGER NOT NULL,
         ts_available INTEGER NOT NULL,
+        source_ts_available INTEGER,
         value TEXT NOT NULL,
         next_funding_ts INTEGER,
         funding_interval_hours INTEGER,
@@ -117,6 +119,8 @@ export class ViewingCacheStore {
         PRIMARY KEY (instrument_id, timeframe, start_ts)
       );
     `);
+    this.ensureColumn("viewing_bars", "source_ts_available", "INTEGER");
+    this.ensureColumn("viewing_derivatives", "source_ts_available", "INTEGER");
     this.ensureColumn("viewing_derivatives", "granularity", "TEXT");
     this.migrateViewingBarsAndCoverage();
   }
@@ -505,15 +509,15 @@ export class ViewingCacheStore {
       `,
       );
       const updateAvailStmt = this.db.prepare(
-        "UPDATE viewing_bars SET ts_available = ? WHERE row_id = ?",
+        "UPDATE viewing_bars SET ts_available = ?, source_ts_available = COALESCE(source_ts_available, ?) WHERE row_id = ?",
       );
       const insertStmt = this.db.prepare(
         `
         INSERT INTO viewing_bars (
-          instrument_id, timeframe, ts_event, ts_available,
+          instrument_id, timeframe, ts_event, ts_available, source_ts_available,
           open, high, low, close, volume, quote_volume,
           taker_buy_volume, taker_buy_quote_volume, is_closed, revision
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
       `,
       );
       rowId = this.upsertBarIdempotentInTx(
@@ -560,7 +564,7 @@ export class ViewingCacheStore {
       barPayloadSignatureFromDb(existing) === barPayloadSignatureFromRecord(parsed)
     ) {
       if (parsed.tsAvailable < existing.ts_available) {
-        updateAvailStmt.run(parsed.tsAvailable, existing.row_id);
+        updateAvailStmt.run(parsed.tsAvailable, parsed.sourceTsAvailable ?? null, existing.row_id);
       }
       return existing.row_id;
     }
@@ -570,6 +574,7 @@ export class ViewingCacheStore {
       parsed.timeframe,
       parsed.tsEvent,
       parsed.tsAvailable,
+      parsed.sourceTsAvailable ?? null,
       parsed.open,
       parsed.high,
       parsed.low,
@@ -607,15 +612,15 @@ export class ViewingCacheStore {
       `,
       );
       const updateAvailStmt = this.db.prepare(
-        "UPDATE viewing_bars SET ts_available = ? WHERE row_id = ?",
+        "UPDATE viewing_bars SET ts_available = ?, source_ts_available = COALESCE(source_ts_available, ?) WHERE row_id = ?",
       );
       const insertStmt = this.db.prepare(
         `
         INSERT INTO viewing_bars (
-          instrument_id, timeframe, ts_event, ts_available,
+          instrument_id, timeframe, ts_event, ts_available, source_ts_available,
           open, high, low, close, volume, quote_volume,
           taker_buy_volume, taker_buy_quote_volume, is_closed, revision
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
       `,
       );
       for (const parsed of parsedBars) {
@@ -651,9 +656,9 @@ export class ViewingCacheStore {
         .prepare(
           `
           INSERT INTO viewing_derivatives (
-            instrument_id, kind, granularity, ts_event, ts_available,
+            instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
             value, next_funding_ts, funding_interval_hours, revision
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
         )
         .run(
@@ -662,6 +667,7 @@ export class ViewingCacheStore {
           parsed.granularity ?? null,
           parsed.tsEvent,
           parsed.tsAvailable,
+          parsed.sourceTsAvailable ?? null,
           parsed.value,
           parsed.nextFundingTs ?? null,
           parsed.fundingIntervalHours ?? null,
@@ -683,9 +689,9 @@ export class ViewingCacheStore {
       const stmt = this.db.prepare(
         `
         INSERT INTO viewing_derivatives (
-          instrument_id, kind, granularity, ts_event, ts_available,
+          instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
           value, next_funding_ts, funding_interval_hours, revision
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       );
       for (const parsed of parsedRecords) {
@@ -695,6 +701,7 @@ export class ViewingCacheStore {
           parsed.granularity ?? null,
           parsed.tsEvent,
           parsed.tsAvailable,
+          parsed.sourceTsAvailable ?? null,
           parsed.value,
           parsed.nextFundingTs ?? null,
           parsed.fundingIntervalHours ?? null,
@@ -726,7 +733,7 @@ export class ViewingCacheStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, timeframe, ts_event, ts_available,
+        SELECT row_id, instrument_id, timeframe, ts_event, ts_available, source_ts_available,
                open, high, low, close, volume, quote_volume,
                taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM viewing_bars
@@ -742,7 +749,7 @@ export class ViewingCacheStore {
     const rows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available,
+        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM viewing_derivatives
         WHERE instrument_id = ? AND ts_available <= ?
@@ -771,7 +778,7 @@ export class ViewingCacheStore {
     const barRows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, timeframe, ts_event, ts_available,
+        SELECT row_id, instrument_id, timeframe, ts_event, ts_available, source_ts_available,
                open, high, low, close, volume, quote_volume,
                taker_buy_volume, taker_buy_quote_volume, is_closed, revision
         FROM viewing_bars
@@ -783,7 +790,7 @@ export class ViewingCacheStore {
     const derivRows = this.db
       .prepare(
         `
-        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available,
+        SELECT row_id, instrument_id, kind, granularity, ts_event, ts_available, source_ts_available,
                value, next_funding_ts, funding_interval_hours, revision
         FROM viewing_derivatives
         WHERE instrument_id = ?
@@ -917,6 +924,9 @@ function mapViewingBarRow(row: Record<string, unknown>): HotBarRow {
     timeframe: row.timeframe as Timeframe,
     tsEvent: row.ts_event,
     tsAvailable: row.ts_available,
+    ...(typeof row.source_ts_available === "number"
+      ? { sourceTsAvailable: row.source_ts_available }
+      : {}),
     open: row.open,
     high: row.high,
     low: row.low,
@@ -951,6 +961,9 @@ function mapViewingDerivativeRow(row: Record<string, unknown>): HotDerivativeRow
       : {}),
     tsEvent: row.ts_event,
     tsAvailable: row.ts_available,
+    ...(typeof row.source_ts_available === "number"
+      ? { sourceTsAvailable: row.source_ts_available }
+      : {}),
     value: row.value,
     ...(row.next_funding_ts !== null && row.next_funding_ts !== undefined
       ? { nextFundingTs: row.next_funding_ts }

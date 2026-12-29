@@ -347,30 +347,14 @@ describe("Binance 1m Official Monthly ZIP Archives (data.binance.vision)", () =>
     expect(secondBars).toHaveLength(2);
   });
 
-  it("rolls up complete Monday-anchored 1w and 3d bars from data.binance.vision 1d ZIPs when fapi is rate-limited", async () => {
+  it("returns empty degraded coverage for futures 1w/3d/1M when fapi fails without fabricating bars from Vision 1d ZIPs", async () => {
     const dataDir = makeTempDir();
     const catalog = new FileInstrumentCatalog(dataDir);
     const binancePerp = catalog.get("BINANCE:BTC-USDT-PERP")!;
 
-    // Monday 2025-10-20 through Sunday 2025-10-26 (complete 1w) + partial Mon 2025-10-27..Wed 2025-10-29
-    // Also includes complete 3d buckets inside those days (epoch-aligned 1970-01-02 + 3d*k)
-    const header =
-      "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore";
-    const lines = [header];
     const monStart = Date.UTC(2025, 9, 20, 0, 0, 0);
-    for (let i = 0; i < 10; i += 1) {
-      const dayTs = monStart + i * 86_400_000;
-      const open = String(80_000 + i * 100);
-      const high = String(80_500 + i * 100);
-      const low = String(79_500 + i * 100);
-      const close = String(80_050 + i * 100);
-      lines.push(
-        `${dayTs},${open},${high},${low},${close},10.0,${dayTs + 86_399_999},800000.0,100,6.0,480000.0,0`,
-      );
-    }
-    const oct1dZip = buildTestZip("BTCUSDT-1d-2025-10.csv", lines.join("\n"));
-    // Nov 2, 2025 -> Oct 2025 is a completed previous month covered by monthly ZIPs
     const nowTs = Date.UTC(2025, 10, 2, 12, 0, 0);
+    const visionCalls: string[] = [];
 
     const mockFetch: BinanceFetchLike = async (url) => {
       if (url.includes("/fapi/v1/klines")) {
@@ -385,36 +369,25 @@ describe("Binance 1m Official Monthly ZIP Archives (data.binance.vision)", () =>
           },
         };
       }
-      if (url === "https://data.binance.vision/data/futures/um/monthly/klines/BTCUSDT/1d/BTCUSDT-1d-2025-10.zip") {
-        return binaryResponse(oct1dZip);
+      if (url.startsWith("https://data.binance.vision/")) {
+        visionCalls.push(url);
       }
       return notFoundResponse();
     };
 
     const feed = new CcxtBinanceUsdmFeed({ fetchFn: mockFetch, now: () => nowTs });
-    const weekly = await feed.fetchHistoricalBars(binancePerp, "1w", {
-      sinceTs: monStart,
-      untilTs: nowTs,
-    });
-    expect(weekly).toHaveLength(1);
-    expect(weekly[0]!.tsEvent).toBe(monStart);
-    expect(weekly[0]!.open).toBe("80000");
-    expect(weekly[0]!.high).toBe("81100");
-    expect(weekly[0]!.low).toBe("79500");
-    expect(weekly[0]!.close).toBe("80650");
-    expect(weekly[0]!.volume).toBe("70");
-    expect(weekly[0]!.quoteVolume).toBe("5600000");
-    expect(weekly[0]!.takerBuyVolume).toBe("42");
-
-    const threeDay = await feed.fetchHistoricalBars(binancePerp, "3d", {
-      sinceTs: monStart,
-      untilTs: nowTs,
-    });
-    expect(threeDay.length).toBeGreaterThanOrEqual(2);
-    for (const bar of threeDay) {
-      expect(bar.timeframe).toBe("3d");
-      expect(bar.volume).toBe("30");
+    for (const tf of ["3d", "1w", "1M"] as const) {
+      const res = await feed.fetchHistoricalBarsWithMeta(binancePerp, tf, {
+        sinceTs: monStart,
+        untilTs: nowTs,
+      });
+      expect(res).toEqual({
+        bars: [],
+        coveredRanges: [],
+        degraded: true,
+      });
     }
+    expect(visionCalls).toHaveLength(0);
   });
 
   it("widens tail-limited Vision fallback behind today's unpublished UTC day for intraday 1m queries", async () => {

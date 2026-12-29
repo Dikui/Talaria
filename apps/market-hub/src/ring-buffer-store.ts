@@ -20,7 +20,7 @@ import {
   type Timeframe,
 } from "@talaria/types";
 
-export type BufferedEventKind = "bar" | "derivative" | "ticker";
+export type BufferedEventKind = "bar" | "derivative";
 
 export interface BufferedHubEventInput {
   readonly channel: string;
@@ -29,8 +29,6 @@ export interface BufferedHubEventInput {
   readonly tsEvent: number;
   readonly tsAvailable: number;
   readonly payload: unknown;
-  /** Optional ticker snapshots to upsert into `hub_latest_tickers` atomically. */
-  readonly tickerSnapshots?: readonly MarketTickerSnapshot[];
 }
 
 export interface BufferedHubEvent {
@@ -110,8 +108,9 @@ function rowToEvent(row: RawEventRow): BufferedHubEvent {
 }
 
 /**
- * 48-hour SQLite (WAL) + in-memory ring buffer storing replayable closed bars,
- * derivative records, and ticker snapshots keyed by `(hubBootId, seq)`.
+ * 48-hour SQLite (WAL) + in-memory ring buffer storing replayable closed bars and
+ * derivative records in `hub_events` keyed by `(hubBootId, seq)`.
+ * Ticker snapshots are transient fan-out events cached in `hub_latest_tickers` only.
  *
  * - Clean restarts preserve `hubBootId` and continue monotonic `seq`.
  * - A fresh or wiped database rotates a new `hubBootId`.
@@ -358,21 +357,6 @@ export class RingBufferStore {
         payloadJson,
       );
       this.setMetaStmt.run("head_seq", String(nextSeq));
-
-      if (input.tickerSnapshots && input.tickerSnapshots.length > 0) {
-        for (const snap of input.tickerSnapshots) {
-          if (snap.venue.toLowerCase() !== venueKey) {
-            continue;
-          }
-          this.upsertTickerStmt.run(
-            venueKey,
-            snap.instrumentId,
-            snap.tsEvent,
-            snap.tsAvailable,
-            JSON.stringify(snap),
-          );
-        }
-      }
       this.db.exec("COMMIT");
     } catch (err) {
       this.db.exec("ROLLBACK");
@@ -393,28 +377,6 @@ export class RingBufferStore {
     this.ring.push(record);
     if (this.ring.length > this.maxMemoryEvents) {
       this.ring.splice(0, this.ring.length - this.maxMemoryEvents);
-    }
-
-    if (input.tickerSnapshots && input.tickerSnapshots.length > 0) {
-      let bucket = this.latestTickersByVenue.get(venueKey);
-      if (!bucket) {
-        bucket = new Map();
-        this.latestTickersByVenue.set(venueKey, bucket);
-      }
-      let latestTs = this.latestTickersUpdatedTs.get(venueKey) ?? 0;
-      for (const snap of input.tickerSnapshots) {
-        if (snap.venue.toLowerCase() !== venueKey) {
-          continue;
-        }
-        const existing = bucket.get(snap.instrumentId);
-        if (!existing || snap.tsAvailable >= existing.tsAvailable) {
-          bucket.set(snap.instrumentId, snap);
-        }
-        if (snap.tsAvailable > latestTs) {
-          latestTs = snap.tsAvailable;
-        }
-      }
-      this.latestTickersUpdatedTs.set(venueKey, latestTs);
     }
 
     return record;

@@ -237,7 +237,7 @@ export class ManifestStore {
     readonly maxMinTsAvailable?: number;
   }): readonly ColdPartitionEntry[] {
     if (!this.db) return [];
-    const clauses: string[] = ["active = 1"];
+    const clauses: string[] = ["active = 1", "data_kind IN ('bars', 'derivatives')"];
     const params: (string | number)[] = [];
 
     if (filter?.dataKind !== undefined) {
@@ -307,7 +307,7 @@ export class ManifestStore {
         `
         SELECT DISTINCT instrument_id
         FROM cold_partitions
-        WHERE active = 1
+        WHERE active = 1 AND data_kind IN ('bars', 'derivatives')
         ORDER BY instrument_id ASC
       `,
       )
@@ -380,17 +380,17 @@ export class ManifestStore {
     }
     const sizeRow = this.db
       .prepare(
-        "SELECT COALESCE(SUM(file_size_bytes), 0) AS total_bytes FROM cold_partitions WHERE active = 1 AND instrument_id = ? AND file_size_bytes IS NOT NULL",
+        "SELECT COALESCE(SUM(file_size_bytes), 0) AS total_bytes FROM cold_partitions WHERE active = 1 AND data_kind IN ('bars', 'derivatives') AND instrument_id = ? AND file_size_bytes IS NOT NULL",
       )
       .get(instrumentId) as { total_bytes?: number } | undefined;
     const unknownFiles = this.db
       .prepare(
-        "SELECT partition_id, file_path FROM cold_partitions WHERE active = 1 AND instrument_id = ? AND file_size_bytes IS NULL",
+        "SELECT partition_id, file_path FROM cold_partitions WHERE active = 1 AND data_kind IN ('bars', 'derivatives') AND instrument_id = ? AND file_size_bytes IS NULL",
       )
       .all(instrumentId) as Array<{ partition_id: string; file_path: string }>;
     const files = this.db
       .prepare(
-        "SELECT file_path FROM cold_partitions WHERE active = 1 AND instrument_id = ?",
+        "SELECT file_path FROM cold_partitions WHERE active = 1 AND data_kind IN ('bars', 'derivatives') AND instrument_id = ?",
       )
       .all(instrumentId) as Array<{ file_path: string }>;
 

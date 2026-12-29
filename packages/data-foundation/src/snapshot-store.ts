@@ -102,15 +102,13 @@ function resolveFreezePluginContext(
   return undefined;
 }
 
-function canonicalPayloadHash(
-  view: PointInTimeView,
-  pluginContext?: readonly SnapshotPluginContextEntry[],
-): string {
-  const canonicalBars = view.bars.map((b) => ({
+function canonicalizeBar(b: BarRecord): Record<string, unknown> {
+  return {
     instrumentId: b.instrumentId,
     timeframe: b.timeframe,
     tsEvent: b.tsEvent,
     tsAvailable: b.tsAvailable,
+    ...(b.sourceTsAvailable !== undefined ? { sourceTsAvailable: b.sourceTsAvailable } : {}),
     open: b.open,
     high: b.high,
     low: b.low,
@@ -123,13 +121,69 @@ function canonicalPayloadHash(
       : {}),
     isClosed: b.isClosed,
     revision: b.revision ?? 1,
-  }));
+  };
+}
+
+function alignBarToStorageScales(
+  b: BarRecord,
+  priceScale: number,
+  qtyScale: number,
+  qScale: number,
+): BarRecord {
+  return {
+    ...b,
+    open: alignDecimalToScale(b.open, priceScale),
+    high: alignDecimalToScale(b.high, priceScale),
+    low: alignDecimalToScale(b.low, priceScale),
+    close: alignDecimalToScale(b.close, priceScale),
+    volume: alignDecimalToScale(b.volume, qtyScale),
+    ...(b.quoteVolume !== undefined
+      ? { quoteVolume: alignDecimalToScale(b.quoteVolume, qScale) }
+      : {}),
+    ...(b.takerBuyVolume !== undefined
+      ? { takerBuyVolume: alignDecimalToScale(b.takerBuyVolume, qtyScale) }
+      : {}),
+    ...(b.takerBuyQuoteVolume !== undefined
+      ? { takerBuyQuoteVolume: alignDecimalToScale(b.takerBuyQuoteVolume, qScale) }
+      : {}),
+  };
+}
+
+function normalizeExtraTimeframeBars(
+  raw: Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>> | undefined,
+  priceScale: number,
+  qtyScale: number,
+  qScale: number,
+): Readonly<Partial<Record<Timeframe, readonly BarRecord[]>>> | undefined {
+  if (!raw) {
+    return undefined;
+  }
+  const sortedKeys = (Object.keys(raw) as Timeframe[]).sort(compareStrings);
+  const out: Partial<Record<Timeframe, readonly BarRecord[]>> = {};
+  let hasAny = false;
+  for (const tf of sortedKeys) {
+    const bars = raw[tf];
+    if (!bars || bars.length === 0) {
+      continue;
+    }
+    out[tf] = bars.map((b) => alignBarToStorageScales(b, priceScale, qtyScale, qScale));
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
+}
+
+function canonicalPayloadHash(
+  view: PointInTimeView,
+  pluginContext?: readonly SnapshotPluginContextEntry[],
+): string {
+  const canonicalBars = view.bars.map(canonicalizeBar);
   const canonicalDerivs = view.derivatives.map((d) => ({
     instrumentId: d.instrumentId,
     kind: d.kind,
     ...(d.granularity !== undefined ? { granularity: d.granularity } : {}),
     tsEvent: d.tsEvent,
     tsAvailable: d.tsAvailable,
+    ...(d.sourceTsAvailable !== undefined ? { sourceTsAvailable: d.sourceTsAvailable } : {}),
     value: d.value,
     nextFundingTs: d.nextFundingTs ?? null,
     ...(d.fundingIntervalHours !== undefined
@@ -144,11 +198,30 @@ function canonicalPayloadHash(
     bars: canonicalBars,
     derivatives: canonicalDerivs,
   };
+  if (view.extraTimeframeBars) {
+    const extraKeys = (Object.keys(view.extraTimeframeBars) as Timeframe[]).sort(compareStrings);
+    const canonicalExtra: Record<string, unknown> = {};
+    for (const tf of extraKeys) {
+      const bars = view.extraTimeframeBars[tf];
+      if (!bars || bars.length === 0) {
+        continue;
+      }
+      canonicalExtra[tf] = bars.map(canonicalizeBar);
+    }
+    if (Object.keys(canonicalExtra).length > 0) {
+      payloadObj.extraTimeframeBars = canonicalExtra;
+    }
+  }
   if (pluginContext !== undefined) {
     payloadObj.pluginContext = normalizePluginContext(pluginContext);
   }
   return sha256Buffer(JSON.stringify(payloadObj));
 }
+
+const KNOWN_RETIRED_LEGACY_ROW_TYPES: ReadonlySet<string> = new Set([
+  "liquidation",
+  "orderbook_summary",
+]);
 
 export interface SnapshotStoreOptions {
   readonly readOnly?: boolean;
@@ -269,31 +342,28 @@ export class SnapshotStore {
 
     // Align decimals to exact Parquet storage scales before computing canonicalPayloadHash
     // so freeze and getVerified readback match byte-for-byte with zero SHA-256 mismatch.
-    const alignedBars: BarRecord[] = view.bars.map((b) => ({
-      ...b,
-      open: alignDecimalToScale(b.open, priceScale),
-      high: alignDecimalToScale(b.high, priceScale),
-      low: alignDecimalToScale(b.low, priceScale),
-      close: alignDecimalToScale(b.close, priceScale),
-      volume: alignDecimalToScale(b.volume, qtyScale),
-      ...(b.quoteVolume !== undefined
-        ? { quoteVolume: alignDecimalToScale(b.quoteVolume, qScale) }
-        : {}),
-      ...(b.takerBuyVolume !== undefined
-        ? { takerBuyVolume: alignDecimalToScale(b.takerBuyVolume, qtyScale) }
-        : {}),
-      ...(b.takerBuyQuoteVolume !== undefined
-        ? { takerBuyQuoteVolume: alignDecimalToScale(b.takerBuyQuoteVolume, qScale) }
-        : {}),
-    }));
+    const alignedBars: BarRecord[] = view.bars.map((b) =>
+      alignBarToStorageScales(b, priceScale, qtyScale, qScale),
+    );
     const alignedDerivs: DerivativeRecord[] = view.derivatives.map((d) => ({
       ...d,
       value: alignDecimalToScale(d.value, 12),
     }));
+    const alignedExtraTimeframeBars = normalizeExtraTimeframeBars(
+      freezeOptions?.extraTimeframeBars ?? view.extraTimeframeBars,
+      priceScale,
+      qtyScale,
+      qScale,
+    );
     const normalizedView: PointInTimeView = {
-      ...view,
+      instrument: view.instrument,
+      timeframe: view.timeframe,
+      cutoffTs: view.cutoffTs,
       bars: alignedBars,
       derivatives: alignedDerivs,
+      ...(alignedExtraTimeframeBars !== undefined
+        ? { extraTimeframeBars: alignedExtraTimeframeBars }
+        : {}),
     };
     const normalizedPluginContext = resolveFreezePluginContext(freezeOptions);
     const sha256 = canonicalPayloadHash(normalizedView, normalizedPluginContext);
@@ -308,6 +378,7 @@ export class SnapshotStore {
           kind VARCHAR,
           ts_event BIGINT,
           ts_available BIGINT,
+          source_ts_available BIGINT,
           open DECIMAL(18, ${priceScale}),
           high DECIMAL(18, ${priceScale}),
           low DECIMAL(18, ${priceScale}),
@@ -326,18 +397,18 @@ export class SnapshotStore {
       `);
       const stmt = await conn.prepare(`
         INSERT INTO snap_rows VALUES (
-          $1, $2, $3, $4, $5, $6, $7,
-          CAST($8 AS DECIMAL(18, ${priceScale})),
+          $1, $2, $3, $4, $5, $6, $7, $8,
           CAST($9 AS DECIMAL(18, ${priceScale})),
           CAST($10 AS DECIMAL(18, ${priceScale})),
           CAST($11 AS DECIMAL(18, ${priceScale})),
-          CAST($12 AS DECIMAL(18, ${qtyScale})),
-          CAST($13 AS DECIMAL(38, ${qScale})),
-          CAST($14 AS DECIMAL(18, ${qtyScale})),
-          CAST($15 AS DECIMAL(38, ${qScale})),
-          $16,
-          CAST($17 AS DECIMAL(38, 12)),
-          $18, $19, $20, $21
+          CAST($12 AS DECIMAL(18, ${priceScale})),
+          CAST($13 AS DECIMAL(18, ${qtyScale})),
+          CAST($14 AS DECIMAL(38, ${qScale})),
+          CAST($15 AS DECIMAL(18, ${qtyScale})),
+          CAST($16 AS DECIMAL(38, ${qScale})),
+          $17,
+          CAST($18 AS DECIMAL(38, 12)),
+          $19, $20, $21, $22
         )
       `);
       const bindNullRange = (fromIdx: number, toIdx: number): void => {
@@ -345,43 +416,55 @@ export class SnapshotStore {
           stmt.bindNull(idx);
         }
       };
+      const insertBarRow = async (
+        recordType: "bar" | "extra_bar",
+        seq: number,
+        bar: BarRecord,
+      ): Promise<void> => {
+        stmt.bindVarchar(1, recordType);
+        stmt.bindInteger(2, seq);
+        stmt.bindVarchar(3, bar.instrumentId);
+        stmt.bindVarchar(4, bar.timeframe);
+        stmt.bindNull(5);
+        stmt.bindBigInt(6, BigInt(bar.tsEvent));
+        stmt.bindBigInt(7, BigInt(bar.tsAvailable));
+        if (bar.sourceTsAvailable !== undefined) {
+          stmt.bindBigInt(8, BigInt(bar.sourceTsAvailable));
+        } else {
+          stmt.bindNull(8);
+        }
+        stmt.bindVarchar(9, bar.open);
+        stmt.bindVarchar(10, bar.high);
+        stmt.bindVarchar(11, bar.low);
+        stmt.bindVarchar(12, bar.close);
+        stmt.bindVarchar(13, bar.volume);
+        if (bar.quoteVolume !== undefined) {
+          stmt.bindVarchar(14, bar.quoteVolume);
+        } else {
+          stmt.bindNull(14);
+        }
+        if (bar.takerBuyVolume !== undefined) {
+          stmt.bindVarchar(15, bar.takerBuyVolume);
+        } else {
+          stmt.bindNull(15);
+        }
+        if (bar.takerBuyQuoteVolume !== undefined) {
+          stmt.bindVarchar(16, bar.takerBuyQuoteVolume);
+        } else {
+          stmt.bindNull(16);
+        }
+        stmt.bindBoolean(17, bar.isClosed);
+        bindNullRange(18, 20);
+        stmt.bindInteger(21, bar.revision ?? 1);
+        stmt.bindNull(22);
+        await stmt.run();
+        stmt.clearBindings();
+      };
       try {
         let seq = 0;
         for (const bar of normalizedView.bars) {
           seq += 1;
-          stmt.bindVarchar(1, "bar");
-          stmt.bindInteger(2, seq);
-          stmt.bindVarchar(3, bar.instrumentId);
-          stmt.bindVarchar(4, bar.timeframe);
-          stmt.bindNull(5);
-          stmt.bindBigInt(6, BigInt(bar.tsEvent));
-          stmt.bindBigInt(7, BigInt(bar.tsAvailable));
-          stmt.bindVarchar(8, bar.open);
-          stmt.bindVarchar(9, bar.high);
-          stmt.bindVarchar(10, bar.low);
-          stmt.bindVarchar(11, bar.close);
-          stmt.bindVarchar(12, bar.volume);
-          if (bar.quoteVolume !== undefined) {
-            stmt.bindVarchar(13, bar.quoteVolume);
-          } else {
-            stmt.bindNull(13);
-          }
-          if (bar.takerBuyVolume !== undefined) {
-            stmt.bindVarchar(14, bar.takerBuyVolume);
-          } else {
-            stmt.bindNull(14);
-          }
-          if (bar.takerBuyQuoteVolume !== undefined) {
-            stmt.bindVarchar(15, bar.takerBuyQuoteVolume);
-          } else {
-            stmt.bindNull(15);
-          }
-          stmt.bindBoolean(16, bar.isClosed);
-          bindNullRange(17, 19);
-          stmt.bindInteger(20, bar.revision ?? 1);
-          stmt.bindNull(21);
-          await stmt.run();
-          stmt.clearBindings();
+          await insertBarRow("bar", seq, bar);
         }
         for (const deriv of normalizedView.derivatives) {
           seq += 1;
@@ -392,26 +475,44 @@ export class SnapshotStore {
           stmt.bindVarchar(5, deriv.kind);
           stmt.bindBigInt(6, BigInt(deriv.tsEvent));
           stmt.bindBigInt(7, BigInt(deriv.tsAvailable));
-          bindNullRange(8, 16);
-          stmt.bindVarchar(17, deriv.value);
-          if (deriv.nextFundingTs !== undefined) {
-            stmt.bindBigInt(18, BigInt(deriv.nextFundingTs));
+          if (deriv.sourceTsAvailable !== undefined) {
+            stmt.bindBigInt(8, BigInt(deriv.sourceTsAvailable));
           } else {
-            stmt.bindNull(18);
+            stmt.bindNull(8);
           }
-          if (deriv.fundingIntervalHours !== undefined) {
-            stmt.bindInteger(19, deriv.fundingIntervalHours);
+          bindNullRange(9, 17);
+          stmt.bindVarchar(18, deriv.value);
+          if (deriv.nextFundingTs !== undefined) {
+            stmt.bindBigInt(19, BigInt(deriv.nextFundingTs));
           } else {
             stmt.bindNull(19);
           }
-          stmt.bindInteger(20, deriv.revision ?? 1);
-          if (deriv.granularity !== undefined) {
-            stmt.bindVarchar(21, deriv.granularity);
+          if (deriv.fundingIntervalHours !== undefined) {
+            stmt.bindInteger(20, deriv.fundingIntervalHours);
           } else {
-            stmt.bindNull(21);
+            stmt.bindNull(20);
+          }
+          stmt.bindInteger(21, deriv.revision ?? 1);
+          if (deriv.granularity !== undefined) {
+            stmt.bindVarchar(22, deriv.granularity);
+          } else {
+            stmt.bindNull(22);
           }
           await stmt.run();
           stmt.clearBindings();
+        }
+        if (normalizedView.extraTimeframeBars) {
+          const extraKeys = (Object.keys(normalizedView.extraTimeframeBars) as Timeframe[]).sort(
+            compareStrings,
+          );
+          for (const tf of extraKeys) {
+            const bars = normalizedView.extraTimeframeBars[tf];
+            if (!bars) continue;
+            for (const bar of bars) {
+              seq += 1;
+              await insertBarRow("extra_bar", seq, bar);
+            }
+          }
         }
       } finally {
         stmt.destroySync();
@@ -436,6 +537,16 @@ export class SnapshotStore {
       barCount: view.bars.length,
       derivativeCount: view.derivatives.length,
       parquetPath: relParquetPath,
+      ...(normalizedView.extraTimeframeBars !== undefined
+        ? {
+            extraTimeframeBarCounts: Object.fromEntries(
+              Object.entries(normalizedView.extraTimeframeBars).map(([tf, bars]) => [
+                tf,
+                bars?.length ?? 0,
+              ]),
+            ),
+          }
+        : {}),
       ...(normalizedPluginContext !== undefined ? { pluginContext: normalizedPluginContext } : {}),
     };
     writeFileSync(manifestPath, `${JSON.stringify(manifestPayload, null, 2)}\n`, "utf8");
@@ -612,7 +723,7 @@ export class SnapshotStore {
     const timeframe = row.timeframe as Timeframe;
     const cutoffTs = row.cutoff_ts as number;
 
-    const { bars, derivatives, ignoredLegacyRowCount } =
+    const { bars, derivatives, extraTimeframeBars, ignoredLegacyRowCount } =
       await this.session.withConnection(async (conn) => {
         const descRes = await conn.run(
           `DESCRIBE SELECT * FROM read_parquet(${sqlStringLiteral(absParquetPath)})`,
@@ -622,6 +733,9 @@ export class SnapshotStore {
         const granExpr = colNames.has("granularity")
           ? "CAST(granularity AS VARCHAR) AS granularity"
           : "CAST(NULL AS VARCHAR) AS granularity";
+        const srcTaExpr = colNames.has("source_ts_available")
+          ? "CAST(source_ts_available AS BIGINT) AS source_ts_available"
+          : "CAST(NULL AS BIGINT) AS source_ts_available";
         const res = await conn.run(`
           SELECT
             CAST(record_type AS VARCHAR) AS record_type,
@@ -632,6 +746,7 @@ export class SnapshotStore {
             ${granExpr},
             CAST(ts_event AS BIGINT) AS ts_event,
             CAST(ts_available AS BIGINT) AS ts_available,
+            ${srcTaExpr},
             CAST(open AS VARCHAR) AS open,
             CAST(high AS VARCHAR) AS high,
             CAST(low AS VARCHAR) AS low,
@@ -651,6 +766,7 @@ export class SnapshotStore {
         const rows = await res.getRowObjectsJS();
         const loadedBars: BarRecord[] = [];
         const loadedDerivs: DerivativeRecord[] = [];
+        const extraByTf = new Map<Timeframe, BarRecord[]>();
         let ignoredCount = 0;
 
         for (const item of rows) {
@@ -658,13 +774,36 @@ export class SnapshotStore {
             loadedBars.push(mapDuckBarRow(item, "snap.bar"));
           } else if (item.record_type === "derivative") {
             loadedDerivs.push(mapDuckDerivativeRow(item, "deriv_value", "snap.deriv"));
-          } else {
+          } else if (item.record_type === "extra_bar") {
+            const extraBar = mapDuckBarRow(item, "snap.extraBar");
+            let list = extraByTf.get(extraBar.timeframe);
+            if (!list) {
+              list = [];
+              extraByTf.set(extraBar.timeframe, list);
+            }
+            list.push(extraBar);
+          } else if (
+            typeof item.record_type === "string" &&
+            KNOWN_RETIRED_LEGACY_ROW_TYPES.has(item.record_type)
+          ) {
             ignoredCount += 1;
+          } else {
+            throw new Error(
+              `Unknown snapshot record_type "${String(item.record_type)}" in ${snapshotId}`,
+            );
+          }
+        }
+        let loadedExtra: Partial<Record<Timeframe, readonly BarRecord[]>> | undefined;
+        if (extraByTf.size > 0) {
+          loadedExtra = {};
+          for (const tf of Array.from(extraByTf.keys()).sort(compareStrings)) {
+            loadedExtra[tf] = extraByTf.get(tf)!;
           }
         }
         return {
           bars: loadedBars,
           derivatives: loadedDerivs,
+          extraTimeframeBars: loadedExtra,
           ignoredLegacyRowCount: ignoredCount,
         };
       });
@@ -675,6 +814,7 @@ export class SnapshotStore {
       cutoffTs,
       bars,
       derivatives,
+      ...(extraTimeframeBars !== undefined ? { extraTimeframeBars } : {}),
     };
 
     let pluginContext: SnapshotPluginContextEntry[] | undefined;

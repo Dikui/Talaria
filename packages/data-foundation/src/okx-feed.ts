@@ -179,7 +179,7 @@ export interface CcxtOkxFeedOptions {
   readonly okxRateLimitBackoffMs?: number;
 }
 
-const OKX_BAR_PARAM_MAP: Readonly<Record<Timeframe, string>> = {
+const OKX_BAR_PARAM_MAP: Readonly<Partial<Record<Timeframe, string>>> = {
   "1m": "1m",
   "3m": "3m",
   "5m": "5m",
@@ -189,7 +189,6 @@ const OKX_BAR_PARAM_MAP: Readonly<Record<Timeframe, string>> = {
   "2h": "2H",
   "4h": "4H",
   "6h": "6Hutc",
-  "8h": "4H", // OKX has no native 8H candle; 4H fallback when REST raw is used
   "12h": "12Hutc",
   "1d": "1Dutc",
   "3d": "3Dutc",
@@ -949,92 +948,19 @@ export class CcxtOkxFeed implements MarketFeed {
     }
 
     if (timeframe === "8h") {
-      const eightHourMs = timeframeToMs("8h");
-      const alignedSince =
-        options.sinceTs !== undefined
-          ? Math.floor(options.sinceTs / eightHourMs) * eightHourMs
-          : undefined;
-      const limit4h = options.limit !== undefined ? options.limit * 2 + 2 : undefined;
-      const res4h = await this.fetchHistoricalBarsWithMeta(instrument, "4h", {
-        ...(alignedSince !== undefined ? { sinceTs: alignedSince } : {}),
-        ...(options.untilTs !== undefined ? { untilTs: options.untilTs } : {}),
-        ...(limit4h !== undefined ? { limit: limit4h } : {}),
-      });
-      const fetchTs = this.now();
-      const buckets = new Map<number, BarRecord[]>();
-      for (const bar of res4h.bars) {
-        if (!bar.isClosed) continue;
-        const bucketTs = Math.floor(bar.tsEvent / eightHourMs) * eightHourMs;
-        let list = buckets.get(bucketTs);
-        if (!list) {
-          list = [];
-          buckets.set(bucketTs, list);
-        }
-        list.push(bar);
-      }
-      const out: BarRecord[] = [];
-      const fourHourMs = timeframeToMs("4h");
-      for (const [bucketTs, list] of buckets) {
-        if (barCloseTs(bucketTs, "8h") > fetchTs) continue;
-        if (options.sinceTs !== undefined && bucketTs < options.sinceTs) continue;
-        if (options.untilTs !== undefined && bucketTs > options.untilTs) continue;
-        list.sort((a, b) => a.tsEvent - b.tsEvent);
-        const unique = list.filter(
-          (item, idx, arr) => idx === 0 || item.tsEvent !== arr[idx - 1]!.tsEvent,
-        );
-        if (unique.length !== 2) continue;
-        const b0 = unique[0]!;
-        const b1 = unique[1]!;
-        if (b1.tsEvent !== b0.tsEvent + fourHourMs) continue;
-        const quoteVol =
-          b0.quoteVolume !== undefined && b1.quoteVolume !== undefined
-            ? addExchangeDecimal(b0.quoteVolume, b1.quoteVolume)
-            : undefined;
-        out.push(
-          BarRecordSchema.parse({
-            instrumentId: instrument.instrumentId,
-            timeframe: "8h",
-            tsEvent: bucketTs,
-            tsAvailable: fetchTs,
-            open: b0.open,
-            high: cmpDec(b0.high, b1.high) >= 0 ? b0.high : b1.high,
-            low: cmpDec(b0.low, b1.low) <= 0 ? b0.low : b1.low,
-            close: b1.close,
-            volume: addExchangeDecimal(b0.volume, b1.volume),
-            ...(quoteVol !== undefined ? { quoteVolume: quoteVol } : {}),
-            isClosed: true,
-          }),
-        );
-      }
-      out.sort((a, b) => a.tsEvent - b.tsEvent);
-      const result =
-        options.limit !== undefined && out.length > options.limit
-          ? out.slice(out.length - options.limit)
-          : out;
-      if (res4h.degraded) {
-        return {
-          bars: result,
-          coveredRanges: deriveCoverageFromBars(result),
-          degraded: true,
-        };
-      }
-      const untilBound = options.untilTs ?? fetchTs;
-      const coveredEndTs = computeEligibleClosedEndTs(untilBound, fetchTs, "8h");
-      const hitLimit = options.limit !== undefined && out.length >= options.limit;
-      let coveredRanges: readonly BarCoverageInterval[];
-      if (!hitLimit && options.sinceTs !== undefined && options.sinceTs < coveredEndTs) {
-        coveredRanges = [{ startTs: options.sinceTs, endTs: coveredEndTs }];
-      } else if (result.length > 0 && result[0]!.tsEvent < coveredEndTs) {
-        coveredRanges = [{ startTs: result[0]!.tsEvent, endTs: coveredEndTs }];
-      } else {
-        coveredRanges = deriveCoverageFromBars(result);
-      }
-      return { bars: result, coveredRanges, degraded: false };
+      throw new Error(
+        `OKX does not natively support timeframe "8h" (OKX_DATA_CAPABILITY); local synthesis from 4h is disabled.`,
+      );
     }
 
     const initialFetchTs = this.now();
     const instId = toOkxInstId(instrument);
-    const okxBar = OKX_BAR_PARAM_MAP[timeframe] ?? "1m";
+    const okxBar = OKX_BAR_PARAM_MAP[timeframe];
+    if (!okxBar) {
+      throw new Error(
+        `OKX does not natively support timeframe "${timeframe}" (OKX_DATA_CAPABILITY).`,
+      );
+    }
     const initialUntilBound = options.untilTs ?? initialFetchTs;
     const sinceBound = options.sinceTs;
     const maxPages = options.limit ? Math.max(1, Math.ceil(options.limit / 100) + 1) : 200;
@@ -1504,7 +1430,7 @@ export class CcxtOkxFeed implements MarketFeed {
         : explicitTf !== undefined && explicitTf !== "8h"
           ? explicitTf
           : null;
-    const candleBar = candleTf !== null ? OKX_BAR_PARAM_MAP[candleTf] : null;
+    const candleBar = candleTf !== null ? (OKX_BAR_PARAM_MAP[candleTf] ?? null) : null;
 
     if ((needMark || needIndex) && candleTf !== null && candleBar !== null) {
       derivGroupTasks.push(async () => {
@@ -1923,6 +1849,11 @@ export class CcxtOkxFeed implements MarketFeed {
     signal?: AbortSignal,
     _callbacks?: import("./market-feed.js").BarStreamCallbacks,
   ): AsyncIterable<MarketTickEvent> {
+    if (timeframe === "8h") {
+      throw new Error(
+        `OKX does not natively support timeframe "8h" (OKX_DATA_CAPABILITY); local synthesis from 4h is disabled.`,
+      );
+    }
     if (signal?.aborted || this.closed) return;
     const ws = this.getWs();
     const controller = new AbortController();
