@@ -457,6 +457,26 @@ export class HotStore {
     return rows.map((row) => mapHotBarRow(row));
   }
 
+  readBarsAtEvent(
+    instrumentId: string,
+    timeframe: Timeframe,
+    tsEvent: number,
+  ): readonly HotBarRow[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT row_id, instrument_id, timeframe, ts_event, ts_available, source_ts_available,
+               open, high, low, close, volume, quote_volume,
+               taker_buy_volume, taker_buy_quote_volume, is_closed, revision
+        FROM hot_bars
+        WHERE instrument_id = ? AND timeframe = ? AND ts_event = ?
+        ORDER BY row_id ASC
+      `,
+      )
+      .all(instrumentId, timeframe, tsEvent) as Record<string, unknown>[];
+    return rows.map((row) => mapHotBarRow(row));
+  }
+
   readDerivativesForQuery(
     instrumentId: string,
     cutoffTs: number,

@@ -989,6 +989,51 @@ export class ColdStore {
     };
   }
 
+  async readBarsAtEvent(
+    instrument: Instrument,
+    timeframe: Timeframe,
+    tsEvent: number,
+    barPartitions: readonly ColdPartitionEntry[],
+  ): Promise<readonly BarRecord[]> {
+    if (!Number.isSafeInteger(tsEvent)) {
+      throw new RangeError(`Expected safe integer tsEvent, got: ${tsEvent}`);
+    }
+    const candidates = barPartitions.filter(
+      (p) => p.minTsEvent <= tsEvent && p.maxTsEvent >= tsEvent,
+    );
+    if (candidates.length === 0) {
+      return [];
+    }
+    const parquetFilesSql = candidates
+      .map((p) => sqlStringLiteral(resolvePathInsideRoot(this.dataDir, p.filePath)))
+      .join(", ");
+    const instLiteral = sqlStringLiteral(instrument.instrumentId);
+    const tfLiteral = sqlStringLiteral(timeframe);
+    return this.session.withConnection(async (conn) => {
+      const res = await conn.run(`
+        SELECT
+          instrument_id, timeframe, ts_event, ts_available, source_ts_available,
+          CAST(open AS VARCHAR) AS open,
+          CAST(high AS VARCHAR) AS high,
+          CAST(low AS VARCHAR) AS low,
+          CAST(close AS VARCHAR) AS close,
+          CAST(volume AS VARCHAR) AS volume,
+          CAST(quote_volume AS VARCHAR) AS quote_volume,
+          CAST(taker_buy_volume AS VARCHAR) AS taker_buy_volume,
+          CAST(taker_buy_quote_volume AS VARCHAR) AS taker_buy_quote_volume,
+          is_closed,
+          revision
+        FROM read_parquet([${parquetFilesSql}], union_by_name = true)
+        WHERE instrument_id = ${instLiteral}
+          AND timeframe = ${tfLiteral}
+          AND ts_event = ${tsEvent}
+        ORDER BY ts_available ASC, revision ASC
+      `);
+      const rows = await res.getRowObjectsJS();
+      return rows.map((row) => mapDuckBarRow(row, "bar"));
+    });
+  }
+
   private async loadPitBarsFromPartitions(
     conn: DuckDBConnection,
     options: Omit<PitQueryOptions, "limitBars"> & {

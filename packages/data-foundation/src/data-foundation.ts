@@ -205,6 +205,48 @@ const RECONNECT_STORM_WINDOW_MS = 300_000;
 const RECONNECT_STORM_THRESHOLD = 5;
 const TRANSIENT_RECONNECT_SUPPRESS_MS = 10_000;
 
+interface BarVersionWatermark {
+  readonly tsAvailable: number;
+  readonly sourceTsAvailable?: number;
+  readonly revision: number;
+}
+
+function toBarVersion(bar: BarRecord): BarVersionWatermark {
+  return {
+    tsAvailable: bar.tsAvailable,
+    ...(bar.sourceTsAvailable !== undefined
+      ? { sourceTsAvailable: bar.sourceTsAvailable }
+      : {}),
+    revision: bar.revision ?? 1,
+  };
+}
+
+function compareBarVersion(a: BarVersionWatermark, b: BarVersionWatermark): number {
+  if (a.sourceTsAvailable !== undefined && b.sourceTsAvailable !== undefined) {
+    if (a.sourceTsAvailable !== b.sourceTsAvailable) {
+      return a.sourceTsAvailable - b.sourceTsAvailable;
+    }
+    return a.revision - b.revision;
+  }
+  if (a.tsAvailable !== b.tsAvailable) {
+    return a.tsAvailable - b.tsAvailable;
+  }
+  return a.revision - b.revision;
+}
+
+function barPayloadSignature(bar: BarRecord): string {
+  return [
+    normalizeDecimalStr(bar.open),
+    normalizeDecimalStr(bar.high),
+    normalizeDecimalStr(bar.low),
+    normalizeDecimalStr(bar.close),
+    normalizeDecimalStr(bar.volume),
+    bar.quoteVolume !== undefined ? normalizeDecimalStr(bar.quoteVolume) : "",
+    bar.takerBuyVolume !== undefined ? normalizeDecimalStr(bar.takerBuyVolume) : "",
+    bar.takerBuyQuoteVolume !== undefined ? normalizeDecimalStr(bar.takerBuyQuoteVolume) : "",
+  ].join("|");
+}
+
 export interface BarsBackfilledNotification {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
@@ -3654,6 +3696,57 @@ export class TalariaDataFoundation implements DataFoundation {
     return Math.max(hotMax, coldMax);
   }
 
+  private async lookupLatestStoredBar(
+    instrumentId: string,
+    timeframe: Timeframe,
+    tsEvent: number,
+    archived: boolean,
+  ): Promise<BarRecord | null> {
+    const candidates: BarRecord[] = [];
+    for (const row of this.viewingCache.readBarsAtEvent(instrumentId, timeframe, tsEvent)) {
+      candidates.push(row.bar);
+    }
+    if (archived) {
+      for (const row of this.hotStore.readBarsAtEvent(instrumentId, timeframe, tsEvent)) {
+        candidates.push(row.bar);
+      }
+      const instrument = this.tryResolveInstrument(instrumentId);
+      if (instrument) {
+        const overlappingPartitions = this.manifestStore
+          .listActivePartitions({
+            dataKind: "bars",
+            instrumentId,
+            subKey: timeframe,
+          })
+          .filter((p) => p.minTsEvent <= tsEvent && p.maxTsEvent >= tsEvent);
+        if (overlappingPartitions.length > 0) {
+          this.activeColdQueryCount += 1;
+          try {
+            const coldBars = await this.coldStore.readBarsAtEvent(
+              instrument,
+              timeframe,
+              tsEvent,
+              overlappingPartitions,
+            );
+            candidates.push(...coldBars);
+          } finally {
+            this.activeColdQueryCount = Math.max(0, this.activeColdQueryCount - 1);
+            if (this.activeColdQueryCount === 0) {
+              this.drainPendingUnlinkPaths();
+            }
+          }
+        }
+      }
+    }
+    let latest: BarRecord | null = null;
+    for (const candidate of candidates) {
+      if (!latest || compareBarVersion(toBarVersion(candidate), toBarVersion(latest)) >= 0) {
+        latest = candidate;
+      }
+    }
+    return latest;
+  }
+
   private computeViewingWindowSince(
     nowTs: number,
     timeframe: Timeframe,
@@ -5130,33 +5223,6 @@ export class TalariaDataFoundation implements DataFoundation {
             let gapCount = 0;
             type GapWindow = { sinceTs: number; untilTs: number; barsOnly: boolean };
             const pendingGapWindows: GapWindow[] = [];
-            type BarVersionWatermark = {
-              readonly tsAvailable: number;
-              readonly sourceTsAvailable?: number;
-              readonly revision: number;
-            };
-            const toBarVersion = (bar: BarRecord): BarVersionWatermark => ({
-              tsAvailable: bar.tsAvailable,
-              ...(bar.sourceTsAvailable !== undefined
-                ? { sourceTsAvailable: bar.sourceTsAvailable }
-                : {}),
-              revision: bar.revision ?? 1,
-            });
-            const compareBarVersion = (
-              a: BarVersionWatermark,
-              b: BarVersionWatermark,
-            ): number => {
-              if (a.sourceTsAvailable !== undefined && b.sourceTsAvailable !== undefined) {
-                if (a.sourceTsAvailable !== b.sourceTsAvailable) {
-                  return a.sourceTsAvailable - b.sourceTsAvailable;
-                }
-                return a.revision - b.revision;
-              }
-              if (a.tsAvailable !== b.tsAvailable) {
-                return a.tsAvailable - b.tsAvailable;
-              }
-              return a.revision - b.revision;
-            };
             const barRevisionKey = (bar: BarRecord): string =>
               `${bar.tsEvent}|${bar.sourceTsAvailable ?? bar.tsAvailable}|${bar.revision ?? 1}`;
             const deferredClosedBars = new Map<string, BarRecord>();
@@ -5193,15 +5259,43 @@ export class TalariaDataFoundation implements DataFoundation {
                 }
               }
             };
-            const shouldAcceptClosedBar = (bar: BarRecord): boolean => {
+            const resolveClosedBarForAccept = async (
+              bar: BarRecord,
+            ): Promise<BarRecord | null> => {
               const prev = persistedByEvent.get(bar.tsEvent);
               if (prev) {
-                return compareBarVersion(toBarVersion(bar), prev) > 0;
+                return compareBarVersion(toBarVersion(bar), prev) > 0 ? bar : null;
               }
-              if (bar.tsEvent <= lastClosedTsEvent) {
-                return (bar.revision ?? 1) > 1;
+              if (bar.tsEvent <= lastClosedTsEvent && (bar.revision ?? 1) <= 1) {
+                const stored = await self.lookupLatestStoredBar(
+                  instrumentId,
+                  timeframe,
+                  bar.tsEvent,
+                  shouldWriteArchive(),
+                );
+                if (!stored) {
+                  return bar;
+                }
+                const hasNewerSourceTs =
+                  bar.sourceTsAvailable !== undefined &&
+                  stored.sourceTsAvailable !== undefined &&
+                  bar.sourceTsAvailable > stored.sourceTsAvailable;
+                const hasOlderSourceTs =
+                  bar.sourceTsAvailable !== undefined &&
+                  stored.sourceTsAvailable !== undefined &&
+                  bar.sourceTsAvailable < stored.sourceTsAvailable;
+                if (hasOlderSourceTs) {
+                  return null;
+                }
+                const hasNewerTsAvailable = bar.tsAvailable > stored.tsAvailable;
+                const hasPayloadChange = barPayloadSignature(bar) !== barPayloadSignature(stored);
+                if (!hasNewerSourceTs && !hasNewerTsAvailable && !hasPayloadChange) {
+                  return null;
+                }
+                const nextRevision = Math.max((stored.revision ?? 1) + 1, bar.revision ?? 1);
+                return { ...bar, revision: nextRevision };
               }
-              return true;
+              return bar;
             };
             const compareDeferredEntries = (a: BarRecord, b: BarRecord): number =>
               a.tsEvent - b.tsEvent || compareBarVersion(toBarVersion(a), toBarVersion(b));
@@ -5209,7 +5303,7 @@ export class TalariaDataFoundation implements DataFoundation {
               Array.from(deferredClosedBars.entries())
                 .sort(([, a], [, b]) => compareDeferredEntries(a, b))
                 .map(([entryKey]) => entryKey);
-            const MAX_DEFERRED_CLOSED_BARS = 128;
+            const MAX_DEFERRED_CLOSED_BARS = DEFAULT_MAX_GAP_BARS;
             let gapRetryTimer: ReturnType<typeof setTimeout> | null = null;
             let gapRetryAttempt = 0;
             let rateLimitRetryCount = 0;
@@ -5219,6 +5313,8 @@ export class TalariaDataFoundation implements DataFoundation {
             let gapBackfillAccessBlocked = false;
             let gapBackfillAccessBlockedMessage: string | undefined;
             let deferredPersistAnomalyActive = false;
+            let deferredOverflowAnomalyActive = false;
+            let deferredQueueVersion = 0;
             let inBackoff = false;
             let receivedTickInAttempt = false;
             let markedStaleInAttempt = false;
@@ -5277,6 +5373,24 @@ export class TalariaDataFoundation implements DataFoundation {
                 streamKey: key,
                 ts: self.now(),
                 reason: "deferred_persist_succeeded",
+              });
+            };
+
+            const resolveDeferredOverflowAnomalyIfActive = (): void => {
+              if (!deferredOverflowAnomalyActive) {
+                return;
+              }
+              deferredOverflowAnomalyActive = false;
+              const venue =
+                self.tryResolveInstrument(instrumentId)?.venue ??
+                extractVenueFromInstrumentId(instrumentId);
+              self.health.resolveAnomaly({
+                code: "STORAGE_DEFERRED_BAR_OVERFLOW",
+                ...(venue !== undefined ? { venue } : {}),
+                instrumentId,
+                streamKey: key,
+                ts: self.now(),
+                reason: "deferred_queue_drained",
               });
             };
 
@@ -5449,15 +5563,72 @@ export class TalariaDataFoundation implements DataFoundation {
               gapRetryTimer.unref?.();
             };
 
-            const queueDeferredClosedBar = (bar: BarRecord): void => {
-              if (!shouldAcceptClosedBar(bar)) {
+            const retainEvictedDeferredBar = (evictedBar: BarRecord): void => {
+              const venue =
+                self.tryResolveInstrument(instrumentId)?.venue ??
+                extractVenueFromInstrumentId(instrumentId);
+              if (shouldWriteArchive()) {
+                const targetTs = Math.max(
+                  evictedBar.tsEvent,
+                  pendingGapWindows[pendingGapWindows.length - 1]?.untilTs ?? evictedBar.tsEvent,
+                );
+                const { clampedStart, bridgeJobRange } = self.computeGapBridgeBounds(
+                  evictedBar.tsEvent,
+                  targetTs,
+                  timeframe,
+                );
+                if (bridgeJobRange) {
+                  gapCount += 1;
+                  void self.enqueueGapBridgeJob(
+                    instrument,
+                    timeframe,
+                    bridgeJobRange.startTs,
+                    bridgeJobRange.endTs,
+                  );
+                }
+                if (evictedBar.tsEvent >= clampedStart) {
+                  enqueuePendingGapWindow(evictedBar.tsEvent, evictedBar.tsEvent);
+                }
+              } else {
+                enqueuePendingGapWindow(evictedBar.tsEvent, evictedBar.tsEvent);
+              }
+              deferredOverflowAnomalyActive = true;
+              self.health.reportAnomaly({
+                code: "STORAGE_DEFERRED_BAR_OVERFLOW",
+                category: "storage",
+                severity: "warn",
+                transient: false,
+                sourceLayer: "data-foundation",
+                ...(venue !== undefined ? { venue } : {}),
+                instrumentId,
+                streamKey: key,
+                ts: self.now(),
+                message: `Deferred closed-bar queue exceeded ${MAX_DEFERRED_CLOSED_BARS} entries for ${key}; expanding gap-heal bounds to cover tsEvent=${evictedBar.tsEvent}`,
+                metadata: {
+                  componentId: `storage:${key}`,
+                  evictedTsEvent: evictedBar.tsEvent,
+                  evictedRevision: evictedBar.revision ?? 1,
+                  maxDeferredBars: MAX_DEFERRED_CLOSED_BARS,
+                  deferredCount: deferredClosedBars.size,
+                },
+              });
+            };
+
+            const queueDeferredClosedBar = async (bar: BarRecord): Promise<void> => {
+              const acceptedBar = await resolveClosedBarForAccept(bar);
+              if (!acceptedBar || !isChannelActive()) {
                 return;
               }
-              deferredClosedBars.set(barRevisionKey(bar), bar);
+              deferredClosedBars.set(barRevisionKey(acceptedBar), acceptedBar);
+              deferredQueueVersion += 1;
               while (deferredClosedBars.size > MAX_DEFERRED_CLOSED_BARS) {
                 const oldestKey = sortedDeferredKeys()[0];
                 if (oldestKey === undefined) break;
+                const evictedBar = deferredClosedBars.get(oldestKey);
                 deferredClosedBars.delete(oldestKey);
+                if (evictedBar) {
+                  retainEvictedDeferredBar(evictedBar);
+                }
               }
             };
 
@@ -5471,16 +5642,31 @@ export class TalariaDataFoundation implements DataFoundation {
               let enqueuedNewGap = false;
               let persistFailed = false;
               let errorMessage: string | undefined;
+              let orderedKeys: string[] = [];
+              let orderedIdx = 0;
+              let observedVersion = -1;
               while (
                 deferredClosedBars.size > 0 &&
                 pendingGapWindows.length === 0 &&
                 isChannelActive() &&
                 !gapBackfillAccessBlocked
               ) {
-                const nextKey = sortedDeferredKeys()[0]!;
-                const bar = deferredClosedBars.get(nextKey)!;
+                if (observedVersion !== deferredQueueVersion || orderedIdx >= orderedKeys.length) {
+                  orderedKeys = sortedDeferredKeys();
+                  orderedIdx = 0;
+                  observedVersion = deferredQueueVersion;
+                }
+                const nextKey = orderedKeys[orderedIdx++]!;
+                const bar = deferredClosedBars.get(nextKey);
+                if (!bar) {
+                  continue;
+                }
                 const nextTs = bar.tsEvent;
-                if (!shouldAcceptClosedBar(bar)) {
+                const acceptedBar = await resolveClosedBarForAccept(bar);
+                if (!isChannelActive() || gapBackfillAccessBlocked) {
+                  return { enqueuedNewGap: false, persistFailed: false };
+                }
+                if (!acceptedBar) {
                   deferredClosedBars.delete(nextKey);
                   continue;
                 }
@@ -5525,7 +5711,10 @@ export class TalariaDataFoundation implements DataFoundation {
                   }
                 }
                 try {
-                  await self.persistClosedBarForTier(bar, shouldWriteArchive() ? "hot" : "viewing");
+                  await self.persistClosedBarForTier(
+                    acceptedBar,
+                    shouldWriteArchive() ? "hot" : "viewing",
+                  );
                 } catch (error) {
                   persistFailed = true;
                   errorMessage = error instanceof Error ? error.message : String(error);
@@ -5533,7 +5722,7 @@ export class TalariaDataFoundation implements DataFoundation {
                   break;
                 }
                 deferredClosedBars.delete(nextKey);
-                recordPersistedBarWatermark(bar);
+                recordPersistedBarWatermark(acceptedBar);
                 if (!isChannelActive() || gapBackfillAccessBlocked) {
                   return { enqueuedNewGap: false, persistFailed: false };
                 }
@@ -5543,6 +5732,9 @@ export class TalariaDataFoundation implements DataFoundation {
               }
               if (!persistFailed && deferredClosedBars.size === 0) {
                 resolveDeferredPersistAnomalyIfActive();
+                if (pendingGapWindows.length === 0) {
+                  resolveDeferredOverflowAnomalyIfActive();
+                }
               }
               return {
                 enqueuedNewGap,
@@ -5755,6 +5947,9 @@ export class TalariaDataFoundation implements DataFoundation {
                   return;
                 }
                 if (pendingGapWindows.length === 0 && !drainPersistFailed) {
+                  if (deferredClosedBars.size === 0) {
+                    resolveDeferredOverflowAnomalyIfActive();
+                  }
                   gapRetryAttempt = 0;
                   rateLimitRetryCount = 0;
                   clearGapRetryTimer();
@@ -6188,19 +6383,37 @@ export class TalariaDataFoundation implements DataFoundation {
                         // so no sandwich gaps enter hot/viewing/cold stores; live ticks continue flowing.
                       } else if (hasGapAhead) {
                         const parsedClosedBar = BarRecordSchema.parse(tick.bar);
-                        queueDeferredClosedBar(parsedClosedBar);
+                        await queueDeferredClosedBar(parsedClosedBar);
+                        if (!isChannelActive() || attemptController.signal.aborted) {
+                          break;
+                        }
                         void enqueueGapAndFlush(tick.tsEvent).catch(reportDeferredPersistError);
                       } else if (pendingGapWindows.length > 0) {
                         const parsedClosedBar = BarRecordSchema.parse(tick.bar);
-                        queueDeferredClosedBar(parsedClosedBar);
+                        await queueDeferredClosedBar(parsedClosedBar);
+                        if (!isChannelActive() || attemptController.signal.aborted) {
+                          break;
+                        }
                         void flushPendingGaps().catch(reportDeferredPersistError);
                       } else {
                         const parsedClosedBar = BarRecordSchema.parse(tick.bar);
+                        const acceptedBar =
+                          parsedClosedBar.tsEvent <= lastClosedTsEvent &&
+                          !persistedByEvent.has(parsedClosedBar.tsEvent) &&
+                          (parsedClosedBar.revision ?? 1) <= 1
+                            ? await resolveClosedBarForAccept(parsedClosedBar)
+                            : parsedClosedBar;
+                        if (!isChannelActive() || attemptController.signal.aborted) {
+                          break;
+                        }
+                        if (!acceptedBar) {
+                          continue;
+                        }
                         await self.persistClosedBarForTier(
-                          parsedClosedBar,
+                          acceptedBar,
                           shouldWriteArchive() ? "hot" : "viewing",
                         );
-                        recordPersistedBarWatermark(parsedClosedBar);
+                        recordPersistedBarWatermark(acceptedBar);
                         if (!isChannelActive() || attemptController.signal.aborted) {
                           break;
                         }
