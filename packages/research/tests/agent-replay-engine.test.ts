@@ -27,6 +27,13 @@ import {
 
 const tempDirs: string[] = [];
 
+function generateTestBars(
+  opts: Parameters<typeof generateRandomWalkBars>[0] & { readonly instrumentId: string },
+): readonly BarRecord[] {
+  const { instrumentId, ...rest } = opts;
+  return generateRandomWalkBars(rest).map((bar) => ({ ...bar, instrumentId }));
+}
+
 function makeTempDir(): string {
   const dir = mkdtempSync(path.join(os.tmpdir(), "talaria-ar-engine-"));
   tempDirs.push(dir);
@@ -208,7 +215,7 @@ describe("Agent Historical Replay Engine", () => {
   it("runs built_in_stochastic multi-run Monte Carlo with A/B baseline and strict zero waterfall residual", async () => {
     const instrument = { ...makeInstrument(), instrumentId: "SYNTHETIC:BTC-USDT-PERP" };
     const startTs = 1_700_000_000_000;
-    const bars1m = generateRandomWalkBars({
+    const bars1m = generateTestBars({
       seed: 101,
       barCount: 300,
       instrumentId: instrument.instrumentId,
@@ -480,7 +487,7 @@ describe("Agent Historical Replay Engine", () => {
   it("supports llm_endpoint mode, strips apiKey from persisted record, and safely falls back on malformed output", async () => {
     const instrument = makeInstrument();
     const startTs = 1_700_000_000_000;
-    const bars1m = generateRandomWalkBars({
+    const bars1m = generateTestBars({
       seed: 22,
       barCount: 25,
       instrumentId: instrument.instrumentId,
@@ -572,7 +579,7 @@ describe("Agent Historical Replay Engine", () => {
     const dbPath = path.join(dir, "agent_replays.sqlite");
     const instrument = makeInstrument();
     const startTs = 1_700_000_000_000;
-    const bars1m = generateRandomWalkBars({
+    const bars1m = generateTestBars({
       seed: 33,
       barCount: 25,
       instrumentId: instrument.instrumentId,
@@ -648,7 +655,7 @@ describe("Agent Historical Replay Engine", () => {
   it("populates strictly causal marketRegime, higherTfRegime, and keyLevels with zero look-ahead and anonymization safety", async () => {
     const instrument = makeInstrument();
     const startTs = 1_700_006_400_000; // exact UTC hour & 4h boundary
-    const bars1h = generateRandomWalkBars({
+    const bars1h = generateTestBars({
       seed: 404,
       barCount: 220,
       instrumentId: instrument.instrumentId,
@@ -843,7 +850,7 @@ describe("Agent Historical Replay Engine", () => {
   it("executes BacktestEngine cleanly with indicator.market-regime condition + look-ahead audit", async () => {
     const instrument = makeInstrument();
     const startTs = 1_700_006_400_000;
-    const bars1h = generateRandomWalkBars({
+    const bars1h = generateTestBars({
       seed: 515,
       barCount: 120,
       instrumentId: instrument.instrumentId,
@@ -901,7 +908,7 @@ describe("Agent Historical Replay Engine", () => {
     const dbPath = path.join(dir, "agent_replays.sqlite");
     const instrument = makeInstrument();
     const startTs = 1_700_000_000_000;
-    const bars1m = generateRandomWalkBars({
+    const bars1m = generateTestBars({
       seed: 77,
       barCount: 25,
       instrumentId: instrument.instrumentId,
@@ -968,7 +975,7 @@ describe("Agent Historical Replay Engine", () => {
   it("enforces expectedWakeupIndex optimistic guard against duplicate decision retries", async () => {
     const instrument = makeInstrument();
     const startTs = 1_700_000_000_000;
-    const bars1m = generateRandomWalkBars({
+    const bars1m = generateTestBars({
       seed: 88,
       barCount: 25,
       instrumentId: instrument.instrumentId,

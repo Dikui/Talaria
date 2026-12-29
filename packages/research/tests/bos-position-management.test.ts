@@ -141,7 +141,7 @@ it("previews restoration on the backtest ledger, honoring the open-risk ceiling 
     ledger.saveRound(round, 4 * H);
     const args = {
       event, ledger, roundId: round.roundId, rules: input.rules, reducedQty: d("5"),
-      instrument: createSyntheticInstrument(instrumentId, 1),
+      instrument: { ...createSyntheticInstrument("SYNTHETIC:BTC-USDT-PERP", 1), instrumentId, venue: "binance" },
       bars: [...input.bars, bar(4, "104")], open: { ...input.open, tsEvent: 5 * H, open: d("104") },
     };
     const seq = ledger.getCurrentSeq();

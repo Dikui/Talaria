@@ -178,6 +178,18 @@ function makeMultiTfDf(params: {
         executionBars1m: bars1m.filter(
           (b) => b.tsEvent >= opts.startTs && b.tsEvent <= opts.endTs && b.tsAvailable <= opts.cutoffTs,
         ),
+        ...(revisionsByTf["1m"]
+          ? {
+              executionBarRevisions1m: revisionsByTf["1m"].filter(
+                (b) =>
+                  b.tsEvent >= opts.startTs &&
+                  b.tsEvent <= opts.endTs &&
+                  (opts.useSourceTsAvailable
+                    ? (b.sourceTsAvailable ?? b.tsAvailable) <= opts.cutoffTs
+                    : b.tsAvailable <= opts.cutoffTs),
+              ),
+            }
+          : {}),
         fundingRates: fundingRates.filter((d) => d.tsAvailable <= opts.cutoffTs),
         markPrices: markPrices.filter((d) => d.tsAvailable <= opts.cutoffTs),
         indexPrices: [],
@@ -398,23 +410,70 @@ describe("Ticket 07 regressions: PIT timeline, dual modes, honest matching, Deci
       ),
     ).rejects.toThrow(/STRICT_PIT_UNVERIFIABLE/);
 
-    // 3. Real-time recorded bars with sourceTsAvailable inside grace + delayed 1m sub-bar (must NOT leak via coarse barEndTs!)
+    // 3. Real-time recorded bars with sourceTsAvailable inside grace + 1m sub-bar coverage:
+    //    (a) a single late-only 1m bar exceeding grace MUST fail STRICT_PIT_UNVERIFIABLE;
+    //    (b) full 60x 1m coverage with timely v1 + late v2 crash (sourceTsAvailable > ebClose + 60s)
+    //        succeeds, serves v1, and never leaks the late v2 crash!
     const live15m = [0, 1, 2, 3].map((i) =>
       makeBar("15m", t0 + i * step15m, "50000", "50100", "49900", "50000", {
         tsAvailable: t0 + (i + 1) * step15m,
         sourceTsAvailable: t0 + (i + 1) * step15m - 10,
       }),
     );
-    // Minute 0 inside bar 1 crashes to 48000 (would hit SL 49000), but its sourceTsAvailable is delayed past the 60s real-time grace
-    // (still <= barEndTs). Under strict_pit, per-minute visibility check MUST skip it!
-    const delayed1m = [
+    const delayedOnly1m = [
       makeBar("1m", t0 + step15m, "50000", "50050", "48000", "50000", {
         tsAvailable: t0 + 2 * step15m - 1_000,
-        sourceTsAvailable: t0 + step15m + 121_000, // strictly > ebClose + 60s grace, yet < barEndTs
+        sourceTsAvailable: t0 + step15m + 121_000, // strictly > ebClose + 60s grace
       }),
     ];
+    const engineDelayedOnly = new BacktestEngine({
+      dataFoundation: makeMultiTfDf({ instrument: inst, barsByTf: { "15m": live15m, "1m": delayedOnly1m } }),
+      registry: new PluginRegistry({ includeClassic: false }),
+    });
+    await expect(
+      engineDelayedOnly.run(
+        {
+          instrumentId: inst.instrumentId,
+          timeframe: "15m",
+          startTs: t0,
+          endTs,
+          availabilityMode: "strict_pit",
+          orderLatencyMs: 0,
+          strategy: { entryType: "MARKET", fixedStopLossPct: assertDecimalStr("2"), takeProfitRR: assertDecimalStr("2") },
+        },
+        { skipValidationSuite: true },
+      ),
+    ).rejects.toThrow(/STRICT_PIT_UNVERIFIABLE/);
+
+    const live1mLatest: BarRecord[] = [];
+    const live1mRevs: BarRecord[] = [];
+    for (let m = 0; m < 60; m += 1) {
+      const mTs = t0 + m * 60_000;
+      const mClose = mTs + 60_000;
+      const v1 = makeBar("1m", mTs, "50000", "50050", "49950", "50000", {
+        tsAvailable: mClose + 100,
+        sourceTsAvailable: mClose - 10,
+        revision: 1,
+      });
+      live1mRevs.push(v1);
+      if (m === 15) {
+        const v2Crash = makeBar("1m", mTs, "50000", "50050", "48000", "50000", {
+          tsAvailable: mClose + 122_000,
+          sourceTsAvailable: mClose + 121_000,
+          revision: 2,
+        });
+        live1mRevs.push(v2Crash);
+        live1mLatest.push(v2Crash);
+      } else {
+        live1mLatest.push(v1);
+      }
+    }
     const engineLive = new BacktestEngine({
-      dataFoundation: makeMultiTfDf({ instrument: inst, barsByTf: { "15m": live15m, "1m": delayed1m } }),
+      dataFoundation: makeMultiTfDf({
+        instrument: inst,
+        barsByTf: { "15m": live15m, "1m": live1mLatest },
+        revisionsByTf: { "1m": live1mRevs },
+      }),
       registry: new PluginRegistry({ includeClassic: false }),
     });
     const spRep = await engineLive.run(
@@ -434,7 +493,7 @@ describe("Ticket 07 regressions: PIT timeline, dual modes, honest matching, Deci
     );
     expect(spRep.availabilityMode).toBe("strict_pit");
     expect(spRep.trades).toHaveLength(1);
-    expect(spRep.trades[0]!.exitReason).toBe("END_OF_BACKTEST"); // delayed 1m crash bar was NOT consumed!
+    expect(spRep.trades[0]!.exitReason).toBe("END_OF_BACKTEST"); // late v2 crash did NOT evict timely v1!
 
     // 4. Apples-to-apples AgentReplay vs deterministic baseline share exact availabilityMode
     const mgrLive = new AgentReplayManager({ backtestEngine: engineLive });
@@ -1045,18 +1104,28 @@ describe("Ticket 07 regressions: PIT timeline, dual modes, honest matching, Deci
         sourceTsAvailable: t0 + step1h + lagMs,
       }),
     ];
-    // Real-time 1m sub-bars inside bar 1 with +250ms receipt latency:
-    // minute 1 fills the MARKET entry (after bar 0's +250ms arrival), minute 2 drops to 48000 and hits HARD_STOP (49020).
-    const live1m = [
-      makeBar("1m", t0 + step15m + 60_000, "50020", "50050", "50000", "50020", {
-        tsAvailable: t0 + step15m + 120_000 + lagMs + 50,
-        sourceTsAvailable: t0 + step15m + 120_000 + lagMs,
-      }),
-      makeBar("1m", t0 + step15m + 120_000, "50020", "50050", "48000", "48500", {
-        tsAvailable: t0 + step15m + 180_000 + lagMs + 50,
-        sourceTsAvailable: t0 + step15m + 180_000 + lagMs,
-      }),
-    ];
+    // Real-time 1m sub-bars covering all 60 slots with +250ms receipt latency:
+    // bar 1 minute 1 fills the MARKET entry (after bar 0's +250ms arrival), bar 1 minute 2 drops to 48000 and hits HARD_STOP (49020).
+    const live1m: BarRecord[] = [];
+    for (let m = 0; m < 60; m += 1) {
+      const mTs = t0 + m * 60_000;
+      const mClose = mTs + 60_000;
+      if (m === 17) {
+        live1m.push(
+          makeBar("1m", mTs, "50020", "50050", "48000", "48500", {
+            tsAvailable: mClose + lagMs + 50,
+            sourceTsAvailable: mClose + lagMs,
+          }),
+        );
+      } else {
+        live1m.push(
+          makeBar("1m", mTs, "50020", "50050", "50000", "50020", {
+            tsAvailable: mClose + lagMs + 50,
+            sourceTsAvailable: mClose + lagMs,
+          }),
+        );
+      }
+    }
 
     const engine = new BacktestEngine({
       dataFoundation: makeMultiTfDf({

@@ -31,7 +31,23 @@ import {
 import { summarizeHits } from "./evaluator.js";
 import { ResearchScanner } from "./scanner.js";
 
+const SYNTHETIC_PREFIX = "SYNTHETIC:";
 const DEFAULT_INSTRUMENT_ID = "SYNTHETIC:NOISE-USDT-PERP";
+
+function assertSyntheticInstrumentId(instrumentId: string, context: string): string {
+  if (!instrumentId.startsWith(SYNTHETIC_PREFIX)) {
+    throw new RangeError(
+      `${context} requires a ${SYNTHETIC_PREFIX}* instrumentId, got: ${instrumentId}`,
+    );
+  }
+  return instrumentId;
+}
+
+function toSyntheticInstrumentId(instrumentId: string): string {
+  return instrumentId.startsWith(SYNTHETIC_PREFIX)
+    ? instrumentId
+    : `${SYNTHETIC_PREFIX}${instrumentId}`;
+}
 const DEFAULT_TIMEFRAME: Timeframe = "15m";
 const DEFAULT_START_TS = 1_700_006_400_000;
 const DEFAULT_INITIAL_PRICE = 10_000;
@@ -154,6 +170,7 @@ export function generateRandomWalkBars(options: SyntheticRandomWalkOptions): rea
   if (!Number.isFinite(volumeMean) || volumeMean <= 0) {
     throw new RangeError(`volumeMean must be > 0, got: ${volumeMean}`);
   }
+  assertSyntheticInstrumentId(instrumentId, "generateRandomWalkBars");
 
   const rng = createSeededPrng(seed);
   const { minTick, roundPrice, formatPrice } = makePriceRounder(priceDecimals);
@@ -222,6 +239,7 @@ export function generateRandomWalkBars(options: SyntheticRandomWalkOptions): rea
 export interface PermuteBarsOptions {
   readonly seed: number;
   readonly priceDecimals?: number;
+  readonly instrumentId?: string;
 }
 
 interface BarLogShape {
@@ -258,9 +276,15 @@ export function permuteBars(
   if (sourceBars.length === 0) {
     throw new RangeError("permuteBars requires at least 1 source bar");
   }
+  if (options.instrumentId !== undefined) {
+    assertSyntheticInstrumentId(options.instrumentId, "permuteBars");
+  }
+  const mapOutputInstrumentId = (origInstrumentId: string): string =>
+    options.instrumentId ?? toSyntheticInstrumentId(origInstrumentId);
   const ordered = [...sourceBars].sort((a, b) => a.tsEvent - b.tsEvent);
   if (ordered.length === 1) {
-    return [{ ...ordered[0]!, isClosed: true }];
+    const only = ordered[0]!;
+    return [{ ...only, instrumentId: mapOutputInstrumentId(only.instrumentId), isClosed: true }];
   }
 
   const priceDecimals = options.priceDecimals ?? inferPriceDecimals(ordered);
@@ -311,7 +335,9 @@ export function permuteBars(
   }
 
   const first = ordered[0]!;
-  const result: BarRecord[] = [{ ...first, isClosed: true }];
+  const result: BarRecord[] = [
+    { ...first, instrumentId: mapOutputInstrumentId(first.instrumentId), isClosed: true },
+  ];
   let prevClose = roundPrice(Number(first.close));
 
   for (let i = 1; i < ordered.length; i += 1) {
@@ -328,7 +354,7 @@ export function permuteBars(
     );
 
     result.push({
-      instrumentId: orig.instrumentId,
+      instrumentId: mapOutputInstrumentId(orig.instrumentId),
       timeframe: orig.timeframe,
       tsEvent: orig.tsEvent,
       tsAvailable: orig.tsAvailable,
@@ -455,12 +481,14 @@ export function createSyntheticInstrument(
   instrumentId = DEFAULT_INSTRUMENT_ID,
   priceDecimals = DEFAULT_PRICE_DECIMALS,
 ): Instrument {
+  assertSyntheticInstrumentId(instrumentId, "createSyntheticInstrument");
   validatePriceDecimals(priceDecimals);
   const colonIdx = instrumentId.indexOf(":");
   const venue = colonIdx > 0 ? instrumentId.slice(0, colonIdx) : "synthetic";
   const symbol = colonIdx > 0 ? instrumentId.slice(colonIdx + 1) : instrumentId;
-  const [pairPart] = symbol.split(":");
-  const [baseAsset = "NOISE", quoteAsset = "USDT"] = (pairPart ?? symbol).split(/[-/]/);
+  const segments = symbol.split(":");
+  const pairPart = segments[segments.length - 1] ?? symbol;
+  const [baseAsset = "NOISE", quoteAsset = "USDT"] = pairPart.split(/[-/]/);
   const priceTick = assertDecimalStr(
     priceDecimals === 0 ? "1" : `0.${"0".repeat(priceDecimals - 1)}1`,
   );
@@ -632,6 +660,8 @@ export interface SyntheticNoiseTrialSummary {
 
 export interface SyntheticNoiseBenchmarkReport {
   readonly mode: SyntheticNoiseBenchmarkMode;
+  readonly instrumentId: string;
+  readonly sourceInstrumentId?: string;
   readonly trialCount: number;
   readonly totalBarsScanned: number;
   readonly overallSummary: ReactionMetricsSummary;
@@ -832,9 +862,18 @@ export async function runSyntheticNoiseBenchmark(
   const timeframe: Timeframe =
     options.timeframe ??
     (mode === "permutation" ? options.sourceBars![0]!.timeframe : DEFAULT_TIMEFRAME);
+  const rawSourceInstrumentId =
+    mode === "permutation" ? options.sourceBars![0]!.instrumentId : undefined;
+  const sourceInstrumentId =
+    rawSourceInstrumentId !== undefined && !rawSourceInstrumentId.startsWith(SYNTHETIC_PREFIX)
+      ? rawSourceInstrumentId
+      : undefined;
   const instrumentId =
-    options.instrumentId ??
-    (mode === "permutation" ? options.sourceBars![0]!.instrumentId : DEFAULT_INSTRUMENT_ID);
+    options.instrumentId !== undefined
+      ? assertSyntheticInstrumentId(options.instrumentId, "runSyntheticNoiseBenchmark")
+      : rawSourceInstrumentId !== undefined
+        ? toSyntheticInstrumentId(rawSourceInstrumentId)
+        : DEFAULT_INSTRUMENT_ID;
   const warmupBars = options.warmupBars ?? DEFAULT_WARMUP_BARS;
   const horizonBars = options.horizonBars ?? DEFAULT_HORIZON_BARS;
 
@@ -887,6 +926,7 @@ export async function runSyntheticNoiseBenchmark(
           })
         : permuteBars(options.sourceBars!, {
             seed: trial.seed,
+            instrumentId,
             ...(options.priceDecimals !== undefined ? { priceDecimals: options.priceDecimals } : {}),
           });
 
@@ -967,6 +1007,8 @@ export async function runSyntheticNoiseBenchmark(
 
   return {
     mode,
+    instrumentId,
+    ...(sourceInstrumentId !== undefined ? { sourceInstrumentId } : {}),
     trialCount: trials.length,
     totalBarsScanned,
     overallSummary: summarizeHits(allHits),
