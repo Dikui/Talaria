@@ -357,6 +357,13 @@ export function aggregateSyntheticBars(
   if (baseBars.length === 0) {
     return [];
   }
+  for (const bar of baseBars) {
+    if (!bar.instrumentId.startsWith("SYNTHETIC:")) {
+      throw new RangeError(
+        `aggregateSyntheticBars only accepts SYNTHETIC:* instruments, got: ${bar.instrumentId}`,
+      );
+    }
+  }
   if (targetTimeframe === "1M") {
     throw new RangeError("aggregateSyntheticBars does not support targetTimeframe '1M'");
   }

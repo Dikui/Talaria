@@ -207,8 +207,8 @@ export class BacktestMatchingAdapter {
       if (order.instrumentId !== instrument.instrumentId) {
         continue;
       }
-      // Enforce Dual Latency Wall: order cannot execute before eligibleTs
-      if (barCloseTs < item.eligibleTs) {
+      // Enforce Dual Latency Wall: mid-bar arrivals cannot fill at pre-arrival open or extremes.
+      if (bar.tsEvent < item.eligibleTs) {
         continue;
       }
       if (closedRoundsThisBar.has(order.roundId) && order.reduceOnly) {
@@ -435,5 +435,99 @@ export class BacktestMatchingAdapter {
     }
 
     return { fills, rejections };
+  }
+
+  /**
+   * Rechecks only the newly armed protective stop order(s) for a specific round against the
+   * original native coarse bar without mutating OHLC copies or re-matching unrelated orders.
+   */
+  evaluateNewlyArmedStopOnBar(params: {
+    readonly roundId: string;
+    readonly bar: BarRecord;
+    readonly barCloseTs: number;
+    readonly instrument: Instrument;
+    readonly markPrice?: DecimalStr;
+    readonly purposes?: readonly ("HARD_STOP" | "TRAILING_STOP")[];
+    readonly assumeMidBarArmed?: boolean;
+    readonly triggerOnCloseOnly?: boolean;
+  }): BacktestSimulatedFill | null {
+    const {
+      roundId,
+      bar,
+      barCloseTs,
+      instrument,
+      purposes = ["HARD_STOP", "TRAILING_STOP"],
+      assumeMidBarArmed = false,
+      triggerOnCloseOnly = false,
+    } = params;
+    const spec = resolveExecutionInstrumentSpec(instrument);
+    const takerRate = dec(this.takerFeeRateOverride ?? spec.defaultTakerFeeRate);
+    const barOpen = dec(bar.open);
+    const barHigh = dec(bar.high);
+    const barLow = dec(bar.low);
+    const barClose = dec(bar.close);
+    const markDec = params.markPrice ? dec(params.markPrice) : null;
+
+    const candidate = this.pendingOrders.find(
+      (item) =>
+        item.order.roundId === roundId &&
+        item.order.instrumentId === instrument.instrumentId &&
+        item.order.type === "STOP_MARKET" &&
+        item.order.reduceOnly &&
+        Boolean(item.order.stopPrice) &&
+        (purposes as readonly OrderPurpose[]).includes(item.order.purpose) &&
+        barCloseTs >= item.eligibleTs,
+    );
+    if (!candidate || !candidate.order.stopPrice) {
+      return null;
+    }
+
+    const { order } = candidate;
+    const stopPx = dec(order.stopPrice!);
+    const triggeredByBar = triggerOnCloseOnly
+      ? order.side === "SELL"
+        ? barClose.lte(stopPx)
+        : barClose.gte(stopPx)
+      : order.side === "SELL"
+        ? barLow.lte(stopPx)
+        : barHigh.gte(stopPx);
+    const triggeredByMark =
+      !triggerOnCloseOnly &&
+      markDec !== null &&
+      (order.side === "SELL" ? markDec.lte(stopPx) : markDec.gte(stopPx));
+
+    if (!triggeredByBar && !triggeredByMark) {
+      return null;
+    }
+
+    const idx = this.pendingOrders.indexOf(candidate);
+    if (idx >= 0) {
+      this.pendingOrders.splice(idx, 1);
+    }
+
+    const gapThrough =
+      !assumeMidBarArmed &&
+      (order.side === "SELL" ? barOpen.lt(stopPx) : barOpen.gt(stopPx));
+    const beforeSlip = gapThrough ? bar.open : order.stopPrice!;
+    const slipRate = this.computeDynamicSlippageRate(bar, order.requestedQty, beforeSlip);
+    const fillPrice = this.applyAdverseSlippage(beforeSlip, order.side, slipRate, instrument);
+    const qtyDec = dec(order.requestedQty);
+    const fee = fmtDec(qtyDec.times(dec(fillPrice)).times(takerRate));
+    const posDirSign = order.side === "SELL" ? dec("1") : dec("-1");
+    const gapDrift = stopPx.minus(dec(beforeSlip)).times(qtyDec).times(posDirSign);
+    const slipCost = dec(beforeSlip).minus(dec(fillPrice)).times(qtyDec).times(posDirSign);
+
+    return {
+      order,
+      fillPrice,
+      fillQty: order.requestedQty,
+      fee,
+      feeAsset: instrument.quoteAsset,
+      isMaker: false,
+      slippageCost: fmtDec(slipCost),
+      latencyDriftCost: fmtDec(gapDrift),
+      refExitPrice: order.stopPrice!,
+      tsUtc: barCloseTs,
+    };
   }
 }

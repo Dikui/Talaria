@@ -93,8 +93,8 @@ function makeFoundation(
   markPrices: readonly DerivativeRecord[] = [],
 ): DataFoundationPort {
   return {
-    getInstrument: () => inst,
-    listInstruments: () => [inst],
+    instruments: makeCatalog(inst),
+    async *subscribeRealtime() {},
     async queryPit(opts: PitQueryOptions): Promise<PointInTimeView> {
       const filtered = bars.filter((b) => b.tsAvailable <= opts.cutoffTs).slice(-opts.limitBars);
       return {
@@ -133,7 +133,7 @@ function makeFoundation(
 describe("STOP_MARKET breakout entry support", () => {
   it("handles PaperExecutionAdapter reject, bar-only trigger, gap-through fill, and non-closing entry semantics", async () => {
     const inst = makeInstrument();
-    const adapter = new PaperExecutionAdapter({ slippageBps: assertDecimalStr("5") });
+    const adapter = new PaperExecutionAdapter("paper", assertDecimalStr("5"));
     adapter.updateMarketPrice(inst.instrumentId, assertDecimalStr("50000"));
 
     const badAck = await adapter.submitOrder({
@@ -174,7 +174,13 @@ describe("STOP_MARKET breakout entry support", () => {
     expect(okAck.status).toBe("OPEN");
 
     // Mark price crossing alone must NOT trigger an entry STOP_MARKET
-    adapter.updateMarkPrice(inst.instrumentId, assertDecimalStr("50300"));
+    adapter.updateMarkPrice({
+      instrumentId: inst.instrumentId,
+      kind: "mark_price",
+      tsEvent: 1_700_000_060_000,
+      tsAvailable: 1_700_000_060_000,
+      value: assertDecimalStr("50300"),
+    });
     const markOnlyFills = adapter.onMarketBar(
       {
         instrumentId: inst.instrumentId,
@@ -253,6 +259,9 @@ describe("STOP_MARKET breakout entry support", () => {
       marketPrice: assertDecimalStr("50000"),
     });
     expect(preview.status).toBe("ALLOW");
+    if (preview.status !== "ALLOW" && preview.status !== "RESIZE") {
+      throw new Error(`Expected ALLOW/RESIZE, got ${preview.status}`);
+    }
     await engine.submitApprovedPlan(preview.approvedPlan!);
 
     // Last bar inside [now, validUntilTs]: tsEvent=now < validUntilTs, tsUtc=validUntilTs
@@ -372,9 +381,7 @@ describe("STOP_MARKET breakout entry support", () => {
     });
     const manager = new AgentReplayManager({
       dbPath: path.join(dir, "agent_replays.sqlite"),
-      dataFoundation: foundation,
       backtestEngine: btEngine,
-      registry,
     });
 
     try {
@@ -391,7 +398,7 @@ describe("STOP_MARKET breakout entry support", () => {
         decisionStrideBars: 1,
         orderLatencyMs: 0,
         compareWithDeterministicBaseline: false,
-        anonymize: { enabled: true, alias: "ASSET-X" },
+        anonymize: { enabled: true, aliasSymbol: "ASSET-X" },
         strategy: {
           entryType: "STOP_MARKET",
           rUnitPct: assertDecimalStr("1"),
@@ -437,7 +444,7 @@ describe("STOP_MARKET breakout entry support", () => {
         decisionStrideBars: 1,
         orderLatencyMs: 0,
         compareWithDeterministicBaseline: false,
-        anonymize: { enabled: true, alias: "ASSET-Y" },
+        anonymize: { enabled: true, aliasSymbol: "ASSET-Y" },
         strategy: {
           entryType: "STOP_MARKET",
           rUnitPct: assertDecimalStr("1"),
@@ -584,9 +591,7 @@ describe("STOP_MARKET breakout entry support", () => {
     });
     const manager = new AgentReplayManager({
       dbPath: path.join(dir, "agent_replays.sqlite"),
-      dataFoundation: foundation,
       backtestEngine: btEngine,
-      registry,
     });
 
     try {
@@ -712,9 +717,7 @@ describe("STOP_MARKET breakout entry support", () => {
     });
     const manager = new AgentReplayManager({
       dbPath: path.join(dir, "agent_replays.sqlite"),
-      dataFoundation: foundation,
       backtestEngine: btEngine,
-      registry,
     });
 
     try {
@@ -816,9 +819,7 @@ describe("STOP_MARKET breakout entry support", () => {
     });
     const manager = new AgentReplayManager({
       dbPath: path.join(dir, "agent_replays.sqlite"),
-      dataFoundation: foundation,
       backtestEngine: btEngine,
-      registry,
     });
 
     try {
@@ -832,6 +833,7 @@ describe("STOP_MARKET breakout entry support", () => {
         initialCapital: assertDecimalStr("10000"),
         triggerMode: "bar_close",
         decisionStrideBars: 1,
+        thinkingLatencyMs: 0,
         orderLatencyMs: 0,
         compareWithDeterministicBaseline: false,
         anonymize: { enabled: false },

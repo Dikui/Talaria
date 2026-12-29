@@ -186,7 +186,7 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
       endTs: baseTs + 2_700_000,
       initialCapital: assertDecimalStr("10000"),
       warmupBars: 0,
-      orderLatencyMs: 500,
+      orderLatencyMs: 0,
       persistLedger: true,
       strategy: {
         entryType: "MARKET" as const,
@@ -253,6 +253,7 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
         timeframe: "15m",
         startTs: baseTs,
         endTs: baseTs + 2_700_000,
+        orderLatencyMs: 0,
         strategy: { entryType: "MARKET", rUnitPct: assertDecimalStr("1"), leverage: 10 },
       },
       {
@@ -320,6 +321,7 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
         timeframe: "15m",
         startTs: baseTs,
         endTs: baseTs + 2_700_000,
+        orderLatencyMs: 0,
         strategy: {
           entryType: "MARKET",
           leverage: 20,
@@ -629,7 +631,7 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
         startTs: baseTs,
         endTs: baseTs + 25 * 60_000,
         warmupBars: 1,
-        orderLatencyMs: 500,
+        orderLatencyMs: 0,
         slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
         makerFeeRate: assertDecimalStr("0"),
         takerFeeRate: assertDecimalStr("0"),
@@ -675,7 +677,7 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
         startTs: baseTs,
         endTs: baseTs + 6 * 60_000,
         warmupBars: 1,
-        orderLatencyMs: 500,
+        orderLatencyMs: 0,
         slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("2") },
         runLookAheadAudit: false,
         runWarmupDriftAudit: false,
@@ -789,6 +791,7 @@ describe("Phase 2A Full-Cost Event-Driven Backtest Engine", () => {
         timeframe: "15m",
         startTs: baseTs,
         endTs: baseTs + 2_700_000,
+        orderLatencyMs: 0,
         strategy: {
           entryType: "MARKET",
           leverage: 20,

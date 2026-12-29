@@ -7,6 +7,16 @@ import type {
 } from "@talaria/types";
 import { dec, fmtDec, ZERO_DEC } from "@talaria/core";
 
+export class WaterfallIdentityError extends Error {
+  readonly code = "WATERFALL_IDENTITY_VIOLATED" as const;
+  readonly residual: DecimalStr;
+  constructor(message: string, residual: DecimalStr) {
+    super(message);
+    this.name = "WaterfallIdentityError";
+    this.residual = residual;
+  }
+}
+
 export function computeSixDimWaterfall(params: {
   readonly initialCapital: DecimalStr;
   readonly finalEquity: DecimalStr;
@@ -32,7 +42,14 @@ export function computeSixDimWaterfall(params: {
     .minus(fees)
     .plus(netFunding)
     .minus(liqPenalty);
-  const residual = actualNetPnl.minus(reconstructed);
+  const rawResidual = actualNetPnl.minus(reconstructed);
+  if (!rawResidual.isZero()) {
+    const residualStr = fmtDec(rawResidual);
+    throw new WaterfallIdentityError(
+      `Six-dimension cost waterfall identity violated: residual=${residualStr} (actualNetPnl=${fmtDec(actualNetPnl)}, reconstructed=${fmtDec(reconstructed)})`,
+      residualStr,
+    );
+  }
 
   return {
     grossTheoreticalPnl: fmtDec(grossTheo),
@@ -42,7 +59,7 @@ export function computeSixDimWaterfall(params: {
     netFunding: fmtDec(netFunding),
     liquidationPenalty: fmtDec(liqPenalty),
     netPnl: fmtDec(actualNetPnl),
-    identityResidual: fmtDec(residual),
+    identityResidual: fmtDec(rawResidual),
   };
 }
 

@@ -1,5 +1,30 @@
-import type { BarRecord, Timeframe } from "@talaria/types";
+import {
+  resolveBacktestAvailabilityMode,
+  type BacktestAvailabilityMode,
+  type BarRecord,
+  type DerivativeRecord,
+  type Timeframe,
+} from "@talaria/types";
 import { barCloseTs } from "@talaria/data-foundation";
+
+/**
+ * Returns the effective availability timestamp for a bar or derivative under the chosen mode.
+ * Under `strict_pit`, prefers Hub receipt time (`sourceTsAvailable`) when present and falls back
+ * to local persistence time (`tsAvailable`) without rewriting either timestamp.
+ */
+export function getEffectiveAvailableTs(
+  record: Pick<BarRecord | DerivativeRecord, "tsAvailable" | "sourceTsAvailable">,
+  availabilityMode: BacktestAvailabilityMode = "event_clock",
+): number {
+  if (availabilityMode === "strict_pit") {
+    return record.sourceTsAvailable ?? record.tsAvailable;
+  }
+  return record.tsAvailable;
+}
+
+export interface PitBarTimelineOptions {
+  readonly availabilityMode?: BacktestAvailabilityMode;
+}
 
 function sliceUpToMaxEventTs(
   sortedBars: readonly BarRecord[],
@@ -23,6 +48,7 @@ function sliceUpToMaxEventTs(
  * revisions so replays observe only revisions available at or before each cutoff.
  */
 export class PitBarTimeline {
+  private readonly availabilityMode: BacktestAvailabilityMode;
   private readonly sortedRevisions: readonly BarRecord[];
   private readonly indexByEventTs = new Map<number, number>();
   private orderedVisible: BarRecord[] = [];
@@ -30,13 +56,19 @@ export class PitBarTimeline {
   private lastCutoffTs = -Infinity;
   private dirty = false;
 
-  constructor(bars: readonly BarRecord[], barRevisions?: readonly BarRecord[]) {
+  constructor(
+    bars: readonly BarRecord[],
+    barRevisions?: readonly BarRecord[],
+    options?: PitBarTimelineOptions,
+  ) {
+    this.availabilityMode = resolveBacktestAvailabilityMode(options ?? {});
     const source = barRevisions && barRevisions.length > 0 ? barRevisions : bars;
     this.sortedRevisions = source
       .slice()
       .sort(
         (a, b) =>
-          a.tsAvailable - b.tsAvailable ||
+          getEffectiveAvailableTs(a, this.availabilityMode) -
+            getEffectiveAvailableTs(b, this.availabilityMode) ||
           (a.revision ?? 1) - (b.revision ?? 1) ||
           a.tsEvent - b.tsEvent,
       );
@@ -47,7 +79,7 @@ export class PitBarTimeline {
    */
   hasDelayedRevisions(timeframe: Timeframe): boolean {
     for (const bar of this.sortedRevisions) {
-      if (bar.tsAvailable > barCloseTs(bar.tsEvent, timeframe)) {
+      if (getEffectiveAvailableTs(bar, this.availabilityMode) > barCloseTs(bar.tsEvent, timeframe)) {
         return true;
       }
     }
@@ -55,7 +87,7 @@ export class PitBarTimeline {
   }
 
   /**
-   * Returns all bars visible as of `cutoffTs` (strictly `tsAvailable <= cutoffTs`)
+   * Returns all bars visible as of `cutoffTs` (strictly `effectiveTsAvailable <= cutoffTs`)
    * with `tsEvent <= maxEventTs`, ordered by `tsEvent ASC`.
    */
   getVisibleBarsUpTo(cutoffTs: number, maxEventTs?: number): readonly BarRecord[] {
@@ -69,7 +101,7 @@ export class PitBarTimeline {
 
     while (
       this.cursor < this.sortedRevisions.length &&
-      this.sortedRevisions[this.cursor]!.tsAvailable <= cutoffTs
+      getEffectiveAvailableTs(this.sortedRevisions[this.cursor]!, this.availabilityMode) <= cutoffTs
     ) {
       const rev = this.sortedRevisions[this.cursor]!;
       this.cursor += 1;
@@ -77,10 +109,11 @@ export class PitBarTimeline {
       const existingIdx = this.indexByEventTs.get(rev.tsEvent);
       if (existingIdx !== undefined) {
         const existing = this.orderedVisible[existingIdx]!;
+        const revAvail = getEffectiveAvailableTs(rev, this.availabilityMode);
+        const existingAvail = getEffectiveAvailableTs(existing, this.availabilityMode);
         if (
-          rev.tsAvailable > existing.tsAvailable ||
-          (rev.tsAvailable === existing.tsAvailable &&
-            (rev.revision ?? 1) >= (existing.revision ?? 1))
+          revAvail > existingAvail ||
+          (revAvail === existingAvail && (rev.revision ?? 1) >= (existing.revision ?? 1))
         ) {
           this.orderedVisible[existingIdx] = rev;
         }
@@ -88,16 +121,15 @@ export class PitBarTimeline {
       }
 
       if (
-        !this.dirty &&
-        (this.orderedVisible.length === 0 ||
-          rev.tsEvent > this.orderedVisible[this.orderedVisible.length - 1]!.tsEvent)
+        this.dirty ||
+        (this.orderedVisible.length > 0 &&
+          rev.tsEvent <= this.orderedVisible[this.orderedVisible.length - 1]!.tsEvent)
       ) {
-        this.indexByEventTs.set(rev.tsEvent, this.orderedVisible.length);
-        this.orderedVisible.push(rev);
-      } else {
-        this.orderedVisible.push(rev);
         this.dirty = true;
       }
+      // Keep indexByEventTs in sync immediately so subsequent revisions in the same batch deduplicate in place.
+      this.indexByEventTs.set(rev.tsEvent, this.orderedVisible.length);
+      this.orderedVisible.push(rev);
     }
 
     if (this.dirty) {

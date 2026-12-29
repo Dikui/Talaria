@@ -77,8 +77,15 @@ function makeFakeDf(params: {
   readonly instrument: Instrument;
   readonly barsPrimary: readonly BarRecord[];
   readonly bars1m: readonly BarRecord[];
+  readonly barsHtf?: readonly BarRecord[];
 }): DataFoundationPort {
-  const { instrument, barsPrimary, bars1m } = params;
+  const { instrument, barsPrimary, bars1m, barsHtf = [] } = params;
+  const pickSource = (tf: BarRecord["timeframe"]): readonly BarRecord[] => {
+    if (tf === "1m") return bars1m;
+    if (barsPrimary.length > 0 && barsPrimary[0]!.timeframe === tf) return barsPrimary;
+    if (barsHtf.length > 0 && barsHtf[0]!.timeframe === tf) return barsHtf;
+    return [];
+  };
   return {
     instruments: {
       get: (id) => (id === instrument.instrumentId ? instrument : null),
@@ -88,7 +95,7 @@ function makeFakeDf(params: {
     },
     async *subscribeRealtime() {},
     async queryPit(opts: PitQueryOptions): Promise<PointInTimeView> {
-      const src = opts.timeframe === "1m" ? bars1m : barsPrimary;
+      const src = pickSource(opts.timeframe);
       const filtered = src.filter((b) => b.tsAvailable <= opts.cutoffTs).slice(-opts.limitBars);
       return {
         instrument,
@@ -99,7 +106,7 @@ function makeFakeDf(params: {
       };
     },
     async queryHistoricalRange(opts: HistoricalRangeQueryOptions): Promise<HistoricalRangeDataset> {
-      const primary = opts.timeframe === "1m" ? bars1m : barsPrimary;
+      const primary = pickSource(opts.timeframe);
       return {
         instrument,
         timeframe: opts.timeframe,
@@ -124,6 +131,42 @@ function makeFakeDf(params: {
       return null;
     },
   };
+}
+
+/** Test-fixture helper constructing native 4h bars for tests that verify HTF context loading. */
+function makeNative4hFixtureBars(bars1h: readonly BarRecord[]): BarRecord[] {
+  const htfMs = 4 * 3_600_000;
+  const buckets = new Map<number, BarRecord[]>();
+  for (const b of bars1h) {
+    const bucketTs = Math.floor(b.tsEvent / htfMs) * htfMs;
+    const list = buckets.get(bucketTs);
+    if (list) list.push(b);
+    else buckets.set(bucketTs, [b]);
+  }
+  const out: BarRecord[] = [];
+  for (const [bucketTs, list] of Array.from(buckets.entries()).sort(([a], [b]) => a - b)) {
+    if (list.length !== 4) continue;
+    const ordered = list.slice().sort((a, b) => a.tsEvent - b.tsEvent);
+    let high = ordered[0]!.high;
+    let low = ordered[0]!.low;
+    for (const item of ordered) {
+      if (Number(item.high) > Number(high)) high = item.high;
+      if (Number(item.low) < Number(low)) low = item.low;
+    }
+    out.push({
+      instrumentId: ordered[0]!.instrumentId,
+      timeframe: "4h",
+      tsEvent: bucketTs,
+      tsAvailable: bucketTs + htfMs,
+      open: ordered[0]!.open,
+      high,
+      low,
+      close: ordered[ordered.length - 1]!.close,
+      volume: ordered[0]!.volume,
+      isClosed: true,
+    });
+  }
+  return out;
 }
 
 function makeCustom1mBar(tsEvent: number, open: string, high: string, low: string, close: string): BarRecord {
@@ -163,7 +206,7 @@ async function waitForTerminalSession(
 
 describe("Agent Historical Replay Engine", () => {
   it("runs built_in_stochastic multi-run Monte Carlo with A/B baseline and strict zero waterfall residual", async () => {
-    const instrument = makeInstrument();
+    const instrument = { ...makeInstrument(), instrumentId: "SYNTHETIC:BTC-USDT-PERP" };
     const startTs = 1_700_000_000_000;
     const bars1m = generateRandomWalkBars({
       seed: 101,
@@ -363,9 +406,17 @@ describe("Agent Historical Replay Engine", () => {
         thinkingLatencyMs: 5_000,
       });
 
-      // Wakeup 3 (Bar 4, price 50400): entry is now filled!
+      // Wakeup 3 (Bar 4, [240s, 300s)): eligibleTs=241s arrived mid-bar -> MUST defer to Bar 5 (never fill at pre-arrival 50400)!
+      expect(cur.pendingWakeup!.activePosition).toBeNull();
+      cur = manager.submitDecision(cur.sessionId, {
+        action: "HOLD",
+        rationale: "Mid-bar arrival defers to next full bar",
+        thinkingLatencyMs: 5_000,
+      });
+
+      // Wakeup 4 (Bar 5, [300s, 360s)): entry is now filled at Bar 5 open (50500)!
       expect(cur.pendingWakeup!.activePosition).not.toBeNull();
-      expect(Number(cur.pendingWakeup!.activePosition!.entryAvgPrice)).toBeGreaterThanOrEqual(50400);
+      expect(Number(cur.pendingWakeup!.activePosition!.entryAvgPrice)).toBeGreaterThanOrEqual(50500);
 
       // Try widening SL to 48000 -> MUST be rejected as INVALID_STOP
       cur = manager.submitDecision(cur.sessionId, {
@@ -612,14 +663,20 @@ describe("Agent Historical Replay Engine", () => {
     await registry.reload();
     expect(registry.get("indicator.market-regime")).toBeDefined();
 
-    // 1. Full dataset wakeup at barIndex = 140
-    const dfFull = makeFakeDf({ instrument, barsPrimary: bars1h, bars1m: [] });
+    // 1. Full dataset wakeup at barIndex = 140 (with native 4h HTF bars)
+    const bars4hFull = makeNative4hFixtureBars(bars1h);
+    const dfFull = makeFakeDf({ instrument, barsPrimary: bars1h, bars1m: [], barsHtf: bars4hFull });
     const managerFull = new AgentReplayManager({
       backtestEngine: new BacktestEngine({ dataFoundation: dfFull, registry }),
     });
     // 2. Prefix-truncated dataset ending right after signal barIndex=140 (bar 141 is entry arrival slot)
     const truncatedBars = bars1h.slice(0, 142);
-    const dfTrunc = makeFakeDf({ instrument, barsPrimary: truncatedBars, bars1m: [] });
+    const dfTrunc = makeFakeDf({
+      instrument,
+      barsPrimary: truncatedBars,
+      bars1m: [],
+      barsHtf: makeNative4hFixtureBars(truncatedBars),
+    });
     const managerTrunc = new AgentReplayManager({
       backtestEngine: new BacktestEngine({ dataFoundation: dfTrunc, registry }),
     });
@@ -635,7 +692,12 @@ describe("Agent Historical Replay Engine", () => {
             close: assertDecimalStr(String(Number(b.close) * 3)),
           },
     );
-    const dfMut = makeFakeDf({ instrument, barsPrimary: mutatedBars, bars1m: [] });
+    const dfMut = makeFakeDf({
+      instrument,
+      barsPrimary: mutatedBars,
+      bars1m: [],
+      barsHtf: makeNative4hFixtureBars(mutatedBars),
+    });
     const managerMut = new AgentReplayManager({
       backtestEngine: new BacktestEngine({ dataFoundation: dfMut, registry }),
     });
@@ -931,6 +993,8 @@ describe("Agent Historical Replay Engine", () => {
         driverMode: "external_mcp",
         triggerMode: "bar_close",
         decisionStrideBars: 4,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 0,
         compareWithDeterministicBaseline: false,
         strategy: {
           entryType: "MARKET",
@@ -1008,6 +1072,8 @@ describe("Agent Historical Replay Engine", () => {
         driverMode: "external_mcp",
         triggerMode: "bar_close",
         decisionStrideBars: 4,
+        thinkingLatencyMs: 0,
+        orderLatencyMs: 0,
         compareWithDeterministicBaseline: false,
         strategy: {
           entryType: "MARKET",
@@ -1205,7 +1271,7 @@ describe("Agent Historical Replay Engine", () => {
         decisionStrideBars: 1,
         maxWakeups: 30,
         thinkingLatencyMs: 0,
-        orderLatencyMs: 500,
+        orderLatencyMs: 0,
         slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
         makerFeeRate: assertDecimalStr("0"),
         takerFeeRate: assertDecimalStr("0"),
@@ -1347,7 +1413,7 @@ describe("Agent Historical Replay Engine", () => {
         positionStrideBars: 2,
         maxWakeups: 1000,
         thinkingLatencyMs: 0,
-        orderLatencyMs: 500,
+        orderLatencyMs: 0,
         slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("2") },
         compareWithDeterministicBaseline: false,
         strategy: {
@@ -1473,7 +1539,7 @@ describe("Agent Historical Replay Engine", () => {
         positionStrideBars: 2,
         maxWakeups: 100,
         thinkingLatencyMs: 0,
-        orderLatencyMs: 500,
+        orderLatencyMs: 0,
         slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
         compareWithDeterministicBaseline: false,
         strategy: {
@@ -1561,13 +1627,23 @@ describe("Agent Historical Replay Engine", () => {
     const upBars = makeDirectionalBars(1);
     const downMgr = new AgentReplayManager({
       backtestEngine: new BacktestEngine({
-        dataFoundation: makeFakeDf({ instrument, barsPrimary: downBars, bars1m: [] }),
+        dataFoundation: makeFakeDf({
+          instrument,
+          barsPrimary: downBars,
+          bars1m: [],
+          barsHtf: makeNative4hFixtureBars(downBars),
+        }),
         registry,
       }),
     });
     const upMgr = new AgentReplayManager({
       backtestEngine: new BacktestEngine({
-        dataFoundation: makeFakeDf({ instrument, barsPrimary: upBars, bars1m: [] }),
+        dataFoundation: makeFakeDf({
+          instrument,
+          barsPrimary: upBars,
+          bars1m: [],
+          barsHtf: makeNative4hFixtureBars(upBars),
+        }),
         registry,
       }),
     });
@@ -1744,7 +1820,7 @@ describe("Agent Historical Replay Engine", () => {
         positionStrideBars: 10,
         maxWakeups: 20,
         thinkingLatencyMs: 0,
-        orderLatencyMs: 500,
+        orderLatencyMs: 0,
         slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
         compareWithDeterministicBaseline: false,
         strategy: {
@@ -1880,7 +1956,7 @@ describe("Agent Historical Replay Engine", () => {
         positionStrideBars: 2,
         maxWakeups: 10,
         thinkingLatencyMs: 0,
-        orderLatencyMs: 500,
+        orderLatencyMs: 0,
         slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
         compareWithDeterministicBaseline: false,
         strategy: {
@@ -1969,7 +2045,7 @@ describe("Agent Historical Replay Engine", () => {
         positionStrideBars: 2,
         maxWakeups: 10,
         thinkingLatencyMs: 0,
-        orderLatencyMs: 500,
+        orderLatencyMs: 0,
         slippageModel: { mode: "fixed_bps", fixedBps: assertDecimalStr("0") },
         compareWithDeterministicBaseline: false,
         strategy: {

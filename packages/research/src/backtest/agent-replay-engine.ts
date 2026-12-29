@@ -9,6 +9,8 @@ import {
   AgentReplaySessionSummarySchema,
   NOOP_HEALTH_READER,
   assertDecimalStr,
+  resolveBacktestAvailabilityMode,
+  type BacktestAvailabilityMode,
   type AgentReplayActionType,
   type AgentReplayBaselineComparison,
   type AgentReplayDecisionInput,
@@ -75,13 +77,15 @@ import { resolveIndicatorConditionsPlan } from "../indicator-condition.js";
 import { createSeededPrng } from "../synthetic-noise.js";
 import {
   BacktestEngine,
+  StrictPitUnverifiableError,
   applyFundingSettlementWindow,
+  collectBarMarkSamples,
   computeAtrDecimal,
-  resolveMarkSampleTiming,
+  getBacktestAvailabilityAssumption,
 } from "./backtest-engine.js";
 import { BacktestMatchingAdapter, type BacktestSimulatedFill } from "./honest-matching-adapter.js";
 import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
-import { PitBarTimeline } from "./pit-timeline.js";
+import { PitBarTimeline, getEffectiveAvailableTs } from "./pit-timeline.js";
 
 const DEFAULT_MAX_REPLAY_SESSIONS = 50;
 const ANONYMIZED_EPOCH_START_MS = 946_684_800_000; // 2000-01-01T00:00:00.000Z
@@ -251,83 +255,6 @@ function resolveHigherTimeframe(tf: Timeframe): Timeframe | null {
 }
 
 /**
- * Aggregates closed base-timeframe bars into strictly closed higher-timeframe bars
- * without peeking at future buckets or incomplete trailing candles.
- */
-function aggregateClosedHigherTfBars(
-  bars: readonly BarRecord[],
-  baseTf: Timeframe,
-  htf: Timeframe,
-): readonly BarRecord[] {
-  if (bars.length === 0 || baseTf === "1M" || htf === "1M") {
-    return [];
-  }
-  const baseMs = timeframeToMs(baseTf);
-  const htfMs = timeframeToMs(htf);
-  if (htfMs <= baseMs) {
-    return [];
-  }
-
-  const ordered = bars
-    .filter((b) => b.isClosed)
-    .slice()
-    .sort((a, b) => a.tsEvent - b.tsEvent);
-
-  const buckets = new Map<number, BarRecord[]>();
-  for (const bar of ordered) {
-    const bucketTs = Math.floor(bar.tsEvent / htfMs) * htfMs;
-    const list = buckets.get(bucketTs);
-    if (list) {
-      list.push(bar);
-    } else {
-      buckets.set(bucketTs, [bar]);
-    }
-  }
-
-  const out: BarRecord[] = [];
-  const sortedBuckets = Array.from(buckets.entries()).sort(([a], [b]) => a - b);
-  for (const [bucketTs, list] of sortedBuckets) {
-    const bucketCloseTs = bucketTs + htfMs;
-    const first = list[0]!;
-    if (first.tsEvent - bucketTs >= baseMs) {
-      // Skip incomplete leading partial bucket at start of series
-      continue;
-    }
-    let maxSubCloseTs = 0;
-    let maxSubAvailTs = 0;
-    let high = first.high;
-    let low = first.low;
-    let totalVol = dec("0");
-    for (const item of list) {
-      const subClose = barCloseTs(item.tsEvent, baseTf);
-      if (subClose > maxSubCloseTs) maxSubCloseTs = subClose;
-      if (item.tsAvailable > maxSubAvailTs) maxSubAvailTs = item.tsAvailable;
-      if (dec(item.high).gt(dec(high))) high = item.high;
-      if (dec(item.low).lt(dec(low))) low = item.low;
-      totalVol = totalVol.plus(dec(item.volume));
-    }
-    if (maxSubCloseTs < bucketCloseTs) {
-      // Never emit partial/unclosed HTF candles
-      continue;
-    }
-    const last = list[list.length - 1]!;
-    out.push({
-      instrumentId: first.instrumentId,
-      timeframe: htf,
-      tsEvent: bucketTs,
-      tsAvailable: Math.max(bucketCloseTs, maxSubAvailTs),
-      open: first.open,
-      high,
-      low,
-      close: last.close,
-      volume: fmtDec(totalVol),
-      isClosed: true,
-    });
-  }
-  return out;
-}
-
-/**
  * Evaluates strictly causal `indicator.market-regime` across closed bars and indexes
  * each bar's discrete regime state, BFTR, cleanliness score, and volatility ratio by `tsEvent`.
  */
@@ -336,6 +263,7 @@ function computeCausalRegimeMap(
   bars: readonly BarRecord[],
   instrument: Instrument,
   timeframe: Timeframe,
+  availabilityMode: BacktestAvailabilityMode = "event_clock",
 ): ReadonlyMap<number, AgentReplayRegimeContext> {
   const out = new Map<number, AgentReplayRegimeContext>();
   const plugin = registry.get("indicator.market-regime");
@@ -352,7 +280,8 @@ function computeCausalRegimeMap(
 
   let maxAvail = 0;
   for (const b of closedOrdered) {
-    if (b.tsAvailable > maxAvail) maxAvail = b.tsAvailable;
+    const avail = getEffectiveAvailableTs(b, availabilityMode);
+    if (avail > maxAvail) maxAvail = avail;
     const closeTs = barCloseTs(b.tsEvent, timeframe);
     if (closeTs > maxAvail) maxAvail = closeTs;
   }
@@ -534,11 +463,7 @@ function appendTimeframeLevelCandidates(params: {
   }
 }
 
-/**
- * Extracts strictly causal multi-timeframe swing pivots and closed range boundaries,
- * deduplicates nearby levels per timeframe, and projects prices through `transform.toDisplayPrice`.
- */
-export function extractCausalKeyLevels(params: {
+function extractCausalKeyLevelsWithRaw(params: {
   readonly baseBars: readonly BarRecord[];
   readonly barIndex: number;
   readonly baseTf: Timeframe;
@@ -547,14 +472,28 @@ export function extractCausalKeyLevels(params: {
   readonly barEndTs: number;
   readonly curPrice: DecimalStr;
   readonly transform: PriceTimeTransform;
-}): readonly AgentReplayKeyLevel[] {
-  const { baseBars, barIndex, baseTf, htfBars, htfTf, barEndTs, curPrice, transform } = params;
+  readonly availabilityMode?: BacktestAvailabilityMode;
+}): {
+  readonly raw: readonly RawKeyLevelCandidate[];
+  readonly levels: readonly AgentReplayKeyLevel[];
+} {
+  const {
+    baseBars,
+    barIndex,
+    baseTf,
+    htfBars,
+    htfTf,
+    barEndTs,
+    curPrice,
+    transform,
+    availabilityMode = "event_clock",
+  } = params;
   const curPriceDec = dec(curPrice);
-  if (!curPriceDec.gt("0")) return [];
+  if (!curPriceDec.gt("0")) return { raw: [], levels: [] };
 
   const visibleBase = baseBars
     .slice(0, barIndex + 1)
-    .filter((b) => b.isClosed && b.tsAvailable <= barEndTs);
+    .filter((b) => b.isClosed && getEffectiveAvailableTs(b, availabilityMode) <= barEndTs);
   const rawCandidates: RawKeyLevelCandidate[] = [];
   appendTimeframeLevelCandidates({
     bars: visibleBase,
@@ -566,7 +505,10 @@ export function extractCausalKeyLevels(params: {
 
   if (htfTf !== null && htfBars.length > 0) {
     const visibleHtf = htfBars.filter(
-      (b) => b.isClosed && barCloseTs(b.tsEvent, htfTf) <= barEndTs && b.tsAvailable <= barEndTs,
+      (b) =>
+        b.isClosed &&
+        barCloseTs(b.tsEvent, htfTf) <= barEndTs &&
+        getEffectiveAvailableTs(b, availabilityMode) <= barEndTs,
     );
     appendTimeframeLevelCandidates({
       bars: visibleHtf,
@@ -623,7 +565,8 @@ export function extractCausalKeyLevels(params: {
   pickBucket(() => true, 8);
 
   selected.sort((a, b) => a.absDistPct.cmp(b.absDistPct));
-  return selected.slice(0, 8).map((c) => ({
+  const topRaw = selected.slice(0, 8);
+  const levels = topRaw.map((c) => ({
     timeframe: c.timeframe,
     source: c.source,
     role: c.role,
@@ -632,6 +575,25 @@ export function extractCausalKeyLevels(params: {
     ...(c.touchCount !== undefined ? { touchCount: c.touchCount } : {}),
     ...(c.barsAgo !== undefined ? { barsAgo: c.barsAgo } : {}),
   }));
+  return { raw: topRaw, levels };
+}
+
+/**
+ * Extracts strictly causal multi-timeframe swing pivots and closed range boundaries,
+ * deduplicates nearby levels per timeframe, and projects prices through `transform.toDisplayPrice`.
+ */
+export function extractCausalKeyLevels(params: {
+  readonly baseBars: readonly BarRecord[];
+  readonly barIndex: number;
+  readonly baseTf: Timeframe;
+  readonly htfBars: readonly BarRecord[];
+  readonly htfTf: Timeframe | null;
+  readonly barEndTs: number;
+  readonly curPrice: DecimalStr;
+  readonly transform: PriceTimeTransform;
+  readonly availabilityMode?: BacktestAvailabilityMode;
+}): readonly AgentReplayKeyLevel[] {
+  return extractCausalKeyLevelsWithRaw(params).levels;
 }
 
 /**
@@ -643,10 +605,16 @@ export function computeCausalHigherTfStructure(params: {
   readonly htfTf: Timeframe;
   readonly barEndTs: number;
   readonly transform: PriceTimeTransform;
+  readonly availabilityMode?: BacktestAvailabilityMode;
 }): AgentReplayHigherTfStructure | undefined {
-  const { htfBars, htfTf, barEndTs, transform } = params;
+  const { htfBars, htfTf, barEndTs, transform, availabilityMode = "event_clock" } = params;
   const visibleHtf = htfBars
-    .filter((b) => b.isClosed && barCloseTs(b.tsEvent, htfTf) <= barEndTs && b.tsAvailable <= barEndTs)
+    .filter(
+      (b) =>
+        b.isClosed &&
+        barCloseTs(b.tsEvent, htfTf) <= barEndTs &&
+        getEffectiveAvailableTs(b, availabilityMode) <= barEndTs,
+    )
     .slice()
     .sort((a, b) => a.tsEvent - b.tsEvent);
   if (visibleHtf.length === 0) {
@@ -824,15 +792,17 @@ export class AgentReplayRunStepper {
   private readonly triggerMode: AgentReplayTriggerMode;
   private readonly baseThinkingLatencyMs: number;
   private readonly orderLatencyMs: number;
+  private readonly availabilityMode: BacktestAvailabilityMode;
+  private readonly availabilityAssumption: string;
 
   private currentBarIndex = 0;
   private subBarIdx = 0;
   private markIdx = 0;
   private fundingIdx = 0;
+  private readonly processedMarkIndices = new Set<number>();
+  private readonly processedFundingIndices = new Set<number>();
+  private lastVisiblePrimaryBar: BarRecord | undefined;
   private latestMarkPrice: DecimalStr;
-  private latestMarkSample: DecimalStr | null = null;
-  private latestMarkTs: number | null = null;
-  private latestMarkIsKline = false;
   private latestFundingRate: DecimalStr | undefined;
   private orderSeq = 0;
   private planSeq = 0;
@@ -840,6 +810,8 @@ export class AgentReplayRunStepper {
   private pendingBarIndex: number | null = null;
   private pendingVisibleBars: readonly BarRecord[] | null = null;
   private pendingWakeup: AgentReplayWakeupPacket | null = null;
+  private pendingRealAtr14: DecimalStr | null = null;
+  private pendingRealClose: DecimalStr | null = null;
   private pendingTriggerReason = "";
   private lastKeyLevelWakeupBarIndex = -100;
   private finalizedResult: AgentReplayRunResult | null = null;
@@ -869,6 +841,9 @@ export class AgentReplayRunStepper {
   private readonly baseRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
   private readonly htfTf: Timeframe | null;
   private readonly htfBars: readonly BarRecord[];
+  private readonly htfBarRevisions: readonly BarRecord[];
+  private readonly htfPitTimeline: PitBarTimeline | null;
+  private readonly hasDelayedHtfRevisions: boolean;
   private readonly htfRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
 
   constructor(params: {
@@ -877,6 +852,8 @@ export class AgentReplayRunStepper {
     readonly runSeed: number;
     readonly request: AgentReplayRequest;
     readonly dataset: HistoricalRangeDataset;
+    readonly htfBars?: readonly BarRecord[];
+    readonly htfBarRevisions?: readonly BarRecord[];
     readonly backtestEngine: BacktestEngine;
     readonly registry: PluginRegistry;
   }) {
@@ -938,50 +915,99 @@ export class AgentReplayRunStepper {
     this.triggerMode = params.request.triggerMode ?? "hybrid";
     this.baseThinkingLatencyMs = params.request.thinkingLatencyMs ?? 5000;
     this.orderLatencyMs = params.request.orderLatencyMs ?? 1000;
+    this.availabilityMode = resolveBacktestAvailabilityMode(params.request);
+    this.availabilityAssumption = getBacktestAvailabilityAssumption(this.availabilityMode);
 
-    this.pitTimeline = new PitBarTimeline(this.dataset.bars, this.dataset.barRevisions);
+    this.pitTimeline = new PitBarTimeline(this.dataset.bars, this.dataset.barRevisions, {
+      availabilityMode: this.availabilityMode,
+    });
     this.hasDelayedBarRevisions = this.pitTimeline.hasDelayedRevisions(this.request.timeframe);
     this.htfTf = resolveHigherTimeframe(this.request.timeframe);
-    if (!this.hasDelayedBarRevisions) {
+    this.htfBars =
+      this.htfTf !== null
+        ? (params.htfBars ?? []).filter((b) => b.timeframe === this.htfTf)
+        : [];
+    this.htfBarRevisions =
+      this.htfTf !== null
+        ? (params.htfBarRevisions ?? []).filter((b) => b.timeframe === this.htfTf)
+        : [];
+    this.htfPitTimeline =
+      this.htfTf !== null && (this.htfBars.length > 0 || this.htfBarRevisions.length > 0)
+        ? new PitBarTimeline(this.htfBars, this.htfBarRevisions, {
+            availabilityMode: this.availabilityMode,
+          })
+        : null;
+    this.hasDelayedHtfRevisions =
+      this.htfTf !== null && this.htfPitTimeline !== null
+        ? this.htfPitTimeline.hasDelayedRevisions(this.htfTf)
+        : false;
+
+    if (!this.hasDelayedBarRevisions && this.availabilityMode !== "strict_pit") {
       this.baseRegimeByTs = computeCausalRegimeMap(
         this.registry,
         this.dataset.bars,
         this.dataset.instrument,
         this.request.timeframe,
+        this.availabilityMode,
       );
-      this.htfBars = this.htfTf
-        ? aggregateClosedHigherTfBars(
-            this.dataset.bars,
-            this.request.timeframe,
-            this.htfTf,
-          )
-        : [];
-      this.htfRegimeByTs =
-        this.htfTf && this.htfBars.length > 0
-          ? computeCausalRegimeMap(
-              this.registry,
-              this.htfBars,
-              this.dataset.instrument,
-              this.htfTf,
-            )
-          : new Map<number, AgentReplayRegimeContext>();
     } else {
       this.baseRegimeByTs = new Map<number, AgentReplayRegimeContext>();
-      this.htfBars = [];
+    }
+    if (
+      this.htfTf !== null &&
+      this.htfBars.length > 0 &&
+      !this.hasDelayedHtfRevisions &&
+      this.availabilityMode !== "strict_pit"
+    ) {
+      this.htfRegimeByTs = computeCausalRegimeMap(
+        this.registry,
+        this.htfBars,
+        this.dataset.instrument,
+        this.htfTf,
+        this.availabilityMode,
+      );
+    } else {
       this.htfRegimeByTs = new Map<number, AgentReplayRegimeContext>();
     }
   }
 
   private resolveVisibleBarsAt(barIndex: number, barEndTs: number): readonly BarRecord[] {
     const curBar = this.dataset.bars[barIndex]!;
-    if (this.hasDelayedBarRevisions) {
+    if (this.hasDelayedBarRevisions || this.availabilityMode === "strict_pit") {
       return this.pitTimeline
         .getVisibleBarsUpTo(barEndTs, curBar.tsEvent)
-        .filter((b) => b.tsAvailable <= barEndTs);
+        .filter((b) => getEffectiveAvailableTs(b, this.availabilityMode) <= barEndTs);
     }
     return this.dataset.bars
       .slice(0, barIndex + 1)
-      .filter((b) => b.tsAvailable <= barEndTs);
+      .filter((b) => getEffectiveAvailableTs(b, this.availabilityMode) <= barEndTs);
+  }
+
+  getStochasticContext(): {
+    readonly priceTick: DecimalStr;
+    readonly realCurrentPrice: DecimalStr;
+    readonly realAtr14: DecimalStr;
+    readonly realActivePosition: {
+      readonly direction: TradeDirection;
+      readonly entryAvgPrice: DecimalStr;
+      readonly stopLossPrice: DecimalStr;
+    } | null;
+    readonly toDisplayPrice: (realPrice: DecimalStr) => DecimalStr;
+  } {
+    const openRound = this.findOpenPositionRound();
+    return {
+      priceTick: this.dataset.instrument.priceTick,
+      realCurrentPrice: this.pendingRealClose ?? this.firstClose,
+      realAtr14: this.pendingRealAtr14 ?? assertDecimalStr("0"),
+      realActivePosition: openRound
+        ? {
+            direction: openRound.direction,
+            entryAvgPrice: openRound.entryAvgPrice,
+            stopLossPrice: openRound.stopLossPrice,
+          }
+        : null,
+      toDisplayPrice: this.transform.toDisplayPrice,
+    };
   }
 
   private nextCid(prefix: string): string {
@@ -1035,7 +1061,12 @@ export class AgentReplayRunStepper {
       .plus(upnl);
   }
 
-  private applyFundingWindow(maxTs: number, settleTs: number): void {
+  private applyFundingWindow(
+    maxTs: number,
+    settleTs: number,
+    markWindowStartTs: number,
+    fallbackMarkPrice: DecimalStr,
+  ): void {
     const res = applyFundingSettlementWindow({
       ledger: this.ledger,
       subAccount: this.subAccount,
@@ -1043,8 +1074,14 @@ export class AgentReplayRunStepper {
       fundingIdx: this.fundingIdx,
       maxTs,
       settleTs,
-      latestMarkPrice: this.latestMarkPrice,
+      settleCutoffTs: settleTs,
+      latestMarkPrice: fallbackMarkPrice,
       transferIdPrefix: "arfund",
+      availabilityMode: this.availabilityMode,
+      markPrices: this.dataset.markPrices,
+      markWindowStartTs,
+      fallbackMarkPrice,
+      processedFundingIndices: this.processedFundingIndices,
       onRecordSeen: (fr) => {
         this.latestFundingRate = fr.value;
       },
@@ -1411,23 +1448,25 @@ export class AgentReplayRunStepper {
   }
 
   private processSettlementOnSubBar(execBar: BarRecord, execCloseTs: number): void {
-    const markPrices = this.dataset.markPrices;
-    while (this.markIdx < markPrices.length) {
-      const timing = resolveMarkSampleTiming(markPrices[this.markIdx]!);
-      if (timing.effectiveTs > execCloseTs) break;
-      this.latestMarkSample = markPrices[this.markIdx]!.value;
-      this.latestMarkTs = timing.effectiveTs;
-      this.latestMarkIsKline = timing.isKline;
-      this.markIdx += 1;
-    }
-    this.latestMarkPrice =
-      this.latestMarkSample !== null &&
-      this.latestMarkTs !== null &&
-      (this.latestMarkIsKline ? this.latestMarkTs > execBar.tsEvent : this.latestMarkTs >= execBar.tsEvent)
-        ? this.latestMarkSample
-        : execBar.close;
     this.applyDuePendingStopUpdates(execCloseTs);
-    this.applyFundingWindow(execBar.tsEvent, execBar.tsEvent);
+    // Apply funding at bar open BEFORE consuming later sub-bar mark samples or execBar.close.
+    this.applyFundingWindow(execBar.tsEvent, execBar.tsEvent, execBar.tsEvent, execBar.open);
+
+    const collectedMarks = collectBarMarkSamples({
+      markPrices: this.dataset.markPrices,
+      markIdx: this.markIdx,
+      processedMarkIndices: this.processedMarkIndices,
+      barOpenTs: execBar.tsEvent,
+      barCloseTs: execCloseTs,
+      availabilityMode: this.availabilityMode,
+    });
+    this.markIdx = collectedMarks.nextMarkIdx;
+    const barMarkSamples = collectedMarks.samples;
+    const samplesToCheck =
+      barMarkSamples.length > 0
+        ? barMarkSamples
+        : [{ value: execBar.close, effectiveTs: execCloseTs, isKline: false }];
+    this.latestMarkPrice = samplesToCheck[samplesToCheck.length - 1]!.value;
 
     for (const round of this.ledger.listRounds({
       subAccountId: this.subAccount.subAccountId,
@@ -1448,31 +1487,41 @@ export class AgentReplayRunStepper {
         brackets: this.spec.leverageBrackets,
         liquidationFeeRate: this.effLiqFeeRate,
       });
-      const isInterceptedByRestingStop = this.matcher
-        .listOpenOrders(round.roundId)
-        .some((item) => {
-          if (
-            (item.order.purpose !== "HARD_STOP" && item.order.purpose !== "TRAILING_STOP") ||
-            item.order.type !== "STOP_MARKET" ||
-            !item.order.stopPrice ||
-            execCloseTs < item.eligibleTs
-          ) {
-            return false;
-          }
-          const stopPx = dec(item.order.stopPrice);
-          const liqDec = dec(liqPx);
-          return round.direction === "long"
-            ? stopPx.gt(liqDec) && dec(execBar.open).gt(liqDec) && dec(execBar.low).lte(stopPx)
-            : stopPx.lt(liqDec) && dec(execBar.open).lt(liqDec) && dec(execBar.high).gte(stopPx);
-        });
-      if (
-        shouldTriggerIsolatedLiquidation({
-          direction: round.direction,
-          markPrice: this.latestMarkPrice,
-          liquidationPrice: liqPx,
-        }) &&
-        !isInterceptedByRestingStop
-      ) {
+      let breachSampleTs: number | null = null;
+      for (const sample of samplesToCheck) {
+        if (
+          !shouldTriggerIsolatedLiquidation({
+            direction: round.direction,
+            markPrice: sample.value,
+            liquidationPrice: liqPx,
+          })
+        ) {
+          continue;
+        }
+        const isInterceptedByRestingStop = this.matcher
+          .listOpenOrders(round.roundId)
+          .some((item) => {
+            if (
+              (item.order.purpose !== "HARD_STOP" && item.order.purpose !== "TRAILING_STOP") ||
+              item.order.type !== "STOP_MARKET" ||
+              !item.order.stopPrice ||
+              sample.effectiveTs < item.eligibleTs
+            ) {
+              return false;
+            }
+            const stopPx = dec(item.order.stopPrice);
+            const liqDec = dec(liqPx);
+            return round.direction === "long"
+              ? stopPx.gt(liqDec) && dec(execBar.open).gt(liqDec) && dec(execBar.low).lte(stopPx)
+              : stopPx.lt(liqDec) && dec(execBar.open).lt(liqDec) && dec(execBar.high).gte(stopPx);
+          });
+        if (!isInterceptedByRestingStop) {
+          breachSampleTs = sample.effectiveTs;
+          break;
+        }
+      }
+      if (breachSampleTs !== null) {
+        const liqTs = Math.max(execBar.tsEvent, breachSampleTs);
         this.matcher.cancelOrdersForRound(round.roundId);
         const exitSide = round.direction === "long" ? "SELL" : "BUY";
         const liqCid = this.nextCid("liq");
@@ -1492,8 +1541,8 @@ export class AgentReplayRunStepper {
           feeAsset: this.subAccount.quoteAsset,
           reduceOnly: true,
           postOnly: false,
-          createdTs: execCloseTs,
-          updatedTs: execCloseTs,
+          createdTs: liqTs,
+          updatedTs: liqTs,
         };
         this.ledger.saveOrder(liqOrder);
         const liqNotional = qtyDec.times(dec(liqPx));
@@ -1509,7 +1558,7 @@ export class AgentReplayRunStepper {
           isMaker: false,
           isLiquidation: true,
           liquidationPenalty: penalty,
-          tsUtc: execCloseTs,
+          tsUtc: liqTs,
           subAccount: this.subAccount,
         });
         this.totalLiqPenalty = this.totalLiqPenalty.plus(dec(penalty));
@@ -1523,13 +1572,13 @@ export class AgentReplayRunStepper {
           meta.lastExitPrice = liqPx;
           meta.exitReason = "LIQUIDATION";
           meta.exitFills.push({
-            ts: execCloseTs,
+            ts: liqTs,
             price: liqPx,
             qty: round.currentQty,
             reason: "LIQUIDATION",
           });
           this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
-          this.recordClosedRoundTrade(filled.round, meta, execCloseTs);
+          this.recordClosedRoundTrade(filled.round, meta, liqTs);
         }
       }
     }
@@ -1555,14 +1604,19 @@ export class AgentReplayRunStepper {
     const entryFills = this.applySimulatedFills(fills, execBar, execCloseTs);
     const enteredRoundIdsThisBar = new Set(entryFills.map((f) => f.order.roundId));
     if (execBar.timeframe !== "1m" && entryFills.length > 0) {
-      const postEntry = this.matcher.processExecutionBar({
-        bar: { ...execBar, open: entryFills[entryFills.length - 1]!.fillPrice },
-        barCloseTs: execCloseTs,
-        instrument: this.dataset.instrument,
-        markPrice: execBar.close,
-      });
-      if (postEntry.fills.length > 0) {
-        this.applySimulatedFills(postEntry.fills, execBar, execCloseTs);
+      for (const ef of entryFills) {
+        const newStopFill = this.matcher.evaluateNewlyArmedStopOnBar({
+          roundId: ef.order.roundId,
+          bar: execBar,
+          barCloseTs: execCloseTs,
+          instrument: this.dataset.instrument,
+          markPrice: this.latestMarkPrice,
+          purposes: ["HARD_STOP"],
+          assumeMidBarArmed: ef.order.type !== "MARKET",
+        });
+        if (newStopFill) {
+          this.applySimulatedFills([newStopFill], execBar, execCloseTs);
+        }
       }
     }
 
@@ -1609,23 +1663,17 @@ export class AgentReplayRunStepper {
           signalRefPrice: trailed.stopLossPrice,
         });
         if (execBar.timeframe !== "1m" && !enteredRoundIdsThisBar.has(trailed.roundId)) {
-          const retracedThroughTrail =
-            trailed.direction === "long"
-              ? dec(execBar.close).lte(dec(trailed.stopLossPrice))
-              : dec(execBar.close).gte(dec(trailed.stopLossPrice));
-          if (retracedThroughTrail) {
-            const postTrail = this.matcher.processExecutionBar({
-              bar:
-                trailed.direction === "long"
-                  ? { ...execBar, open: execBar.high, high: execBar.high, low: execBar.close }
-                  : { ...execBar, open: execBar.low, low: execBar.low, high: execBar.close },
-              barCloseTs: execCloseTs,
-              instrument: this.dataset.instrument,
-              markPrice: execBar.close,
-            });
-            if (postTrail.fills.length > 0) {
-              this.applySimulatedFills(postTrail.fills, execBar, execCloseTs);
-            }
+          const newTrailFill = this.matcher.evaluateNewlyArmedStopOnBar({
+            roundId: trailed.roundId,
+            bar: execBar,
+            barCloseTs: execCloseTs,
+            instrument: this.dataset.instrument,
+            purposes: ["TRAILING_STOP"],
+            assumeMidBarArmed: true,
+            triggerOnCloseOnly: true,
+          });
+          if (newTrailFill) {
+            this.applySimulatedFills([newTrailFill], execBar, execCloseTs);
           }
         }
       }
@@ -1670,7 +1718,7 @@ export class AgentReplayRunStepper {
       }
     }
 
-    this.applyFundingWindow(execCloseTs, execCloseTs);
+    this.applyFundingWindow(execCloseTs, execCloseTs, execBar.tsEvent, execBar.close);
   }
 
   private collectPluginSignalsAtBar(
@@ -1754,20 +1802,16 @@ export class AgentReplayRunStepper {
     return active.find((r) => dec(r.currentQty).gt("0")) ?? null;
   }
 
-  private resolveVisibleHtfBars(
-    visibleBars: readonly BarRecord[],
-    barEndTs: number,
-  ): readonly BarRecord[] {
-    if (this.htfTf === null) return [];
-    const source = !this.hasDelayedBarRevisions
-      ? this.htfBars
-      : aggregateClosedHigherTfBars(visibleBars, this.request.timeframe, this.htfTf);
-    return source.filter(
-      (hb) =>
-        hb.isClosed &&
-        barCloseTs(hb.tsEvent, this.htfTf!) <= barEndTs &&
-        hb.tsAvailable <= barEndTs,
-    );
+  private resolveVisibleHtfBars(barEndTs: number): readonly BarRecord[] {
+    if (this.htfTf === null || !this.htfPitTimeline) return [];
+    return this.htfPitTimeline
+      .getVisibleBarsUpTo(barEndTs)
+      .filter(
+        (hb) =>
+          hb.isClosed &&
+          barCloseTs(hb.tsEvent, this.htfTf!) <= barEndTs &&
+          getEffectiveAvailableTs(hb, this.availabilityMode) <= barEndTs,
+      );
   }
 
   private collectAuxiliaryContext(
@@ -1871,6 +1915,8 @@ export class AgentReplayRunStepper {
     }));
 
     const atr14Real = computeAtrDecimal(visibleBars, visibleBarIndex, 14);
+    this.pendingRealAtr14 = atr14Real;
+    this.pendingRealClose = curBar.close;
     const displayCurrentPrice = this.transform.toDisplayPrice(curBar.close);
     const displayMarkPrice = this.transform.toDisplayPrice(this.latestMarkPrice);
     const displayAtr14 = this.transform.toDisplayPrice(atr14Real);
@@ -1934,29 +1980,35 @@ export class AgentReplayRunStepper {
     let marketRegime: AgentReplayRegimeContext | undefined;
     let higherTfRegime: AgentReplayRegimeContext | undefined;
     const htfBarsForLevels =
-      params.precomputedHtfBars ?? this.resolveVisibleHtfBars(visibleBars, barEndTs);
-    if (!this.hasDelayedBarRevisions) {
+      params.precomputedHtfBars ?? this.resolveVisibleHtfBars(barEndTs);
+    if (!this.hasDelayedBarRevisions && this.availabilityMode !== "strict_pit") {
       marketRegime = this.baseRegimeByTs.get(curBar.tsEvent);
-      if (this.htfTf !== null && htfBarsForLevels.length > 0 && this.htfRegimeByTs.size > 0) {
-        const latestClosedHtf = htfBarsForLevels[htfBarsForLevels.length - 1]!;
-        higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
-      }
     } else {
       const causalBaseRegime = computeCausalRegimeMap(
         this.registry,
         visibleBars,
         this.dataset.instrument,
         this.request.timeframe,
+        this.availabilityMode,
       );
       marketRegime = causalBaseRegime.get(curBar.tsEvent);
-      if (this.htfTf !== null && htfBarsForLevels.length > 0) {
+    }
+    if (this.htfTf !== null && htfBarsForLevels.length > 0) {
+      const latestClosedHtf = htfBarsForLevels[htfBarsForLevels.length - 1]!;
+      if (
+        !this.hasDelayedHtfRevisions &&
+        this.availabilityMode !== "strict_pit" &&
+        this.htfRegimeByTs.size > 0
+      ) {
+        higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
+      } else {
         const causalHtfRegime = computeCausalRegimeMap(
           this.registry,
           htfBarsForLevels,
           this.dataset.instrument,
           this.htfTf,
+          this.availabilityMode,
         );
-        const latestClosedHtf = htfBarsForLevels[htfBarsForLevels.length - 1]!;
         higherTfRegime = causalHtfRegime.get(latestClosedHtf.tsEvent);
       }
     }
@@ -1980,6 +2032,7 @@ export class AgentReplayRunStepper {
             htfTf: this.htfTf,
             barEndTs,
             transform: this.transform,
+            availabilityMode: this.availabilityMode,
           })
         : undefined;
 
@@ -1994,6 +2047,7 @@ export class AgentReplayRunStepper {
         barEndTs,
         curPrice: curBar.close,
         transform: this.transform,
+        availabilityMode: this.availabilityMode,
       });
 
     const { tlbReversalPrice, auxiliarySignals } =
@@ -2120,6 +2174,8 @@ export class AgentReplayRunStepper {
         trades: [],
         equityCurve: [],
         warnings,
+        availabilityMode: this.availabilityMode,
+        availabilityAssumption: this.availabilityAssumption,
       };
       this.finalizedResult = {
         runIndex: this.runIndex,
@@ -2134,7 +2190,18 @@ export class AgentReplayRunStepper {
       return this.finalizedResult;
     }
 
-    const finalBar = allBars[allBars.length - 1]!;
+    const finalBar =
+      this.availabilityMode === "strict_pit"
+        ? this.lastVisiblePrimaryBar
+        : this.hasDelayedBarRevisions
+          ? this.lastVisiblePrimaryBar ?? allBars[allBars.length - 1]!
+          : allBars[allBars.length - 1]!;
+    if (!finalBar) {
+      this.dispose();
+      throw new StrictPitUnverifiableError(
+        `No PIT-visible terminal bar observed for ${this.request.instrumentId} (${this.request.timeframe}) up to endTs=${this.request.endTs}`,
+      );
+    }
     const finalEndTs = barCloseTs(finalBar.tsEvent, this.request.timeframe);
     for (const round of this.ledger.listRounds({
       subAccountId: this.subAccount.subAccountId,
@@ -2273,6 +2340,8 @@ export class AgentReplayRunStepper {
       trades: [...this.completedTrades],
       equityCurve: [...this.equityCurve],
       warnings,
+      availabilityMode: this.availabilityMode,
+      availabilityAssumption: this.availabilityAssumption,
     };
 
     const meanThinkingLatencyMs =
@@ -2314,7 +2383,7 @@ export class AgentReplayRunStepper {
         i >= this.warmupBars &&
         i < allBars.length - 1;
       const visibleBarsForBar =
-        this.hasDelayedBarRevisions || canWakeHere
+        this.availabilityMode === "strict_pit" || this.hasDelayedBarRevisions || canWakeHere
           ? this.resolveVisibleBarsAt(i, barEndTs)
           : [];
       const lastVisibleBar =
@@ -2325,10 +2394,18 @@ export class AgentReplayRunStepper {
         lastVisibleBar &&
         lastVisibleBar.tsEvent === bar.tsEvent &&
         lastVisibleBar.isClosed &&
-        lastVisibleBar.tsAvailable <= barEndTs
+        getEffectiveAvailableTs(lastVisibleBar, this.availabilityMode) <= barEndTs
           ? lastVisibleBar
           : undefined;
-      const settlementBar = decisionBar ?? bar;
+      if (decisionBar) {
+        this.lastVisiblePrimaryBar = decisionBar;
+      } else if (lastVisibleBar && lastVisibleBar.isClosed) {
+        this.lastVisiblePrimaryBar = lastVisibleBar;
+      }
+      const settlementBar =
+        this.availabilityMode === "strict_pit"
+          ? decisionBar ?? this.lastVisiblePrimaryBar
+          : decisionBar ?? (this.hasDelayedBarRevisions ? this.lastVisiblePrimaryBar : bar);
 
       let processed1m = 0;
       while (
@@ -2337,18 +2414,19 @@ export class AgentReplayRunStepper {
       ) {
         const eb = execBars1m[this.subBarIdx]!;
         this.subBarIdx += 1;
-        if (eb.tsAvailable > barEndTs) {
+        const ebClose = barCloseTs(eb.tsEvent, "1m");
+        const ebAvailTs = getEffectiveAvailableTs(eb, this.availabilityMode);
+        if (this.availabilityMode === "strict_pit" ? ebAvailTs > ebClose : ebAvailTs > barEndTs) {
           continue;
         }
-        const ebClose = barCloseTs(eb.tsEvent, "1m");
         this.processSettlementOnSubBar(eb, ebClose);
         processed1m += 1;
       }
-      if (processed1m === 0) {
+      if (processed1m === 0 && settlementBar) {
         this.processSettlementOnSubBar(settlementBar, barEndTs);
       }
 
-      if (i >= this.warmupBars) {
+      if (i >= this.warmupBars && settlementBar) {
         const curEq = this.getCurrentEquity(this.latestMarkPrice);
         if (curEq.gt(this.peakEq)) this.peakEq = curEq;
         const dd = this.peakEq.gt(curEq) ? this.peakEq.minus(curEq) : dec("0");
@@ -2419,8 +2497,8 @@ export class AgentReplayRunStepper {
         if (!shouldWake && this.triggerMode === "key_level_and_signal") {
           const visibleBarIndex = visibleBarsForBar.length - 1;
           const curBar = visibleBarsForBar[visibleBarIndex]!;
-          precomputedHtfBars = this.resolveVisibleHtfBars(visibleBarsForBar, barEndTs);
-          precomputedKeyLevels = extractCausalKeyLevels({
+          precomputedHtfBars = this.resolveVisibleHtfBars(barEndTs);
+          const keyLevelPack = extractCausalKeyLevelsWithRaw({
             baseBars: visibleBarsForBar,
             barIndex: visibleBarIndex,
             baseTf: this.request.timeframe,
@@ -2429,24 +2507,29 @@ export class AgentReplayRunStepper {
             barEndTs,
             curPrice: curBar.close,
             transform: this.transform,
+            availabilityMode: this.availabilityMode,
           });
+          precomputedKeyLevels = keyLevelPack.levels;
           precomputedAuxiliary = this.collectAuxiliaryContext(visibleBarsForBar, barEndTs);
 
-          const atrReal = computeAtrDecimal(visibleBarsForBar, visibleBarIndex, 14);
-          const dispAtr = Number(this.transform.toDisplayPrice(atrReal));
-          const dispOpen = Number(this.transform.toDisplayPrice(curBar.open));
-          const dispHigh = Number(this.transform.toDisplayPrice(curBar.high));
-          const dispLow = Number(this.transform.toDisplayPrice(curBar.low));
-          const dispClose = Number(this.transform.toDisplayPrice(curBar.close));
+          // Evaluate wake-zone triggers strictly on real Decimal values (anonymize only in output).
+          const atrDec = dec(computeAtrDecimal(visibleBarsForBar, visibleBarIndex, 14));
+          const openDec = dec(curBar.open);
+          const highDec = dec(curBar.high);
+          const lowDec = dec(curBar.low);
+          const closeDec = dec(curBar.close);
+          const nearAtrThresh = atrDec.times("0.35");
 
-          const touchedLevels = precomputedKeyLevels
-            .filter((lv) => lv.source !== "range_mid")
-            .filter((lv) => {
-              const lvPrice = Number(lv.price);
-              if (!Number.isFinite(lvPrice) || lvPrice <= 0) return false;
-              const bandHit = dispLow <= lvPrice * 1.0035 && dispHigh >= lvPrice * 0.9965;
+          const touchedPairs = keyLevelPack.raw
+            .map((rawLv, idx) => ({ rawLv, displayLv: keyLevelPack.levels[idx]! }))
+            .filter(({ rawLv }) => rawLv.source !== "range_mid")
+            .filter(({ rawLv }) => {
+              const lvPrice = dec(rawLv.rawPrice);
+              if (!lvPrice.gt("0")) return false;
+              const bandHit =
+                lowDec.lte(lvPrice.times("1.0035")) && highDec.gte(lvPrice.times("0.9965"));
               const nearAtr =
-                Number.isFinite(dispAtr) && dispAtr > 0 && Math.abs(dispClose - lvPrice) <= 0.35 * dispAtr;
+                atrDec.gt("0") && closeDec.minus(lvPrice).abs().lte(nearAtrThresh);
               return bandHit || nearAtr;
             });
 
@@ -2455,36 +2538,38 @@ export class AgentReplayRunStepper {
               ? "resistance"
               : "support"
             : null;
-          touchedLevels.sort((a, b) => {
+          touchedPairs.sort((a, b) => {
             if (opposingRole) {
-              const aOpp = a.role === opposingRole ? 0 : 1;
-              const bOpp = b.role === opposingRole ? 0 : 1;
+              const aOpp = a.rawLv.role === opposingRole ? 0 : 1;
+              const bOpp = b.rawLv.role === opposingRole ? 0 : 1;
               if (aOpp !== bOpp) return aOpp - bOpp;
             }
             if (this.htfTf) {
-              const aHtf = a.timeframe === this.htfTf ? 0 : 1;
-              const bHtf = b.timeframe === this.htfTf ? 0 : 1;
+              const aHtf = a.rawLv.timeframe === this.htfTf ? 0 : 1;
+              const bHtf = b.rawLv.timeframe === this.htfTf ? 0 : 1;
               if (aHtf !== bHtf) return aHtf - bHtf;
             }
-            return Math.abs(Number(a.distancePct)) - Math.abs(Number(b.distancePct));
+            return a.rawLv.absDistPct.cmp(b.rawLv.absDistPct);
           });
-          const bestTouched = touchedLevels[0];
+          const bestTouched = touchedPairs[0];
+
+          const barRange = highDec.minus(lowDec);
+          const body = closeDec.minus(openDec).abs();
+          const bodyRatio = barRange.gt("0") ? body.dividedBy(barRange) : dec("0");
+          const closePos = barRange.gt("0") ? closeDec.minus(lowDec).dividedBy(barRange) : dec("0.5");
 
           if (openPos) {
-            const barRange = dispHigh - dispLow;
-            const bodyRatio = barRange > 0 ? Math.abs(dispClose - dispOpen) / barRange : 0;
-            const closePos = barRange > 0 ? (dispClose - dispLow) / barRange : 0.5;
-            const largeBar = Number.isFinite(dispAtr) && dispAtr > 0 && barRange >= 0.8 * dispAtr;
+            const largeBar = atrDec.gt("0") && barRange.gte(atrDec.times("0.8"));
             const isRejection =
               openPos.direction === "long"
-                ? largeBar && bodyRatio >= 0.55 && dispClose < dispOpen && closePos <= 0.33
-                : largeBar && bodyRatio >= 0.55 && dispClose > dispOpen && closePos >= 0.67;
+                ? largeBar && bodyRatio.gte("0.55") && closeDec.lt(openDec) && closePos.lte("0.33")
+                : largeBar && bodyRatio.gte("0.55") && closeDec.gt(openDec) && closePos.gte("0.67");
             if (isRejection) {
               shouldWake = true;
               triggerReason = `POSITION_REJECTION (${openPos.direction.toUpperCase()})`;
-            } else if (bestTouched && bestTouched.role === opposingRole) {
+            } else if (bestTouched && bestTouched.rawLv.role === opposingRole) {
               shouldWake = true;
-              triggerReason = `KEY_LEVEL_TOUCH (${bestTouched.timeframe}:${bestTouched.role}@${bestTouched.price})`;
+              triggerReason = `KEY_LEVEL_TOUCH (${bestTouched.displayLv.timeframe}:${bestTouched.displayLv.role}@${bestTouched.displayLv.price})`;
             }
           } else {
             const paSignal = precomputedAuxiliary.auxiliarySignals.find(
@@ -2499,40 +2584,39 @@ export class AgentReplayRunStepper {
             } else if (bestTouched && i - this.lastKeyLevelWakeupBarIndex >= 2) {
               shouldWake = true;
               this.lastKeyLevelWakeupBarIndex = i;
-              triggerReason = `KEY_LEVEL_TOUCH (${bestTouched.timeframe}:${bestTouched.role}@${bestTouched.price})`;
+              triggerReason = `KEY_LEVEL_TOUCH (${bestTouched.displayLv.timeframe}:${bestTouched.displayLv.role}@${bestTouched.displayLv.price})`;
             } else if (i - this.lastKeyLevelWakeupBarIndex >= 2) {
-              const barRange = dispHigh - dispLow;
-              const body = Math.abs(dispClose - dispOpen);
-              const bodyRatio = barRange > 0 ? body / barRange : 0;
-              const closePos = barRange > 0 ? (dispClose - dispLow) / barRange : 0.5;
-              const upperWick = dispHigh - Math.max(dispOpen, dispClose);
-              const lowerWick = Math.min(dispOpen, dispClose) - dispLow;
+              const bodyTop = openDec.gte(closeDec) ? openDec : closeDec;
+              const bodyBot = openDec.lte(closeDec) ? openDec : closeDec;
+              const upperWick = highDec.minus(bodyTop);
+              const lowerWick = bodyBot.minus(lowDec);
               const prevBar = visibleBarIndex > 0 ? visibleBarsForBar[visibleBarIndex - 1] : undefined;
-              const prevHigh = prevBar ? Number(this.transform.toDisplayPrice(prevBar.high)) : Number.NaN;
-              const prevLow = prevBar ? Number(this.transform.toDisplayPrice(prevBar.low)) : Number.NaN;
-              if (Number.isFinite(dispAtr) && dispAtr > 0 && barRange > 0) {
+              const prevHighDec = prevBar ? dec(prevBar.high) : null;
+              const prevLowDec = prevBar ? dec(prevBar.low) : null;
+              if (atrDec.gt("0") && barRange.gt("0")) {
+                const twoBody = body.times("2");
                 const isBearPin =
-                  barRange >= 0.9 * dispAtr &&
-                  upperWick >= 2 * body &&
-                  upperWick / barRange >= 0.5 &&
-                  closePos <= 0.35;
+                  barRange.gte(atrDec.times("0.9")) &&
+                  upperWick.gte(twoBody) &&
+                  upperWick.dividedBy(barRange).gte("0.5") &&
+                  closePos.lte("0.35");
                 const isBullPin =
-                  barRange >= 0.9 * dispAtr &&
-                  lowerWick >= 2 * body &&
-                  lowerWick / barRange >= 0.5 &&
-                  closePos >= 0.65;
+                  barRange.gte(atrDec.times("0.9")) &&
+                  lowerWick.gte(twoBody) &&
+                  lowerWick.dividedBy(barRange).gte("0.5") &&
+                  closePos.gte("0.65");
                 const isBullImpulse =
-                  barRange >= 1.2 * dispAtr &&
-                  bodyRatio >= 0.6 &&
-                  closePos >= 0.7 &&
-                  Number.isFinite(prevHigh) &&
-                  dispClose > prevHigh;
+                  barRange.gte(atrDec.times("1.2")) &&
+                  bodyRatio.gte("0.6") &&
+                  closePos.gte("0.7") &&
+                  prevHighDec !== null &&
+                  closeDec.gt(prevHighDec);
                 const isBearImpulse =
-                  barRange >= 1.2 * dispAtr &&
-                  bodyRatio >= 0.6 &&
-                  closePos <= 0.3 &&
-                  Number.isFinite(prevLow) &&
-                  dispClose < prevLow;
+                  barRange.gte(atrDec.times("1.2")) &&
+                  bodyRatio.gte("0.6") &&
+                  closePos.lte("0.3") &&
+                  prevLowDec !== null &&
+                  closeDec.lt(prevLowDec);
                 if (isBullPin) {
                   shouldWake = true;
                   this.lastKeyLevelWakeupBarIndex = i;
@@ -2601,7 +2685,9 @@ export class AgentReplayRunStepper {
 
     const thinkingMs = decision.thinkingLatencyMs ?? this.baseThinkingLatencyMs;
     const effectiveLatencyMs = thinkingMs + this.orderLatencyMs;
-    const eligibleTs = Math.max(barEndTs, bar.tsAvailable) + effectiveLatencyMs;
+    const eligibleTs =
+      Math.max(barEndTs, getEffectiveAvailableTs(bar, this.availabilityMode)) +
+      effectiveLatencyMs;
     this.totalThinkingLatencyMs += thinkingMs;
     this.actionCounts[decision.action] = (this.actionCounts[decision.action] ?? 0) + 1;
 
@@ -3028,6 +3114,8 @@ export class AgentReplayRunStepper {
     this.pendingBarIndex = null;
     this.pendingVisibleBars = null;
     this.pendingWakeup = null;
+    this.pendingRealAtr14 = null;
+    this.pendingRealClose = null;
     this.pendingTriggerReason = "";
     this.currentBarIndex += 1;
     return trace;
@@ -3048,6 +3136,15 @@ export function decideBuiltInStochastic(params: {
   readonly wakeup: AgentReplayWakeupPacket;
   readonly request: AgentReplayRequest;
   readonly runSeed: number;
+  readonly priceTick?: DecimalStr;
+  readonly realCurrentPrice?: DecimalStr;
+  readonly realAtr14?: DecimalStr;
+  readonly realActivePosition?: {
+    readonly direction: TradeDirection;
+    readonly entryAvgPrice: DecimalStr;
+    readonly stopLossPrice: DecimalStr;
+  } | null;
+  readonly toDisplayPrice?: (realPrice: DecimalStr) => DecimalStr;
 }): AgentReplayDecisionInput {
   const { wakeup, request, runSeed } = params;
   const prng = createSeededPrng(runSeed + wakeup.wakeupIndex * 97 + wakeup.runIndex * 7);
@@ -3057,13 +3154,13 @@ export function decideBuiltInStochastic(params: {
   const thinkingJitter = Math.round(baseThinking * (0.8 + prng.next() * 0.4));
 
   const bars = wakeup.recentBars;
-  const curClose = Number(wakeup.currentPrice) || 1;
-  const prevClose = bars.length >= 4 ? Number(bars[bars.length - 4]!.close) || curClose : curClose;
-  const lookbackFirst = bars.length > 0 ? Number(bars[0]!.close) || curClose : curClose;
-  const atr = Math.max(curClose * 0.002, Number(wakeup.atr14) || curClose * 0.01);
+  const displayClose = Number(wakeup.currentPrice) || 1;
+  const prevClose = bars.length >= 4 ? Number(bars[bars.length - 4]!.close) || displayClose : displayClose;
+  const lookbackFirst = bars.length > 0 ? Number(bars[0]!.close) || displayClose : displayClose;
+  const displayAtr = Math.max(displayClose * 0.002, Number(wakeup.atr14) || displayClose * 0.01);
 
-  const shortMom = (curClose - prevClose) / atr;
-  const trendBias = (curClose - lookbackFirst) / (atr * Math.max(1, bars.length / 4));
+  const shortMom = (displayClose - prevClose) / displayAtr;
+  const trendBias = (displayClose - lookbackFirst) / (displayAtr * Math.max(1, bars.length / 4));
   let pluginBias = 0;
   for (const s of wakeup.pluginSignals) {
     pluginBias += s.direction === "long" ? 0.9 : -0.9;
@@ -3071,55 +3168,89 @@ export function decideBuiltInStochastic(params: {
   const noise = (prng.next() * 2 - 1) * temp * 1.15;
   const score = shortMom * 0.65 + trendBias * 0.35 + pluginBias + noise;
   const confidence = Math.min(0.95, Math.max(0.35, 0.5 + Math.abs(score) * 0.18));
+  const confDec = dec(confidence.toFixed(2));
 
-  const pos = wakeup.activePosition;
-  if (pos) {
-    const entry = Number(pos.entryAvgPrice) || curClose;
-    const stop = Number(pos.stopLossPrice) || entry;
-    const profitAtr =
-      pos.direction === "long" ? (curClose - entry) / atr : (entry - curClose) / atr;
-    const stopPastBe = pos.direction === "long" ? stop >= entry : stop <= entry;
+  // SL/TP/R math always operates on true Decimal + tickSize; anonymization is applied only at output.
+  const priceTick = params.priceTick ?? assertDecimalStr("0.000001");
+  const tickDec = dec(priceTick).gt("0") ? dec(priceTick) : dec("0.000001");
+  const projectPrice = params.toDisplayPrice ?? ((p: DecimalStr) => p);
+  const rawCloseDec = dec(params.realCurrentPrice ?? wakeup.currentPrice);
+  const curCloseDec = rawCloseDec.gt("0") ? rawCloseDec : tickDec;
+  const rawAtrDec = dec(params.realAtr14 ?? wakeup.atr14);
+  const minAtrDec = curCloseDec.times("0.002");
+  const atrDec = rawAtrDec.gt(minAtrDec)
+    ? rawAtrDec
+    : rawAtrDec.gt("0")
+      ? minAtrDec
+      : curCloseDec.times("0.01");
 
-    if (profitAtr >= 0.8 && !stopPastBe && prng.next() < 0.72) {
+  const realPos =
+    params.realActivePosition !== undefined ? params.realActivePosition : wakeup.activePosition;
+  if (realPos) {
+    const entryDec = dec(realPos.entryAvgPrice).gt("0") ? dec(realPos.entryAvgPrice) : curCloseDec;
+    const stopDec = dec(realPos.stopLossPrice).gt("0") ? dec(realPos.stopLossPrice) : entryDec;
+    const profitAtrDec =
+      realPos.direction === "long"
+        ? curCloseDec.minus(entryDec).dividedBy(atrDec)
+        : entryDec.minus(curCloseDec).dividedBy(atrDec);
+    const stopPastBe =
+      realPos.direction === "long" ? stopDec.gte(entryDec) : stopDec.lte(entryDec);
+
+    if (profitAtrDec.gte("0.8") && !stopPastBe && prng.next() < 0.72) {
       return {
         action: "MOVE_TO_BREAKEVEN",
-        rationale: `Stochastic agent locks breakeven (+${profitAtr.toFixed(2)} ATR unrealized, score=${score.toFixed(2)})`,
-        confidence: assertDecimalStr(confidence.toFixed(2)),
+        rationale: `Stochastic agent locks breakeven (+${profitAtrDec.toFixed(2)} ATR unrealized, score=${score.toFixed(2)})`,
+        confidence: fmtDec(confDec),
         thinkingLatencyMs: thinkingJitter,
         actorId: "stochastic-agent",
       };
     }
 
     if (
-      (pos.direction === "long" && score < -0.95) ||
-      (pos.direction === "short" && score > 0.95)
+      (realPos.direction === "long" && score < -0.95) ||
+      (realPos.direction === "short" && score > 0.95)
     ) {
       const doFullClose = Math.abs(score) > 1.35 || prng.next() < 0.45;
       return {
         action: doFullClose ? "CLOSE_POSITION" : "REDUCE_POSITION",
         ...(doFullClose ? {} : { reduceRatioPct: assertDecimalStr("50") }),
         rationale: `Counter-momentum exit signal (score=${score.toFixed(2)}, temp=${temp.toFixed(2)})`,
-        confidence: assertDecimalStr(confidence.toFixed(2)),
+        confidence: fmtDec(confDec),
         thinkingLatencyMs: thinkingJitter,
         actorId: "stochastic-agent",
       };
     }
 
-    if (profitAtr >= 1.2 && prng.next() < 0.55) {
-      const candidateSl =
-        pos.direction === "long"
-          ? Math.max(stop, curClose - atr * 0.75)
-          : Math.min(stop, curClose + atr * 0.75);
+    if (profitAtrDec.gte("1.2") && prng.next() < 0.55) {
+      const atrStopRaw =
+        realPos.direction === "long"
+          ? curCloseDec.minus(atrDec.times("0.75"))
+          : curCloseDec.plus(atrDec.times("0.75"));
+      const chosenRaw =
+        realPos.direction === "long"
+          ? atrStopRaw.gt(stopDec)
+            ? atrStopRaw
+            : stopDec
+          : atrStopRaw.lt(stopDec)
+            ? atrStopRaw
+            : stopDec;
+      const flooredRaw = chosenRaw.gt(tickDec) ? chosenRaw : tickDec;
+      const candidateReal = roundPriceToTick(
+        flooredRaw,
+        priceTick,
+        realPos.direction === "long" ? "floor" : "ceil",
+      );
+      const candidateDec = dec(candidateReal);
       const validTighten =
-        pos.direction === "long"
-          ? candidateSl > stop && candidateSl < curClose
-          : candidateSl < stop && candidateSl > curClose;
+        realPos.direction === "long"
+          ? candidateDec.gt(stopDec) && candidateDec.lt(curCloseDec)
+          : candidateDec.lt(stopDec) && candidateDec.gt(curCloseDec);
       if (validTighten) {
         return {
           action: "TIGHTEN_STOP",
-          stopLossPrice: assertDecimalStr(candidateSl.toFixed(6)),
-          rationale: `Trailing profit lock (+${profitAtr.toFixed(2)} ATR, score=${score.toFixed(2)})`,
-          confidence: assertDecimalStr(confidence.toFixed(2)),
+          stopLossPrice: projectPrice(candidateReal),
+          rationale: `Trailing profit lock (+${profitAtrDec.toFixed(2)} ATR, score=${score.toFixed(2)})`,
+          confidence: fmtDec(confDec),
           thinkingLatencyMs: thinkingJitter,
           actorId: "stochastic-agent",
         };
@@ -3128,8 +3259,8 @@ export function decideBuiltInStochastic(params: {
 
     return {
       action: "HOLD",
-      rationale: `Hold active ${pos.direction} (${profitAtr.toFixed(2)} ATR, score=${score.toFixed(2)})`,
-      confidence: assertDecimalStr(confidence.toFixed(2)),
+      rationale: `Hold active ${realPos.direction} (${profitAtrDec.toFixed(2)} ATR, score=${score.toFixed(2)})`,
+      confidence: fmtDec(confDec),
       thinkingLatencyMs: thinkingJitter,
       actorId: "stochastic-agent",
     };
@@ -3151,26 +3282,51 @@ export function decideBuiltInStochastic(params: {
         actorId: "stochastic-agent",
       };
     }
-    const slDistPct = Number(request.strategy.fixedStopLossPct ?? "2") / 100;
-    const slPrice =
+    const slDistPct = dec(request.strategy.fixedStopLossPct ?? assertDecimalStr("2")).dividedBy("100");
+    const pctSlRaw =
       dir === "long"
-        ? Math.min(curClose * (1 - slDistPct), curClose - atr * 1.3)
-        : Math.max(curClose * (1 + slDistPct), curClose + atr * 1.3);
-    const rr = Number(request.strategy.takeProfitRR ?? "2");
-    const riskDist = Math.abs(curClose - slPrice);
-    const tpPrice = dir === "long" ? curClose + riskDist * rr : Math.max(0.0001, curClose - riskDist * rr);
-    const baseR = Number(request.strategy.rUnitPct ?? "1");
-    const scaledR = Math.max(0.25, Math.min(baseR * 1.25, baseR * (0.7 + confidence * 0.5)));
+        ? curCloseDec.times(dec("1").minus(slDistPct))
+        : curCloseDec.times(dec("1").plus(slDistPct));
+    const atrSlRaw =
+      dir === "long"
+        ? curCloseDec.minus(atrDec.times("1.3"))
+        : curCloseDec.plus(atrDec.times("1.3"));
+    const slRawUnclamped =
+      dir === "long"
+        ? pctSlRaw.lt(atrSlRaw)
+          ? pctSlRaw
+          : atrSlRaw
+        : pctSlRaw.gt(atrSlRaw)
+          ? pctSlRaw
+          : atrSlRaw;
+    const slRaw = slRawUnclamped.gt(tickDec) ? slRawUnclamped : tickDec;
+    const slReal = roundPriceToTick(slRaw, priceTick, dir === "long" ? "floor" : "ceil");
+    const slRealDec = dec(slReal);
+    const rrDec = dec(request.strategy.takeProfitRR ?? assertDecimalStr("2"));
+    const riskDistDec = curCloseDec.minus(slRealDec).abs();
+    const tpRawUnclamped =
+      dir === "long"
+        ? curCloseDec.plus(riskDistDec.times(rrDec))
+        : curCloseDec.minus(riskDistDec.times(rrDec));
+    const tpRaw = tpRawUnclamped.gt(tickDec) ? tpRawUnclamped : tickDec;
+    const tpReal = roundPriceToTick(tpRaw, priceTick, dir === "long" ? "ceil" : "floor");
+
+    const baseRDec = dec(request.strategy.rUnitPct ?? assertDecimalStr("1"));
+    const maxRDec = baseRDec.times("1.25");
+    const minRDec = dec("0.25");
+    const rawScaledR = baseRDec.times(dec("0.7").plus(confDec.times("0.5")));
+    const upperClampedR = rawScaledR.lt(maxRDec) ? rawScaledR : maxRDec;
+    const scaledRDec = upperClampedR.gt(minRDec) ? upperClampedR : minRDec;
 
     return {
       action: "OPEN_PLAN",
       direction: dir,
       entryType: request.strategy.entryType ?? "MARKET",
-      stopLossPrice: assertDecimalStr(Math.max(0.0001, slPrice).toFixed(6)),
-      takeProfitPrice: assertDecimalStr(tpPrice.toFixed(6)),
-      rUnitPct: assertDecimalStr(scaledR.toFixed(2)),
+      stopLossPrice: projectPrice(slReal),
+      takeProfitPrice: projectPrice(tpReal),
+      rUnitPct: fmtDec(scaledRDec.toDecimalPlaces(2)),
       rationale: `Context score=${score.toFixed(2)} (mom=${shortMom.toFixed(2)}, trend=${trendBias.toFixed(2)}, temp=${temp.toFixed(2)})`,
-      confidence: assertDecimalStr(confidence.toFixed(2)),
+      confidence: fmtDec(confDec),
       thinkingLatencyMs: thinkingJitter,
       actorId: "stochastic-agent",
     };
@@ -3179,7 +3335,7 @@ export function decideBuiltInStochastic(params: {
   return {
     action: "HOLD",
     rationale: `No edge (score=${score.toFixed(2)}, threshold=${threshold.toFixed(2)})`,
-    confidence: assertDecimalStr(confidence.toFixed(2)),
+    confidence: fmtDec(confDec),
     thinkingLatencyMs: thinkingJitter,
     actorId: "stochastic-agent",
   };
@@ -3346,8 +3502,15 @@ export function computeMonteCarloSummary(params: {
   readonly runs: readonly AgentReplayRunResult[];
   readonly plannedRuns: number;
   readonly baselineReport?: BacktestReport;
+  readonly availabilityMode?: BacktestAvailabilityMode;
 }): AgentReplayMonteCarloSummary {
   const { runs, plannedRuns, baselineReport } = params;
+  const availabilityMode =
+    params.availabilityMode ??
+    runs[0]?.report.availabilityMode ??
+    baselineReport?.availabilityMode ??
+    resolveBacktestAvailabilityMode({});
+  const availabilityAssumption = getBacktestAvailabilityAssumption(availabilityMode);
   if (runs.length === 0) {
     return {
       completedRuns: 0,
@@ -3363,6 +3526,8 @@ export function computeMonteCarloSummary(params: {
       medianSharpe: ZERO_DEC,
       meanTradesPerRun: ZERO_DEC,
       decisionAgreementRatePct: ZERO_DEC,
+      availabilityMode,
+      availabilityAssumption,
     };
   }
 
@@ -3438,6 +3603,8 @@ export function computeMonteCarloSummary(params: {
     meanTradesPerRun: assertDecimalStr(meanTrades.toFixed(2)),
     decisionAgreementRatePct: assertDecimalStr(agreementPct.toFixed(2)),
     ...(baselineComparison ? { baselineComparison } : {}),
+    availabilityMode,
+    availabilityAssumption,
   };
 }
 
@@ -3620,6 +3787,7 @@ class AgentReplaySqliteStore {
 }
 
 function toSessionSummary(s: InternalReplaySession): AgentReplaySessionSummary {
+  const availabilityMode = resolveBacktestAvailabilityMode(s.request);
   return {
     sessionId: s.sessionId,
     instrumentId: s.request.instrumentId,
@@ -3636,6 +3804,8 @@ function toSessionSummary(s: InternalReplaySession): AgentReplaySessionSummary {
     plannedRuns: s.progress.totalRuns,
     completedRuns: s.runs.length,
     ...(s.monteCarlo ? { medianReturnPct: s.monteCarlo.medianReturnPct } : {}),
+    availabilityMode,
+    availabilityAssumption: getBacktestAvailabilityAssumption(availabilityMode),
     ...(s.error !== undefined ? { error: s.error } : {}),
   };
 }
@@ -3754,11 +3924,13 @@ export class AgentReplayManager {
   }
 
   private async runDeterministicBaseline(request: AgentReplayRequest): Promise<BacktestReport> {
+    const availabilityMode = resolveBacktestAvailabilityMode(request);
     const btReq: BacktestRequest = {
       instrumentId: request.instrumentId,
       timeframe: request.timeframe,
       startTs: request.startTs,
       endTs: request.endTs,
+      availabilityMode,
       ...(request.initialCapital ? { initialCapital: request.initialCapital } : {}),
       ...(request.warmupBars !== undefined ? { warmupBars: request.warmupBars } : {}),
       ...(request.orderLatencyMs !== undefined ? { orderLatencyMs: request.orderLatencyMs } : {}),
@@ -3811,13 +3983,23 @@ export class AgentReplayManager {
     if (parsed.driverMode === "external_mcp") {
       entry.startedTs = this.now();
       try {
-        const dataset = await this.backtestEngine.loadHistoricalDataset({
+        const availabilityMode = resolveBacktestAvailabilityMode(sanitized);
+        const datasetReq: BacktestRequest = {
           instrumentId: sanitized.instrumentId,
           timeframe: sanitized.timeframe,
           startTs: sanitized.startTs,
           endTs: sanitized.endTs,
+          availabilityMode,
+          ...(sanitized.orderLatencyMs !== undefined
+            ? { orderLatencyMs: sanitized.orderLatencyMs }
+            : {}),
           strategy: sanitized.strategy,
-        });
+        };
+        const dataset = await this.backtestEngine.loadHistoricalDataset(datasetReq);
+        const htfTf = resolveHigherTimeframe(sanitized.timeframe);
+        const htfData = htfTf
+          ? await this.backtestEngine.loadHigherTfDataset(datasetReq, htfTf)
+          : { bars: [] as readonly BarRecord[], barRevisions: [] as readonly BarRecord[] };
         if (sanitized.compareWithDeterministicBaseline !== false) {
           entry.baselineReport = await this.runDeterministicBaseline(sanitized);
         }
@@ -3827,6 +4009,8 @@ export class AgentReplayManager {
           runSeed: sanitized.seed ?? 42,
           request: sanitized,
           dataset,
+          htfBars: htfData.bars,
+          htfBarRevisions: htfData.barRevisions,
           backtestEngine: this.backtestEngine,
           registry: this.backtestEngine.registry,
         });
@@ -3840,6 +4024,7 @@ export class AgentReplayManager {
             runs: entry.runs,
             plannedRuns: 1,
             baselineReport: entry.baselineReport,
+            availabilityMode,
           });
           entry.status = "completed";
           entry.completedTs = this.now();
@@ -3905,13 +4090,23 @@ export class AgentReplayManager {
     const baseSeed = runtimeRequest.seed ?? 42;
 
     try {
-      const dataset = await this.backtestEngine.loadHistoricalDataset({
+      const availabilityMode = resolveBacktestAvailabilityMode(runtimeRequest);
+      const datasetReq: BacktestRequest = {
         instrumentId: runtimeRequest.instrumentId,
         timeframe: runtimeRequest.timeframe,
         startTs: runtimeRequest.startTs,
         endTs: runtimeRequest.endTs,
+        availabilityMode,
+        ...(runtimeRequest.orderLatencyMs !== undefined
+          ? { orderLatencyMs: runtimeRequest.orderLatencyMs }
+          : {}),
         strategy: runtimeRequest.strategy,
-      });
+      };
+      const dataset = await this.backtestEngine.loadHistoricalDataset(datasetReq);
+      const htfTf = resolveHigherTimeframe(runtimeRequest.timeframe);
+      const htfData = htfTf
+        ? await this.backtestEngine.loadHigherTfDataset(datasetReq, htfTf)
+        : { bars: [] as readonly BarRecord[], barRevisions: [] as readonly BarRecord[] };
 
       if (runtimeRequest.compareWithDeterministicBaseline !== false) {
         entry.baselineReport = await this.runDeterministicBaseline(entry.request);
@@ -3928,6 +4123,8 @@ export class AgentReplayManager {
           runSeed,
           request: entry.request,
           dataset,
+          htfBars: htfData.bars,
+          htfBarRevisions: htfData.barRevisions,
           backtestEngine: this.backtestEngine,
           registry: this.backtestEngine.registry,
         });
@@ -3949,6 +4146,7 @@ export class AgentReplayManager {
                 runs: entry.runs,
                 plannedRuns,
                 baselineReport: entry.baselineReport,
+                availabilityMode,
               });
               entry.progress = {
                 currentRunIndex: runIdx,
@@ -3974,6 +4172,7 @@ export class AgentReplayManager {
                     wakeup: step.wakeup,
                     request: runtimeRequest,
                     runSeed,
+                    ...stepper.getStochasticContext(),
                   });
 
             const trace = stepper.applyDecision(decision);
@@ -4058,6 +4257,7 @@ export class AgentReplayManager {
         runs: entry.runs,
         plannedRuns: 1,
         baselineReport: entry.baselineReport,
+        availabilityMode: resolveBacktestAvailabilityMode(entry.request),
       });
       entry.status = "completed";
       entry.completedTs = this.now();
