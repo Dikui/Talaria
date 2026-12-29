@@ -86,7 +86,6 @@ import {
   closeProtectiveStopIntervals,
   collectBarMarkSamples,
   computeAtrDecimal,
-  findSettledExecBarAtTs,
   getBacktestAvailabilityAssumption,
   getRoundStateAtTs,
   isLiquidationSampleInterceptedByStop,
@@ -95,6 +94,7 @@ import {
   recordRoundStateSnapshot,
   recordSettledExecBar,
   resolveEventClockDelayMs,
+  resolveExecBarAtMarkSample,
   resolveStrictDecisionCutoffTs,
   resolveStrictPitMaxDelayMs,
   type FundingBoundarySnapshot,
@@ -1190,7 +1190,6 @@ export class AgentReplayRunStepper {
     settleTs: number,
     settleCutoffTs: number,
     markWindowStartTs: number,
-    fallbackMarkPrice: DecimalStr,
   ): void {
     const res = applyFundingSettlementWindow({
       ledger: this.ledger,
@@ -1200,12 +1199,11 @@ export class AgentReplayRunStepper {
       maxTs,
       settleTs,
       settleCutoffTs,
-      latestMarkPrice: fallbackMarkPrice,
       transferIdPrefix: "arfund",
       availabilityMode: this.availabilityMode,
       markPrices: this.dataset.markPrices,
+      causalClosedBars: this.settledExecBars,
       markWindowStartTs,
-      fallbackMarkPrice,
       processedFundingIndices: this.processedFundingIndices,
       boundarySnapshots: this.fundingBoundarySnapshots,
       onRecordSeen: (fr) => {
@@ -1621,6 +1619,8 @@ export class AgentReplayRunStepper {
       open: execBar.open,
       high: execBar.high,
       low: execBar.low,
+      close: execBar.close,
+      effAvailTs: getEffectiveAvailableTs(execBar, this.availabilityMode),
     };
     recordSettledExecBar(this.settledExecBars, currentExecBarSnapshot);
 
@@ -1634,7 +1634,6 @@ export class AgentReplayRunStepper {
       execBar.tsEvent,
       Math.min(execBar.tsEvent, execAvailCutoffTs),
       execBar.tsEvent,
-      execBar.open,
     );
 
     const collectedMarks = collectBarMarkSamples({
@@ -1730,10 +1729,11 @@ export class AgentReplayRunStepper {
         ) {
           continue;
         }
-        const barAtSample =
-          sample.effectiveTs >= execBar.tsEvent && sample.effectiveTs <= execCloseTs
-            ? currentExecBarSnapshot
-            : findSettledExecBarAtTs(this.settledExecBars, sample.effectiveTs);
+        const barAtSample = resolveExecBarAtMarkSample({
+          sampleEffectiveTs: sample.effectiveTs,
+          currentExecBar: currentExecBarSnapshot,
+          settledExecBars: this.settledExecBars,
+        });
         const isInterceptedByRestingStop = isLiquidationSampleInterceptedByStop({
           roundDirection: round.direction,
           liquidationPrice: liqPxAtSample,
@@ -1976,7 +1976,6 @@ export class AgentReplayRunStepper {
       execCloseTs,
       execAvailCutoffTs,
       execBar.tsEvent,
-      execBar.close,
     );
   }
 
@@ -2372,7 +2371,9 @@ export class AgentReplayRunStepper {
       `Equity=${fmtDec(eq.toDecimalPlaces(2))} Avail=${fmtDec(dec(snap.balances.ASSET_AVAILABLE).toDecimalPlaces(2))}`,
       `Trigger=${triggerReason} | Position=${posDesc}`,
       ...regimeSummaryParts,
-      this.request.promptPersona ? `Persona=${this.request.promptPersona}` : "",
+      !this.transform.anonymized && this.request.promptPersona
+        ? `Persona=${this.request.promptPersona}`
+        : "",
     ]
       .filter(Boolean)
       .join(" | ");

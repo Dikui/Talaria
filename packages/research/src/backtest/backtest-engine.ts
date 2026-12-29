@@ -201,19 +201,44 @@ export interface PreloadedRawHistoricalDataset {
   readonly loadedCutoffTs: number;
 }
 
+function deepFreezeInPlace<T>(value: T, seen = new WeakSet<object>()): T {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (seen.has(value)) {
+    return value;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      deepFreezeInPlace(value[i], seen);
+    }
+  } else {
+    for (const key of Object.keys(value)) {
+      deepFreezeInPlace((value as Record<string, unknown>)[key], seen);
+    }
+  }
+  return Object.freeze(value);
+}
+
+function cloneAndFreezeDataset(dataset: HistoricalRangeDataset): HistoricalRangeDataset {
+  return deepFreezeInPlace(structuredClone(dataset));
+}
+
 function mintPreloadedRawDataset(
   dataset: HistoricalRangeDataset,
   loadedWithSourceTsAvailable: boolean,
   loadedCutoffTs: number,
 ): PreloadedRawHistoricalDataset {
+  const frozenSnapshot = cloneAndFreezeDataset(dataset);
   const sealed = Object.freeze({
     [PRELOADED_RAW_DATASET_SEAL]: true as const,
-    dataset,
+    dataset: frozenSnapshot,
     loadedWithSourceTsAvailable,
     loadedCutoffTs,
   });
   preloadedRawDatasetSeals.set(sealed, {
-    dataset,
+    dataset: frozenSnapshot,
     loadedWithSourceTsAvailable,
     loadedCutoffTs,
   });
@@ -850,7 +875,7 @@ export interface FundingBoundarySnapshot {
     readonly direction: TradeDirection;
     readonly qty: DecimalStr;
   }>;
-  readonly markPrice: DecimalStr;
+  readonly markPrice: DecimalStr | null;
 }
 
 export interface SettledFundingAdjustment {
@@ -934,8 +959,14 @@ export function collectBarMarkSamples(params: {
       effectiveTs: timing.effectiveTs,
       isKline: timing.isKline,
     };
-    if (timing.effectiveTs < barOpenTs) {
-      if (simulationStartTs === undefined || timing.effectiveTs >= simulationStartTs) {
+    if (timing.effectiveTs <= barOpenTs) {
+      if (
+        simulationStartTs !== undefined &&
+        timing.effectiveTs === simulationStartTs &&
+        timing.effectiveTs === barOpenTs
+      ) {
+        samples.push(sample);
+      } else if (simulationStartTs === undefined || timing.effectiveTs >= simulationStartTs) {
         lateCrossWindowSamples.push(sample);
       }
     } else {
@@ -978,6 +1009,8 @@ export interface SettledExecBarSnapshot {
   readonly open: DecimalStr;
   readonly high: DecimalStr;
   readonly low: DecimalStr;
+  readonly close?: DecimalStr;
+  readonly effAvailTs?: number;
 }
 
 export interface RoundStateSnapshot {
@@ -1006,6 +1039,18 @@ export function recordSettledExecBar(
   bars.push(snapshot);
 }
 
+export function toOpenOnlyExecBarSnapshot(
+  bar: SettledExecBarSnapshot,
+): SettledExecBarSnapshot {
+  return {
+    tsEvent: bar.tsEvent,
+    closeTs: bar.tsEvent,
+    open: bar.open,
+    high: bar.open,
+    low: bar.open,
+  };
+}
+
 export function findSettledExecBarAtTs(
   bars: readonly SettledExecBarSnapshot[],
   tsUtc: number,
@@ -1016,16 +1061,39 @@ export function findSettledExecBarAtTs(
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     const bar = bars[mid]!;
-    if (bar.tsEvent <= tsUtc) {
+    if (bar.tsEvent < tsUtc) {
       candidateIdx = mid;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
-  if (candidateIdx < 0) return null;
-  const candidate = bars[candidateIdx]!;
-  return tsUtc <= candidate.closeTs ? candidate : null;
+  if (candidateIdx >= 0) {
+    const candidate = bars[candidateIdx]!;
+    if (tsUtc <= candidate.closeTs) {
+      return candidate;
+    }
+  }
+  const nextBar = bars[candidateIdx + 1];
+  if (nextBar && nextBar.tsEvent === tsUtc) {
+    return toOpenOnlyExecBarSnapshot(nextBar);
+  }
+  return null;
+}
+
+export function resolveExecBarAtMarkSample(params: {
+  readonly sampleEffectiveTs: number;
+  readonly currentExecBar: SettledExecBarSnapshot;
+  readonly settledExecBars: readonly SettledExecBarSnapshot[];
+}): SettledExecBarSnapshot | null {
+  const { sampleEffectiveTs, currentExecBar, settledExecBars } = params;
+  if (
+    sampleEffectiveTs > currentExecBar.tsEvent &&
+    sampleEffectiveTs <= currentExecBar.closeTs
+  ) {
+    return currentExecBar;
+  }
+  return findSettledExecBarAtTs(settledExecBars, sampleEffectiveTs);
 }
 
 export function recordRoundStateSnapshot(
@@ -1160,8 +1228,9 @@ export function isLiquidationSampleInterceptedByStop(params: {
 
 /**
  * Resolves the latest observable mark price at or before `targetTs` (respecting
- * `effectiveTs <= targetTs` and `effectiveAvailableTs <= settleCutoffTs`) without
- * clipping away earlier samples via a lower window bound.
+ * `effectiveTs <= targetTs` and `effectiveAvailableTs <= settleCutoffTs`), falling back
+ * only to a previously closed execution bar whose `closeTs <= targetTs` and
+ * `effAvailTs <= settleCutoffTs`, and never clipping away earlier samples via a lower bound.
  */
 export function resolveMarkPriceAtTs(params: {
   readonly markPrices: readonly DerivativeRecord[];
@@ -1169,9 +1238,17 @@ export function resolveMarkPriceAtTs(params: {
   readonly settleCutoffTs: number;
   readonly windowStartTs?: number;
   readonly availabilityMode: BacktestAvailabilityMode;
-  readonly fallbackPrice: DecimalStr;
-}): DecimalStr {
-  const { markPrices, targetTs, settleCutoffTs, availabilityMode, fallbackPrice } = params;
+  readonly fallbackPrice?: DecimalStr;
+  readonly causalClosedBars?: readonly SettledExecBarSnapshot[];
+}): DecimalStr | null {
+  const {
+    markPrices,
+    targetTs,
+    settleCutoffTs,
+    availabilityMode,
+    fallbackPrice,
+    causalClosedBars,
+  } = params;
   let bestTs = -Infinity;
   let bestAvailTs = -Infinity;
   let bestRev = -Infinity;
@@ -1193,7 +1270,43 @@ export function resolveMarkPriceAtTs(params: {
       bestPrice = mp.value;
     }
   }
-  return bestPrice ?? fallbackPrice;
+  if (bestPrice !== null) {
+    return bestPrice;
+  }
+  if (causalClosedBars && causalClosedBars.length > 0) {
+    let bestBarCloseTs = -Infinity;
+    let bestBarAvailTs = -Infinity;
+    let bestBarPrice: DecimalStr | null = null;
+    for (const bar of causalClosedBars) {
+      if (bar.close === undefined || bar.effAvailTs === undefined) continue;
+      if (bar.closeTs > targetTs || bar.effAvailTs > settleCutoffTs) continue;
+      if (
+        bar.closeTs > bestBarCloseTs ||
+        (bar.closeTs === bestBarCloseTs && bar.effAvailTs >= bestBarAvailTs)
+      ) {
+        bestBarCloseTs = bar.closeTs;
+        bestBarAvailTs = bar.effAvailTs;
+        bestBarPrice = bar.close;
+      }
+    }
+    if (bestBarPrice !== null) {
+      return bestBarPrice;
+    }
+  }
+  return fallbackPrice ?? null;
+}
+
+function throwUnverifiableFundingMarkPrice(
+  availabilityMode: BacktestAvailabilityMode,
+  instrumentId: string,
+  fundingTsEvent: number,
+  boundaryAvailCutoffTs: number,
+): never {
+  const message = `No causal mark_price or prior closed bar available at funding settlement tsEvent=${fundingTsEvent} (availCutoffTs=${boundaryAvailCutoffTs}) for ${instrumentId}`;
+  if (availabilityMode === "strict_pit") {
+    throw new StrictPitUnverifiableError(message);
+  }
+  throw new Error(`UNVERIFIABLE_FUNDING_MARK_PRICE: ${message}`);
 }
 
 /**
@@ -1209,11 +1322,12 @@ export function applyFundingSettlementWindow(params: {
   readonly fundingIdx: number;
   readonly maxTs: number;
   readonly settleTs: number;
-  readonly latestMarkPrice: DecimalStr;
+  readonly latestMarkPrice?: DecimalStr;
   readonly transferIdPrefix: "btfund" | "arfund";
   readonly availabilityMode?: BacktestAvailabilityMode;
   readonly settleCutoffTs?: number;
   readonly markPrices?: readonly DerivativeRecord[];
+  readonly causalClosedBars?: readonly SettledExecBarSnapshot[];
   readonly markWindowStartTs?: number;
   readonly fallbackMarkPrice?: DecimalStr;
   readonly processedFundingIndices?: Set<number>;
@@ -1235,11 +1349,14 @@ export function applyFundingSettlementWindow(params: {
     availabilityMode = "event_clock",
     settleCutoffTs = settleTs,
     markPrices,
-    fallbackMarkPrice = latestMarkPrice,
+    causalClosedBars,
+    fallbackMarkPrice,
     processedFundingIndices,
     boundarySnapshots,
     onRecordSeen,
   } = params;
+  const resolvedFallback =
+    fallbackMarkPrice ?? (causalClosedBars === undefined ? latestMarkPrice : undefined);
   let idx = params.fundingIdx;
   let nextFundingIdx = idx;
   let advancedPrefix = true;
@@ -1264,15 +1381,6 @@ export function applyFundingSettlementWindow(params: {
         isFundingSettlementRecord(fr) &&
         !boundarySnapshots.has(fr.tsEvent)
       ) {
-        const snapshotMark = markPrices
-          ? resolveMarkPriceAtTs({
-              markPrices,
-              targetTs: fr.tsEvent,
-              settleCutoffTs: boundaryAvailCutoffTs,
-              availabilityMode,
-              fallbackPrice: fallbackMarkPrice,
-            })
-          : fallbackMarkPrice;
         const positions = ledger
           .listRounds({ subAccountId: subAccount.subAccountId, activeOnly: true })
           .filter((r) => dec(r.currentQty).gt("0") && (r.firstFillTs ?? r.openedTs) <= fr.tsEvent)
@@ -1281,6 +1389,25 @@ export function applyFundingSettlementWindow(params: {
             direction: r.direction,
             qty: r.currentQty,
           }));
+        const snapshotMark =
+          markPrices || causalClosedBars
+            ? resolveMarkPriceAtTs({
+                markPrices: markPrices ?? [],
+                targetTs: fr.tsEvent,
+                settleCutoffTs: boundaryAvailCutoffTs,
+                availabilityMode,
+                fallbackPrice: resolvedFallback,
+                causalClosedBars,
+              })
+            : (resolvedFallback ?? null);
+        if (positions.length > 0 && snapshotMark === null) {
+          throwUnverifiableFundingMarkPrice(
+            availabilityMode,
+            fr.instrumentId,
+            fr.tsEvent,
+            boundaryAvailCutoffTs,
+          );
+        }
         boundarySnapshots.set(fr.tsEvent, {
           tsEvent: fr.tsEvent,
           positions,
@@ -1298,17 +1425,6 @@ export function applyFundingSettlementWindow(params: {
       continue;
     }
     const boundarySnap = boundarySnapshots?.get(fr.tsEvent);
-    const markAtSettle =
-      boundarySnap?.markPrice ??
-      (markPrices
-        ? resolveMarkPriceAtTs({
-            markPrices,
-            targetTs: fr.tsEvent,
-            settleCutoffTs: boundaryAvailCutoffTs,
-            availabilityMode,
-            fallbackPrice: fallbackMarkPrice,
-          })
-        : fallbackMarkPrice);
     const targetPositions = boundarySnap
       ? boundarySnap.positions
       : ledger
@@ -1322,6 +1438,30 @@ export function applyFundingSettlementWindow(params: {
             direction: r.direction,
             qty: r.currentQty,
           }));
+    if (targetPositions.length === 0) {
+      continue;
+    }
+    const markAtSettle =
+      boundarySnap !== undefined
+        ? boundarySnap.markPrice
+        : markPrices || causalClosedBars
+          ? resolveMarkPriceAtTs({
+              markPrices: markPrices ?? [],
+              targetTs: fr.tsEvent,
+              settleCutoffTs: boundaryAvailCutoffTs,
+              availabilityMode,
+              fallbackPrice: resolvedFallback,
+              causalClosedBars,
+            })
+          : (resolvedFallback ?? null);
+    if (markAtSettle === null) {
+      throwUnverifiableFundingMarkPrice(
+        availabilityMode,
+        fr.instrumentId,
+        fr.tsEvent,
+        boundaryAvailCutoffTs,
+      );
+    }
     for (const pos of targetPositions) {
       const round = ledger.getRound(pos.roundId);
       if (!round) continue;
@@ -2174,7 +2314,6 @@ export class BacktestEngine {
         settleTs: number,
         settleCutoffTs: number,
         markWindowStartTs: number,
-        fallbackMarkPrice: DecimalStr,
       ) => {
         const res = applyFundingSettlementWindow({
           ledger,
@@ -2184,12 +2323,11 @@ export class BacktestEngine {
           maxTs,
           settleTs,
           settleCutoffTs,
-          latestMarkPrice: fallbackMarkPrice,
           transferIdPrefix: "btfund",
           availabilityMode,
           markPrices,
+          causalClosedBars: settledExecBars,
           markWindowStartTs,
-          fallbackMarkPrice,
           processedFundingIndices,
           boundarySnapshots: fundingBoundarySnapshots,
         });
@@ -2213,6 +2351,8 @@ export class BacktestEngine {
           open: execBar.open,
           high: execBar.high,
           low: execBar.low,
+          close: execBar.close,
+          effAvailTs: getEffectiveAvailableTs(execBar, availabilityMode),
         };
         recordSettledExecBar(settledExecBars, currentExecBarSnapshot);
 
@@ -2222,7 +2362,6 @@ export class BacktestEngine {
           execBar.tsEvent,
           Math.min(execBar.tsEvent, execAvailCutoffTs),
           execBar.tsEvent,
-          execBar.open,
         );
 
         const collectedMarks = collectBarMarkSamples({
@@ -2316,10 +2455,11 @@ export class BacktestEngine {
             ) {
               continue;
             }
-            const barAtSample =
-              sample.effectiveTs >= execBar.tsEvent && sample.effectiveTs <= execCloseTs
-                ? currentExecBarSnapshot
-                : findSettledExecBarAtTs(settledExecBars, sample.effectiveTs);
+            const barAtSample = resolveExecBarAtMarkSample({
+              sampleEffectiveTs: sample.effectiveTs,
+              currentExecBar: currentExecBarSnapshot,
+              settledExecBars,
+            });
             const isInterceptedByRestingStop = isLiquidationSampleInterceptedByStop({
               roundDirection: round.direction,
               liquidationPrice: liqPxAtSample,
@@ -2753,7 +2893,6 @@ export class BacktestEngine {
           execCloseTs,
           execAvailCutoffTs,
           execBar.tsEvent,
-          execBar.close,
         );
       };
 
