@@ -823,8 +823,10 @@ export function App({
   const inBarReplayRef = useRef<boolean>(false);
   inBarReplayRef.current = inBarReplay;
   const replayExiterRef = useRef<(() => Promise<void>) | null>(null);
+  const externalReplayLockSetterRef = useRef<((locked: boolean) => void) | null>(null);
   const snapshotInspectSeqRef = useRef<number>(0);
   const replayTransitionEpochRef = useRef<number>(0);
+  const replayIntentEpochRef = useRef<number>(0);
   const [replayTransitionPhase, setReplayTransitionPhase] = useState<
     "idle" | "entering" | "exiting"
   >("idle");
@@ -1030,35 +1032,50 @@ export function App({
     [],
   );
 
-  const bumpReplayTransitionEpoch = useCallback(() => {
-    const next = ++replayTransitionEpochRef.current;
+  const bumpReplayIntentEpoch = useCallback(() => {
+    const next = ++replayIntentEpochRef.current;
+    replayTransitionEpochRef.current += 1;
     snapshotInspectSeqRef.current = next;
     return next;
   }, []);
 
-  const setReplayTransitionPhaseSync = useCallback((phase: "idle" | "entering" | "exiting") => {
-    replayTransitionPhaseRef.current = phase;
-    setReplayTransitionPhase(phase);
-    isReplayLockedRef.current =
-      phase !== "idle" ||
-      Boolean(focusedReplayRef.current) ||
-      inBarReplayRef.current ||
-      Boolean(activeBacktestReplayRef.current) ||
-      snapshotBridgePhaseRef.current !== "idle" ||
-      replayExitFailedLockRef.current;
-  }, []);
+  const syncExternalReplayLock = useCallback(() => {
+    const locked = isReplayLockedNow();
+    isReplayLockedRef.current = locked;
+    externalReplayLockSetterRef.current?.(locked);
+    return locked;
+  }, [isReplayLockedNow]);
 
-  const setReplayExitFailedLockSync = useCallback((locked: boolean) => {
-    replayExitFailedLockRef.current = locked;
-    setReplayExitFailedLock(locked);
-    isReplayLockedRef.current =
-      locked ||
-      Boolean(focusedReplayRef.current) ||
-      inBarReplayRef.current ||
-      Boolean(activeBacktestReplayRef.current) ||
-      replayTransitionPhaseRef.current !== "idle" ||
-      snapshotBridgePhaseRef.current !== "idle";
-  }, []);
+  const handleRegisterExternalReplayLock = useCallback(
+    (setLocked: (locked: boolean) => void) => {
+      externalReplayLockSetterRef.current = setLocked;
+      setLocked(isReplayLockedNow());
+      return () => {
+        if (externalReplayLockSetterRef.current === setLocked) {
+          externalReplayLockSetterRef.current = null;
+        }
+      };
+    },
+    [isReplayLockedNow],
+  );
+
+  const setReplayTransitionPhaseSync = useCallback(
+    (phase: "idle" | "entering" | "exiting") => {
+      replayTransitionPhaseRef.current = phase;
+      setReplayTransitionPhase(phase);
+      syncExternalReplayLock();
+    },
+    [syncExternalReplayLock],
+  );
+
+  const setReplayExitFailedLockSync = useCallback(
+    (locked: boolean) => {
+      replayExitFailedLockRef.current = locked;
+      setReplayExitFailedLock(locked);
+      syncExternalReplayLock();
+    },
+    [syncExternalReplayLock],
+  );
   const [indicatorAlertPrefill, setIndicatorAlertPrefill] =
     useState<IndicatorAlertPrefill | null>(null);
   const indicatorAlertPrefillSeqRef = useRef<number>(0);
@@ -3416,58 +3433,67 @@ export function App({
 
   const handleBarReplayStateChange = useCallback(
     (active: boolean) => {
-      if (inBarReplayRef.current !== active) {
-        bumpReplayTransitionEpoch();
+      if (
+        inBarReplayRef.current !== active &&
+        (active || replayTransitionPhaseRef.current === "idle")
+      ) {
+        bumpReplayIntentEpoch();
       }
       inBarReplayRef.current = active;
       setInBarReplay(active);
-      isReplayLockedRef.current = isReplayLockedNow();
+      syncExternalReplayLock();
     },
-    [bumpReplayTransitionEpoch, isReplayLockedNow],
+    [bumpReplayIntentEpoch, syncExternalReplayLock],
   );
 
   const handleSnapshotReplayPhaseChange = useCallback(
     (phase: "idle" | "entering" | "active" | "exiting") => {
       const prevPhase = snapshotBridgePhaseRef.current;
       if (prevPhase !== phase) {
-        bumpReplayTransitionEpoch();
+        // Keep write-guard epoch advancing without canceling app-initiated replay intents (M15).
+        replayTransitionEpochRef.current += 1;
       }
       snapshotBridgePhaseRef.current = phase;
       setSnapshotBridgePhase(phase);
-      isReplayLockedRef.current = isReplayLockedNow();
+      syncExternalReplayLock();
     },
-    [bumpReplayTransitionEpoch, isReplayLockedNow],
+    [syncExternalReplayLock],
   );
 
   const handleReplayExitFailed = useCallback(
     (message: string) => {
-      bumpReplayTransitionEpoch();
+      bumpReplayIntentEpoch();
       setReplayExitFailedLockSync(true);
       setReplayTransitionPhaseSync("idle");
-      isReplayLockedRef.current = true;
+      syncExternalReplayLock();
       setErrorBanner(
         localeRef.current === "zh-CN"
           ? `退出回放失败（已保持写锁）：${message}`
           : `Failed to exit replay (write lock kept): ${message}`,
       );
     },
-    [bumpReplayTransitionEpoch, setReplayExitFailedLockSync, setReplayTransitionPhaseSync],
+    [
+      bumpReplayIntentEpoch,
+      setReplayExitFailedLockSync,
+      setReplayTransitionPhaseSync,
+      syncExternalReplayLock,
+    ],
   );
 
   const inspectSnapshot = useCallback(
     async (snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta) => {
-      const reqEpoch = bumpReplayTransitionEpoch();
+      const reqEpoch = bumpReplayIntentEpoch();
       setErrorBanner(null);
       setReplayTransitionPhaseSync("entering");
       if (replayExiterRef.current) {
         try {
           await replayExiterRef.current();
         } catch (exitError) {
-          if (replayTransitionEpochRef.current === reqEpoch) {
+          if (replayIntentEpochRef.current === reqEpoch) {
             const msg = exitError instanceof Error ? exitError.message : String(exitError);
             setReplayExitFailedLockSync(true);
             setReplayTransitionPhaseSync("idle");
-            isReplayLockedRef.current = true;
+            syncExternalReplayLock();
             setErrorBanner(
               localeRef.current === "zh-CN"
                 ? `退出回放失败（已保持写锁）：${msg}`
@@ -3476,7 +3502,7 @@ export function App({
           }
           return;
         }
-        if (replayTransitionEpochRef.current !== reqEpoch) return;
+        if (replayIntentEpochRef.current !== reqEpoch) return;
       }
       setReplayExitFailedLockSync(false);
       activeBacktestReplayRef.current = null;
@@ -3484,7 +3510,7 @@ export function App({
       try {
         if (gatewayClient.replaySnapshot) {
           const payload = await gatewayClient.replaySnapshot(snapshotId);
-          if (replayTransitionEpochRef.current !== reqEpoch) return;
+          if (replayIntentEpochRef.current !== reqEpoch) return;
           const market = activeMarketRef.current;
           const replayState = buildReplayState(
             payload,
@@ -3501,37 +3527,41 @@ export function App({
           return;
         }
         const snapshot = await gatewayClient.getSnapshot(snapshotId);
-        if (replayTransitionEpochRef.current !== reqEpoch) return;
+        if (replayIntentEpochRef.current !== reqEpoch) return;
         setInspectedSnapshot(snapshot);
         setReplayTransitionPhaseSync("idle");
       } catch (error) {
-        if (replayTransitionEpochRef.current !== reqEpoch) return;
+        if (replayIntentEpochRef.current !== reqEpoch) return;
         setReplayTransitionPhaseSync("idle");
         setErrorBanner(error instanceof Error ? error.message : String(error));
       }
     },
     [
-      bumpReplayTransitionEpoch,
+      bumpReplayIntentEpoch,
       gatewayClient,
       setReplayExitFailedLockSync,
       setReplayTransitionPhaseSync,
+      syncExternalReplayLock,
       syncFallbackFocusedStream,
     ],
   );
 
   const exitSnapshotReplay = useCallback(() => {
-    bumpReplayTransitionEpoch();
-    setReplayTransitionPhaseSync("idle");
+    bumpReplayIntentEpoch();
+    const hadFocusedReplay = focusedReplayRef.current !== null;
+    if (hadFocusedReplay) {
+      focusedReplayRef.current = null;
+      setFocusedReplay(null);
+    }
     setReplayExitFailedLockSync(false);
-    if (!focusedReplayRef.current) {
+    setReplayTransitionPhaseSync("idle");
+    if (!hadFocusedReplay) {
       return;
     }
-    focusedReplayRef.current = null;
-    setFocusedReplay(null);
     const market = activeMarketRef.current;
     void refreshActiveMarket(market.instrumentId, market.timeframe, true);
   }, [
-    bumpReplayTransitionEpoch,
+    bumpReplayIntentEpoch,
     refreshActiveMarket,
     setReplayExitFailedLockSync,
     setReplayTransitionPhaseSync,
@@ -3598,17 +3628,17 @@ export function App({
         rawTimeframe && TIMEFRAMES.includes(rawTimeframe) ? rawTimeframe : undefined;
       const centerTs = conclusion.cutoffTs ?? conclusion.createdTs;
       const snapshotId = conclusion.snapshotIds[0];
-      const reqEpoch = bumpReplayTransitionEpoch();
+      const reqEpoch = bumpReplayIntentEpoch();
       setReplayTransitionPhaseSync("exiting");
       if (replayExiterRef.current) {
         try {
           await replayExiterRef.current();
         } catch (exitError) {
-          if (replayTransitionEpochRef.current === reqEpoch) {
+          if (replayIntentEpochRef.current === reqEpoch) {
             const msg = exitError instanceof Error ? exitError.message : String(exitError);
             setReplayExitFailedLockSync(true);
             setReplayTransitionPhaseSync("idle");
-            isReplayLockedRef.current = true;
+            syncExternalReplayLock();
             setErrorBanner(
               localeRef.current === "zh-CN"
                 ? `退出回放失败（已保持写锁）：${msg}`
@@ -3617,7 +3647,7 @@ export function App({
           }
           return;
         }
-        if (replayTransitionEpochRef.current !== reqEpoch) return;
+        if (replayIntentEpochRef.current !== reqEpoch) return;
       }
       setReplayExitFailedLockSync(false);
       setActiveBacktestReplay(null);
@@ -3628,7 +3658,9 @@ export function App({
         const market = activeMarketRef.current;
         void refreshActiveMarket(market.instrumentId, market.timeframe, true);
       }
-      setReplayTransitionPhaseSync("idle");
+      if (!snapshotId) {
+        setReplayTransitionPhaseSync("idle");
+      }
       setFocusedConclusionId(conclusion.conclusionId);
       setActiveWorkspaceMode("trade");
       if (!snapshotId) {
@@ -3662,13 +3694,14 @@ export function App({
       }
     },
     [
-      bumpReplayTransitionEpoch,
+      bumpReplayIntentEpoch,
       inspectSnapshot,
       refreshActiveMarket,
       setInstrumentId,
       setReplayExitFailedLockSync,
       setReplayTransitionPhaseSync,
       setTimeframe,
+      syncExternalReplayLock,
     ],
   );
 
@@ -4703,18 +4736,18 @@ export function App({
         );
         return;
       }
-      const reqEpoch = bumpReplayTransitionEpoch();
+      const reqEpoch = bumpReplayIntentEpoch();
       setErrorBanner(null);
       setReplayTransitionPhaseSync("entering");
       if (replayExiterRef.current) {
         try {
           await replayExiterRef.current();
         } catch (exitError) {
-          if (replayTransitionEpochRef.current === reqEpoch) {
+          if (replayIntentEpochRef.current === reqEpoch) {
             const msg = exitError instanceof Error ? exitError.message : String(exitError);
             setReplayExitFailedLockSync(true);
             setReplayTransitionPhaseSync("idle");
-            isReplayLockedRef.current = true;
+            syncExternalReplayLock();
             setErrorBanner(
               localeRef.current === "zh-CN"
                 ? `退出回放失败（已保持写锁）：${msg}`
@@ -4723,7 +4756,7 @@ export function App({
           }
           return;
         }
-        if (replayTransitionEpochRef.current !== reqEpoch) return;
+        if (replayIntentEpochRef.current !== reqEpoch) return;
       }
       setReplayExitFailedLockSync(false);
       if (focusedReplayRef.current) {
@@ -4733,17 +4766,22 @@ export function App({
       activeBacktestReplayRef.current = report;
       setActiveBacktestReplay(report);
       setReplayTransitionPhaseSync("idle");
-      isReplayLockedRef.current = true;
+      syncExternalReplayLock();
     },
-    [bumpReplayTransitionEpoch, setReplayExitFailedLockSync, setReplayTransitionPhaseSync],
+    [
+      bumpReplayIntentEpoch,
+      setReplayExitFailedLockSync,
+      setReplayTransitionPhaseSync,
+      syncExternalReplayLock,
+    ],
   );
 
   const exitBacktestTradeReplay = useCallback(() => {
-    bumpReplayTransitionEpoch();
+    bumpReplayIntentEpoch();
     activeBacktestReplayRef.current = null;
     setActiveBacktestReplay(null);
-    isReplayLockedRef.current = isReplayLockedNow();
-  }, [bumpReplayTransitionEpoch, isReplayLockedNow]);
+    syncExternalReplayLock();
+  }, [bumpReplayIntentEpoch, syncExternalReplayLock]);
 
   const navigateToTimestamp = useCallback(
     async (
@@ -6486,6 +6524,8 @@ export function App({
               onRegisterFullscreenExit={handleRegisterFullscreenExit}
               onRegisterWakeupOpener={handleRegisterWakeupOpener}
               onRegisterReplayExiter={handleRegisterReplayExiter}
+              isReplayLocked={isReplayLocked}
+              onRegisterExternalReplayLock={handleRegisterExternalReplayLock}
               onBarReplayStateChange={handleBarReplayStateChange}
               onSnapshotReplayPhaseChange={handleSnapshotReplayPhaseChange}
               onReplayExitFailed={handleReplayExitFailed}

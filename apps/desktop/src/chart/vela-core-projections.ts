@@ -1493,6 +1493,7 @@ function resolveOverlayStartTs(overlay: ChartOverlay): number | null {
 export interface ProjectOverlaysForBarReplayCursorOptions {
   readonly timeframe?: Timeframe;
   readonly closedBarTimes?: readonly number[];
+  readonly cursorIsAbsoluteCutoff?: boolean;
 }
 
 function isFvgOverlay(overlay: ChartOverlay): boolean {
@@ -1595,9 +1596,11 @@ export function projectOverlaysForBarReplayCursor(
       ? new Map(closedBarTimes.map((ts, idx) => [ts, idx]))
       : null;
   const pitCutoffTs =
-    options?.timeframe !== undefined
-      ? safeReplayCutoffTs(cursorTs, options.timeframe)
-      : cursorTs;
+    options?.cursorIsAbsoluteCutoff
+      ? cursorTs
+      : options?.timeframe !== undefined
+        ? safeReplayCutoffTs(cursorTs, options.timeframe)
+        : cursorTs;
   const result: ChartOverlay[] = [];
   for (const overlay of overlays) {
     if (overlay.source === "HUMAN" || overlay.source === "AI") {

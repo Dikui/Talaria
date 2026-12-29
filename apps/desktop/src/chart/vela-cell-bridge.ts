@@ -755,6 +755,7 @@ export class VelaCellBridgeCoordinator {
   private snapshotReplayEpoch = 0;
   private replayTransitionEpoch = 0;
   private replayExitFailedLock = false;
+  private externalReplayLocked = false;
   private pendingSnapshotReplay: {
     readonly epoch: number;
     readonly cellId: string;
@@ -1131,7 +1132,12 @@ export class VelaCellBridgeCoordinator {
   }
 
   async startBarReplay(opts: WorkspaceReplayStartOptions): Promise<StartBarReplayResult> {
-    if (this.isSnapshotLifecycleBusy() || this.backtestReplayReport !== null) {
+    if (
+      this.isSnapshotLifecycleBusy() ||
+      this.backtestReplayReport !== null ||
+      this.replayExitFailedLock ||
+      (this.externalReplayLocked && !this.ws.replay?.state?.active)
+    ) {
       this.notifyWorkspaceReplayBlocked();
       return { started: false, blockedReason: "snapshot_replay_active" };
     }
@@ -1139,12 +1145,22 @@ export class VelaCellBridgeCoordinator {
     return { started: true };
   }
 
+  setExternalReplayLocked(locked: boolean): void {
+    if (this.destroyed || this.externalReplayLocked === locked) return;
+    this.externalReplayLocked = locked;
+    if (locked) {
+      this.replayTransitionEpoch += 1;
+    }
+    this.syncAllDrawingsReadOnly();
+  }
+
   private isWorkspaceReplayLocked(): boolean {
     return (
       this.isSnapshotLifecycleBusy() ||
       this.backtestReplayReport !== null ||
       Boolean(this.ws.replay?.state?.active) ||
-      this.replayExitFailedLock
+      this.replayExitFailedLock ||
+      this.externalReplayLocked
     );
   }
 
@@ -2944,7 +2960,12 @@ export class VelaCellBridgeCoordinator {
         this.unbindCell(id);
       }),
       this.ws.replay.on("replay:start", () => {
-        if (this.isSnapshotLifecycleBusy() || this.backtestReplayReport !== null || this.replayExitFailedLock) {
+        if (
+          this.isSnapshotLifecycleBusy() ||
+          this.backtestReplayReport !== null ||
+          this.replayExitFailedLock ||
+          (this.externalReplayLocked && !this.ws.replay?.state?.active)
+        ) {
           this.ws.replay.stop();
           this.notifyWorkspaceReplayBlocked();
           return;
@@ -2970,7 +2991,12 @@ export class VelaCellBridgeCoordinator {
 
     const guardedStart: typeof originalStart = new Proxy(originalStart, {
       apply(target, thisArg, argArray) {
-        if (coordinator.isSnapshotLifecycleBusy() || coordinator.backtestReplayReport !== null) {
+        if (
+          coordinator.isSnapshotLifecycleBusy() ||
+          coordinator.backtestReplayReport !== null ||
+          coordinator.replayExitFailedLock ||
+          (coordinator.externalReplayLocked && !coordinator.ws.replay?.state?.active)
+        ) {
           coordinator.notifyWorkspaceReplayBlocked();
           return Promise.resolve();
         }
@@ -3788,7 +3814,7 @@ export class VelaCellBridgeCoordinator {
     input: CreateCanvasOverlayInput,
   ): Promise<ChartOverlay | null> {
     const epochAtStart = this.replayTransitionEpoch;
-    if (this.isCellWriteLocked(record)) return null;
+    if (this.destroyed || this.isCellWriteLocked(record)) return null;
     const nowTs = Date.now();
     const overlay: ChartOverlay = {
       overlayId: input.overlayId,
@@ -3802,6 +3828,7 @@ export class VelaCellBridgeCoordinator {
       updatedTs: nowTs,
       active: true,
     };
+    if (this.destroyed || this.isCellWriteLocked(record)) return null;
     const saved = await this.gatewayClient.upsertOverlay(overlay);
     if (
       this.destroyed ||
@@ -3821,7 +3848,7 @@ export class VelaCellBridgeCoordinator {
     title?: string,
   ): Promise<ChartOverlay | null> {
     const epochAtStart = this.replayTransitionEpoch;
-    if (this.isCellWriteLocked(record)) return null;
+    if (this.destroyed || this.isCellWriteLocked(record)) return null;
     const patch = { geometry, ...(title !== undefined ? { title } : {}) };
     const existing = this.findOverlayInRecord(record, overlayId);
 
@@ -3910,12 +3937,20 @@ export class VelaCellBridgeCoordinator {
     record: CellBindingRecord,
     overlayId: string,
   ): Promise<ChartOverlay | null> {
-    if (this.isCellWriteLocked(record)) return null;
+    const epochAtStart = this.replayTransitionEpoch;
+    if (this.destroyed || this.isCellWriteLocked(record)) return null;
     if (overlayId.startsWith("draft:")) {
       return null;
     }
     if (this.gatewayClient.deactivateOverlay) {
       const deactivated = await this.gatewayClient.deactivateOverlay(overlayId);
+      if (
+        this.destroyed ||
+        this.isCellWriteLocked(record) ||
+        this.replayTransitionEpoch !== epochAtStart
+      ) {
+        return null;
+      }
       const impactedRules = Array.isArray(deactivated.impactedAlertRules)
         ? deactivated.impactedAlertRules
         : Array.isArray(deactivated.impactedAlerts)
@@ -3942,12 +3977,19 @@ export class VelaCellBridgeCoordinator {
       return deactivated;
     }
     const existing = this.findOverlayInRecord(record, overlayId);
-    if (!existing) return null;
+    if (!existing || this.destroyed || this.isCellWriteLocked(record)) return null;
     const deactivated = await this.gatewayClient.upsertOverlay({
       ...existing,
       active: false,
       updatedTs: Date.now(),
     });
+    if (
+      this.destroyed ||
+      this.isCellWriteLocked(record) ||
+      this.replayTransitionEpoch !== epochAtStart
+    ) {
+      return null;
+    }
     this.upsertLocalPersistedOverlay(record.instrumentId, deactivated);
     return deactivated;
   }
@@ -3956,12 +3998,20 @@ export class VelaCellBridgeCoordinator {
     record: CellBindingRecord,
     overlay: ChartOverlay,
   ): Promise<ChartOverlay | null> {
-    if (this.isCellWriteLocked(record)) return null;
+    const epochAtStart = this.replayTransitionEpoch;
+    if (this.destroyed || this.isCellWriteLocked(record)) return null;
     const restored = await this.gatewayClient.upsertOverlay({
       ...overlay,
       active: true,
       updatedTs: Date.now(),
     });
+    if (
+      this.destroyed ||
+      this.isCellWriteLocked(record) ||
+      this.replayTransitionEpoch !== epochAtStart
+    ) {
+      return null;
+    }
     this.upsertLocalPersistedOverlay(record.instrumentId, restored);
     return restored;
   }
@@ -4043,11 +4093,15 @@ export class VelaCellBridgeCoordinator {
       this.drafts,
       record.instrumentId,
     );
+    const isBacktestAbsoluteCutoff =
+      record.barReplayCursorTs === null &&
+      this.backtestReplayReport !== null &&
+      Number.isFinite(this.backtestReplayReport.endTs);
     const effectiveOverlayCursorTs =
       record.barReplayCursorTs !== null
         ? record.barReplayCursorTs
-        : this.backtestReplayReport && Number.isFinite(this.backtestReplayReport.endTs)
-          ? this.backtestReplayReport.endTs
+        : isBacktestAbsoluteCutoff
+          ? this.backtestReplayReport!.endTs
           : null;
     const replayProjected = projectOverlaysForBarReplayCursor(
       combined,
@@ -4055,9 +4109,9 @@ export class VelaCellBridgeCoordinator {
       effectiveOverlayCursorTs !== null
         ? {
             timeframe: record.timeframe,
-            ...(record.barReplayCursorTs !== null
-              ? { closedBarTimes: this.collectClosedBarTimes(record, record.barReplayCursorTs) }
-              : {}),
+            ...(isBacktestAbsoluteCutoff
+              ? { cursorIsAbsoluteCutoff: true }
+              : { closedBarTimes: this.collectClosedBarTimes(record, record.barReplayCursorTs!) }),
           }
         : undefined,
     );
@@ -5452,6 +5506,7 @@ export interface VelaCoreBridgeHandle {
   centerOnTimestamp(ts: number, spanMs?: number, cellId?: string): void;
   getSnapshotReplayState(): SnapshotReplayState;
   subscribeSnapshotReplay(listener: (state: SnapshotReplayState) => void): () => void;
+  setExternalReplayLocked(locked: boolean): void;
   startBarReplay(options: WorkspaceReplayStartOptions): Promise<StartBarReplayResult>;
   setOverlayFilter(filter: OverlayFilterCriteria): void;
   getOverlayFilter(): OverlayFilterCriteria;
@@ -5558,6 +5613,7 @@ export function attachVelaCoreBridge(
       cellBridge.centerOnTimestamp(ts, spanMs, cellId),
     getSnapshotReplayState: () => cellBridge.getSnapshotReplayState(),
     subscribeSnapshotReplay: (listener) => cellBridge.subscribeSnapshotReplay(listener),
+    setExternalReplayLocked: (locked) => cellBridge.setExternalReplayLocked(locked),
     startBarReplay: (options) => cellBridge.startBarReplay(options),
     setOverlayFilter: (filter) => cellBridge.setOverlayFilter(filter),
     getOverlayFilter: () => cellBridge.getOverlayFilter(),

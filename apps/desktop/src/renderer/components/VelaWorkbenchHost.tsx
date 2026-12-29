@@ -1,4 +1,13 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import {
+  forwardRef,
+  useCallback,
+  useContext,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { isWhitespaceGapBar, sharedBarStore } from "@talaria/vela";
 import { VelaWorkspace, type VelaWorkspaceOptions } from "@talaria/vela/workspace";
@@ -164,6 +173,10 @@ export interface VelaSnapshotReplayRequest {
   readonly triggerMeta?: SnapshotReplayTriggerMeta;
 }
 
+export interface VelaWorkbenchHostHandle {
+  setExternalReplayLocked(locked: boolean): void;
+}
+
 export interface VelaWorkbenchHostProps {
   readonly gatewayClient: TalariaGatewayClient;
   readonly venues: readonly VenueDescriptor[];
@@ -206,6 +219,8 @@ export interface VelaWorkbenchHostProps {
   readonly onRegisterFullscreenExit?: (exitFn: () => void) => () => void;
   readonly onRegisterWakeupOpener?: (openFn: () => void) => () => void;
   readonly onRegisterReplayExiter?: (exitFn: () => Promise<void>) => () => void;
+  readonly isReplayLocked?: boolean;
+  readonly onRegisterExternalReplayLock?: (setLocked: (locked: boolean) => void) => () => void;
   readonly onBarReplayStateChange?: (active: boolean) => void;
   readonly onSnapshotReplayPhaseChange?: (phase: "idle" | "entering" | "active" | "exiting") => void;
   readonly onReplayExitFailed?: (message: string) => void;
@@ -330,46 +345,52 @@ function defaultCreateWorkspace(
   return new VelaWorkspace(container, options);
 }
 
-export function VelaWorkbenchHost({
-  gatewayClient,
-  venues,
-  venueCapabilities = [],
-  instruments,
-  theme,
-  locale,
-  initialSymbol,
-  initialTimeframe = "1h",
-  initialLayout = "1",
-  plugins: pluginsProp,
-  drafts: draftsProp,
-  conclusions: conclusionsProp,
-  systemModeIntervals: systemModeIntervalsProp,
-  onOpenConclusionInAudit,
-  overlayFilter: overlayFilterProp,
-  marketDataSubpanes: marketDataSubpanesProp,
-  snapshotReplay: snapshotReplayProp,
-  onExitSnapshotReplay,
-  onAlertCreated,
-  onPluginConfigSynced,
-  onProtectedDeleteBlocked,
-  onOpenDownloads,
-  onRegisterNavigator,
-  onRegisterPanelNavigator,
-  onRegisterChartReloader,
-  onRegisterFullscreenExit,
-  onRegisterWakeupOpener,
-  onRegisterReplayExiter,
-  onBarReplayStateChange,
-  onSnapshotReplayPhaseChange,
-  onReplayExitFailed,
-  onChartFullscreenChange,
-  isNarrowViewport = false,
-  onAlertsUnreadCountChange,
-  onActiveBarsLoaded,
-  onWorkspaceLifecycle,
-  canMountWorkspace = defaultCanMountVelaWorkspace,
-  createWorkspace = defaultCreateWorkspace,
-}: VelaWorkbenchHostProps) {
+export const VelaWorkbenchHost = forwardRef<VelaWorkbenchHostHandle, VelaWorkbenchHostProps>(
+  function VelaWorkbenchHost(
+    {
+      gatewayClient,
+      venues,
+      venueCapabilities = [],
+      instruments,
+      theme,
+      locale,
+      initialSymbol,
+      initialTimeframe = "1h",
+      initialLayout = "1",
+      plugins: pluginsProp,
+      drafts: draftsProp,
+      conclusions: conclusionsProp,
+      systemModeIntervals: systemModeIntervalsProp,
+      onOpenConclusionInAudit,
+      overlayFilter: overlayFilterProp,
+      marketDataSubpanes: marketDataSubpanesProp,
+      snapshotReplay: snapshotReplayProp,
+      onExitSnapshotReplay,
+      onAlertCreated,
+      onPluginConfigSynced,
+      onProtectedDeleteBlocked,
+      onOpenDownloads,
+      onRegisterNavigator,
+      onRegisterPanelNavigator,
+      onRegisterChartReloader,
+      onRegisterFullscreenExit,
+      onRegisterWakeupOpener,
+      onRegisterReplayExiter,
+      isReplayLocked = false,
+      onRegisterExternalReplayLock,
+      onBarReplayStateChange,
+      onSnapshotReplayPhaseChange,
+      onReplayExitFailed,
+      onChartFullscreenChange,
+      isNarrowViewport = false,
+      onAlertsUnreadCountChange,
+      onActiveBarsLoaded,
+      onWorkspaceLifecycle,
+      canMountWorkspace = defaultCanMountVelaWorkspace,
+      createWorkspace = defaultCreateWorkspace,
+    }: VelaWorkbenchHostProps,
+    ref,
+  ) {
   const workbenchCtx = useContext(WorkbenchContext);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef<VelaWorkspaceLike | null>(null);
@@ -408,6 +429,19 @@ export function VelaWorkbenchHost({
   onSnapshotReplayPhaseChangeRef.current = onSnapshotReplayPhaseChange;
   const onReplayExitFailedRef = useRef(onReplayExitFailed);
   onReplayExitFailedRef.current = onReplayExitFailed;
+  const onRegisterExternalReplayLockRef = useRef(onRegisterExternalReplayLock);
+  onRegisterExternalReplayLockRef.current = onRegisterExternalReplayLock;
+  const externalReplayLockedRef = useRef<boolean>(Boolean(isReplayLocked));
+  useImperativeHandle(
+    ref,
+    () => ({
+      setExternalReplayLocked: (locked: boolean) => {
+        externalReplayLockedRef.current = locked;
+        bridgeRef.current?.setExternalReplayLocked(locked);
+      },
+    }),
+    [],
+  );
   const scheduleBackfillReloadRef = useRef<
     ((instrumentId: string, timeframe: Timeframe, delayMs?: number) => void) | null
   >(null);
@@ -1737,6 +1771,13 @@ export function VelaWorkbenchHost({
       },
     });
     bridgeRef.current = bridge;
+    bridge.setExternalReplayLocked(externalReplayLockedRef.current);
+    const externalReplayLockCleanup = onRegisterExternalReplayLockRef.current?.(
+      (locked: boolean) => {
+        externalReplayLockedRef.current = locked;
+        bridgeRef.current?.setExternalReplayLocked(locked);
+      },
+    );
     setBridgeVersion((v) => v + 1);
     setActiveCellId(ws.active?.id ?? ws.cells()[0]?.id ?? "c1");
     bridge.setDrafts(boot.drafts);
@@ -1845,6 +1886,7 @@ export function VelaWorkbenchHost({
     }
 
     const unsubs: Array<() => void> = [
+      ...(externalReplayLockCleanup ? [externalReplayLockCleanup] : []),
       ...(panelNavigatorCleanup ? [panelNavigatorCleanup] : []),
       ...(chartReloaderCleanup ? [chartReloaderCleanup] : []),
       ...(fullscreenExitCleanup ? [fullscreenExitCleanup] : []),
@@ -2289,6 +2331,11 @@ export function VelaWorkbenchHost({
     if (!bridge) return;
     bridge.setActiveExecutionRounds(workbenchCtx?.executionRounds ?? []);
   }, [workbenchCtx?.executionRounds]);
+
+  useEffect(() => {
+    externalReplayLockedRef.current = Boolean(isReplayLocked);
+    bridgeRef.current?.setExternalReplayLocked(Boolean(isReplayLocked));
+  }, [isReplayLocked]);
 
   useEffect(() => {
     const bridge = bridgeRef.current;
@@ -3981,4 +4028,4 @@ export function VelaWorkbenchHost({
       )}
     </section>
   );
-}
+});

@@ -507,8 +507,9 @@ describe("5-Part Talaria v2 End-to-End Verification", () => {
     );
     expect(allOverlaysRes.status).toBe(200);
     const allOverlays = (await allOverlaysRes.json()) as ChartOverlay[];
-    const deactivatedOriginal = allOverlays.find((o) => o.overlayId === directAi!.overlayId);
-    expect(deactivatedOriginal?.active).toBe(false);
+    const originalOverlay = allOverlays.find((o) => o.overlayId === directAi!.overlayId);
+    // ADR-0009 / H14: HUMAN edit forks a new HUMAN overlay while keeping the AI original active.
+    expect(originalOverlay?.active).toBe(true);
 
     const briefingsRes = await fetch(
       `${baseUrl}/api/briefings?instrumentId=BINANCE:BTC-USDT-PERP&timeframe=1m`,
