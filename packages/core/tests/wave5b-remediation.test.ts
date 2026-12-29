@@ -598,14 +598,14 @@ describe("Wave 5B remediation regressions", () => {
     responses.set("empty-obj", [{}]);
     responses.set("bad-scode", [{ sCode: "51000", sMsg: "bad param" }]);
     responses.set("not-found", [{ sCode: "51603", sMsg: "not found" }]);
-    responses.set("no-state", [{ ordId: "o1", clOrdId: "no-state", sz: "1", accFillSz: "0" }]);
-    responses.set("bad-state", [{ ordId: "o1", clOrdId: "bad-state", state: "mystery", sz: "1", accFillSz: "0" }]);
-    responses.set("filled-zero", [{ ordId: "o1", clOrdId: "filled-zero", state: "filled", sz: "1", accFillSz: "0", avgPx: "50000" }]);
-    responses.set("filled-no-px", [{ ordId: "o1", clOrdId: "filled-no-px", state: "filled", sz: "1", accFillSz: "1" }]);
-    responses.set("id-mismatch", [{ ordId: "o1", clOrdId: "other-cid", state: "live", sz: "1", accFillSz: "0" }]);
+    responses.set("no-state", [{ instId: "BTC-USDT-SWAP", ordId: "o1", clOrdId: "no-state", sz: "1", accFillSz: "0" }]);
+    responses.set("bad-state", [{ instId: "BTC-USDT-SWAP", ordId: "o1", clOrdId: "bad-state", state: "mystery", sz: "1", accFillSz: "0" }]);
+    responses.set("filled-zero", [{ instId: "BTC-USDT-SWAP", ordId: "o1", clOrdId: "filled-zero", state: "filled", sz: "1", accFillSz: "0", avgPx: "50000" }]);
+    responses.set("filled-no-px", [{ instId: "BTC-USDT-SWAP", ordId: "o1", clOrdId: "filled-no-px", state: "filled", sz: "1", accFillSz: "1" }]);
+    responses.set("id-mismatch", [{ instId: "BTC-USDT-SWAP", ordId: "o1", clOrdId: "other-cid", state: "live", sz: "1", accFillSz: "0" }]);
     responses.set("algo-empty", [{}]);
     responses.set("algo-scode", [{ sCode: "51000" }]);
-    responses.set("valid-filled", [{ ordId: "o9", clOrdId: "valid-filled", state: "filled", sz: "2", accFillSz: "2", avgPx: "50000", side: "buy", ordType: "market" }]);
+    responses.set("valid-filled", [{ instId: "BTC-USDT-SWAP", ordId: "o9", clOrdId: "valid-filled", state: "filled", sz: "2", accFillSz: "2", avgPx: "50000", side: "buy", ordType: "market" }]);
 
     await expect(adapter.queryOrder({ instrument: OKX_BTC_PERP, clientOrderId: "empty-obj" })).rejects.toThrow();
     await expect(adapter.queryOrder({ instrument: OKX_BTC_PERP, clientOrderId: "bad-scode" })).rejects.toThrow(/51000/);
@@ -668,6 +668,7 @@ describe("Wave 5B remediation regressions", () => {
               code: "0",
               data: [
                 {
+                  instId: "BTC-USDT-SWAP",
                   algoId: "algo-old",
                   algoClOrdId: "old-sl",
                   state: "filled",

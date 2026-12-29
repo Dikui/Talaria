@@ -52,6 +52,8 @@ export interface InterventionIntentAction {
   readonly exitClientOrderId?: string;
   readonly stopUpdated?: boolean;
   readonly stopClientOrderId?: string;
+  readonly previousStopClientOrderId?: string;
+  readonly previousVenueStopOrderId?: string;
 }
 
 export interface InterventionIntentRecord {
@@ -66,6 +68,7 @@ export interface InterventionIntentRecord {
   readonly action?: InterventionIntentAction;
   readonly message?: string;
   readonly tsUtc: number;
+  readonly updatedTs?: number;
 }
 
 export interface TwoPhaseLedgerOptions {
@@ -332,7 +335,8 @@ export class TwoPhaseLedger {
         previous_reserves_json TEXT,
         action_json TEXT,
         message TEXT,
-        ts_utc INTEGER NOT NULL
+        ts_utc INTEGER NOT NULL,
+        updated_ts INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS trade_journal (
@@ -378,6 +382,9 @@ export class TwoPhaseLedger {
     }
     if (!intentColSet.has("action_json")) {
       this.db.exec("ALTER TABLE execution_intervention_intents ADD COLUMN action_json TEXT;");
+    }
+    if (!intentColSet.has("updated_ts")) {
+      this.db.exec("ALTER TABLE execution_intervention_intents ADD COLUMN updated_ts INTEGER;");
     }
   }
 
@@ -1312,7 +1319,9 @@ export class TwoPhaseLedger {
       params.push(filter.instrumentId);
     }
     if (filter?.activeOnly) {
-      clauses.push("status IN ('PENDING_ENTRY', 'PARTIALLY_FILLED_PROTECTED', 'ACTIVE_PROTECTED', 'EXITING')");
+      clauses.push(
+        "status IN ('PENDING_ENTRY', 'PARTIALLY_FILLED_PROTECTED', 'PARTIALLY_FILLED_UNPROTECTED', 'ACTIVE_PROTECTED', 'ACTIVE_UNPROTECTED', 'EXITING')",
+      );
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = this.db
@@ -1490,14 +1499,15 @@ export class TwoPhaseLedger {
 
   saveInterventionIntent(intent: InterventionIntentRecord): InterventionIntentRecord {
     const resolvedKind = intent.kind ?? intent.action?.kind ?? intent.receipt?.kind ?? null;
+    const effectiveUpdatedTs = intent.updatedTs ?? intent.tsUtc;
     this.db
       .prepare(
         `
         INSERT INTO execution_intervention_intents (
           command_id, sub_account_id, round_id, phase, kind, receipt_json,
-          previous_round_json, previous_reserves_json, action_json, message, ts_utc
+          previous_round_json, previous_reserves_json, action_json, message, ts_utc, updated_ts
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(command_id) DO UPDATE SET
           phase = excluded.phase,
           kind = COALESCE(excluded.kind, execution_intervention_intents.kind),
@@ -1506,7 +1516,8 @@ export class TwoPhaseLedger {
           previous_reserves_json = COALESCE(excluded.previous_reserves_json, execution_intervention_intents.previous_reserves_json),
           action_json = COALESCE(excluded.action_json, execution_intervention_intents.action_json),
           message = excluded.message,
-          ts_utc = excluded.ts_utc
+          ts_utc = COALESCE(execution_intervention_intents.ts_utc, excluded.ts_utc),
+          updated_ts = excluded.updated_ts
       `,
       )
       .run(
@@ -1521,6 +1532,7 @@ export class TwoPhaseLedger {
         intent.action ? JSON.stringify(intent.action) : null,
         intent.message ?? null,
         intent.tsUtc,
+        effectiveUpdatedTs,
       );
     return intent;
   }
@@ -1537,6 +1549,7 @@ export class TwoPhaseLedger {
     action_json: string | null;
     message: string | null;
     ts_utc: number;
+    updated_ts: number | null;
   }): InterventionIntentRecord {
     return {
       commandId: row.command_id,
@@ -1558,6 +1571,7 @@ export class TwoPhaseLedger {
         : {}),
       ...(row.message !== null ? { message: row.message } : {}),
       tsUtc: row.ts_utc,
+      ...(row.updated_ts !== null && row.updated_ts !== undefined ? { updatedTs: row.updated_ts } : {}),
     };
   }
 
@@ -1565,7 +1579,7 @@ export class TwoPhaseLedger {
     const row = this.db
       .prepare(
         `SELECT command_id, sub_account_id, round_id, phase, kind, receipt_json,
-                previous_round_json, previous_reserves_json, action_json, message, ts_utc
+                previous_round_json, previous_reserves_json, action_json, message, ts_utc, updated_ts
          FROM execution_intervention_intents WHERE command_id = ?`,
       )
       .get(commandId) as
@@ -1581,6 +1595,7 @@ export class TwoPhaseLedger {
           action_json: string | null;
           message: string | null;
           ts_utc: number;
+          updated_ts: number | null;
         }
       | undefined;
     return row ? this.mapInterventionIntentRow(row) : null;
@@ -1609,7 +1624,7 @@ export class TwoPhaseLedger {
     const rows = this.db
       .prepare(
         `SELECT command_id, sub_account_id, round_id, phase, kind, receipt_json,
-                previous_round_json, previous_reserves_json, action_json, message, ts_utc
+                previous_round_json, previous_reserves_json, action_json, message, ts_utc, updated_ts
          FROM execution_intervention_intents ${where} ORDER BY ts_utc ASC, command_id ASC`,
       )
       .all(...params) as {
@@ -1624,6 +1639,7 @@ export class TwoPhaseLedger {
       action_json: string | null;
       message: string | null;
       ts_utc: number;
+      updated_ts: number | null;
     }[];
     return rows.map((row) => this.mapInterventionIntentRow(row));
   }

@@ -100,7 +100,10 @@ export class PositionRoundMachine {
             status:
               existing.status === "PENDING_ENTRY"
                 ? "PENDING_ENTRY"
-                : "PARTIALLY_FILLED_PROTECTED",
+                : existing.status === "ACTIVE_UNPROTECTED" ||
+                    existing.status === "PARTIALLY_FILLED_UNPROTECTED"
+                  ? "PARTIALLY_FILLED_UNPROTECTED"
+                  : "PARTIALLY_FILLED_PROTECTED",
             addOnCount: existing.addOnCount + 1,
             plannedRiskAmount: fmtDec(dec(existing.plannedRiskAmount).plus(dec(plan.riskAmount))),
             ledgerSeq: this.ledger.getCurrentSeq(),
@@ -703,6 +706,11 @@ export class PositionRoundMachine {
               .filter((o) => o.purpose === "ENTRY" || o.purpose === "ADD_ON")
               .map((o) => o.clientOrderId)
           : undefined;
+        const existingHardStop = extra?.stopUpdated
+          ? this.ledger
+              .listOrders({ roundId: round.roundId, activeOnly: true })
+              .find((o) => o.purpose === "HARD_STOP")
+          : undefined;
         // Persist pre-intervention snapshot + PENDING intent + transitional round atomically,
         // writing the intent BEFORE the transitional round row.
         this.ledger.runInTransaction(() => {
@@ -722,6 +730,12 @@ export class PositionRoundMachine {
                 : {}),
               ...(extra?.exitOrderSpec ? { exitOrderSpec: extra.exitOrderSpec } : {}),
               ...(extra?.stopUpdated ? { stopUpdated: true } : {}),
+              ...(existingHardStop
+                ? { previousStopClientOrderId: existingHardStop.clientOrderId }
+                : {}),
+              ...(extra?.stopUpdated && round.venueStopOrderId
+                ? { previousVenueStopOrderId: round.venueStopOrderId }
+                : {}),
             },
             message: receipt.message,
             tsUtc: intervention.tsUtc,
@@ -912,7 +926,11 @@ export class PositionRoundMachine {
           });
         }
         const nextStatus: PositionRound["status"] = dec(round.currentQty).gt("0")
-          ? "ACTIVE_PROTECTED"
+          ? round.status === "ACTIVE_UNPROTECTED" ||
+            round.status === "PARTIALLY_FILLED_UNPROTECTED" ||
+            !round.venueStopOrderId
+            ? "ACTIVE_UNPROTECTED"
+            : "ACTIVE_PROTECTED"
           : "CANCELLED";
         const updated: PositionRound = {
           ...round,

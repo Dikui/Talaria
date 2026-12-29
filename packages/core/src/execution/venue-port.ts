@@ -65,6 +65,7 @@ export interface VenueOrderAck {
 export interface VenueCancelAck {
   readonly clientOrderId: string;
   readonly cancelled: boolean;
+  readonly orderSnapshot?: VenueOrderSnapshot;
   readonly tsUtc: number;
 }
 
@@ -145,6 +146,8 @@ export interface ExecutionVenuePort {
   queryOrder(params: {
     readonly instrument: Instrument;
     readonly clientOrderId: string;
+    readonly exchangeOrderId?: string;
+    readonly algoOrderId?: string;
     readonly isAlgo?: boolean;
   }): Promise<VenueOrderSnapshot | null>;
   queryOpenOrders(instrument?: Instrument): Promise<readonly VenueOrderSnapshot[]>;

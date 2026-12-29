@@ -527,6 +527,8 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
     const verified = await this.queryOrder({
       instrument: params.instrument,
       clientOrderId: params.clientOrderId,
+      ...(params.exchangeOrderId ? { exchangeOrderId: params.exchangeOrderId } : {}),
+      ...(params.algoOrderId ? { algoOrderId: params.algoOrderId } : {}),
       isAlgo,
     });
     if (
@@ -539,6 +541,7 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
       return {
         clientOrderId: params.clientOrderId,
         cancelled: verified === null || verified.status === "CANCELLED",
+        ...(verified ? { orderSnapshot: verified } : {}),
         tsUtc: this.now(),
       };
     }
@@ -621,8 +624,11 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
   async queryOrder(params: {
     readonly instrument: Instrument;
     readonly clientOrderId: string;
+    readonly exchangeOrderId?: string;
+    readonly algoOrderId?: string;
     readonly isAlgo?: boolean;
   }): Promise<VenueOrderSnapshot | null> {
+    const instId = toOkxInstId(params.instrument);
     const parseRequiredNonNegDecimal = (
       raw: unknown,
       fieldName: string,
@@ -655,8 +661,18 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         if (sCode === "51603") {
           return null;
         }
+        if (sCode !== "0") {
+          throw new Error(
+            `OKX ${isAlgo ? "order-algo" : "order"} query failed for ${params.clientOrderId} (sCode=${sCode}): ${String(first.sMsg ?? "unknown error")}`,
+          );
+        }
+      }
+
+      const returnedInstId =
+        first.instId !== undefined && first.instId !== null ? String(first.instId).trim() : "";
+      if (!returnedInstId || returnedInstId !== instId) {
         throw new Error(
-          `OKX ${isAlgo ? "order-algo" : "order"} query failed for ${params.clientOrderId} (sCode=${sCode}): ${String(first.sMsg ?? "unknown error")}`,
+          `OKX ${isAlgo ? "order-algo" : "order"} query instId mismatch for ${params.clientOrderId}: expected ${instId}, got ${returnedInstId || "<missing>"}`,
         );
       }
 
@@ -670,14 +686,28 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         rawClientId !== undefined && rawClientId !== null && String(rawClientId).trim() !== ""
           ? String(rawClientId).trim()
           : undefined;
-      if (returnedClientId !== undefined && returnedClientId !== params.clientOrderId) {
+      const expectedVenueId = isAlgo ? params.algoOrderId?.trim() : params.exchangeOrderId?.trim();
+      if (
+        returnedClientId !== undefined &&
+        params.clientOrderId.length > 0 &&
+        returnedClientId !== params.clientOrderId
+      ) {
         throw new Error(
           `OKX ${isAlgo ? "order-algo" : "order"} query identity mismatch: expected ${params.clientOrderId}, got ${returnedClientId}`,
         );
       }
-      if (!venueId && returnedClientId !== params.clientOrderId) {
+      if (expectedVenueId && venueId !== undefined && venueId !== expectedVenueId) {
         throw new Error(
-          `OKX ${isAlgo ? "order-algo" : "order"} query row missing venue order ID and matching clientOrderId for ${params.clientOrderId}; treating as ambiguous`,
+          `OKX ${isAlgo ? "order-algo" : "order"} query venue ID mismatch: expected ${expectedVenueId}, got ${venueId}`,
+        );
+      }
+      const clientMatches =
+        params.clientOrderId.length > 0 && returnedClientId === params.clientOrderId;
+      const venueIdMatches =
+        Boolean(expectedVenueId) && venueId !== undefined && venueId === expectedVenueId;
+      if (!clientMatches && !venueIdMatches) {
+        throw new Error(
+          `OKX ${isAlgo ? "order-algo" : "order"} query row lacks exact clientOrderId or expected venue ID match for ${params.clientOrderId || expectedVenueId || "<empty>"}; treating as ambiguous`,
         );
       }
 
@@ -699,12 +729,47 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
       };
     };
 
-    const instId = toOkxInstId(params.instrument);
+    const validateSizeStateInvariants = (
+      isAlgo: boolean,
+      status: ExecutionOrderStatus,
+      qtyContracts: DecimalStr,
+      filledContracts: DecimalStr,
+    ): void => {
+      const label = isAlgo ? "order-algo" : "order";
+      const orderRef = params.clientOrderId || (isAlgo ? params.algoOrderId : params.exchangeOrderId) || "<empty>";
+      if (!dec(qtyContracts).gt("0")) {
+        throw new Error(
+          `OKX ${label} query returned non-positive sz (${qtyContracts}) for ${orderRef}`,
+        );
+      }
+      if (dec(filledContracts).gt(dec(qtyContracts))) {
+        throw new Error(
+          `OKX ${label} query returned filledQty (${filledContracts}) > sz (${qtyContracts}) for ${orderRef}`,
+        );
+      }
+      if (status === "OPEN" && dec(filledContracts).gt("0")) {
+        throw new Error(
+          `OKX ${label} query returned inconsistent state=OPEN with filledQty=${filledContracts} for ${orderRef}`,
+        );
+      }
+      if (status === "FILLED" && !dec(filledContracts).eq(dec(qtyContracts))) {
+        throw new Error(
+          `OKX ${label} query returned inconsistent state=FILLED with filledQty=${filledContracts} != sz=${qtyContracts} for ${orderRef}`,
+        );
+      }
+    };
+
     try {
       if (params.isAlgo) {
+        const algoQuery =
+          params.clientOrderId.length > 0
+            ? `algoClOrdId=${encodeURIComponent(params.clientOrderId)}`
+            : params.algoOrderId
+              ? `algoId=${encodeURIComponent(params.algoOrderId)}`
+              : `algoClOrdId=${encodeURIComponent(params.clientOrderId)}`;
         const rows = await this.requestJson<Record<string, unknown>[]>(
           "GET",
-          `/api/v5/trade/order-algo?instId=${encodeURIComponent(instId)}&algoClOrdId=${encodeURIComponent(params.clientOrderId)}`,
+          `/api/v5/trade/order-algo?instId=${encodeURIComponent(instId)}&${algoQuery}`,
         );
         const first = rows[0];
         if (!first) {
@@ -724,6 +789,7 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         const filledContracts = hasFillField
           ? parseRequiredNonNegDecimal(rawAlgoFill, "accFillSz/fillSz", params.clientOrderId)
           : ZERO_DEC;
+        validateSizeStateInvariants(true, validated.status, qtyContracts, filledContracts);
         const filledQty = okxContractsToCoins(filledContracts, params.instrument);
         let avgFillPrice: DecimalStr | undefined;
         if (
@@ -763,9 +829,15 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           updatedTs: Number.isFinite(updatedTs) ? updatedTs : this.now(),
         };
       }
+      const orderQuery =
+        params.clientOrderId.length > 0
+          ? `clOrdId=${encodeURIComponent(params.clientOrderId)}`
+          : params.exchangeOrderId
+            ? `ordId=${encodeURIComponent(params.exchangeOrderId)}`
+            : `clOrdId=${encodeURIComponent(params.clientOrderId)}`;
       const rows = await this.requestJson<Record<string, unknown>[]>(
         "GET",
-        `/api/v5/trade/order?instId=${encodeURIComponent(instId)}&clOrdId=${encodeURIComponent(params.clientOrderId)}`,
+        `/api/v5/trade/order?instId=${encodeURIComponent(instId)}&${orderQuery}`,
       );
       const first = rows[0];
       if (!first) {
@@ -779,8 +851,9 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
       }
       const rawFill = first.accFillSz ?? first.fillSz;
       const filledContracts = parseRequiredNonNegDecimal(rawFill, "accFillSz/fillSz", params.clientOrderId);
-      const filledQty = okxContractsToCoins(filledContracts, params.instrument);
       const qtyContracts = parseRequiredNonNegDecimal(first.sz, "sz", params.clientOrderId);
+      validateSizeStateInvariants(false, validated.status, qtyContracts, filledContracts);
+      const filledQty = okxContractsToCoins(filledContracts, params.instrument);
       let avgFillPrice: DecimalStr | undefined;
       if (
         validated.status === "FILLED" ||
@@ -879,33 +952,91 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
         `/api/v5/trade/orders-algo-pending?ordType=trigger${instFilter}`,
       ),
     ]);
+    const expectedInstId = instrument ? toOkxInstId(instrument) : undefined;
     const seen = new Set<string>();
     const out: VenueOrderSnapshot[] = [];
     for (const first of [...conditionalRows, ...triggerRows]) {
-      const algoId = first.algoId !== undefined ? String(first.algoId) : undefined;
-      const clientOrderId = String(first.algoClOrdId ?? "");
-      const dedupeKey = algoId && algoId.length > 0 ? `id:${algoId}` : `cl:${clientOrderId}`;
+      const algoId =
+        first.algoId !== undefined && first.algoId !== null && String(first.algoId).trim() !== ""
+          ? String(first.algoId).trim()
+          : undefined;
+      const clientOrderId =
+        first.algoClOrdId !== undefined && first.algoClOrdId !== null
+          ? String(first.algoClOrdId).trim()
+          : "";
+      if (!algoId && !clientOrderId) {
+        throw new Error("OKX orders-algo-pending row missing both algoId and algoClOrdId");
+      }
+      const dedupeKey = algoId ? `id:${algoId}` : `cl:${clientOrderId}`;
       if (seen.has(dedupeKey)) {
         continue;
       }
       seen.add(dedupeKey);
-      const instId = String(first.instId ?? "");
+      const instId = first.instId !== undefined && first.instId !== null ? String(first.instId).trim() : "";
+      if (!instId || (expectedInstId && instId !== expectedInstId)) {
+        throw new Error(
+          `OKX orders-algo-pending row instId mismatch: expected ${expectedInstId ?? "<non-empty>"}, got ${instId || "<missing>"}`,
+        );
+      }
+      const rawSide = typeof first.side === "string" ? first.side.trim().toUpperCase() : "";
+      if (rawSide !== "BUY" && rawSide !== "SELL") {
+        throw new Error(`OKX orders-algo-pending row has invalid side '${String(first.side ?? "")}' for ${algoId ?? clientOrderId}`);
+      }
+      if (first.sz === undefined || first.sz === null || String(first.sz).trim() === "") {
+        throw new Error(`OKX orders-algo-pending row missing sz for ${algoId ?? clientOrderId}`);
+      }
+      const qtyContracts = normalizeApiDecimalStr(first.sz);
+      if (!dec(qtyContracts).gt("0")) {
+        throw new Error(`OKX orders-algo-pending row has non-positive sz=${qtyContracts} for ${algoId ?? clientOrderId}`);
+      }
+      const hasTriggerPx =
+        first.triggerPx !== undefined && first.triggerPx !== null && String(first.triggerPx).trim() !== "";
+      const hasSlPx =
+        first.slTriggerPx !== undefined && first.slTriggerPx !== null && String(first.slTriggerPx).trim() !== "";
+      const hasTpPx =
+        first.tpTriggerPx !== undefined && first.tpTriggerPx !== null && String(first.tpTriggerPx).trim() !== "";
+      const rawTrigger = hasTriggerPx
+        ? first.triggerPx
+        : hasSlPx
+          ? first.slTriggerPx
+          : hasTpPx
+            ? first.tpTriggerPx
+            : undefined;
+      if (rawTrigger === undefined) {
+        throw new Error(`OKX orders-algo-pending row missing trigger price for ${algoId ?? clientOrderId}`);
+      }
+      const stopPrice = normalizeApiDecimalStr(rawTrigger);
+      if (!dec(stopPrice).gt("0")) {
+        throw new Error(`OKX orders-algo-pending row has non-positive trigger price=${stopPrice} for ${algoId ?? clientOrderId}`);
+      }
+      const ordTypeLower =
+        typeof first.ordType === "string" ? first.ordType.trim().toLowerCase() : "";
+      if (
+        ordTypeLower !== "" &&
+        ordTypeLower !== "conditional" &&
+        ordTypeLower !== "trigger"
+      ) {
+        throw new Error(
+          `OKX orders-algo-pending row has unsupported ordType='${first.ordType}' for ${algoId ?? clientOrderId}`,
+        );
+      }
+      const inferredType: OrderType =
+        hasTpPx && !hasSlPx && !hasTriggerPx ? "TAKE_PROFIT_MARKET" : "STOP_MARKET";
+      const updatedTs = first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now();
       out.push({
         clientOrderId,
-        algoOrderId: algoId,
+        ...(algoId ? { algoOrderId: algoId } : {}),
         instrumentId: instrument?.instrumentId ?? this.symbolToInstrumentId(instId),
         symbol: instrument?.symbol ?? instId,
-        side: String(first.side ?? "sell").toUpperCase() === "BUY" ? "BUY" : "SELL",
-        type: "STOP_MARKET",
+        side: rawSide,
+        type: inferredType,
         isAlgo: true,
         status: mapOkxState(String(first.state ?? "live")),
-        qty: okxContractsToCoins(normalizeApiDecimalStr(first.sz ?? "0"), instrument),
+        qty: okxContractsToCoins(qtyContracts, instrument),
         filledQty: ZERO_DEC,
-        stopPrice: normalizeApiDecimalStr(
-          first.triggerPx ?? first.slTriggerPx ?? first.tpTriggerPx ?? "0",
-        ),
+        stopPrice,
         reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
-        updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
+        updatedTs: Number.isFinite(updatedTs) ? updatedTs : this.now(),
       });
     }
     return out;

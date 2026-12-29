@@ -1357,7 +1357,7 @@ describe("Execution defects regression suite (01, 02, 03, 04, 05, 06, 10)", () =
     engine.paperAdapter.replaceStopOrder = origReplaceStop;
 
     const savedPostFillRound = engine.ledger.getRound(planPostFillErr.roundId)!;
-    expect(savedPostFillRound.status).toBe("ACTIVE_PROTECTED");
+    expect(savedPostFillRound.status).toBe("ACTIVE_UNPROTECTED");
     expect(savedPostFillRound.currentQty).toBe("0.1");
     const postFillOrders = await engine.listOrders({ roundId: planPostFillErr.roundId });
     const entryOrd = postFillOrders.find((o) => o.purpose === "ENTRY")!;

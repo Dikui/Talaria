@@ -69,6 +69,7 @@ import {
   PaperExecutionAdapter,
   type ExecutionVenuePort,
   type ReadOnlyExecutionVenuePort,
+  type VenueCancelAck,
   type VenueOrderAck,
   type VenueOrderSnapshot,
   type VenueSubmitOrderRequest,
@@ -732,9 +733,77 @@ export class ExecutionEngine implements ExecutionSeam {
     });
   }
 
+  private hasOpenEntryOrder(roundId: string): boolean {
+    return this.ledger
+      .listOrders({ roundId, activeOnly: true })
+      .some(
+        (o) =>
+          (o.purpose === "ENTRY" || o.purpose === "ADD_ON") &&
+          (o.status === "OPEN" ||
+            o.status === "PARTIALLY_FILLED" ||
+            o.status === "PENDING_SUBMIT" ||
+            o.status === "UNKNOWN"),
+      );
+  }
+
+  private resolveUnprotectedStatus(
+    roundId: string,
+  ): "PARTIALLY_FILLED_UNPROTECTED" | "ACTIVE_UNPROTECTED" {
+    return this.hasOpenEntryOrder(roundId)
+      ? "PARTIALLY_FILLED_UNPROTECTED"
+      : "ACTIVE_UNPROTECTED";
+  }
+
+  private resolveProtectedStatus(
+    roundId: string,
+  ): "PARTIALLY_FILLED_PROTECTED" | "ACTIVE_PROTECTED" {
+    return this.hasOpenEntryOrder(roundId)
+      ? "PARTIALLY_FILLED_PROTECTED"
+      : "ACTIVE_PROTECTED";
+  }
+
+  private markRoundUnprotectedAndLatch(params: {
+    readonly round: PositionRound;
+    readonly subAccount: SubAccountConfig;
+    readonly tsUtc: number;
+    readonly source: "execution-engine" | "reconciler";
+    readonly anomalyMessage: string;
+    readonly latchReason: string;
+  }): PositionRound {
+    const { venueStopOrderId: _removedStopId, ...roundWithoutStop } = params.round;
+    const unprotectedRound: PositionRound = {
+      ...roundWithoutStop,
+      status: this.resolveUnprotectedStatus(params.round.roundId),
+      ledgerSeq: this.ledger.getCurrentSeq(),
+    };
+    this.ledger.saveRound(unprotectedRound, params.tsUtc);
+    this.eventStream.emit({
+      type: "execution.round_updated",
+      tsUtc: params.tsUtc,
+      round: unprotectedRound,
+    });
+    this.healthReporter.reportAnomaly({
+      code: "UNPROTECTED_POSITION_STOP_MISSING",
+      category: "gateway",
+      severity: "critical",
+      sourceLayer: "core",
+      venue: params.subAccount.venue,
+      instrumentId: params.round.instrumentId,
+      message: params.anomalyMessage,
+      ts: params.tsUtc,
+    });
+    this.transitionMode("LATCHED_STOP", params.source, params.latchReason);
+    return unprotectedRound;
+  }
+
   // A stop intervention can update the round before the venue acknowledges replacement.
   private hasConfirmedProtection(round: PositionRound): boolean {
-    if (!round.venueStopOrderId || this.desiredStopPriceByRoundId.has(round.roundId)) {
+    if (
+      (round.status !== "ACTIVE_PROTECTED" &&
+        round.status !== "PARTIALLY_FILLED_PROTECTED") ||
+      !round.venueStopOrderId ||
+      this.desiredStopPriceByRoundId.has(round.roundId)
+    ) {
       return false;
     }
     return this.ledger.listOrders({ roundId: round.roundId, activeOnly: true }).some((order) =>
@@ -1339,6 +1408,7 @@ export class ExecutionEngine implements ExecutionSeam {
     readonly instrument: Instrument;
     readonly pendingTransferId?: string;
     readonly skipVenueMutations?: boolean;
+    readonly deferUnprotectedLatch?: boolean;
   }) {
     const preRound = this.ledger.getRound(params.roundId);
     const preQty = preRound ? dec(preRound.currentQty) : dec("0");
@@ -1357,7 +1427,24 @@ export class ExecutionEngine implements ExecutionSeam {
     }
 
     let finalRound = result.round;
-    if (!params.skipVenueMutations) {
+    if (params.skipVenueMutations) {
+      const isEntry = result.order.purpose === "ENTRY" || result.order.purpose === "ADD_ON";
+      if (
+        !params.deferUnprotectedLatch &&
+        isEntry &&
+        dec(result.round.currentQty).gt("0") &&
+        !this.hasConfirmedProtection(result.round)
+      ) {
+        finalRound = this.markRoundUnprotectedAndLatch({
+          round: result.round,
+          subAccount: params.subAccount,
+          tsUtc: params.tsUtc,
+          source: "reconciler",
+          anomalyMessage: `Read-only recovery booked entry fill on ${result.round.instrumentId} (${result.round.roundId}) leaving qty=${result.round.currentQty} without confirmed venueStopOrderId; triggering LATCHED_STOP`,
+          latchReason: `Unprotected position discovered during read-only recovery on round ${result.round.roundId}`,
+        });
+      }
+    } else {
       const isEntry = result.order.purpose === "ENTRY" || result.order.purpose === "ADD_ON";
       if ((result.protectiveStopNeeded || !isEntry) && dec(result.round.currentQty).gt("0")) {
         const stopRes = await this.syncProtectiveBarriers(
@@ -1400,20 +1487,29 @@ export class ExecutionEngine implements ExecutionSeam {
     subAccount: SubAccountConfig,
     instrument: Instrument,
     tsUtc: number,
+    preBoundStopClientOrderId?: string,
+    preBoundStopOrder?: ExecutionOrder,
   ): Promise<SyncProtectiveStopResult> {
     const adapter = this.getVenueAdapter(subAccount);
     if (adapter.isLive) {
       this.assertNoAmbiguousOutbox(subAccount.subAccountId, round.roundId, "HARD_STOP");
     }
     const activeOrders = this.ledger.listOrders({ roundId: round.roundId, activeOnly: true });
-    const existingStop = activeOrders.find((o) => o.purpose === "HARD_STOP");
-    const stopSide = round.direction === "long" ? "SELL" : "BUY";
-    const newClientOrderId = makeClientOrderId(
-      "sl",
-      round.roundId,
-      "HARD_STOP",
-      this.nextLegSeq(round.roundId, "HARD_STOP"),
+    const existingStop = activeOrders.find(
+      (o) =>
+        o.purpose === "HARD_STOP" &&
+        o.clientOrderId !== preBoundStopClientOrderId &&
+        o.status !== "PENDING_SUBMIT",
     );
+    const stopSide = round.direction === "long" ? "SELL" : "BUY";
+    const newClientOrderId =
+      preBoundStopClientOrderId ??
+      makeClientOrderId(
+        "sl",
+        round.roundId,
+        "HARD_STOP",
+        this.nextLegSeq(round.roundId, "HARD_STOP"),
+      );
 
     const stopOrderReq: VenueSubmitOrderRequest = {
       subAccountId: subAccount.subAccountId,
@@ -1543,7 +1639,7 @@ export class ExecutionEngine implements ExecutionSeam {
     }
 
     const stopOrder: ExecutionOrder = {
-      orderId: `ord-${randomUUID()}`,
+      orderId: preBoundStopOrder?.orderId ?? `ord-${randomUUID()}`,
       clientOrderId: newClientOrderId,
       ...(ack.exchangeOrderId ? { exchangeOrderId: ack.exchangeOrderId } : {}),
       ...(ack.algoOrderId ? { algoOrderId: ack.algoOrderId } : {}),
@@ -1561,7 +1657,7 @@ export class ExecutionEngine implements ExecutionSeam {
       feeAsset: instrument.quoteAsset,
       reduceOnly: true,
       postOnly: false,
-      createdTs: tsUtc,
+      createdTs: preBoundStopOrder?.createdTs ?? tsUtc,
       updatedTs: tsUtc,
     };
     this.ledger.saveOrder(stopOrder);
@@ -1594,7 +1690,12 @@ export class ExecutionEngine implements ExecutionSeam {
       this.desiredStopPriceByRoundId.delete(round.roundId);
       const updatedRound: PositionRound = {
         ...round,
+        status:
+          round.status === "EXITING"
+            ? "EXITING"
+            : this.resolveProtectedStatus(round.roundId),
         venueStopOrderId: ack.algoOrderId ?? ack.exchangeOrderId ?? newClientOrderId,
+        ledgerSeq: this.ledger.getCurrentSeq(),
       };
       this.ledger.saveRound(updatedRound, tsUtc);
       this.eventStream.emit({ type: "execution.round_updated", tsUtc, round: updatedRound });
@@ -1615,37 +1716,18 @@ export class ExecutionEngine implements ExecutionSeam {
           order: cancelledOld,
         });
       }
-      const { venueStopOrderId: _removedStopId, ...roundWithoutStop } = round;
-      const unprotectedRound: PositionRound = {
-        ...roundWithoutStop,
-        ledgerSeq: this.ledger.getCurrentSeq(),
-      };
-      this.ledger.saveRound(unprotectedRound, ack.tsUtc);
-      this.eventStream.emit({
-        type: "execution.round_updated",
+      resultRound = this.markRoundUnprotectedAndLatch({
+        round,
+        subAccount,
         tsUtc: ack.tsUtc,
-        round: unprotectedRound,
-      });
-      this.healthReporter.reportAnomaly({
-        code: "UNPROTECTED_POSITION_STOP_MISSING",
-        category: "gateway",
-        severity: "critical",
-        sourceLayer: "core",
-        venue: subAccount.venue,
-        instrumentId: round.instrumentId,
-        message: oldStopCancelled
+        source: "execution-engine",
+        anomalyMessage: oldStopCancelled
           ? `Old protective stop cancelled on ${round.instrumentId} (${round.roundId}) but replacement stop ${newClientOrderId} failed (${ack.status}: ${ack.rejectReason ?? "unknown"}); triggering LATCHED_STOP`
           : `Initial protective stop ${newClientOrderId} failed on ${round.instrumentId} (${round.roundId}) (${ack.status}: ${ack.rejectReason ?? "unknown"}); position is unprotected, triggering LATCHED_STOP`,
-        ts: ack.tsUtc,
-      });
-      this.transitionMode(
-        "LATCHED_STOP",
-        "execution-engine",
-        oldStopCancelled
+        latchReason: oldStopCancelled
           ? `Unprotected position after stop replacement failed on round ${round.roundId}: ${ack.rejectReason ?? ack.status}`
           : `Unprotected position after initial protective stop failed on round ${round.roundId}: ${ack.rejectReason ?? ack.status}`,
-      );
-      resultRound = unprotectedRound;
+      });
     }
 
     // Place take-profit orders only if none have ever been placed on this round yet
@@ -1983,6 +2065,7 @@ export class ExecutionEngine implements ExecutionSeam {
         ...(params.action ? { action: params.action } : {}),
         message: persistedReceipt.message,
         tsUtc: params.tsUtc,
+        updatedTs: params.tsUtc,
       });
     });
     if (rolledBackRound) {
@@ -2176,6 +2259,62 @@ export class ExecutionEngine implements ExecutionSeam {
       };
 
       if (result.stopUpdated && dec(updatedRound.currentQty).gt("0")) {
+        const existingActiveStop = this.ledger
+          .listOrders({ roundId: updatedRound.roundId, activeOnly: true })
+          .find((o) => o.purpose === "HARD_STOP" && o.status !== "PENDING_SUBMIT");
+        const stopClientOrderId = makeClientOrderId(
+          "sl",
+          updatedRound.roundId,
+          "HARD_STOP",
+          this.nextLegSeq(updatedRound.roundId, "HARD_STOP"),
+        );
+        trackedAction = {
+          ...trackedAction,
+          stopUpdated: true,
+          stopClientOrderId,
+          ...(existingActiveStop
+            ? { previousStopClientOrderId: existingActiveStop.clientOrderId }
+            : {}),
+          ...(previousRound.venueStopOrderId
+            ? { previousVenueStopOrderId: previousRound.venueStopOrderId }
+            : {}),
+        };
+        const stopSide = updatedRound.direction === "long" ? "SELL" : "BUY";
+        const pendingStopOrder: ExecutionOrder = {
+          orderId: `ord-${randomUUID()}`,
+          clientOrderId: stopClientOrderId,
+          subAccountId: updatedRound.subAccountId,
+          roundId: updatedRound.roundId,
+          instrumentId: updatedRound.instrumentId,
+          side: stopSide,
+          type: "STOP_MARKET",
+          purpose: "HARD_STOP",
+          status: "PENDING_SUBMIT",
+          stopPrice: updatedRound.stopLossPrice,
+          requestedQty: updatedRound.currentQty,
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: instrument.quoteAsset,
+          reduceOnly: true,
+          postOnly: false,
+          createdTs: intervention.tsUtc,
+          updatedTs: intervention.tsUtc,
+        };
+        this.ledger.runInTransaction(() => {
+          this.ledger.saveOrder(pendingStopOrder);
+          this.ledger.saveInterventionIntent({
+            commandId: intervention.commandId,
+            subAccountId: subAccount.subAccountId,
+            roundId: updatedRound.roundId,
+            phase: "PENDING",
+            kind: intervention.kind,
+            previousRound,
+            action: trackedAction,
+            message: result.receipt.message,
+            tsUtc: intervention.tsUtc,
+            updatedTs: intervention.tsUtc,
+          });
+        });
         this.desiredStopPriceByRoundId.set(updatedRound.roundId, updatedRound.stopLossPrice);
         let stopRes: SyncProtectiveStopResult;
         try {
@@ -2184,6 +2323,8 @@ export class ExecutionEngine implements ExecutionSeam {
             subAccount,
             instrument,
             intervention.tsUtc,
+            stopClientOrderId,
+            pendingStopOrder,
           );
         } catch (error) {
           const outcomeTs = this.now();
@@ -2234,7 +2375,7 @@ export class ExecutionEngine implements ExecutionSeam {
         const openOrders = this.ledger.listOrders({ roundId: updatedRound.roundId, activeOnly: true });
         for (const ord of openOrders) {
           if (ord.purpose === "ENTRY" || ord.purpose === "ADD_ON") {
-            let cancelRes: { readonly cancelled: boolean };
+            let cancelRes: VenueCancelAck;
             try {
               cancelRes = await adapter.cancelOrder({
                 instrument,
@@ -2266,13 +2407,18 @@ export class ExecutionEngine implements ExecutionSeam {
                 },
               });
             }
-            if (!cancelRes.cancelled) {
-              const outcomeTs = this.now();
-              let snap: VenueOrderSnapshot | null;
+            const outcomeTs = this.now();
+            let snap: VenueOrderSnapshot | null = cancelRes.orderSnapshot ?? null;
+            const shouldQueryOrder =
+              (!cancelRes.cancelled && !snap) ||
+              (cancelRes.cancelled && adapter.isLive && !snap);
+            if (shouldQueryOrder) {
               try {
                 snap = await adapter.queryOrder({
                   instrument,
                   clientOrderId: ord.clientOrderId,
+                  ...(ord.exchangeOrderId ? { exchangeOrderId: ord.exchangeOrderId } : {}),
+                  ...(ord.algoOrderId ? { algoOrderId: ord.algoOrderId } : {}),
                   isAlgo: ord.type === "STOP_MARKET" || ord.type === "TAKE_PROFIT_MARKET",
                 });
               } catch (error) {
@@ -2288,11 +2434,19 @@ export class ExecutionEngine implements ExecutionSeam {
                     status: "REJECTED",
                     round: latestRound,
                     ledgerSeq: this.ledger.getCurrentSeq(),
-                    message: `Entry order ${ord.clientOrderId} cancel returned cancelled=false and verification query failed: ${errMsg}`,
+                    message: `Entry order ${ord.clientOrderId} cancel verification query failed: ${errMsg}`,
                   },
                 });
               }
-              if (snap && (snap.status === "FILLED" || snap.status === "PARTIALLY_FILLED" || dec(snap.filledQty).gt("0"))) {
+            }
+            let effectiveOrd: ExecutionOrder = ord;
+            if (snap) {
+              const needsDeltaCheck =
+                snap.status === "FILLED" ||
+                snap.status === "PARTIALLY_FILLED" ||
+                dec(snap.filledQty).gt("0") ||
+                dec(snap.filledQty).lt(dec(ord.filledQty));
+              if (needsDeltaCheck) {
                 const deltaResult = computeIncrementalFillPrice({
                   prevFilledQty: ord.filledQty,
                   prevAvgFillPrice: ord.avgFillPrice,
@@ -2303,6 +2457,16 @@ export class ExecutionEngine implements ExecutionSeam {
                   const unknownOrd: ExecutionOrder = { ...ord, status: "UNKNOWN", updatedTs: outcomeTs };
                   this.ledger.saveOrder(unknownOrd);
                   this.eventStream.emit({ type: "execution.order_updated", tsUtc: outcomeTs, order: unknownOrd });
+                  this.healthReporter.reportAnomaly({
+                    code: "INTERVENTION_FILL_DATA_INVALID",
+                    category: "gateway",
+                    severity: "critical",
+                    sourceLayer: "core",
+                    venue: subAccount.venue,
+                    instrumentId: ord.instrumentId,
+                    message: `Entry order ${ord.clientOrderId} cancel returned invalid fill data: ${deltaResult.reason}`,
+                    ts: outcomeTs,
+                  });
                   return this.finalizeInterventionOutcome({
                     subAccountId: subAccount.subAccountId,
                     phase: "UNKNOWN",
@@ -2315,7 +2479,7 @@ export class ExecutionEngine implements ExecutionSeam {
                       round: latestRound,
                       order: unknownOrd,
                       ledgerSeq: this.ledger.getCurrentSeq(),
-                      message: `Entry order ${ord.clientOrderId} cancel returned cancelled=false with invalid fill data: ${deltaResult.reason}`,
+                      message: `Entry order ${ord.clientOrderId} cancel returned invalid fill data: ${deltaResult.reason}`,
                     },
                   });
                 }
@@ -2335,65 +2499,131 @@ export class ExecutionEngine implements ExecutionSeam {
                   });
                   latestRound = fillRes.round;
                   latestOrder = fillRes.order;
+                  effectiveOrd = fillRes.order;
                 }
-                if (snap.status === "FILLED") {
-                  if (!effectiveExitOrderSpec) {
-                    return this.finalizeInterventionOutcome({
-                      subAccountId: subAccount.subAccountId,
-                      phase: "REJECTED",
-                      previousRound,
-                      action: trackedAction,
-                      tsUtc: outcomeTs,
-                      receipt: {
-                        ...result.receipt,
-                        status: "REJECTED",
-                        round: latestRound,
-                        ...(latestOrder ? { order: latestOrder } : {}),
-                        ledgerSeq: latestRound.ledgerSeq,
-                        message: `Entry order ${ord.clientOrderId} already FILLED before cancel completed; fill applied and margin retained`,
-                      },
+              }
+              if (snap.status === "FILLED") {
+                if (!effectiveExitOrderSpec) {
+                  return this.finalizeInterventionOutcome({
+                    subAccountId: subAccount.subAccountId,
+                    phase: "REJECTED",
+                    previousRound,
+                    action: trackedAction,
+                    tsUtc: outcomeTs,
+                    receipt: {
+                      ...result.receipt,
+                      status: "REJECTED",
+                      round: latestRound,
+                      ...(latestOrder ? { order: latestOrder } : {}),
+                      ledgerSeq: latestRound.ledgerSeq,
+                      message: `Entry order ${ord.clientOrderId} already FILLED before cancel completed; fill applied and margin retained`,
+                    },
+                  });
+                }
+                const refreshed = this.ledger.getRound(updatedRound.roundId) ?? latestRound;
+                latestRound = refreshed;
+                effectiveExitOrderSpec = {
+                  purpose: effectiveExitOrderSpec.purpose,
+                  qty: refreshed.currentQty,
+                };
+                continue;
+              }
+              if (
+                snap.status === "CANCELLED" ||
+                snap.status === "EXPIRED" ||
+                snap.status === "REJECTED"
+              ) {
+                const terminalOrd: ExecutionOrder = {
+                  ...effectiveOrd,
+                  ...(snap.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
+                  status: snap.status,
+                  updatedTs: snap.updatedTs,
+                };
+                this.ledger.saveOrder(terminalOrd);
+                this.eventStream.emit({
+                  type: "execution.order_updated",
+                  tsUtc: snap.updatedTs,
+                  order: terminalOrd,
+                });
+                latestOrder = terminalOrd;
+                if (ord.planId) {
+                  const pendId = `pend-${ord.planId}`;
+                  const transfer = this.ledger.getTransfer(pendId);
+                  if (transfer && transfer.status === "pending") {
+                    const voided = this.ledger.voidPendingReserve(pendId, snap.updatedTs, "void");
+                    this.eventStream.emit({
+                      type: "execution.ledger_posted",
+                      tsUtc: snap.updatedTs,
+                      transfer: voided,
                     });
                   }
-                  const refreshed = this.ledger.getRound(updatedRound.roundId) ?? latestRound;
+                }
+                const refreshed = this.ledger.getRound(updatedRound.roundId) ?? latestRound;
+                if (dec(refreshed.currentQty).gt("0") && refreshed.status !== "EXITING") {
+                  const reconciledStatus =
+                    refreshed.status === "PARTIALLY_FILLED_UNPROTECTED" ||
+                    refreshed.status === "ACTIVE_UNPROTECTED" ||
+                    !refreshed.venueStopOrderId
+                      ? this.resolveUnprotectedStatus(refreshed.roundId)
+                      : this.resolveProtectedStatus(refreshed.roundId);
+                  if (reconciledStatus !== refreshed.status) {
+                    const promoted: PositionRound = {
+                      ...refreshed,
+                      status: reconciledStatus,
+                      ledgerSeq: this.ledger.getCurrentSeq(),
+                    };
+                    this.ledger.saveRound(promoted, snap.updatedTs);
+                    this.eventStream.emit({
+                      type: "execution.round_updated",
+                      tsUtc: snap.updatedTs,
+                      round: promoted,
+                    });
+                    latestRound = promoted;
+                  } else {
+                    latestRound = refreshed;
+                  }
+                } else {
                   latestRound = refreshed;
+                }
+                if (effectiveExitOrderSpec && dec(latestRound.currentQty).gt("0")) {
                   effectiveExitOrderSpec = {
                     purpose: effectiveExitOrderSpec.purpose,
-                    qty: refreshed.currentQty,
+                    qty: latestRound.currentQty,
                   };
-                  continue;
                 }
-                return this.finalizeInterventionOutcome({
-                  subAccountId: subAccount.subAccountId,
-                  phase: "UNKNOWN",
-                  previousRound,
-                  action: trackedAction,
-                  tsUtc: outcomeTs,
-                  receipt: {
-                    ...result.receipt,
-                    status: "REJECTED",
-                    round: latestRound,
-                    ...(latestOrder ? { order: latestOrder } : {}),
-                    ledgerSeq: this.ledger.getCurrentSeq(),
-                    message: `Entry order ${ord.clientOrderId} was not cancelled (status=${snap.status}); reconcile before proceeding`,
-                  },
-                });
+                continue;
               }
-              if (snap !== null && snap.status !== "CANCELLED") {
-                return this.finalizeInterventionOutcome({
-                  subAccountId: subAccount.subAccountId,
-                  phase: "UNKNOWN",
-                  previousRound,
-                  action: trackedAction,
-                  tsUtc: outcomeTs,
-                  receipt: {
-                    ...result.receipt,
-                    status: "REJECTED",
-                    round: latestRound,
-                    ledgerSeq: this.ledger.getCurrentSeq(),
-                    message: `Entry order ${ord.clientOrderId} cancel returned cancelled=false and venue reports status=${snap.status}`,
-                  },
-                });
-              }
+              return this.finalizeInterventionOutcome({
+                subAccountId: subAccount.subAccountId,
+                phase: "UNKNOWN",
+                previousRound,
+                action: trackedAction,
+                tsUtc: outcomeTs,
+                receipt: {
+                  ...result.receipt,
+                  status: "REJECTED",
+                  round: latestRound,
+                  ...(latestOrder ? { order: latestOrder } : {}),
+                  ledgerSeq: this.ledger.getCurrentSeq(),
+                  message: `Entry order ${ord.clientOrderId} was not cancelled (status=${snap.status}); reconcile before proceeding`,
+                },
+              });
+            }
+            if (!cancelRes.cancelled) {
+              return this.finalizeInterventionOutcome({
+                subAccountId: subAccount.subAccountId,
+                phase: "UNKNOWN",
+                previousRound,
+                action: trackedAction,
+                tsUtc: outcomeTs,
+                receipt: {
+                  ...result.receipt,
+                  status: "REJECTED",
+                  round: latestRound,
+                  ledgerSeq: this.ledger.getCurrentSeq(),
+                  message: `Entry order ${ord.clientOrderId} cancel returned cancelled=false and venue order is absent`,
+                },
+              });
             }
             const cancelled = { ...ord, status: "CANCELLED" as const, updatedTs: intervention.tsUtc };
             this.ledger.saveOrder(cancelled);
@@ -3344,6 +3574,207 @@ export class ExecutionEngine implements ExecutionSeam {
     }
   }
 
+  private async reconcileEntryOrdersForCancel(params: {
+    readonly intent: InterventionIntentRecord;
+    readonly round: PositionRound;
+    readonly previousRound: PositionRound;
+    readonly entryOrders: readonly ExecutionOrder[];
+    readonly subAccount: SubAccountConfig;
+    readonly instrument: Instrument;
+    readonly adapter: ReadOnlyExecutionVenuePort;
+    readonly checkedTs: number;
+  }): Promise<{
+    readonly abortedUnknown: boolean;
+    readonly anyStillOpen: boolean;
+    readonly anyFilled: boolean;
+    readonly anyPreCancelFill: boolean;
+    readonly lastOrder?: ExecutionOrder;
+  }> {
+    const { intent, round, previousRound, entryOrders, subAccount, instrument, adapter, checkedTs } = params;
+    let anyStillOpen = false;
+    let anyFilled = false;
+    let anyPreCancelFill = false;
+    let hadNewFill = false;
+    let lastOrder: ExecutionOrder | undefined;
+
+    for (const ord of entryOrders) {
+      const snap = await adapter.queryOrder({
+        instrument,
+        clientOrderId: ord.clientOrderId,
+        ...(ord.exchangeOrderId ? { exchangeOrderId: ord.exchangeOrderId } : {}),
+        ...(ord.algoOrderId ? { algoOrderId: ord.algoOrderId } : {}),
+        isAlgo: ord.type === "STOP_MARKET" || ord.type === "TAKE_PROFIT_MARKET",
+      });
+      if (!snap) {
+        const cancelledOrd: ExecutionOrder = {
+          ...ord,
+          status: "CANCELLED",
+          updatedTs: checkedTs,
+        };
+        this.ledger.saveOrder(cancelledOrd);
+        this.eventStream.emit({
+          type: "execution.order_updated",
+          tsUtc: checkedTs,
+          order: cancelledOrd,
+        });
+        if (ord.planId) {
+          const pendId = `pend-${ord.planId}`;
+          const tx = this.ledger.getTransfer(pendId);
+          if (tx && tx.status === "pending") {
+            const voided = this.ledger.voidPendingReserve(pendId, checkedTs, "void");
+            this.eventStream.emit({
+              type: "execution.ledger_posted",
+              tsUtc: checkedTs,
+              transfer: voided,
+            });
+          }
+        }
+        lastOrder = cancelledOrd;
+        continue;
+      }
+
+      let latestOrd: ExecutionOrder = ord;
+      const needsDeltaCheck =
+        snap.status === "FILLED" ||
+        snap.status === "PARTIALLY_FILLED" ||
+        dec(snap.filledQty).gt("0") ||
+        dec(snap.filledQty).lt(dec(ord.filledQty));
+      if (needsDeltaCheck) {
+        const deltaResult = computeIncrementalFillPrice({
+          prevFilledQty: ord.filledQty,
+          prevAvgFillPrice: ord.avgFillPrice,
+          venueCumFilledQty: snap.filledQty,
+          venueAvgFillPrice: snap.avgFillPrice,
+        });
+        if (deltaResult.kind === "invalid") {
+          const unknownOrd: ExecutionOrder = {
+            ...ord,
+            status: "UNKNOWN",
+            updatedTs: snap.updatedTs,
+          };
+          this.ledger.saveOrder(unknownOrd);
+          this.eventStream.emit({
+            type: "execution.order_updated",
+            tsUtc: snap.updatedTs,
+            order: unknownOrd,
+          });
+          this.healthReporter.reportAnomaly({
+            code: "INTERVENTION_FILL_DATA_INVALID",
+            category: "gateway",
+            severity: "critical",
+            sourceLayer: "core",
+            venue: subAccount.venue,
+            instrumentId: ord.instrumentId,
+            message: `Reconciling ${intent.commandId} found invalid fill data for ${ord.clientOrderId}: ${deltaResult.reason}`,
+            ts: checkedTs,
+          });
+          this.ledger.saveInterventionIntent({
+            ...intent,
+            phase: "UNKNOWN",
+            previousRound,
+            message: `Invalid venue fill data for ${ord.clientOrderId}: ${deltaResult.reason}`,
+            updatedTs: checkedTs,
+          });
+          return {
+            abortedUnknown: true,
+            anyStillOpen,
+            anyFilled,
+            anyPreCancelFill,
+            lastOrder: unknownOrd,
+          };
+        }
+        if (deltaResult.kind === "fill") {
+          const fillRes = await this.handleFillInternal({
+            roundId: round.roundId,
+            orderId: ord.orderId,
+            fillPrice: deltaResult.fillPrice,
+            fillQty: deltaResult.deltaQty,
+            fee: ZERO_DEC,
+            feeAsset: instrument.quoteAsset,
+            isMaker: false,
+            tsUtc: snap.updatedTs,
+            subAccount,
+            instrument,
+            pendingTransferId: ord.planId ? `pend-${ord.planId}` : undefined,
+            skipVenueMutations: true,
+            deferUnprotectedLatch: true,
+          });
+          latestOrd = fillRes.order;
+          hadNewFill = true;
+        }
+      }
+
+      if (
+        snap.status === "CANCELLED" ||
+        snap.status === "EXPIRED" ||
+        snap.status === "REJECTED"
+      ) {
+        const terminalOrd: ExecutionOrder = {
+          ...latestOrd,
+          ...(snap.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
+          status: snap.status,
+          updatedTs: snap.updatedTs,
+        };
+        this.ledger.saveOrder(terminalOrd);
+        this.eventStream.emit({
+          type: "execution.order_updated",
+          tsUtc: snap.updatedTs,
+          order: terminalOrd,
+        });
+        if (ord.planId) {
+          const pendId = `pend-${ord.planId}`;
+          const tx = this.ledger.getTransfer(pendId);
+          if (tx && tx.status === "pending") {
+            const voided = this.ledger.voidPendingReserve(pendId, snap.updatedTs, "void");
+            this.eventStream.emit({
+              type: "execution.ledger_posted",
+              tsUtc: snap.updatedTs,
+              transfer: voided,
+            });
+          }
+        }
+        if (dec(terminalOrd.filledQty).gt("0")) {
+          anyPreCancelFill = true;
+        }
+        lastOrder = terminalOrd;
+        continue;
+      }
+
+      if (snap.status === "FILLED") {
+        anyFilled = true;
+        lastOrder = latestOrd;
+        continue;
+      }
+
+      anyStillOpen = true;
+      lastOrder = latestOrd;
+    }
+
+    const refreshedRound = this.ledger.getRound(round.roundId) ?? round;
+    if (
+      dec(refreshedRound.currentQty).gt("0") &&
+      (hadNewFill || anyPreCancelFill || anyFilled) &&
+      !this.hasConfirmedProtection(refreshedRound)
+    ) {
+      this.markRoundUnprotectedAndLatch({
+        round: refreshedRound,
+        subAccount,
+        tsUtc: checkedTs,
+        source: "reconciler",
+        anomalyMessage: `Read-only recovery booked entry fill on ${refreshedRound.instrumentId} (${refreshedRound.roundId}) leaving qty=${refreshedRound.currentQty} without confirmed venueStopOrderId; triggering LATCHED_STOP`,
+        latchReason: `Unprotected position discovered while reconciling intervention ${intent.commandId}`,
+      });
+    }
+
+    return {
+      abortedUnknown: false,
+      anyStillOpen,
+      anyFilled,
+      anyPreCancelFill,
+      ...(lastOrder ? { lastOrder } : {}),
+    };
+  }
+
   private async reconcileSingleInterventionIntent(
     intent: InterventionIntentRecord,
     subAccount: SubAccountConfig,
@@ -3412,85 +3843,42 @@ export class ExecutionEngine implements ExecutionSeam {
           (o.purpose === "ENTRY" || o.purpose === "ADD_ON") &&
           (!targetCids || targetCids.length === 0 || targetCids.includes(o.clientOrderId)),
       );
-      let anyStillOpen = false;
-      let anyFilled = false;
-      let lastOrder: ExecutionOrder | undefined;
-      for (const ord of entryOrders) {
-        const snap = await adapter.queryOrder({
-          instrument,
-          clientOrderId: ord.clientOrderId,
-          isAlgo: ord.type === "STOP_MARKET" || ord.type === "TAKE_PROFIT_MARKET",
-        });
-        if (!snap || snap.status === "CANCELLED") {
-          const cancelledOrd: ExecutionOrder = {
-            ...ord,
-            status: "CANCELLED",
-            updatedTs: snap?.updatedTs ?? checkedTs,
-          };
-          this.ledger.saveOrder(cancelledOrd);
-          if (ord.planId) {
-            const pendId = `pend-${ord.planId}`;
-            const tx = this.ledger.getTransfer(pendId);
-            if (tx && tx.status === "pending") {
-              this.ledger.voidPendingReserve(pendId, checkedTs, "void");
-            }
-          }
-          lastOrder = cancelledOrd;
-          continue;
-        }
-        if (snap.status === "FILLED" || snap.status === "PARTIALLY_FILLED" || dec(snap.filledQty).gt("0")) {
-          const deltaResult = computeIncrementalFillPrice({
-            prevFilledQty: ord.filledQty,
-            prevAvgFillPrice: ord.avgFillPrice,
-            venueCumFilledQty: snap.filledQty,
-            venueAvgFillPrice: snap.avgFillPrice,
-          });
-          if (deltaResult.kind === "invalid") {
-            return;
-          }
-          if (deltaResult.kind === "fill") {
-            const fillRes = await this.handleFillInternal({
-              roundId: round.roundId,
-              orderId: ord.orderId,
-              fillPrice: deltaResult.fillPrice,
-              fillQty: deltaResult.deltaQty,
-              fee: ZERO_DEC,
-              feeAsset: instrument.quoteAsset,
-              isMaker: false,
-              tsUtc: snap.updatedTs,
-              subAccount,
-              instrument,
-              pendingTransferId: ord.planId ? `pend-${ord.planId}` : undefined,
-              skipVenueMutations: true,
-            });
-            lastOrder = fillRes.order;
-          }
-          if (snap.status === "FILLED") {
-            anyFilled = true;
-          } else {
-            anyStillOpen = true;
-          }
-          continue;
-        }
-        anyStillOpen = true;
+      const cancelCheck = await this.reconcileEntryOrdersForCancel({
+        intent,
+        round,
+        previousRound,
+        entryOrders,
+        subAccount,
+        instrument,
+        adapter,
+        checkedTs,
+      });
+      if (cancelCheck.abortedUnknown) {
+        return;
       }
-      if (anyStillOpen) {
+      const postRound = this.ledger.getRound(round.roundId) ?? round;
+      if (cancelCheck.anyStillOpen) {
+        const canRollback =
+          !cancelCheck.anyFilled &&
+          !cancelCheck.anyPreCancelFill &&
+          dec(postRound.currentQty).eq(dec(previousRound.currentQty));
         this.finalizeInterventionOutcome({
           subAccountId: subAccount.subAccountId,
           phase: "REJECTED",
           previousRound,
           action: intent.action,
-          rollback: buildRestore,
+          ...(canRollback ? { rollback: buildRestore } : {}),
           tsUtc: checkedTs,
           receipt: baseReceipt(
             "REJECTED",
             "Reconciled: pending entry order remains open on venue",
-            lastOrder,
+            cancelCheck.lastOrder,
+            postRound,
           ),
         });
         return;
       }
-      if (anyFilled) {
+      if (cancelCheck.anyFilled) {
         this.finalizeInterventionOutcome({
           subAccountId: subAccount.subAccountId,
           phase: "REJECTED",
@@ -3500,7 +3888,8 @@ export class ExecutionEngine implements ExecutionSeam {
           receipt: baseReceipt(
             "REJECTED",
             "Reconciled: entry order already filled before cancel",
-            lastOrder,
+            cancelCheck.lastOrder,
+            postRound,
           ),
         });
         return;
@@ -3513,8 +3902,11 @@ export class ExecutionEngine implements ExecutionSeam {
         tsUtc: checkedTs,
         receipt: baseReceipt(
           "APPLIED",
-          "Reconciled: entry order(s) confirmed cancelled on venue",
-          lastOrder,
+          cancelCheck.anyPreCancelFill
+            ? `Reconciled: entry order partially filled before cancel (position qty=${postRound.currentQty}); remaining qty cancelled`
+            : "Reconciled: entry order(s) confirmed cancelled on venue",
+          cancelCheck.lastOrder,
+          postRound,
         ),
       });
       return;
@@ -3533,59 +3925,25 @@ export class ExecutionEngine implements ExecutionSeam {
       if (!exitOrder) {
         if (kind === "CLOSE_ALL" && dec(previousRound.currentQty).lte("0")) {
           const entryOrders = roundOrders.filter((o) => o.purpose === "ENTRY" || o.purpose === "ADD_ON");
-          let anyOpen = false;
-          let anyFilled = false;
-          for (const ord of entryOrders) {
-            const snap = await adapter.queryOrder({
-              instrument,
-              clientOrderId: ord.clientOrderId,
-              isAlgo: false,
-            });
-            if (!snap || snap.status === "CANCELLED") {
-              this.ledger.saveOrder({ ...ord, status: "CANCELLED", updatedTs: checkedTs });
-              if (ord.planId) {
-                const pendId = `pend-${ord.planId}`;
-                const tx = this.ledger.getTransfer(pendId);
-                if (tx && tx.status === "pending") {
-                  this.ledger.voidPendingReserve(pendId, checkedTs, "void");
-                }
-              }
-            } else if (snap.status === "FILLED" || snap.status === "PARTIALLY_FILLED" || dec(snap.filledQty).gt("0")) {
-              const deltaResult = computeIncrementalFillPrice({
-                prevFilledQty: ord.filledQty,
-                prevAvgFillPrice: ord.avgFillPrice,
-                venueCumFilledQty: snap.filledQty,
-                venueAvgFillPrice: snap.avgFillPrice,
-              });
-              if (deltaResult.kind === "invalid") {
-                return;
-              }
-              if (deltaResult.kind === "fill") {
-                await this.handleFillInternal({
-                  roundId: round.roundId,
-                  orderId: ord.orderId,
-                  fillPrice: deltaResult.fillPrice,
-                  fillQty: deltaResult.deltaQty,
-                  fee: ZERO_DEC,
-                  feeAsset: instrument.quoteAsset,
-                  isMaker: false,
-                  tsUtc: snap.updatedTs,
-                  subAccount,
-                  instrument,
-                  pendingTransferId: ord.planId ? `pend-${ord.planId}` : undefined,
-                  skipVenueMutations: true,
-                });
-              }
-              if (snap.status === "FILLED") {
-                anyFilled = true;
-              } else {
-                anyOpen = true;
-              }
-            } else {
-              anyOpen = true;
-            }
+          const cancelCheck = await this.reconcileEntryOrdersForCancel({
+            intent,
+            round,
+            previousRound,
+            entryOrders,
+            subAccount,
+            instrument,
+            adapter,
+            checkedTs,
+          });
+          if (cancelCheck.abortedUnknown) {
+            return;
           }
-          if (anyFilled) {
+          const postRound = this.ledger.getRound(round.roundId) ?? round;
+          if (
+            cancelCheck.anyFilled ||
+            cancelCheck.anyPreCancelFill ||
+            dec(postRound.currentQty).gt("0")
+          ) {
             this.finalizeInterventionOutcome({
               subAccountId: subAccount.subAccountId,
               phase: "REJECTED",
@@ -3594,19 +3952,28 @@ export class ExecutionEngine implements ExecutionSeam {
               tsUtc: checkedTs,
               receipt: baseReceipt(
                 "REJECTED",
-                "Reconciled: entry order already filled before CLOSE_ALL cancel",
+                cancelCheck.anyPreCancelFill && !cancelCheck.anyFilled
+                  ? `Reconciled: entry order partially filled (qty=${postRound.currentQty}) before CLOSE_ALL cancel`
+                  : "Reconciled: entry order already filled before CLOSE_ALL cancel",
+                cancelCheck.lastOrder,
+                postRound,
               ),
             });
             return;
           }
-          if (!anyOpen && !anyFilled) {
+          if (!cancelCheck.anyStillOpen) {
             this.finalizeInterventionOutcome({
               subAccountId: subAccount.subAccountId,
               phase: "APPLIED",
               previousRound,
               action: intent.action,
               tsUtc: checkedTs,
-              receipt: baseReceipt("APPLIED", "Reconciled: unfilled round entry cancelled on venue"),
+              receipt: baseReceipt(
+                "APPLIED",
+                "Reconciled: unfilled round entry cancelled on venue",
+                cancelCheck.lastOrder,
+                postRound,
+              ),
             });
             return;
           }
@@ -3724,32 +4091,225 @@ export class ExecutionEngine implements ExecutionSeam {
     }
 
     if (kind === "TIGHTEN_STOP" || kind === "MOVE_TO_BREAKEVEN" || kind === "WIDEN_STOP") {
-      const stopOrder =
-        (intent.action?.stopClientOrderId
-          ? roundOrders.find((o) => o.clientOrderId === intent.action!.stopClientOrderId)
-          : undefined) ??
-        [...roundOrders]
-          .filter((o) => o.purpose === "HARD_STOP" && o.createdTs >= intent.tsUtc)
-          .sort((a, b) => b.createdTs - a.createdTs)[0];
-      if (stopOrder) {
+      const boundStopCid = intent.action?.stopClientOrderId;
+      const prevStopCid = intent.action?.previousStopClientOrderId;
+      const prevVenueStopId =
+        intent.action?.previousVenueStopOrderId ??
+        (!prevStopCid && previousRound.venueStopOrderId !== undefined
+          ? previousRound.venueStopOrderId
+          : undefined);
+      const existingStopOrder = boundStopCid
+        ? roundOrders.find((o) => o.clientOrderId === boundStopCid)
+        : [...roundOrders]
+            .filter(
+              (o) =>
+                o.purpose === "HARD_STOP" &&
+                o.clientOrderId !== prevStopCid &&
+                (!prevVenueStopId || o.algoOrderId !== prevVenueStopId) &&
+                o.createdTs >= intent.tsUtc,
+            )
+            .sort((a, b) => b.createdTs - a.createdTs)[0];
+      const targetStopCid = boundStopCid ?? existingStopOrder?.clientOrderId;
+      const stopSide = round.direction === "long" ? "SELL" : "BUY";
+      if (targetStopCid) {
         const snap = await adapter.queryOrder({
           instrument,
-          clientOrderId: stopOrder.clientOrderId,
+          clientOrderId: targetStopCid,
+          ...(existingStopOrder?.algoOrderId
+            ? { algoOrderId: existingStopOrder.algoOrderId }
+            : {}),
           isAlgo: true,
         });
-        if (snap && (snap.status === "OPEN" || snap.status === "FILLED")) {
-          const confirmedOrder: ExecutionOrder = {
-            ...stopOrder,
+        const stopOrder: ExecutionOrder =
+          existingStopOrder ?? {
+            orderId: `ord-${randomUUID()}`,
+            clientOrderId: targetStopCid,
+            ...(snap?.algoOrderId ? { algoOrderId: snap.algoOrderId } : {}),
+            ...(snap?.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
+            subAccountId: round.subAccountId,
+            roundId: round.roundId,
+            instrumentId: round.instrumentId,
+            side: stopSide,
+            type: "STOP_MARKET",
+            purpose: "HARD_STOP",
+            status: "UNKNOWN",
+            stopPrice: snap?.stopPrice ?? round.stopLossPrice,
+            requestedQty: snap?.qty ?? round.currentQty,
+            filledQty: ZERO_DEC,
+            fee: ZERO_DEC,
+            feeAsset: instrument.quoteAsset,
+            reduceOnly: true,
+            postOnly: false,
+            createdTs: intent.tsUtc,
+            updatedTs: snap?.updatedTs ?? checkedTs,
+          };
+
+        if (
+          snap &&
+          (snap.status === "FILLED" ||
+            snap.status === "PARTIALLY_FILLED" ||
+            dec(snap.filledQty).gt("0"))
+        ) {
+          if (!existingStopOrder) {
+            this.ledger.saveOrder(stopOrder);
+          }
+          const deltaResult = computeIncrementalFillPrice({
+            prevFilledQty: stopOrder.filledQty,
+            prevAvgFillPrice: stopOrder.avgFillPrice,
+            venueCumFilledQty: snap.filledQty,
+            venueAvgFillPrice: snap.avgFillPrice,
+          });
+          if (deltaResult.kind === "invalid") {
+            const unknownOrd: ExecutionOrder = {
+              ...stopOrder,
+              ...(snap.algoOrderId ? { algoOrderId: snap.algoOrderId } : {}),
+              status: "UNKNOWN",
+              updatedTs: snap.updatedTs,
+            };
+            this.ledger.saveOrder(unknownOrd);
+            this.eventStream.emit({
+              type: "execution.order_updated",
+              tsUtc: snap.updatedTs,
+              order: unknownOrd,
+            });
+            this.healthReporter.reportAnomaly({
+              code: "INTERVENTION_FILL_DATA_INVALID",
+              category: "gateway",
+              severity: "critical",
+              sourceLayer: "core",
+              venue: subAccount.venue,
+              instrumentId: round.instrumentId,
+              message: `Reconciling stop ${targetStopCid} found invalid fill data: ${deltaResult.reason}`,
+              ts: checkedTs,
+            });
+            this.ledger.saveInterventionIntent({
+              ...intent,
+              phase: "UNKNOWN",
+              previousRound,
+              message: `Invalid venue fill data for stop ${targetStopCid}: ${deltaResult.reason}`,
+              updatedTs: checkedTs,
+            });
+            return;
+          }
+          let postFillOrder: ExecutionOrder = stopOrder;
+          if (deltaResult.kind === "fill") {
+            const fillRes = await this.handleFillInternal({
+              roundId: round.roundId,
+              orderId: stopOrder.orderId,
+              fillPrice: deltaResult.fillPrice,
+              fillQty: deltaResult.deltaQty,
+              fee: ZERO_DEC,
+              feeAsset: instrument.quoteAsset,
+              isMaker: false,
+              tsUtc: snap.updatedTs,
+              subAccount,
+              instrument,
+              skipVenueMutations: true,
+            });
+            postFillOrder = fillRes.order;
+          }
+          const syncedOrder: ExecutionOrder = {
+            ...postFillOrder,
             ...(snap.algoOrderId ? { algoOrderId: snap.algoOrderId } : {}),
+            ...(snap.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
             status: snap.status,
             updatedTs: snap.updatedTs,
           };
+          this.ledger.saveOrder(syncedOrder);
+          this.eventStream.emit({
+            type: "execution.order_updated",
+            tsUtc: snap.updatedTs,
+            order: syncedOrder,
+          });
+          this.desiredStopPriceByRoundId.delete(round.roundId);
+          const refreshedRound = this.ledger.getRound(round.roundId) ?? round;
+          let finalRound: PositionRound = refreshedRound;
+          if (dec(refreshedRound.currentQty).gt("0")) {
+            finalRound = this.markRoundUnprotectedAndLatch({
+              round: refreshedRound,
+              subAccount,
+              tsUtc: checkedTs,
+              source: "reconciler",
+              anomalyMessage: `Stop order ${targetStopCid} executed (${snap.status}, filledQty=${snap.filledQty}) on ${round.instrumentId} (${round.roundId}) leaving qty=${refreshedRound.currentQty} with no verified active stop; triggering LATCHED_STOP`,
+              latchReason: `Stop executed leaving unprotected residual position while reconciling intervention ${intent.commandId}`,
+            });
+          } else if (refreshedRound.venueStopOrderId) {
+            const { venueStopOrderId: _clearedStop, ...withoutStop } = refreshedRound;
+            finalRound = {
+              ...withoutStop,
+              ledgerSeq: this.ledger.getCurrentSeq(),
+            };
+            this.ledger.saveRound(finalRound, checkedTs);
+            this.eventStream.emit({
+              type: "execution.round_updated",
+              tsUtc: checkedTs,
+              round: finalRound,
+            });
+          }
+          if (snap.status === "FILLED" || dec(finalRound.currentQty).lte("0")) {
+            this.finalizeInterventionOutcome({
+              subAccountId: subAccount.subAccountId,
+              phase: "APPLIED",
+              previousRound,
+              action: intent.action,
+              tsUtc: checkedTs,
+              receipt: baseReceipt(
+                "APPLIED",
+                dec(finalRound.currentQty).gt("0")
+                  ? `Reconciled: stop order ${targetStopCid} ${snap.status} on venue; residual position unprotected and LATCHED_STOP triggered`
+                  : `Reconciled: stop order ${targetStopCid} confirmed ${snap.status} on venue and position closed`,
+                syncedOrder,
+                finalRound,
+              ),
+            });
+          } else {
+            this.ledger.saveInterventionIntent({
+              ...intent,
+              phase: "UNKNOWN",
+              previousRound,
+              message: `Reconciled: stop order ${targetStopCid} is ${snap.status} leaving qty=${finalRound.currentQty} unprotected`,
+              updatedTs: checkedTs,
+            });
+          }
+          return;
+        }
+
+        const isValidOpenStop =
+          snap !== null &&
+          snap.status === "OPEN" &&
+          dec(snap.filledQty).eq("0") &&
+          snap.side === stopSide &&
+          snap.reduceOnly === true &&
+          dec(snap.qty).gte(dec(round.currentQty));
+        if (isValidOpenStop && snap) {
+          const confirmedOrder: ExecutionOrder = {
+            ...stopOrder,
+            ...(snap.algoOrderId ? { algoOrderId: snap.algoOrderId } : {}),
+            ...(snap.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
+            status: "OPEN",
+            updatedTs: snap.updatedTs,
+          };
           this.ledger.saveOrder(confirmedOrder);
+          this.eventStream.emit({
+            type: "execution.order_updated",
+            tsUtc: snap.updatedTs,
+            order: confirmedOrder,
+          });
           const updatedRound: PositionRound = {
             ...round,
-            venueStopOrderId: snap.algoOrderId ?? snap.exchangeOrderId ?? stopOrder.clientOrderId,
+            status:
+              round.status === "EXITING"
+                ? "EXITING"
+                : this.resolveProtectedStatus(round.roundId),
+            venueStopOrderId: snap.algoOrderId ?? snap.exchangeOrderId ?? targetStopCid,
+            ledgerSeq: this.ledger.getCurrentSeq(),
           };
           this.ledger.saveRound(updatedRound, checkedTs);
+          this.eventStream.emit({
+            type: "execution.round_updated",
+            tsUtc: checkedTs,
+            round: updatedRound,
+          });
           this.desiredStopPriceByRoundId.delete(round.roundId);
           this.finalizeInterventionOutcome({
             subAccountId: subAccount.subAccountId,
@@ -3759,58 +4319,107 @@ export class ExecutionEngine implements ExecutionSeam {
             tsUtc: checkedTs,
             receipt: baseReceipt(
               "APPLIED",
-              `Reconciled: stop order ${stopOrder.clientOrderId} confirmed ${snap.status} on venue`,
+              `Reconciled: stop order ${targetStopCid} confirmed OPEN on venue`,
               confirmedOrder,
               updatedRound,
             ),
           });
           return;
         }
-        const openAlgos = await adapter.queryOpenAlgoOrders(instrument);
-        const stopSide = round.direction === "long" ? "SELL" : "BUY";
-        const hasAnyActiveStop = openAlgos.some(
-          (ao) =>
+
+        if (
+          existingStopOrder &&
+          snap &&
+          (snap.status === "CANCELLED" || snap.status === "EXPIRED" || snap.status === "REJECTED")
+        ) {
+          const terminalStop: ExecutionOrder = {
+            ...existingStopOrder,
+            ...(snap.algoOrderId ? { algoOrderId: snap.algoOrderId } : {}),
+            status: snap.status,
+            updatedTs: snap.updatedTs,
+          };
+          this.ledger.saveOrder(terminalStop);
+          this.eventStream.emit({
+            type: "execution.order_updated",
+            tsUtc: snap.updatedTs,
+            order: terminalStop,
+          });
+        }
+
+        const isVerifiedPrevStop = (ao: VenueOrderSnapshot): boolean => {
+          if (ao.clientOrderId === targetStopCid) return false;
+          const matchesKnownPrevId =
+            (prevStopCid !== undefined && ao.clientOrderId === prevStopCid) ||
+            (prevVenueStopId !== undefined &&
+              (ao.algoOrderId === prevVenueStopId || ao.clientOrderId === prevVenueStopId));
+          if (!matchesKnownPrevId) return false;
+          return (
             (ao.instrumentId === round.instrumentId || ao.symbol === instrument.symbol) &&
+            ao.status === "OPEN" &&
+            dec(ao.filledQty).eq("0") &&
             ao.side === stopSide &&
-            ao.type === "STOP_MARKET",
-        );
-        if (hasAnyActiveStop) {
+            ao.type === "STOP_MARKET" &&
+            ao.reduceOnly === true &&
+            dec(ao.qty).gte(dec(round.currentQty))
+          );
+        };
+        const openAlgos = await adapter.queryOpenAlgoOrders(instrument);
+        let verifiedPrevStop: VenueOrderSnapshot | null =
+          openAlgos.find(isVerifiedPrevStop) ?? null;
+        if (!verifiedPrevStop && (prevStopCid || prevVenueStopId)) {
+          const prevSnap = await adapter.queryOrder({
+            instrument,
+            clientOrderId: prevStopCid ?? "",
+            ...(prevVenueStopId ? { algoOrderId: prevVenueStopId } : {}),
+            isAlgo: true,
+          });
+          if (prevSnap && isVerifiedPrevStop(prevSnap)) {
+            verifiedPrevStop = prevSnap;
+          }
+        }
+        if (verifiedPrevStop) {
           this.desiredStopPriceByRoundId.delete(round.roundId);
+          const restoredRound = buildRestore();
+          const protectedRestored: PositionRound = {
+            ...restoredRound,
+            status:
+              restoredRound.status === "EXITING"
+                ? "EXITING"
+                : this.resolveProtectedStatus(restoredRound.roundId),
+            venueStopOrderId:
+              verifiedPrevStop.algoOrderId ??
+              verifiedPrevStop.exchangeOrderId ??
+              verifiedPrevStop.clientOrderId,
+            ledgerSeq: this.ledger.getCurrentSeq(),
+          };
+          this.ledger.saveRound(protectedRestored, checkedTs);
+          this.eventStream.emit({
+            type: "execution.round_updated",
+            tsUtc: checkedTs,
+            round: protectedRestored,
+          });
           this.finalizeInterventionOutcome({
             subAccountId: subAccount.subAccountId,
             phase: "REJECTED",
             previousRound,
             action: intent.action,
-            rollback: buildRestore,
             tsUtc: checkedTs,
             receipt: baseReceipt(
               "REJECTED",
-              `Reconciled: replacement stop ${stopOrder.clientOrderId} absent/rejected; previous stop remains active`,
-              stopOrder,
+              `Reconciled: replacement stop ${targetStopCid} absent/rejected; previous stop remains active`,
+              existingStopOrder ?? stopOrder,
+              protectedRestored,
             ),
           });
         } else if (dec(round.currentQty).gt("0")) {
-          const { venueStopOrderId: _removed, ...withoutStop } = round;
-          const unprotected: PositionRound = {
-            ...withoutStop,
-            ledgerSeq: this.ledger.getCurrentSeq(),
-          };
-          this.ledger.saveRound(unprotected, checkedTs);
-          this.healthReporter.reportAnomaly({
-            code: "UNPROTECTED_POSITION_STOP_MISSING",
-            category: "gateway",
-            severity: "critical",
-            sourceLayer: "core",
-            venue: subAccount.venue,
-            instrumentId: round.instrumentId,
-            message: `Reconciliation found no active protective stop for ${round.instrumentId} (${round.roundId}); triggering LATCHED_STOP`,
-            ts: checkedTs,
+          const unprotected = this.markRoundUnprotectedAndLatch({
+            round,
+            subAccount,
+            tsUtc: checkedTs,
+            source: "reconciler",
+            anomalyMessage: `Reconciliation found no verified active protective stop for ${round.instrumentId} (${round.roundId}); triggering LATCHED_STOP`,
+            latchReason: `Missing protective stop while reconciling intervention ${intent.commandId}`,
           });
-          this.transitionMode(
-            "LATCHED_STOP",
-            "reconciler",
-            `Missing protective stop while reconciling intervention ${intent.commandId}`,
-          );
           this.finalizeInterventionOutcome({
             subAccountId: subAccount.subAccountId,
             phase: "REJECTED",
@@ -3820,7 +4429,7 @@ export class ExecutionEngine implements ExecutionSeam {
             receipt: baseReceipt(
               "REJECTED",
               `Reconciled: no active stop on venue; position unprotected and LATCHED_STOP triggered`,
-              stopOrder,
+              existingStopOrder ?? stopOrder,
               unprotected,
             ),
           });

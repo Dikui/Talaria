@@ -61,6 +61,7 @@ export class ReconciliationEngine {
     let venueOpenOrders;
     let venueAlgoOrders;
     let venuePositions;
+    const confirmedAbsentOutboxCids = new Set<string>();
     try {
       // Fail-Closed: resolve ambiguous UNKNOWN outbox records first, then fetch authoritative venue truth
       const unknownResolved = await this.outbox.resolveUnknownOrders(
@@ -70,6 +71,9 @@ export class ReconciliationEngine {
       );
       resolvedUnknownOutbox = unknownResolved.length;
       for (const item of unknownResolved) {
+        if (item.venueOrder === null) {
+          confirmedAbsentOutboxCids.add(item.record.clientOrderId);
+        }
         discrepancies.push({
           kind: "UNKNOWN_OUTBOX_RESOLVED",
           severity: "warn",
@@ -136,7 +140,19 @@ export class ReconciliationEngine {
       ...venueAlgoOrders.map((o) => o.clientOrderId),
     ]);
 
+    let latchRequired = false;
+    let reduceRequired = false;
+
     // 1. Check local PENDING_ENTRY rounds / active orders absent on venue -> safe void
+    //    NEVER auto-cancel or void pending reserves for UNKNOWN orders or rounds with PENDING/UNKNOWN intervention intents.
+    const unresolvedIntentRoundIds = new Set(
+      this.ledger
+        .listInterventionIntents({
+          subAccountId: params.subAccount.subAccountId,
+          phases: ["PENDING", "UNKNOWN"],
+        })
+        .map((intent) => intent.roundId),
+    );
     const localOrders = this.ledger.listOrders({
       subAccountId: params.subAccount.subAccountId,
       activeOnly: true,
@@ -148,6 +164,22 @@ export class ReconciliationEngine {
         dec(order.filledQty).isZero() &&
         !venueOrderCids.has(order.clientOrderId)
       ) {
+        if (
+          unresolvedIntentRoundIds.has(order.roundId) ||
+          (order.status === "UNKNOWN" && !confirmedAbsentOutboxCids.has(order.clientOrderId))
+        ) {
+          latchRequired = true;
+          discrepancies.push({
+            kind: "STALE_LOCAL_PENDING_ORDER",
+            severity: "critical",
+            instrumentId: order.instrumentId,
+            roundId: order.roundId,
+            clientOrderId: order.clientOrderId,
+            message: `Local entry order ${order.clientOrderId} is ${order.status} (unresolved intent=${unresolvedIntentRoundIds.has(order.roundId)}) and absent from open venue orders; retaining reserve and latching`,
+            actionTaken: "LATCHED_STOP",
+          });
+          continue;
+        }
         const cancelledOrder = { ...order, status: "CANCELLED" as const, updatedTs: checkedTs };
         this.ledger.saveOrder(cancelledOrder);
         if (order.planId) {
@@ -188,9 +220,6 @@ export class ReconciliationEngine {
         localByInstrument.set(r.instrumentId, r);
       }
     }
-
-    let latchRequired = false;
-    let reduceRequired = false;
 
     for (const vp of venuePositions) {
       const local = localByInstrument.get(vp.instrumentId);

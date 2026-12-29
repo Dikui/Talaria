@@ -2310,15 +2310,47 @@ export class DeterministicCore implements DeterministicCorePort {
       }
 
       const aggregatedSignals = computeAggregatedSignals(signals);
-      const paired = resolvePairedCounterpartInstrument(
-        baseView.instrument,
-        this.dataFoundation.instruments.list(),
-      );
       const persistedPairedSpotId =
         baseView.pairedSpotInstrumentId ?? snapshot.pairedSpotInstrumentId;
       const persistedPairedSpotBars =
         baseView.pairedSpotBars ?? snapshot.pairedSpotBars;
-      const peerId = paired.peer?.instrumentId;
+      const activeIsSpot = baseView.instrument.contractType === "spot";
+      const hasFrozenCounterpart =
+        persistedPairedSpotId !== undefined ||
+        (persistedPairedSpotBars !== undefined && persistedPairedSpotBars.length > 0);
+      let peerId: string | undefined;
+      let effectivePairedSpotId: string | undefined;
+      if (hasFrozenCounterpart) {
+        if (persistedPairedSpotId !== undefined) {
+          if (activeIsSpot && persistedPairedSpotId === baseView.instrument.instrumentId) {
+            peerId = persistedPairedSpotBars?.find(
+              (bar) => bar.instrumentId !== baseView.instrument.instrumentId,
+            )?.instrumentId;
+            effectivePairedSpotId = baseView.instrument.instrumentId;
+          } else {
+            peerId = persistedPairedSpotId;
+            effectivePairedSpotId = activeIsSpot
+              ? baseView.instrument.instrumentId
+              : persistedPairedSpotId;
+          }
+        } else {
+          peerId = persistedPairedSpotBars?.find(
+            (bar) => bar.instrumentId !== baseView.instrument.instrumentId,
+          )?.instrumentId;
+          effectivePairedSpotId = activeIsSpot
+            ? baseView.instrument.instrumentId
+            : peerId;
+        }
+      } else {
+        const paired = resolvePairedCounterpartInstrument(
+          baseView.instrument,
+          this.dataFoundation.instruments.list(),
+        );
+        peerId = paired.peer?.instrumentId;
+        effectivePairedSpotId = paired.activeIsSpot
+          ? baseView.instrument.instrumentId
+          : paired.pairedSpotInstrumentId;
+      }
       const effectivePairedPeerBars =
         peerId !== undefined && persistedPairedSpotBars !== undefined
           ? persistedPairedSpotBars.filter(
@@ -2329,14 +2361,11 @@ export class DeterministicCore implements DeterministicCorePort {
         effectivePairedPeerBars !== undefined
           ? effectivePairedPeerBars.filter((bar) => bar.timeframe === timeframe)
           : undefined;
-      const effectivePairedSpotId = paired.activeIsSpot
-        ? baseView.instrument.instrumentId
-        : (persistedPairedSpotId ?? paired.pairedSpotInstrumentId);
-      const effectiveSpotBars = paired.activeIsSpot ? view.bars : primaryPeerBars;
-      if (paired.peer) {
+      const effectiveSpotBars = activeIsSpot ? view.bars : primaryPeerBars;
+      if (peerId !== undefined) {
         if (persistedPairedSpotBars === undefined) {
           pluginWarnings.push(
-            `Incomplete reproducibility: snapshot '${snapshot.snapshotId}' lacks persisted pairedSpotBars for '${paired.peer.instrumentId}'.`,
+            `Incomplete reproducibility: snapshot '${snapshot.snapshotId}' lacks persisted pairedSpotBars for '${peerId}'.`,
           );
         } else {
           const requiredTfs = new Set<Timeframe>([timeframe, ...CLIMATE_HUD_TIMEFRAMES]);
@@ -2349,7 +2378,7 @@ export class DeterministicCore implements DeterministicCorePort {
           }
           if (missingPeerTfs.length > 0) {
             pluginWarnings.push(
-              `Missing local paired bars for '${paired.peer.instrumentId}' on snapshot '${snapshot.snapshotId}' timeframe(s): ${missingPeerTfs.join(", ")}.`,
+              `Missing local paired bars for '${peerId}' on snapshot '${snapshot.snapshotId}' timeframe(s): ${missingPeerTfs.join(", ")}.`,
             );
           }
         }
@@ -2369,6 +2398,7 @@ export class DeterministicCore implements DeterministicCorePort {
         seriesByPlugin["indicator.market-regime"],
         effectivePairedSpotId,
         effectivePairedPeerBars,
+        peerId,
       );
       const hasExtraBars =
         view.extraTimeframeBars !== undefined &&
@@ -2708,14 +2738,42 @@ export class DeterministicCore implements DeterministicCorePort {
     activeTfRegimePoints: readonly CoreIndicatorPoint[] | undefined,
     pairedSpotInstrumentIdOverride?: string,
     pairedPeerBars?: readonly BarRecord[],
+    pairedPeerInstrumentIdOverride?: string,
   ): ClimateSummaryProjection {
     const activeInstrument = view.instrument;
-    const paired = resolvePairedCounterpartInstrument(
-      activeInstrument,
-      this.dataFoundation.instruments.list(),
-    );
-    const effectivePairedSpotId = pairedSpotInstrumentIdOverride ?? paired.pairedSpotInstrumentId;
-    const peerId = paired.peer?.instrumentId;
+    const activeIsSpot = activeInstrument.contractType === "spot";
+    const persistedPairedSpotId =
+      pairedSpotInstrumentIdOverride ?? view.pairedSpotInstrumentId;
+    const hasFrozenCounterpart =
+      pairedPeerInstrumentIdOverride !== undefined ||
+      persistedPairedSpotId !== undefined ||
+      (pairedPeerBars !== undefined && pairedPeerBars.length > 0);
+    let peerId: string | undefined;
+    let effectivePairedSpotId: string | undefined;
+    if (hasFrozenCounterpart) {
+      if (pairedPeerInstrumentIdOverride !== undefined) {
+        peerId = pairedPeerInstrumentIdOverride;
+      } else if (
+        persistedPairedSpotId !== undefined &&
+        !(activeIsSpot && persistedPairedSpotId === activeInstrument.instrumentId)
+      ) {
+        peerId = persistedPairedSpotId;
+      } else {
+        peerId = pairedPeerBars?.find(
+          (bar) => bar.instrumentId !== activeInstrument.instrumentId,
+        )?.instrumentId;
+      }
+      effectivePairedSpotId = activeIsSpot
+        ? activeInstrument.instrumentId
+        : (persistedPairedSpotId ?? peerId);
+    } else {
+      const paired = resolvePairedCounterpartInstrument(
+        activeInstrument,
+        this.dataFoundation.instruments.list(),
+      );
+      peerId = paired.peer?.instrumentId;
+      effectivePairedSpotId = paired.pairedSpotInstrumentId;
+    }
     const regimePlugin = this.registry.get("indicator.market-regime");
     const timeframes: ClimateTimeframeInput[] = CLIMATE_HUD_TIMEFRAMES.map((tf) => {
       const activeBars =
@@ -2728,8 +2786,8 @@ export class DeterministicCore implements DeterministicCorePort {
               (bar) => bar.timeframe === tf && bar.instrumentId === peerId,
             )
           : undefined;
-      const spotBars = paired.activeIsSpot ? activeBars : peerBarsForTf;
-      const perpBars = paired.activeIsSpot ? peerBarsForTf : activeBars;
+      const spotBars = activeIsSpot ? activeBars : peerBarsForTf;
+      const perpBars = activeIsSpot ? peerBarsForTf : activeBars;
       let regimePoints = tf === view.timeframe ? activeTfRegimePoints : undefined;
       if (regimePoints === undefined && regimePlugin && activeBars.length > 0) {
         try {

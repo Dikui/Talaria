@@ -668,7 +668,7 @@ describe("Wave 4B remediation regressions", () => {
         return new Response(
           JSON.stringify({
             code: "0",
-            data: [{ clOrdId: "still-open", ordId: "o1", side: "sell", ordType: "limit", state: "live", sz: "2", accFillSz: "0", reduceOnly: "true" }],
+            data: [{ instId: "BTC-USDT-SWAP", clOrdId: "still-open", ordId: "o1", side: "sell", ordType: "limit", state: "live", sz: "2", accFillSz: "0", reduceOnly: "true" }],
           }),
           { status: 200 },
         );
