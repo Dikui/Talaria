@@ -130,11 +130,9 @@ const OKX_BTC_PERP: Instrument = {
 function makeCatalog(getList: () => readonly Instrument[]): InstrumentCatalog {
   return {
     get: (id) => getList().find((inst) => inst.instrumentId === id) ?? null,
+    findBySymbol: (venue, symbol) =>
+      getList().find((inst) => inst.venue === venue && inst.symbol === symbol) ?? null,
     list: () => getList(),
-    listByVenue: (venue) => getList().filter((inst) => inst.venue === venue),
-    upsert: () => {
-      throw new Error("read-only catalog");
-    },
   };
 }
 
@@ -206,6 +204,7 @@ function createLiveTestEngine(opts: {
         anomalies.push(input);
       },
       resolveAnomaly: () => {},
+      recordComponentCheck: () => {},
     },
     allowLiveTrading: opts.allowLiveTrading ?? true,
   });
@@ -256,7 +255,14 @@ describe("Wave 6B remediation regressions", () => {
       queryOpenOrders: async () => [],
       queryOpenAlgoOrders: async () => [],
       queryPositions: async () => [],
-      queryBalances: async () => [{ asset: "USDT", total: assertDecimalStr("10000"), available: assertDecimalStr("10000") }],
+      queryBalances: async () => [
+        {
+          asset: "USDT",
+          walletBalance: assertDecimalStr("10000"),
+          available: assertDecimalStr("10000"),
+          unrealizedPnl: assertDecimalStr("0"),
+        },
+      ],
     };
 
     const { engine } = createLiveTestEngine({ dbPath, clock: () => clock, adapter: liveAdapter, anomalies });
@@ -272,8 +278,8 @@ describe("Wave 6B remediation regressions", () => {
       principal: "HUMAN",
       marketPrice: assertDecimalStr("100"),
     });
-    expect(risk1.status).toBe("ALLOW");
-    const plan1 = risk1.approvedPlan!;
+    if (risk1.status !== "ALLOW" || !risk1.approvedPlan) throw new Error("expected ALLOW");
+    const plan1 = risk1.approvedPlan;
     const opened1 = await engine.submitApprovedPlan(plan1);
     const entry1 = opened1.order;
     const cancel1 = await engine.intervene({
@@ -335,8 +341,8 @@ describe("Wave 6B remediation regressions", () => {
       principal: "HUMAN",
       marketPrice: assertDecimalStr("100"),
     });
-    expect(risk2.status).toBe("ALLOW");
-    const plan2 = risk2.approvedPlan!;
+    if (risk2.status !== "ALLOW" || !risk2.approvedPlan) throw new Error("expected ALLOW");
+    const plan2 = risk2.approvedPlan;
     const opened2 = await eng2.submitApprovedPlan(plan2);
     const entry2 = opened2.order;
     await eng2.intervene({
@@ -388,8 +394,8 @@ describe("Wave 6B remediation regressions", () => {
       principal: "HUMAN",
       marketPrice: assertDecimalStr("100"),
     });
-    expect(risk3.status).toBe("ALLOW");
-    const plan3 = risk3.approvedPlan!;
+    if (risk3.status !== "ALLOW" || !risk3.approvedPlan) throw new Error("expected ALLOW");
+    const plan3 = risk3.approvedPlan;
     const opened3 = await eng3.submitApprovedPlan(plan3);
     const entry3 = opened3.order;
     await eng3.intervene({
@@ -438,8 +444,8 @@ describe("Wave 6B remediation regressions", () => {
       principal: "HUMAN",
       marketPrice: assertDecimalStr("100"),
     });
-    expect(risk4.status).toBe("ALLOW");
-    const plan4 = risk4.approvedPlan!;
+    if (risk4.status !== "ALLOW" || !risk4.approvedPlan) throw new Error("expected ALLOW");
+    const plan4 = risk4.approvedPlan;
     const opened4 = await eng4.submitApprovedPlan(plan4);
     const entry4 = opened4.order;
     queryMap.set(entry4.clientOrderId, {
@@ -711,7 +717,14 @@ describe("Wave 6B remediation regressions", () => {
       queryOpenOrders: async () => [],
       queryOpenAlgoOrders: async () => openAlgos,
       queryPositions: async () => [],
-      queryBalances: async () => [{ asset: "USDT", total: assertDecimalStr("10000"), available: assertDecimalStr("10000") }],
+      queryBalances: async () => [
+        {
+          asset: "USDT",
+          walletBalance: assertDecimalStr("10000"),
+          available: assertDecimalStr("10000"),
+          unrealizedPnl: assertDecimalStr("0"),
+        },
+      ],
     };
 
     const { engine } = createLiveTestEngine({ dbPath, clock: () => clock, adapter: liveAdapter, anomalies });
@@ -724,8 +737,8 @@ describe("Wave 6B remediation regressions", () => {
       principal: "HUMAN",
       marketPrice: assertDecimalStr("100"),
     });
-    expect(riskInit.status).toBe("ALLOW");
-    const openedFail = await engine.submitApprovedPlan(riskInit.approvedPlan!);
+    if (riskInit.status !== "ALLOW" || !riskInit.approvedPlan) throw new Error("expected ALLOW");
+    const openedFail = await engine.submitApprovedPlan(riskInit.approvedPlan);
     expect(openedFail.round.status).toBe("ACTIVE_UNPROTECTED");
     expect(openedFail.round.venueStopOrderId).toBeUndefined();
     expect(engine.mode).toBe("LATCHED_STOP");
@@ -755,8 +768,8 @@ describe("Wave 6B remediation regressions", () => {
       principal: "HUMAN",
       marketPrice: assertDecimalStr("100"),
     });
-    expect(riskN03.status).toBe("ALLOW");
-    const openedN03 = await engine.submitApprovedPlan(riskN03.approvedPlan!);
+    if (riskN03.status !== "ALLOW" || !riskN03.approvedPlan) throw new Error("expected ALLOW");
+    const openedN03 = await engine.submitApprovedPlan(riskN03.approvedPlan);
     const prevStopOrd = engine.ledger.listOrders({ roundId: openedN03.round.roundId, activeOnly: true }).find((o) => o.purpose === "HARD_STOP")!;
 
     replaceMode = "timeout";
@@ -866,8 +879,8 @@ describe("Wave 6B remediation regressions", () => {
       principal: "HUMAN",
       marketPrice: assertDecimalStr("100"),
     });
-    expect(riskUnrel.status).toBe("ALLOW");
-    const openedUnrel = await engUnrel.submitApprovedPlan(riskUnrel.approvedPlan!);
+    if (riskUnrel.status !== "ALLOW" || !riskUnrel.approvedPlan) throw new Error("expected ALLOW");
+    const openedUnrel = await engUnrel.submitApprovedPlan(riskUnrel.approvedPlan);
     replaceMode = "timeout";
     clock = 20;
     await engUnrel.intervene({
@@ -934,8 +947,6 @@ describe("Wave 6B remediation regressions", () => {
           cutoffTs: options.cutoffTs,
           bars: frozenBarsByInstTf.get(`${options.instrumentId}|${options.timeframe}`) ?? [],
           derivatives: [],
-          barCount: 1,
-          derivativeCount: 0,
         };
       },
       freezeEvidenceSnapshot: async (
@@ -978,8 +989,8 @@ describe("Wave 6B remediation regressions", () => {
         views.set(snapshotId, snap.view!);
         return snap;
       },
-      getEvidenceSnapshot: (id) => snapshots.get(id) ?? null,
-      loadEvidenceSnapshotView: (id) => views.get(id) ?? null,
+      getEvidenceSnapshot: (id: string) => snapshots.get(id) ?? null,
+      loadEvidenceSnapshotView: (id: string) => views.get(id) ?? null,
       subscribeLiveBars: () => () => {},
       subscribeLiveDerivatives: () => () => {},
       subscribeHealthAnomalies: () => () => {},
@@ -990,11 +1001,9 @@ describe("Wave 6B remediation regressions", () => {
     const core = new DeterministicCore({
       dataFoundation,
       registry: new PluginRegistry(),
-      eventStream: new CoreEventStreamImpl(),
-      stateStore: new CoreStateStore(path.join(dir, "core.db")),
-      executionLedgerDbPath: path.join(dir, "exec.db"),
+      dbPath: path.join(dir, "core.db"),
       healthReader: NOOP_HEALTH_READER,
-      healthReporter: { reportAnomaly: () => {}, resolveAnomaly: () => {} },
+      healthReporter: { reportAnomaly: () => {}, resolveAnomaly: () => {}, recordComponentCheck: () => {} },
       now: () => cutoffTs,
     });
     cores.push(core);
@@ -1019,7 +1028,7 @@ describe("Wave 6B remediation regressions", () => {
 
     const replayed = await core.computeSnapshotReplay(frozen);
     expect(replayed.marketDataSeries?.pairedSpotInstrumentId).toBe(BTC_USDC_SPOT.instrumentId);
-    expect(replayed.climateSummary.pairedSpotInstrumentId).toBe(BTC_USDC_SPOT.instrumentId);
+    expect(replayed.climateSummary?.pairedSpotInstrumentId).toBe(BTC_USDC_SPOT.instrumentId);
     expect(replayed.marketDataSeries?.points.length).toBeGreaterThan(0);
     expect(replayed.marketDataSeries?.points[0]?.basisBps).toBeDefined();
     expect(

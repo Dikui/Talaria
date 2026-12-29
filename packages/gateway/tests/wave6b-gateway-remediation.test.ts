@@ -9,6 +9,7 @@ import {
   assertDecimalStr,
   type AgentReplaySessionRecord,
   type BarRecord,
+  type EvidenceSnapshot,
   type Instrument,
   type MarketTickEvent,
   type PositionRound,
@@ -295,12 +296,12 @@ describe("Wave 6B gateway remediation", () => {
       },
       "MANUAL_VIEW",
     );
-    const patchedSnapshot = {
+    const patchedSnapshot: EvidenceSnapshot = {
       ...daySnapshot,
       timeframe: "1d" as const,
       cutoffTs: 86_400_000,
       view: {
-        ...daySnapshot.view,
+        ...daySnapshot.view!,
         timeframe: "1d" as const,
         cutoffTs: 86_400_000,
         bars: [makeBar(0, "100", { timeframe: "1d", tsAvailable: 86_400_000, isClosed: true })],
@@ -537,7 +538,8 @@ describe("Wave 6B gateway remediation", () => {
         rationale: "BTC @ 1000 on 2024-01-01 and 2024-01-01T12:34:56.789Z (ABTCZ untouched)",
       },
       effectiveLatencyMs: 100,
-      executionOutcome: "PLANNED" as const,
+      executionOutcome: "APPLIED" as const,
+      outcomeDetail: "planned",
       equityAtDecision: assertDecimalStr("10000"),
     };
 
@@ -564,33 +566,43 @@ describe("Wave 6B gateway remediation", () => {
             initialCapital: assertDecimalStr("10000"),
             finalEquity: assertDecimalStr("10000"),
             waterfall: {
-              grossPnl: assertDecimalStr("0"),
-              makerFees: assertDecimalStr("0"),
-              takerFees: assertDecimalStr("0"),
-              totalFees: assertDecimalStr("0"),
-              netFunding: assertDecimalStr("0"),
-              liquidationPenalties: assertDecimalStr("0"),
-              slippageCost: assertDecimalStr("0"),
+              grossTheoreticalPnl: assertDecimalStr("0"),
               latencyDriftCost: assertDecimalStr("0"),
+              slippageCost: assertDecimalStr("0"),
+              tradingFees: assertDecimalStr("0"),
+              netFunding: assertDecimalStr("0"),
+              liquidationPenalty: assertDecimalStr("0"),
               netPnl: assertDecimalStr("0"),
+              identityResidual: assertDecimalStr("0"),
             },
             metrics: {
-              totalReturnPct: assertDecimalStr("0"),
+              netPnl: assertDecimalStr("0"),
+              netReturnPct: assertDecimalStr("0"),
               cagrPct: assertDecimalStr("0"),
+              maxDrawdown: assertDecimalStr("0"),
               maxDrawdownPct: assertDecimalStr("0"),
-              maxDrawdownDurationMs: 0,
-              sharpe: assertDecimalStr("0"),
-              sortino: assertDecimalStr("0"),
-              calmar: assertDecimalStr("0"),
-              tradeCount: 0,
-              winRatePct: assertDecimalStr("0"),
+              maxUnderwaterMs: 0,
+              calmarRatio: assertDecimalStr("0"),
+              sharpeRatio: assertDecimalStr("0"),
+              sortinoRatio: assertDecimalStr("0"),
               profitFactor: assertDecimalStr("0"),
-              avgWinR: assertDecimalStr("0"),
-              avgLossR: assertDecimalStr("0"),
-              expectancyR: assertDecimalStr("0"),
-              avgHoldingMs: 0,
-              exposurePct: assertDecimalStr("0"),
-              liquidationCount: 0,
+              totalRounds: 0,
+              wins: 0,
+              losses: 0,
+              even: 0,
+              winRatePct: assertDecimalStr("0"),
+              payoffRatio: assertDecimalStr("0"),
+              meanR: assertDecimalStr("0"),
+              medianR: assertDecimalStr("0"),
+              maxConsecutiveLosses: 0,
+              meanMfePct: assertDecimalStr("0"),
+              meanMaePct: assertDecimalStr("0"),
+              meanHoldingMs: 0,
+              costToGrossRatio: assertDecimalStr("0"),
+              turnoverNotional: assertDecimalStr("0"),
+              buyHoldReturnPct: assertDecimalStr("0"),
+              buyHoldPnl: assertDecimalStr("0"),
+              outperformancePct: assertDecimalStr("0"),
             },
             trades: [],
             equityCurve: [],
@@ -663,27 +675,30 @@ describe("Wave 6B gateway remediation", () => {
 
     // 1. Gateway wakeups for unprotected fills, loss of protection, and reductions on unprotected rounds
     const baseTs = getClock();
-    core.eventStream.emit({
+    const eventStreamEmitter = core.eventStream as unknown as {
+      emit(event: unknown): void;
+    };
+    eventStreamEmitter.emit({
       type: "execution.round_updated",
       tsUtc: baseTs,
       round: makeRound({ roundId: "r-unprot-1", status: "ACTIVE_UNPROTECTED", currentQty: assertDecimalStr("0.2") }),
     });
-    core.eventStream.emit({
+    eventStreamEmitter.emit({
       type: "execution.round_updated",
       tsUtc: baseTs + 1_000,
       round: makeRound({ roundId: "r-unprot-2", status: "PARTIALLY_FILLED_UNPROTECTED", currentQty: assertDecimalStr("0.1") }),
     });
-    core.eventStream.emit({
+    eventStreamEmitter.emit({
       type: "execution.round_updated",
       tsUtc: baseTs + 2_000,
       round: makeRound({ roundId: "r-unprot-3", status: "ACTIVE_PROTECTED", currentQty: assertDecimalStr("0.2") }),
     });
-    core.eventStream.emit({
+    eventStreamEmitter.emit({
       type: "execution.round_updated",
       tsUtc: baseTs + 3_000,
       round: makeRound({ roundId: "r-unprot-3", status: "ACTIVE_UNPROTECTED", currentQty: assertDecimalStr("0.2") }),
     });
-    core.eventStream.emit({
+    eventStreamEmitter.emit({
       type: "execution.round_updated",
       tsUtc: baseTs + 4_000,
       round: makeRound({ roundId: "r-unprot-1", status: "ACTIVE_UNPROTECTED", currentQty: assertDecimalStr("0.1") }),
