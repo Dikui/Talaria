@@ -6687,20 +6687,15 @@ export class PermissionGateway {
     timeframe: Timeframe = "1m",
     snapshotBar?: { readonly timeframe: Timeframe; readonly tsEvent: number },
   ): Promise<DecimalStr | undefined> {
-    const seamWithQuote = this.core.executionSeam as {
-      getLatestIndependentQuote?: (id: string) => IndependentMarketQuote | undefined;
-    };
     const maxQuoteAgeMs = Math.max(2 * 60_000, timeframeToMs(timeframe) * 2);
-    if (typeof seamWithQuote.getLatestIndependentQuote === "function") {
-      const quote = seamWithQuote.getLatestIndependentQuote(instrumentId);
-      if (quote && quote.tsAvailable >= 0 && asOfTs - quote.tsAvailable <= maxQuoteAgeMs) {
-        try {
-          if (new Decimal(quote.price).gt(0)) {
-            return quote.price;
-          }
-        } catch {
-          // Ignore malformed quote price and fall back to PIT bar check
+    const quote = this.core.executionSeam.getLatestIndependentQuote?.(instrumentId);
+    if (quote && quote.tsAvailable >= 0 && asOfTs - quote.tsAvailable <= maxQuoteAgeMs) {
+      try {
+        if (new Decimal(quote.price).gt(0)) {
+          return quote.price;
         }
+      } catch {
+        // Ignore malformed quote price and fall back to PIT bar check
       }
     }
     const snapshotBarCloseTs = snapshotBar

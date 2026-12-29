@@ -55,6 +55,7 @@ import type { MarketTickerSnapshot } from "./scanner.js";
 import type { ObservationWatchlist } from "./watchlist.js";
 import type {
   EvidenceSnapshot,
+  IndependentMarketQuote,
   ListEvidenceSnapshotsFilter,
   PitQueryOptions,
   PluginInstanceDescriptor,
@@ -247,6 +248,7 @@ export interface ExecutionSeam {
     options?: { readonly principal?: Principal },
   ): Promise<ExecutionInterventionReceipt>;
   getLatestMarketPrice?(instrumentId: string): DecimalStr | undefined;
+  getLatestIndependentQuote?(instrumentId: string): IndependentMarketQuote | undefined;
   getLedgerSeq?(subAccountId?: string): Promise<number>;
   listSubAccounts?(): Promise<readonly SubAccountConfig[]>;
   upsertSubAccount?(config: SubAccountConfig): Promise<SubAccountConfig>;

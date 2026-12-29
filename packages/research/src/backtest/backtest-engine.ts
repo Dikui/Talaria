@@ -66,6 +66,39 @@ import { PitBarTimeline, getEffectiveAvailableTs } from "./pit-timeline.js";
 
 export const STRICT_PIT_REALTIME_GRACE_MS = 60_000;
 
+export function buildEarliestAvailByEventTs(
+  bars: readonly BarRecord[],
+  barRevisions: readonly BarRecord[] | undefined,
+  availabilityMode: BacktestAvailabilityMode,
+): ReadonlyMap<number, number> {
+  const source = barRevisions && barRevisions.length > 0 ? barRevisions : bars;
+  const earliest = new Map<number, number>();
+  for (const b of source) {
+    if (!b.isClosed) continue;
+    const avail = getEffectiveAvailableTs(b, availabilityMode);
+    const prev = earliest.get(b.tsEvent);
+    if (prev === undefined || avail < prev) {
+      earliest.set(b.tsEvent, avail);
+    }
+  }
+  return earliest;
+}
+
+export function resolveStrictDecisionCutoffTs(
+  barEndTs: number,
+  earliestAvail: number | undefined,
+  availabilityMode: BacktestAvailabilityMode,
+): number {
+  if (
+    availabilityMode === "strict_pit" &&
+    earliestAvail !== undefined &&
+    earliestAvail <= barEndTs + STRICT_PIT_REALTIME_GRACE_MS
+  ) {
+    return Math.max(barEndTs, earliestAvail);
+  }
+  return barEndTs;
+}
+
 export const EVENT_CLOCK_AVAILABILITY_ASSUMPTION =
   "event_clock: assumes single-revision closed bars are readable at barCloseTs (+ configured orderLatencyMs for order arrival); multi-revision bars retain recorded tsAvailable." as const;
 
@@ -252,31 +285,39 @@ function normalizeHistoricalBackfillDataset(
     barCloseTs(eb.tsEvent, "1m") <= request.endTs;
 
   if (availabilityMode === "strict_pit") {
+    const strictCutoffCeiling = request.endTs + STRICT_PIT_REALTIME_GRACE_MS;
     const bars = dataset.bars.filter(
-      (b) => inPrimaryRange(b) && getEffectiveAvailableTs(b, "strict_pit") <= request.endTs,
+      (b) => inPrimaryRange(b) && getEffectiveAvailableTs(b, "strict_pit") <= strictCutoffCeiling,
     );
     const barRevisions =
       dataset.barRevisions !== undefined
         ? dataset.barRevisions.filter(
-            (b) => inPrimaryRange(b) && getEffectiveAvailableTs(b, "strict_pit") <= request.endTs,
+            (b) =>
+              inPrimaryRange(b) && getEffectiveAvailableTs(b, "strict_pit") <= strictCutoffCeiling,
           )
         : undefined;
     assertStrictPitCoverage(bars, barRevisions, request);
     const executionBars1m = dataset.executionBars1m.filter(
-      (eb) => inExec1mRange(eb) && getEffectiveAvailableTs(eb, "strict_pit") <= request.endTs,
+      (eb) => inExec1mRange(eb) && getEffectiveAvailableTs(eb, "strict_pit") <= strictCutoffCeiling,
     );
     const fundingRates = dataset.fundingRates.filter(
-      (d) => d.tsEvent <= request.endTs && getEffectiveAvailableTs(d, "strict_pit") <= request.endTs,
+      (d) =>
+        d.tsEvent <= request.endTs &&
+        getEffectiveAvailableTs(d, "strict_pit") <= strictCutoffCeiling,
     );
     const markPrices = dataset.markPrices.filter(
-      (d) => d.tsEvent <= request.endTs && getEffectiveAvailableTs(d, "strict_pit") <= request.endTs,
+      (d) =>
+        d.tsEvent <= request.endTs &&
+        getEffectiveAvailableTs(d, "strict_pit") <= strictCutoffCeiling,
     );
     const indexPrices = dataset.indexPrices.filter(
-      (d) => d.tsEvent <= request.endTs && getEffectiveAvailableTs(d, "strict_pit") <= request.endTs,
+      (d) =>
+        d.tsEvent <= request.endTs &&
+        getEffectiveAvailableTs(d, "strict_pit") <= strictCutoffCeiling,
     );
     return {
       ...dataset,
-      cutoffTs: request.endTs,
+      cutoffTs: strictCutoffCeiling,
       bars,
       ...(barRevisions !== undefined ? { barRevisions } : {}),
       executionBars1m,
@@ -372,6 +413,7 @@ export function collectBarMarkSamples(params: {
   readonly processedMarkIndices: Set<number>;
   readonly barOpenTs: number;
   readonly barCloseTs: number;
+  readonly availCutoffTs?: number;
   readonly availabilityMode: BacktestAvailabilityMode;
 }): {
   readonly nextMarkIdx: number;
@@ -382,6 +424,7 @@ export function collectBarMarkSamples(params: {
     processedMarkIndices,
     barOpenTs,
     barCloseTs: windowCloseTs,
+    availCutoffTs = windowCloseTs,
     availabilityMode,
   } = params;
   let idx = params.markIdx;
@@ -400,7 +443,7 @@ export function collectBarMarkSamples(params: {
       continue;
     }
     const availTs = getEffectiveAvailableTs(mp, availabilityMode);
-    if (availTs > windowCloseTs) {
+    if (availTs > availCutoffTs) {
       advancedPrefix = false;
       continue;
     }
@@ -603,7 +646,9 @@ export class BacktestEngine {
     const htfMs = timeframeToMs(htfTf);
     const warmupStartTs = Math.max(0, request.startTs - Math.max(1, warmupBarCount) * htfMs);
     const queryCutoffTs =
-      availabilityMode === "strict_pit" ? request.endTs : Number.MAX_SAFE_INTEGER;
+      availabilityMode === "strict_pit"
+        ? request.endTs + STRICT_PIT_REALTIME_GRACE_MS
+        : Number.MAX_SAFE_INTEGER;
 
     let rawBars: readonly BarRecord[] = [];
     let rawRevisions: readonly BarRecord[] | undefined;
@@ -626,7 +671,10 @@ export class BacktestEngine {
       const view = await this.dataFoundation.queryPit({
         instrumentId: request.instrumentId,
         timeframe: htfTf,
-        cutoffTs: request.endTs,
+        cutoffTs:
+          availabilityMode === "strict_pit"
+            ? request.endTs + STRICT_PIT_REALTIME_GRACE_MS
+            : request.endTs,
         limitBars: 1_000,
         maxEventTs: request.endTs,
         includeDerivatives: false,
@@ -642,11 +690,12 @@ export class BacktestEngine {
       barCloseTs(b.tsEvent, htfTf) <= request.endTs;
 
     if (availabilityMode === "strict_pit") {
+      const strictCutoffCeiling = request.endTs + STRICT_PIT_REALTIME_GRACE_MS;
       const bars = rawBars.filter(
-        (b) => inWindow(b) && getEffectiveAvailableTs(b, "strict_pit") <= request.endTs,
+        (b) => inWindow(b) && getEffectiveAvailableTs(b, "strict_pit") <= strictCutoffCeiling,
       );
       const barRevisions = (rawRevisions ?? []).filter(
-        (b) => inWindow(b) && getEffectiveAvailableTs(b, "strict_pit") <= request.endTs,
+        (b) => inWindow(b) && getEffectiveAvailableTs(b, "strict_pit") <= strictCutoffCeiling,
       );
       return { bars, barRevisions };
     }
@@ -695,13 +744,18 @@ export class BacktestEngine {
 
   private async loadDataset(request: BacktestRequest): Promise<HistoricalRangeDataset> {
     const availabilityMode = resolveBacktestAvailabilityMode(request);
+    const strictCutoffTs =
+      availabilityMode === "strict_pit"
+        ? request.endTs + STRICT_PIT_REALTIME_GRACE_MS
+        : request.endTs;
     if (this.dataFoundation.queryHistoricalRange) {
       return this.dataFoundation.queryHistoricalRange({
         instrumentId: request.instrumentId,
         timeframe: request.timeframe,
         startTs: request.startTs,
         endTs: request.endTs,
-        cutoffTs: availabilityMode === "strict_pit" ? request.endTs : Number.MAX_SAFE_INTEGER,
+        cutoffTs:
+          availabilityMode === "strict_pit" ? strictCutoffTs : Number.MAX_SAFE_INTEGER,
         includeExecutionBars1m: true,
         includeDerivatives: true,
         includeAllBarRevisions: true,
@@ -713,7 +767,7 @@ export class BacktestEngine {
     const primary = await this.dataFoundation.queryPit({
       instrumentId: request.instrumentId,
       timeframe: request.timeframe,
-      cutoffTs: request.endTs,
+      cutoffTs: strictCutoffTs,
       limitBars: 1_000_000,
       maxEventTs: request.endTs,
       includeDerivatives: true,
@@ -725,7 +779,7 @@ export class BacktestEngine {
         : await this.dataFoundation.queryPit({
             instrumentId: request.instrumentId,
             timeframe: "1m",
-            cutoffTs: request.endTs,
+            cutoffTs: strictCutoffTs,
             limitBars: 1_000_000,
             maxEventTs: request.endTs,
             includeDerivatives: false,
@@ -736,7 +790,7 @@ export class BacktestEngine {
       timeframe: request.timeframe,
       startTs: request.startTs,
       endTs: request.endTs,
-      cutoffTs: request.endTs,
+      cutoffTs: strictCutoffTs,
       bars: primary.bars.filter((b) => b.tsEvent >= request.startTs && b.tsEvent <= request.endTs),
       executionBars1m: view1m.bars.filter(
         (b) => b.tsEvent >= request.startTs && b.tsEvent <= request.endTs,
@@ -1316,7 +1370,11 @@ export class BacktestEngine {
         totalNetFunding = totalNetFunding.plus(res.netFundingDelta);
       };
 
-      const processSettlementOnSubBar = (execBar: BarRecord, execCloseTs: number) => {
+      const processSettlementOnSubBar = (
+        execBar: BarRecord,
+        execCloseTs: number,
+        execAvailCutoffTs: number = execCloseTs,
+      ) => {
         // Apply funding at bar open BEFORE consuming later sub-bar mark samples or execBar.close.
         applyFundingWindow(execBar.tsEvent, execBar.tsEvent, execBar.tsEvent, execBar.open);
 
@@ -1326,6 +1384,7 @@ export class BacktestEngine {
           processedMarkIndices,
           barOpenTs: execBar.tsEvent,
           barCloseTs: execCloseTs,
+          availCutoffTs: execAvailCutoffTs,
           availabilityMode,
         });
         markIdx = collectedMarks.nextMarkIdx;
@@ -1815,6 +1874,11 @@ export class BacktestEngine {
       const hasBarRevisions = Boolean(dataset.barRevisions && dataset.barRevisions.length > 0);
       const pitTimeline = new PitBarTimeline(allBars, dataset.barRevisions, { availabilityMode });
       const hasDelayedRevisions = pitTimeline.hasDelayedRevisions(request.timeframe);
+      const earliestPrimaryAvailByEventTs = buildEarliestAvailByEventTs(
+        allBars,
+        dataset.barRevisions,
+        availabilityMode,
+      );
       let maxSeenBarAvailable = 0;
       let lastVisiblePrimaryBar: BarRecord | undefined;
 
@@ -1824,7 +1888,11 @@ export class BacktestEngine {
         }
         const bar = allBars[i]!;
         const barEndTs = barCloseTs(bar.tsEvent, request.timeframe);
-        const decisionCutoffTs = barEndTs;
+        const decisionCutoffTs = resolveStrictDecisionCutoffTs(
+          barEndTs,
+          earliestPrimaryAvailByEventTs.get(bar.tsEvent),
+          availabilityMode,
+        );
         const barAvailTs = getEffectiveAvailableTs(bar, availabilityMode);
         if (barAvailTs > maxSeenBarAvailable) {
           maxSeenBarAvailable = barAvailTs;
@@ -1890,14 +1958,20 @@ export class BacktestEngine {
           subBarIdx += 1;
           const ebClose = barCloseTs(eb.tsEvent, "1m");
           const ebAvailTs = getEffectiveAvailableTs(eb, availabilityMode);
-          if (availabilityMode === "strict_pit" ? ebAvailTs > ebClose : ebAvailTs > barEndTs) {
+          if (
+            availabilityMode === "strict_pit"
+              ? ebAvailTs > ebClose + STRICT_PIT_REALTIME_GRACE_MS
+              : ebAvailTs > barEndTs
+          ) {
             continue;
           }
-          processSettlementOnSubBar(eb, ebClose);
+          const ebSettleTs =
+            availabilityMode === "strict_pit" ? Math.max(ebClose, ebAvailTs) : ebClose;
+          processSettlementOnSubBar(eb, ebClose, ebSettleTs);
           processed1m += 1;
         }
         if (processed1m === 0 && settlementBar) {
-          processSettlementOnSubBar(settlementBar, barEndTs);
+          processSettlementOnSubBar(settlementBar, barEndTs, decisionCutoffTs);
         }
 
         // Record equity curve point at primary bar close
@@ -2245,11 +2319,13 @@ export class BacktestEngine {
     endTs: number,
     availabilityMode: BacktestAvailabilityMode,
   ): HistoricalRangeDataset {
+    const revCutoffCeiling =
+      availabilityMode === "strict_pit" ? endTs + STRICT_PIT_REALTIME_GRACE_MS : endTs;
     return {
       ...dataset,
       startTs,
       endTs,
-      cutoffTs: endTs,
+      cutoffTs: revCutoffCeiling,
       bars: dataset.bars.filter((b) => b.tsEvent >= startTs && b.tsEvent <= endTs),
       ...(dataset.barRevisions !== undefined
         ? {
@@ -2257,7 +2333,7 @@ export class BacktestEngine {
               (b) =>
                 b.tsEvent >= startTs &&
                 b.tsEvent <= endTs &&
-                getEffectiveAvailableTs(b, availabilityMode) <= endTs,
+                getEffectiveAvailableTs(b, availabilityMode) <= revCutoffCeiling,
             ),
           }
         : {}),

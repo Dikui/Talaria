@@ -77,11 +77,14 @@ import { resolveIndicatorConditionsPlan } from "../indicator-condition.js";
 import { createSeededPrng } from "../synthetic-noise.js";
 import {
   BacktestEngine,
+  STRICT_PIT_REALTIME_GRACE_MS,
   StrictPitUnverifiableError,
   applyFundingSettlementWindow,
+  buildEarliestAvailByEventTs,
   collectBarMarkSamples,
   computeAtrDecimal,
   getBacktestAvailabilityAssumption,
+  resolveStrictDecisionCutoffTs,
 } from "./backtest-engine.js";
 import { BacktestMatchingAdapter, type BacktestSimulatedFill } from "./honest-matching-adapter.js";
 import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
@@ -470,6 +473,7 @@ function extractCausalKeyLevelsWithRaw(params: {
   readonly htfBars: readonly BarRecord[];
   readonly htfTf: Timeframe | null;
   readonly barEndTs: number;
+  readonly availCutoffTs?: number;
   readonly curPrice: DecimalStr;
   readonly transform: PriceTimeTransform;
   readonly availabilityMode?: BacktestAvailabilityMode;
@@ -484,6 +488,7 @@ function extractCausalKeyLevelsWithRaw(params: {
     htfBars,
     htfTf,
     barEndTs,
+    availCutoffTs = barEndTs,
     curPrice,
     transform,
     availabilityMode = "event_clock",
@@ -493,7 +498,7 @@ function extractCausalKeyLevelsWithRaw(params: {
 
   const visibleBase = baseBars
     .slice(0, barIndex + 1)
-    .filter((b) => b.isClosed && getEffectiveAvailableTs(b, availabilityMode) <= barEndTs);
+    .filter((b) => b.isClosed && getEffectiveAvailableTs(b, availabilityMode) <= availCutoffTs);
   const rawCandidates: RawKeyLevelCandidate[] = [];
   appendTimeframeLevelCandidates({
     bars: visibleBase,
@@ -508,7 +513,7 @@ function extractCausalKeyLevelsWithRaw(params: {
       (b) =>
         b.isClosed &&
         barCloseTs(b.tsEvent, htfTf) <= barEndTs &&
-        getEffectiveAvailableTs(b, availabilityMode) <= barEndTs,
+        getEffectiveAvailableTs(b, availabilityMode) <= availCutoffTs,
     );
     appendTimeframeLevelCandidates({
       bars: visibleHtf,
@@ -589,6 +594,7 @@ export function extractCausalKeyLevels(params: {
   readonly htfBars: readonly BarRecord[];
   readonly htfTf: Timeframe | null;
   readonly barEndTs: number;
+  readonly availCutoffTs?: number;
   readonly curPrice: DecimalStr;
   readonly transform: PriceTimeTransform;
   readonly availabilityMode?: BacktestAvailabilityMode;
@@ -604,16 +610,24 @@ export function computeCausalHigherTfStructure(params: {
   readonly htfBars: readonly BarRecord[];
   readonly htfTf: Timeframe;
   readonly barEndTs: number;
+  readonly availCutoffTs?: number;
   readonly transform: PriceTimeTransform;
   readonly availabilityMode?: BacktestAvailabilityMode;
 }): AgentReplayHigherTfStructure | undefined {
-  const { htfBars, htfTf, barEndTs, transform, availabilityMode = "event_clock" } = params;
+  const {
+    htfBars,
+    htfTf,
+    barEndTs,
+    availCutoffTs = barEndTs,
+    transform,
+    availabilityMode = "event_clock",
+  } = params;
   const visibleHtf = htfBars
     .filter(
       (b) =>
         b.isClosed &&
         barCloseTs(b.tsEvent, htfTf) <= barEndTs &&
-        getEffectiveAvailableTs(b, availabilityMode) <= barEndTs,
+        getEffectiveAvailableTs(b, availabilityMode) <= availCutoffTs,
     )
     .slice()
     .sort((a, b) => a.tsEvent - b.tsEvent);
@@ -838,6 +852,7 @@ export class AgentReplayRunStepper {
   private readonly buyHoldFirstClose: DecimalStr;
   private readonly pitTimeline: PitBarTimeline;
   private readonly hasDelayedBarRevisions: boolean;
+  private readonly earliestPrimaryAvailByEventTs: ReadonlyMap<number, number>;
   private readonly baseRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
   private readonly htfTf: Timeframe | null;
   private readonly htfBars: readonly BarRecord[];
@@ -922,6 +937,11 @@ export class AgentReplayRunStepper {
       availabilityMode: this.availabilityMode,
     });
     this.hasDelayedBarRevisions = this.pitTimeline.hasDelayedRevisions(this.request.timeframe);
+    this.earliestPrimaryAvailByEventTs = buildEarliestAvailByEventTs(
+      this.dataset.bars,
+      this.dataset.barRevisions,
+      this.availabilityMode,
+    );
     this.htfTf = resolveHigherTimeframe(this.request.timeframe);
     this.htfBars =
       this.htfTf !== null
@@ -1447,7 +1467,11 @@ export class AgentReplayRunStepper {
     return entryFills;
   }
 
-  private processSettlementOnSubBar(execBar: BarRecord, execCloseTs: number): void {
+  private processSettlementOnSubBar(
+    execBar: BarRecord,
+    execCloseTs: number,
+    execAvailCutoffTs: number = execCloseTs,
+  ): void {
     this.applyDuePendingStopUpdates(execCloseTs);
     // Apply funding at bar open BEFORE consuming later sub-bar mark samples or execBar.close.
     this.applyFundingWindow(execBar.tsEvent, execBar.tsEvent, execBar.tsEvent, execBar.open);
@@ -1458,6 +1482,7 @@ export class AgentReplayRunStepper {
       processedMarkIndices: this.processedMarkIndices,
       barOpenTs: execBar.tsEvent,
       barCloseTs: execCloseTs,
+      availCutoffTs: execAvailCutoffTs,
       availabilityMode: this.availabilityMode,
     });
     this.markIdx = collectedMarks.nextMarkIdx;
@@ -1802,15 +1827,18 @@ export class AgentReplayRunStepper {
     return active.find((r) => dec(r.currentQty).gt("0")) ?? null;
   }
 
-  private resolveVisibleHtfBars(barEndTs: number): readonly BarRecord[] {
+  private resolveVisibleHtfBars(
+    barEndTs: number,
+    availCutoffTs: number = barEndTs,
+  ): readonly BarRecord[] {
     if (this.htfTf === null || !this.htfPitTimeline) return [];
     return this.htfPitTimeline
-      .getVisibleBarsUpTo(barEndTs)
+      .getVisibleBarsUpTo(availCutoffTs)
       .filter(
         (hb) =>
           hb.isClosed &&
           barCloseTs(hb.tsEvent, this.htfTf!) <= barEndTs &&
-          getEffectiveAvailableTs(hb, this.availabilityMode) <= barEndTs,
+          getEffectiveAvailableTs(hb, this.availabilityMode) <= availCutoffTs,
       );
   }
 
@@ -1883,6 +1911,7 @@ export class AgentReplayRunStepper {
 
   private buildWakeupPacket(params: {
     readonly barEndTs: number;
+    readonly availCutoffTs?: number;
     readonly visibleBars: readonly BarRecord[];
     readonly triggerReason: string;
     readonly pluginSignals: readonly {
@@ -1901,7 +1930,13 @@ export class AgentReplayRunStepper {
       }>;
     };
   }): AgentReplayWakeupPacket {
-    const { barEndTs, visibleBars, triggerReason, pluginSignals } = params;
+    const {
+      barEndTs,
+      availCutoffTs = barEndTs,
+      visibleBars,
+      triggerReason,
+      pluginSignals,
+    } = params;
     const visibleBarIndex = visibleBars.length - 1;
     const curBar = visibleBars[visibleBarIndex]!;
     const recentSlice = visibleBars.slice(Math.max(0, visibleBars.length - 48));
@@ -1980,7 +2015,7 @@ export class AgentReplayRunStepper {
     let marketRegime: AgentReplayRegimeContext | undefined;
     let higherTfRegime: AgentReplayRegimeContext | undefined;
     const htfBarsForLevels =
-      params.precomputedHtfBars ?? this.resolveVisibleHtfBars(barEndTs);
+      params.precomputedHtfBars ?? this.resolveVisibleHtfBars(barEndTs, availCutoffTs);
     if (!this.hasDelayedBarRevisions && this.availabilityMode !== "strict_pit") {
       marketRegime = this.baseRegimeByTs.get(curBar.tsEvent);
     } else {
@@ -2031,6 +2066,7 @@ export class AgentReplayRunStepper {
             htfBars: htfBarsForLevels,
             htfTf: this.htfTf,
             barEndTs,
+            availCutoffTs,
             transform: this.transform,
             availabilityMode: this.availabilityMode,
           })
@@ -2045,13 +2081,14 @@ export class AgentReplayRunStepper {
         htfBars: htfBarsForLevels,
         htfTf: this.htfTf,
         barEndTs,
+        availCutoffTs,
         curPrice: curBar.close,
         transform: this.transform,
         availabilityMode: this.availabilityMode,
       });
 
     const { tlbReversalPrice, auxiliarySignals } =
-      params.precomputedAuxiliary ?? this.collectAuxiliaryContext(visibleBars, barEndTs);
+      params.precomputedAuxiliary ?? this.collectAuxiliaryContext(visibleBars, availCutoffTs);
 
     const posDesc = activePosition
       ? `OPEN ${activePosition.direction.toUpperCase()} qty=${activePosition.qty} entry=${activePosition.entryAvgPrice} sl=${activePosition.stopLossPrice} upnl=${activePosition.unrealizedPnl}`
@@ -2378,13 +2415,18 @@ export class AgentReplayRunStepper {
       const i = this.currentBarIndex;
       const bar = allBars[i]!;
       const barEndTs = barCloseTs(bar.tsEvent, this.request.timeframe);
+      const decisionCutoffTs = resolveStrictDecisionCutoffTs(
+        barEndTs,
+        this.earliestPrimaryAvailByEventTs.get(bar.tsEvent),
+        this.availabilityMode,
+      );
       const canWakeHere =
         this.wakeupCount < this.maxWakeups &&
         i >= this.warmupBars &&
         i < allBars.length - 1;
       const visibleBarsForBar =
         this.availabilityMode === "strict_pit" || this.hasDelayedBarRevisions || canWakeHere
-          ? this.resolveVisibleBarsAt(i, barEndTs)
+          ? this.resolveVisibleBarsAt(i, decisionCutoffTs)
           : [];
       const lastVisibleBar =
         visibleBarsForBar.length > 0
@@ -2394,7 +2436,7 @@ export class AgentReplayRunStepper {
         lastVisibleBar &&
         lastVisibleBar.tsEvent === bar.tsEvent &&
         lastVisibleBar.isClosed &&
-        getEffectiveAvailableTs(lastVisibleBar, this.availabilityMode) <= barEndTs
+        getEffectiveAvailableTs(lastVisibleBar, this.availabilityMode) <= decisionCutoffTs
           ? lastVisibleBar
           : undefined;
       if (decisionBar) {
@@ -2416,14 +2458,20 @@ export class AgentReplayRunStepper {
         this.subBarIdx += 1;
         const ebClose = barCloseTs(eb.tsEvent, "1m");
         const ebAvailTs = getEffectiveAvailableTs(eb, this.availabilityMode);
-        if (this.availabilityMode === "strict_pit" ? ebAvailTs > ebClose : ebAvailTs > barEndTs) {
+        if (
+          this.availabilityMode === "strict_pit"
+            ? ebAvailTs > ebClose + STRICT_PIT_REALTIME_GRACE_MS
+            : ebAvailTs > barEndTs
+        ) {
           continue;
         }
-        this.processSettlementOnSubBar(eb, ebClose);
+        const ebSettleTs =
+          this.availabilityMode === "strict_pit" ? Math.max(ebClose, ebAvailTs) : ebClose;
+        this.processSettlementOnSubBar(eb, ebClose, ebSettleTs);
         processed1m += 1;
       }
       if (processed1m === 0 && settlementBar) {
-        this.processSettlementOnSubBar(settlementBar, barEndTs);
+        this.processSettlementOnSubBar(settlementBar, barEndTs, decisionCutoffTs);
       }
 
       if (i >= this.warmupBars && settlementBar) {
@@ -2448,7 +2496,7 @@ export class AgentReplayRunStepper {
       const eligibleForDecision = canWakeHere && decisionBar !== undefined;
 
       if (eligibleForDecision) {
-        const pluginSignals = this.collectPluginSignalsAtBar(visibleBarsForBar, barEndTs);
+        const pluginSignals = this.collectPluginSignalsAtBar(visibleBarsForBar, decisionCutoffTs);
         const isStrideBar = (i - this.warmupBars) % this.decisionStrideBars === 0;
         const hasPluginSignal = pluginSignals.length > 0;
         const openPos = this.findOpenPositionRound();
@@ -2497,7 +2545,7 @@ export class AgentReplayRunStepper {
         if (!shouldWake && this.triggerMode === "key_level_and_signal") {
           const visibleBarIndex = visibleBarsForBar.length - 1;
           const curBar = visibleBarsForBar[visibleBarIndex]!;
-          precomputedHtfBars = this.resolveVisibleHtfBars(barEndTs);
+          precomputedHtfBars = this.resolveVisibleHtfBars(barEndTs, decisionCutoffTs);
           const keyLevelPack = extractCausalKeyLevelsWithRaw({
             baseBars: visibleBarsForBar,
             barIndex: visibleBarIndex,
@@ -2505,12 +2553,13 @@ export class AgentReplayRunStepper {
             htfBars: precomputedHtfBars,
             htfTf: this.htfTf,
             barEndTs,
+            availCutoffTs: decisionCutoffTs,
             curPrice: curBar.close,
             transform: this.transform,
             availabilityMode: this.availabilityMode,
           });
           precomputedKeyLevels = keyLevelPack.levels;
-          precomputedAuxiliary = this.collectAuxiliaryContext(visibleBarsForBar, barEndTs);
+          precomputedAuxiliary = this.collectAuxiliaryContext(visibleBarsForBar, decisionCutoffTs);
 
           // Evaluate wake-zone triggers strictly on real Decimal values (anonymize only in output).
           const atrDec = dec(computeAtrDecimal(visibleBarsForBar, visibleBarIndex, 14));
@@ -2643,6 +2692,7 @@ export class AgentReplayRunStepper {
           this.wakeupCount += 1;
           const packet = this.buildWakeupPacket({
             barEndTs,
+            availCutoffTs: decisionCutoffTs,
             visibleBars: visibleBarsForBar,
             triggerReason,
             pluginSignals,

@@ -24,7 +24,10 @@ import {
   decideBuiltInStochastic,
   generateRandomWalkBars,
 } from "../src/index.js";
-import { applyFundingSettlementWindow } from "../src/backtest/backtest-engine.js";
+import {
+  STRICT_PIT_REALTIME_GRACE_MS,
+  applyFundingSettlementWindow,
+} from "../src/backtest/backtest-engine.js";
 
 const managers: AgentReplayManager[] = [];
 
@@ -349,7 +352,7 @@ describe("Ticket 07 regressions: PIT timeline, dual modes, honest matching, Deci
       ),
     ).rejects.toThrow(StrictPitUnverifiableError);
     expect(queriesSeen.length).toBeGreaterThan(0);
-    expect(queriesSeen.every((q) => q.cutoffTs === t0 + 4 * step15m)).toBe(true);
+    expect(queriesSeen.every((q) => q.cutoffTs === t0 + 4 * step15m + STRICT_PIT_REALTIME_GRACE_MS)).toBe(true);
 
     // AgentReplayManager also fails explicitly (not silent 0-trade completed) in strict_pit
     const mgrBackfill = new AgentReplayManager({ backtestEngine: engineBackfill });
@@ -402,12 +405,12 @@ describe("Ticket 07 regressions: PIT timeline, dual modes, honest matching, Deci
         sourceTsAvailable: t0 + (i + 1) * step15m - 10,
       }),
     );
-    // Minute 0 inside bar 1 crashes to 48000 (would hit SL 49000), but its sourceTsAvailable is delayed past minute 0 close
+    // Minute 0 inside bar 1 crashes to 48000 (would hit SL 49000), but its sourceTsAvailable is delayed past the 60s real-time grace
     // (still <= barEndTs). Under strict_pit, per-minute visibility check MUST skip it!
     const delayed1m = [
       makeBar("1m", t0 + step15m, "50000", "50050", "48000", "50000", {
         tsAvailable: t0 + 2 * step15m - 1_000,
-        sourceTsAvailable: t0 + step15m + 120_000, // strictly > ebClose (t0+step15m+60_000), yet < barEndTs (t0+2*step15m)
+        sourceTsAvailable: t0 + step15m + 121_000, // strictly > ebClose + 60s grace, yet < barEndTs
       }),
     ];
     const engineLive = new BacktestEngine({
@@ -1002,5 +1005,131 @@ describe("Ticket 07 regressions: PIT timeline, dual modes, honest matching, Deci
       startTs: 1_700_006_400_000,
     });
     expect(aggregateSyntheticBars(syntheticBars, "1h")).toHaveLength(1);
+  });
+
+  it("accepts +250ms live WebSocket arrival latency under strict_pit across primary, HTF, and 1m bars without leaking +10min revisions", async () => {
+    const inst = makeInstrument();
+    const t0 = 1_700_006_400_000;
+    const step15m = 15 * 60_000;
+    const step1h = 60 * 60_000;
+    const lagMs = 250;
+    const endTs = t0 + 4 * step15m;
+
+    const barRevs: BarRecord[] = [];
+    const primaryLatest: BarRecord[] = [];
+    for (let i = 0; i < 4; i += 1) {
+      const ts = t0 + i * step15m;
+      const closeTs = ts + step15m;
+      const rev1 = makeBar("15m", ts, "50000", "50100", "49900", "50020", {
+        tsAvailable: closeTs + lagMs + 50,
+        sourceTsAvailable: closeTs + lagMs,
+        revision: 1,
+      });
+      barRevs.push(rev1);
+      if (i === 0) {
+        // +10min late revision changes close to 59999; must NOT be seen at bar 0 decision cutoff!
+        const rev2 = makeBar("15m", ts, "50000", "60000", "49900", "59999", {
+          tsAvailable: closeTs + 10 * 60_000,
+          sourceTsAvailable: closeTs + 10 * 60_000,
+          revision: 2,
+        });
+        barRevs.push(rev2);
+        primaryLatest.push(rev2);
+      } else {
+        primaryLatest.push(rev1);
+      }
+    }
+    const htfBars = [
+      makeBar("1h", t0, "50000", "50150", "49850", "50080", {
+        tsAvailable: t0 + step1h + lagMs + 50,
+        sourceTsAvailable: t0 + step1h + lagMs,
+      }),
+    ];
+    // Real-time 1m sub-bars inside bar 1 with +250ms receipt latency:
+    // minute 1 fills the MARKET entry (after bar 0's +250ms arrival), minute 2 drops to 48000 and hits HARD_STOP (49020).
+    const live1m = [
+      makeBar("1m", t0 + step15m + 60_000, "50020", "50050", "50000", "50020", {
+        tsAvailable: t0 + step15m + 120_000 + lagMs + 50,
+        sourceTsAvailable: t0 + step15m + 120_000 + lagMs,
+      }),
+      makeBar("1m", t0 + step15m + 120_000, "50020", "50050", "48000", "48500", {
+        tsAvailable: t0 + step15m + 180_000 + lagMs + 50,
+        sourceTsAvailable: t0 + step15m + 180_000 + lagMs,
+      }),
+    ];
+
+    const engine = new BacktestEngine({
+      dataFoundation: makeMultiTfDf({
+        instrument: inst,
+        barsByTf: { "15m": primaryLatest, "1h": htfBars, "1m": live1m },
+        revisionsByTf: { "15m": barRevs },
+      }),
+      registry: new PluginRegistry({ includeClassic: false }),
+    });
+
+    const btReport = await engine.run(
+      {
+        instrumentId: inst.instrumentId,
+        timeframe: "15m",
+        startTs: t0,
+        endTs,
+        availabilityMode: "strict_pit",
+        orderLatencyMs: 0,
+        strategy: {
+          entryType: "MARKET",
+          fixedStopLossPct: assertDecimalStr("2"),
+          takeProfitRR: assertDecimalStr("2"),
+        },
+      },
+      {
+        skipValidationSuite: true,
+        signalGenerator: ({ barIndex, currentBar }) => {
+          if (barIndex === 0) {
+            expect(currentBar.close).toBe("50020"); // saw rev1 (+250ms), NOT rev2 (+10min)
+            return { direction: "long" };
+          }
+          return null;
+        },
+      },
+    );
+    expect(btReport.trades).toHaveLength(1);
+    expect(btReport.trades[0]!.exitReason).toBe("HARD_STOP"); // +250ms 1m sub-bar WAS consumed!
+
+    const mgr = new AgentReplayManager({ backtestEngine: engine });
+    managers.push(mgr);
+    let sess = await mgr.createSession({
+      instrumentId: inst.instrumentId,
+      timeframe: "15m",
+      startTs: t0,
+      endTs,
+      warmupBars: 0,
+      driverMode: "external_mcp",
+      triggerMode: "bar_close",
+      decisionStrideBars: 1,
+      thinkingLatencyMs: 0,
+      orderLatencyMs: 0,
+      availabilityMode: "strict_pit",
+      compareWithDeterministicBaseline: false,
+      strategy: {
+        entryType: "MARKET",
+        fixedStopLossPct: assertDecimalStr("2"),
+        takeProfitRR: assertDecimalStr("2"),
+      },
+    });
+    expect(sess.status).toBe("awaiting_decision");
+    expect(sess.pendingWakeup?.recentBars.at(-1)?.close).toBe("50020"); // rev1 only, never 59999!
+    sess = mgr.submitDecision(sess.sessionId, {
+      action: "OPEN_PLAN",
+      direction: "long",
+      entryType: "MARKET",
+      stopLossPrice: assertDecimalStr("49020"),
+      rationale: "verify +250ms live 1m execution",
+    });
+    while (sess.status === "awaiting_decision") {
+      sess = mgr.submitDecision(sess.sessionId, { action: "HOLD", rationale: "hold" });
+    }
+    expect(sess.status).toBe("completed");
+    expect(sess.runs[0]?.report.trades).toHaveLength(1);
+    expect(sess.runs[0]?.report.trades[0]?.exitReason).toBe("HARD_STOP");
   });
 });
