@@ -419,6 +419,7 @@ export interface UpsertWatchlistAlertPayload {
 export interface CleanupAiOutputsResponse {
   readonly overlays: readonly ChartOverlay[];
   readonly briefings: readonly MarketBriefing[];
+  readonly impactedAlertRules?: readonly ImpactedOverlayAlertInfo[];
 }
 
 export interface HumanOverlayEditInput {

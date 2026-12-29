@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Bot, Play, Shield, Square } from "lucide-react";
 import {
   AGENT_REPLAY_ACTION_TYPES,
+  DEFAULT_BACKTEST_AVAILABILITY_MODE,
   TIMEFRAMES,
   assertDecimalStr,
   type AgentReplayActionType,
@@ -11,6 +12,7 @@ import {
   type AgentReplaySessionRecord,
   type AgentReplaySessionSummary,
   type AgentReplayTriggerMode,
+  type BacktestAvailabilityMode,
   type BacktestReport,
   type EntryOrderType,
   type Timeframe,
@@ -243,6 +245,9 @@ export function AgentReplayLabView() {
   const [slPct, setSlPct] = useState<string>("2");
   const [tpRr, setTpRr] = useState<string>("2");
   const [slipBps, setSlipBps] = useState<string>("5");
+  const [availabilityMode, setAvailabilityMode] = useState<BacktestAvailabilityMode>(
+    DEFAULT_BACKTEST_AVAILABILITY_MODE,
+  );
   const [anonymize, setAnonymize] = useState<boolean>(false);
   const [compareBaseline, setCompareBaseline] = useState<boolean>(true);
   const [llmBaseUrl, setLlmBaseUrl] = useState<string>("https://api.openai.com/v1");
@@ -401,6 +406,7 @@ export function AgentReplayLabView() {
         startTs,
         endTs,
         warmupBars: 10,
+        availabilityMode,
         driverMode,
         triggerMode,
         decisionStrideBars: parsedStride,
@@ -739,6 +745,21 @@ export function AgentReplayLabView() {
                 <option value="LIMIT">{ar.entryTypes.LIMIT}</option>
                 <option value="POST_ONLY">{ar.entryTypes.POST_ONLY}</option>
                 <option value="STOP_MARKET">{ar.entryTypes.STOP_MARKET}</option>
+              </select>
+            </label>
+
+            <label className="research-field">
+              <span className="research-field-label">{ep.availabilityModeLabel}</span>
+              <select
+                className="compact-input"
+                data-testid="agent-availability-mode-select"
+                value={availabilityMode}
+                onChange={(e) =>
+                  setAvailabilityMode(e.target.value as BacktestAvailabilityMode)
+                }
+              >
+                <option value="event_clock">{ep.availabilityModes.event_clock}</option>
+                <option value="strict_pit">{ep.availabilityModes.strict_pit}</option>
               </select>
             </label>
 
@@ -1200,6 +1221,34 @@ export function AgentReplayLabView() {
                   {formatReplayWindowUtc(activeSession.startTs, activeSession.endTs)}
                 </strong>
               </span>
+              {(() => {
+                const effMode =
+                  activeSession.availabilityMode ??
+                  selectedRun?.report.availabilityMode ??
+                  mc?.availabilityMode;
+                const effAssumption =
+                  activeSession.availabilityAssumption ??
+                  selectedRun?.report.availabilityAssumption ??
+                  mc?.availabilityAssumption;
+                if (!effMode && !effAssumption) return null;
+                return (
+                  <span
+                    className="agent-session-meta-item"
+                    data-testid="agent-availability-info"
+                  >
+                    <span>{ep.availabilityModeLabel}:</span>
+                    <strong className="agent-session-meta-value">
+                      {effMode ? ep.availabilityModes[effMode] : "—"}
+                    </strong>
+                    {effAssumption ? (
+                      <span>
+                        {" · "}
+                        {ep.availabilityAssumptionLabel}: {effAssumption}
+                      </span>
+                    ) : null}
+                  </span>
+                );
+              })()}
             </div>
           )}
 

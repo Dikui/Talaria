@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, FlaskConical, Play, Plus, Square, Trash2 } from "lucide-react";
 import {
   assertDecimalStr,
+  DEFAULT_BACKTEST_AVAILABILITY_MODE,
   MAX_RESEARCH_PARAMETER_SETS,
   TIMEFRAMES,
+  type BacktestAvailabilityMode,
   type BacktestEquityPoint,
   type BacktestJobRecord,
   type BacktestReport,
@@ -517,6 +519,9 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
   const [btSlPct, setBtSlPct] = useState("2");
   const [btTpRr, setBtTpRr] = useState("2");
   const [btSlipBps, setBtSlipBps] = useState("5");
+  const [btAvailabilityMode, setBtAvailabilityMode] = useState<BacktestAvailabilityMode>(
+    DEFAULT_BACKTEST_AVAILABILITY_MODE,
+  );
   const [btEnableValidation, setBtEnableValidation] = useState(false);
   const [activeBtJob, setActiveBtJob] = useState<BacktestJobRecord | null>(null);
   const [btSubmitting, setBtSubmitting] = useState(false);
@@ -585,6 +590,7 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
       startTs,
       endTs,
       warmupBars: 10,
+      availabilityMode: btAvailabilityMode,
       slippageModel: {
         mode: "fixed_bps",
         fixedBps: slipBpsDec,
@@ -1098,6 +1104,19 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                   onChange={(e) => setBtSlipBps(e.target.value)}
                 />
               </label>
+              <label className="research-field">
+                <span className="research-field-label">{ep.availabilityModeLabel}</span>
+                <select
+                  data-testid="backtest-availability-mode-select"
+                  value={btAvailabilityMode}
+                  onChange={(e) =>
+                    setBtAvailabilityMode(e.target.value as BacktestAvailabilityMode)
+                  }
+                >
+                  <option value="event_clock">{ep.availabilityModes.event_clock}</option>
+                  <option value="strict_pit">{ep.availabilityModes.strict_pit}</option>
+                </select>
+              </label>
             </div>
             <label className="mono-small" style={{ display: "flex", gap: 6, alignItems: "center" }}>
               <input
@@ -1169,6 +1188,19 @@ export function ResearchPanel({ compactHeader = false }: ResearchPanelProps = {}
                     {formatReadableDecimal(btReport.validation.neighborhoodFlatness.flatnessScore, 3)}{" "}
                     · {t.researchBacktestMetrics.lookAhead}:{" "}
                     {btReport.validation.lookAheadAuditPassed ? t.passLabel : t.failLabel}
+                  </div>
+                )}
+                {(btReport.availabilityMode || btReport.availabilityAssumption) && (
+                  <div data-testid="backtest-availability-info">
+                    {ep.availabilityModeLabel}:{" "}
+                    <strong>
+                      {btReport.availabilityMode
+                        ? ep.availabilityModes[btReport.availabilityMode]
+                        : "—"}
+                    </strong>
+                    {btReport.availabilityAssumption
+                      ? ` · ${ep.availabilityAssumptionLabel}: ${btReport.availabilityAssumption}`
+                      : ""}
                   </div>
                 )}
               </div>

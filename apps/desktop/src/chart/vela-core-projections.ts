@@ -1600,12 +1600,14 @@ export function projectOverlaysForBarReplayCursor(
       : cursorTs;
   const result: ChartOverlay[] = [];
   for (const overlay of overlays) {
-    if (
-      (overlay.source === "HUMAN" || overlay.source === "AI") &&
-      Number.isFinite(overlay.createdTs) &&
-      overlay.createdTs > pitCutoffTs
-    ) {
-      continue;
+    if (overlay.source === "HUMAN" || overlay.source === "AI") {
+      if (!Number.isFinite(overlay.createdTs) || overlay.createdTs > pitCutoffTs) {
+        continue;
+      }
+      const effectiveUpdatedTs = overlay.updatedTs ?? overlay.createdTs;
+      if (!Number.isFinite(effectiveUpdatedTs) || effectiveUpdatedTs > pitCutoffTs) {
+        continue;
+      }
     }
     const confirmTs = resolveOverlayConfirmTs(overlay, options, closedBarTimes, closedIndexByTs);
     if (confirmTs !== null && confirmTs > cursorTs) {

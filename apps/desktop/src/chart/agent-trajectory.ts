@@ -193,6 +193,26 @@ export function resolveConclusionTimestamp(conclusion: AnalysisConclusion): numb
 }
 
 /**
+ * Checks whether a conclusion is causally visible at `cutoffTs`.
+ * Requires BOTH formation time (`createdTs`) and referenced anchor (`cutoffTs ?? createdTs`)
+ * to be finite and `<= cutoffTs`, preventing a conclusion recorded at T3 referencing T1 from
+ * leaking into a replay at T2.
+ */
+export function isConclusionVisibleAtCutoff(
+  conclusion: AnalysisConclusion,
+  cutoffTs: number,
+): boolean {
+  if (!Number.isFinite(conclusion.createdTs) || conclusion.createdTs > cutoffTs) {
+    return false;
+  }
+  const anchorTs = conclusion.cutoffTs ?? conclusion.createdTs;
+  if (!Number.isFinite(anchorTs) || anchorTs > cutoffTs) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Classifies an `AnalysisConclusion` into one of the 4 priority-ordered
  * `agent_trajectory` mark groups: `trade` > `gate` > `setup` > `noise`.
  */
@@ -335,7 +355,7 @@ export function filterTrajectoryConclusionsForInstrument(
     if (instrumentId && !c.instrumentIds.includes(instrumentId)) {
       return false;
     }
-    if (effectiveCutoff !== null && resolveConclusionTimestamp(c) > effectiveCutoff) {
+    if (effectiveCutoff !== null && !isConclusionVisibleAtCutoff(c, effectiveCutoff)) {
       return false;
     }
     return true;
@@ -527,7 +547,7 @@ export function buildGhostSetupDrawing(
   if (
     typeof options.cutoffTs === "number" &&
     Number.isFinite(options.cutoffTs) &&
-    startTs > options.cutoffTs
+    !isConclusionVisibleAtCutoff(conclusion, options.cutoffTs)
   ) {
     return null;
   }
@@ -589,7 +609,7 @@ export function buildGhostSetupPriceLines(
   if (
     typeof options.cutoffTs === "number" &&
     Number.isFinite(options.cutoffTs) &&
-    startTs > options.cutoffTs
+    !isConclusionVisibleAtCutoff(conclusion, options.cutoffTs)
   ) {
     return [];
   }

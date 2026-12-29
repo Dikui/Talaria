@@ -207,6 +207,8 @@ export interface VelaWorkbenchHostProps {
   readonly onRegisterWakeupOpener?: (openFn: () => void) => () => void;
   readonly onRegisterReplayExiter?: (exitFn: () => Promise<void>) => () => void;
   readonly onBarReplayStateChange?: (active: boolean) => void;
+  readonly onSnapshotReplayPhaseChange?: (phase: "idle" | "entering" | "active" | "exiting") => void;
+  readonly onReplayExitFailed?: (message: string) => void;
   readonly onChartFullscreenChange?: (isFullscreen: boolean) => void;
   readonly isNarrowViewport?: boolean;
   readonly onAlertsUnreadCountChange?: (count: number) => void;
@@ -358,6 +360,8 @@ export function VelaWorkbenchHost({
   onRegisterWakeupOpener,
   onRegisterReplayExiter,
   onBarReplayStateChange,
+  onSnapshotReplayPhaseChange,
+  onReplayExitFailed,
   onChartFullscreenChange,
   isNarrowViewport = false,
   onAlertsUnreadCountChange,
@@ -400,6 +404,10 @@ export function VelaWorkbenchHost({
   onAlertsUnreadCountChangeRef.current = onAlertsUnreadCountChange;
   const onActiveBarsLoadedRef = useRef(onActiveBarsLoaded);
   onActiveBarsLoadedRef.current = onActiveBarsLoaded;
+  const onSnapshotReplayPhaseChangeRef = useRef(onSnapshotReplayPhaseChange);
+  onSnapshotReplayPhaseChangeRef.current = onSnapshotReplayPhaseChange;
+  const onReplayExitFailedRef = useRef(onReplayExitFailed);
+  onReplayExitFailedRef.current = onReplayExitFailed;
   const scheduleBackfillReloadRef = useRef<
     ((instrumentId: string, timeframe: Timeframe, delayMs?: number) => void) | null
   >(null);
@@ -1687,6 +1695,9 @@ export function VelaWorkbenchHost({
       onSnapshotReplayChange: (nextState) => {
         snapshotReplayStateRef.current = nextState;
         setSnapshotReplayState(nextState);
+        onSnapshotReplayPhaseChangeRef.current?.(
+          nextState.phase ?? (nextState.active ? "active" : "idle"),
+        );
         refreshReplaySnapshot();
       },
       onWorkspaceReplayBlocked: () => {
@@ -2251,7 +2262,13 @@ export function VelaWorkbenchHost({
         current.phase === "exiting" ||
         current.snapshotId !== null
       ) {
-        void bridge.exitSnapshotReplay().catch(() => {});
+        void bridge.exitSnapshotReplay().catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          onReplayExitFailedRef.current?.(msg);
+          if (!cancelled) {
+            workspaceRef.current?.toast?.(msg, "error");
+          }
+        });
       }
     }
 
@@ -2293,8 +2310,18 @@ export function VelaWorkbenchHost({
         return cur;
       }
     }
+    const backtestReplay = workbenchCtx?.activeBacktestReplay;
+    if (backtestReplay && Number.isFinite(backtestReplay.endTs)) {
+      return backtestReplay.endTs;
+    }
     return null;
-  }, [replayState.active, replayState.cursorTime, snapshotReplayState.active, snapshotReplayState.snapshot]);
+  }, [
+    replayState.active,
+    replayState.cursorTime,
+    snapshotReplayState.active,
+    snapshotReplayState.snapshot,
+    workbenchCtx?.activeBacktestReplay,
+  ]);
 
   const scopedTrajectoryConclusions = useMemo(
     () =>
@@ -2605,7 +2632,15 @@ export function VelaWorkbenchHost({
   }, [bridgeVersion, pendingTrajectoryFocus, trajectoryPrefs, updateTrajectoryPrefs]);
 
   const handleExitSnapshotReplay = useCallback(async () => {
-    await bridgeRef.current?.exitSnapshotReplay();
+    try {
+      await bridgeRef.current?.exitSnapshotReplay();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onReplayExitFailedRef.current?.(msg);
+      workspaceRef.current?.toast?.(msg, "error");
+      refreshReplaySnapshot();
+      return;
+    }
     refreshReplaySnapshot();
     if (onExitSnapshotReplayRef.current) {
       onExitSnapshotReplayRef.current();
@@ -3518,13 +3553,19 @@ export function VelaWorkbenchHost({
             cells[0] ??
             null;
           if (!hudCell) return null;
+          const backtestReplay = workbenchCtx?.activeBacktestReplay ?? null;
           const hudInstrumentId = snapshotReplayState.active
             ? (snapshotReplayState.snapshot?.instrumentId ?? "")
-            : activeInstrumentId;
+            : backtestReplay
+              ? backtestReplay.instrumentId
+              : activeInstrumentId;
           const hudCutoffTs = snapshotReplayState.active
             ? (snapshotReplayState.snapshot?.cutoffTs ?? null)
-            : null;
+            : activeReplayCutoffTs;
           if (snapshotReplayState.active && (!hudInstrumentId || hudCutoffTs === null)) {
+            return null;
+          }
+          if (backtestReplay && (!hudInstrumentId || hudCutoffTs === null)) {
             return null;
           }
           const regimePlugin = effectivePlugins.find(

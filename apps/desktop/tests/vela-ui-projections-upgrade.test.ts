@@ -3248,15 +3248,12 @@ describe("vela-ui-projections-upgrade", () => {
       }),
     });
 
+    // Case 1a: 1h native bar replay (no setTicks / no synthetic forming bar) -> switch to 2h at t2 cutoff,
+    // and verify stepUpdate() advances whole native bar t3 with unmodified volume 100.
     await h1.chart.replay.start({ from: T0 + 2 * H });
-    h1.chart.replay.setTicks((bar) => [
-      { price: bar.open, volume: 0 },
-      { price: bar.close, volume: bar.volume },
-    ]);
-    h1.chart.replay.stepUpdate(); // t3 forming bar with volume 0
-    await new Promise((r) => setTimeout(r, 15));
-    expect(h1.chart.bars()).toHaveLength(4);
-    expect(h1.chart.bars()[3]!.volume).toBe(0);
+    expect("setTicks" in h1.chart.replay).toBe(false);
+    expect(h1.chart.bars()).toHaveLength(3);
+    expect(h1.chart.bars()[2]!.volume).toBe(100);
 
     computeCalls1.length = 0;
     cell1.timeframe = "120";
@@ -3272,6 +3269,15 @@ describe("vela-ui-projections-upgrade", () => {
     }
     const sigHandle1 = h1.chart.indicators().find((i) => i.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
     expect(sigHandle1 ? (h1.getLatestModel(sigHandle1.id)?.labels ?? []) : []).toHaveLength(0);
+
+    // Stepping 1h replay uses native bars only (no tick volume splitting)
+    cell1.timeframe = "60";
+    await h1.chart.setMarket({ timeframe: "60" });
+    await new Promise((r) => setTimeout(r, 15));
+    h1.chart.replay.stepUpdate();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h1.chart.bars()).toHaveLength(4);
+    expect(h1.chart.bars()[3]!.volume).toBe(100);
 
     bridge1.detach();
     h1.dispose();

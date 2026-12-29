@@ -985,6 +985,12 @@ export interface WorkbenchMessages {
     readonly takeProfitRRLabel: string;
     readonly slippageBpsLabel: string;
     readonly enableValidationLabel: string;
+    readonly availabilityModeLabel: string;
+    readonly availabilityAssumptionLabel: string;
+    readonly availabilityModes: {
+      readonly event_clock: string;
+      readonly strict_pit: string;
+    };
   };
   readonly benchmarkUi: {
     readonly workspaces: {
@@ -3134,6 +3140,12 @@ const ZH_CN_MESSAGES: WorkbenchMessages = {
     takeProfitRRLabel: "止盈 R:R",
     slippageBpsLabel: "基础滑点 (bps)",
     enableValidationLabel: "启用样本外 + 隔离期 + 步进 + 平坦度检验",
+    availabilityModeLabel: "可见时间模式",
+    availabilityAssumptionLabel: "口径假设",
+    availabilityModes: {
+      event_clock: "事件时钟 (event_clock)",
+      strict_pit: "严格 PIT (strict_pit)",
+    },
   },
   benchmarkUi: {
     workspaces: {
@@ -5505,6 +5517,12 @@ const EN_MESSAGES: WorkbenchMessages = {
     takeProfitRRLabel: "Take-Profit R:R",
     slippageBpsLabel: "Fixed Slippage (bps)",
     enableValidationLabel: "OOS + Embargo + Walk-Forward + Flatness",
+    availabilityModeLabel: "Availability Mode",
+    availabilityAssumptionLabel: "Assumption",
+    availabilityModes: {
+      event_clock: "Event Clock (event_clock)",
+      strict_pit: "Strict PIT (strict_pit)",
+    },
   },
   benchmarkUi: {
     workspaces: {
