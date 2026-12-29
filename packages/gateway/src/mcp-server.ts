@@ -71,6 +71,7 @@ import {
 import { registerMcpResourcesAndPrompts } from "./mcp-resources-prompts.js";
 import {
   GatewayError,
+  isLeakyAnonymizedAlias,
   type GatewayCallerContext,
   type PermissionGateway,
 } from "./permission-gateway.js";
@@ -212,7 +213,9 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
       "timeOffsetMs must be non-zero when anonymization is enabled",
     );
   }
-  const alias = anonymizeCfg?.aliasSymbol ?? "ASSET-A";
+  const rawAlias = anonymizeCfg?.aliasSymbol ?? "ASSET-A";
+  const realInstrumentId = record.instrumentId;
+  const alias = isLeakyAnonymizedAlias(rawAlias, realInstrumentId) ? "ASSET-A" : rawAlias;
   const derivedTimeShift = ANONYMIZED_EPOCH_MS - record.startTs;
   const effectiveTimeShiftMs =
     anonymizeCfg?.timeOffsetMs !== undefined
@@ -229,7 +232,6 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
   }
 
   const shiftTs = (ts: number): number => Math.max(0, ts + effectiveTimeShiftMs);
-  const realInstrumentId = record.instrumentId;
 
   const redactTraces = (traces: AgentReplaySessionRecord["activeRunTraces"]) =>
     traces.map((tr) => ({
@@ -405,42 +407,68 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
       }
     : undefined;
 
-  const {
-    pluginParams: _omittedPluginParams,
-    indicatorConditions: _omittedIndicatorConditions,
-    extraSignalPlugins: rawExtraSignalPlugins,
-    takeProfitTargets: rawTakeProfitTargets,
-    pluginId: rawPluginId,
-    signalName: rawSignalName,
-    ...safeStrategyRest
-  } = record.request.strategy;
+  const rawStrategy = record.request.strategy;
   const redactedStrategy: AgentReplaySessionRecord["request"]["strategy"] = {
-    ...safeStrategyRest,
-    ...(rawPluginId !== undefined
-      ? { pluginId: scrubAnonymizedText(rawPluginId, realInstrumentId, alias) }
+    ...(rawStrategy.directionFilter !== undefined
+      ? { directionFilter: rawStrategy.directionFilter }
       : {}),
-    ...(rawSignalName !== undefined
-      ? { signalName: scrubAnonymizedText(rawSignalName, realInstrumentId, alias) }
+    ...(rawStrategy.stopLossAtrMultiplier !== undefined
+      ? { stopLossAtrMultiplier: rawStrategy.stopLossAtrMultiplier }
       : {}),
-    ...(rawExtraSignalPlugins !== undefined
+    ...(rawStrategy.fixedStopLossPct !== undefined
+      ? { fixedStopLossPct: rawStrategy.fixedStopLossPct }
+      : {}),
+    ...(rawStrategy.takeProfitRR !== undefined
+      ? { takeProfitRR: rawStrategy.takeProfitRR }
+      : {}),
+    ...(rawStrategy.takeProfitTargets !== undefined
       ? {
-          extraSignalPlugins: rawExtraSignalPlugins.map((entry) => ({
-            pluginId: scrubAnonymizedText(entry.pluginId, realInstrumentId, alias),
-            ...(entry.signalName !== undefined
-              ? { signalName: scrubAnonymizedText(entry.signalName, realInstrumentId, alias) }
-              : {}),
-          })),
-        }
-      : {}),
-    ...(rawTakeProfitTargets !== undefined
-      ? {
-          takeProfitTargets: rawTakeProfitTargets.map((target) => ({
-            ...target,
+          takeProfitTargets: rawStrategy.takeProfitTargets.map((target) => ({
+            rrMultiple: target.rrMultiple,
+            ratioPct: target.ratioPct,
             ...(target.label !== undefined
               ? { label: scrubAnonymizedText(target.label, realInstrumentId, alias) }
               : {}),
           })),
         }
+      : {}),
+    ...(rawStrategy.trailingStop !== undefined
+      ? {
+          trailingStop: {
+            enabled: rawStrategy.trailingStop.enabled,
+            ...(rawStrategy.trailingStop.activationR !== undefined
+              ? { activationR: rawStrategy.trailingStop.activationR }
+              : {}),
+            ...(rawStrategy.trailingStop.callbackPct !== undefined
+              ? { callbackPct: rawStrategy.trailingStop.callbackPct }
+              : {}),
+            ...(rawStrategy.trailingStop.stepPct !== undefined
+              ? { stepPct: rawStrategy.trailingStop.stepPct }
+              : {}),
+          },
+        }
+      : {}),
+    ...(rawStrategy.maxHoldingMs !== undefined
+      ? { maxHoldingMs: rawStrategy.maxHoldingMs }
+      : {}),
+    ...(rawStrategy.sizingMode !== undefined &&
+    rawStrategy.sizingMode !== "fixed_qty" &&
+    rawStrategy.sizingMode !== "fixed_notional"
+      ? { sizingMode: rawStrategy.sizingMode }
+      : {}),
+    ...(rawStrategy.rUnitPct !== undefined ? { rUnitPct: rawStrategy.rUnitPct } : {}),
+    ...(rawStrategy.leverage !== undefined ? { leverage: rawStrategy.leverage } : {}),
+    ...(rawStrategy.marginMode !== undefined ? { marginMode: rawStrategy.marginMode } : {}),
+    ...(rawStrategy.entryType !== undefined ? { entryType: rawStrategy.entryType } : {}),
+    ...(rawStrategy.limitOffsetBps !== undefined
+      ? { limitOffsetBps: rawStrategy.limitOffsetBps }
+      : {}),
+    ...(rawStrategy.probeRatio !== undefined ? { probeRatio: rawStrategy.probeRatio } : {}),
+    ...(rawStrategy.maxConsecutiveLosses !== undefined
+      ? { maxConsecutiveLosses: rawStrategy.maxConsecutiveLosses }
+      : {}),
+    ...(rawStrategy.consecutiveLossCooldownBars !== undefined
+      ? { consecutiveLossCooldownBars: rawStrategy.consecutiveLossCooldownBars }
       : {}),
   };
 

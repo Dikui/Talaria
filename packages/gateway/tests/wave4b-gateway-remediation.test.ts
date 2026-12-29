@@ -244,7 +244,8 @@ describe("Wave 4B gateway remediation", () => {
       gateway.reviewDraft(HUMAN_CTX, draft.draftId, { decision: "APPROVED" }),
     ).rejects.toMatchObject({ code: "NO_MARKET_PRICE", statusCode: 422 });
 
-    // 5. Strictly newer bar_close quote with drift -> DRAFT_STALE (proving diff check ran)
+    // 5. Strictly newer closed bar_close quote with drift -> DRAFT_STALE (proving diff check ran)
+    env.setClock(getClock() + 60_000);
     quoteSpy.mockReturnValue({
       instrumentId: "BTC-USDT-PERP",
       price: "51000",
@@ -326,8 +327,9 @@ describe("Wave 4B gateway remediation", () => {
 
     expect(redacted.request.strategy.pluginParams).toBeUndefined();
     expect(redacted.request.strategy.indicatorConditions).toBeUndefined();
-    expect(redacted.request.strategy.extraSignalPlugins?.[0]?.pluginParams).toBeUndefined();
-    expect(redacted.request.strategy.extraSignalPlugins?.[0]?.signalName).toBe("bos_long");
+    expect(redacted.request.strategy.extraSignalPlugins).toBeUndefined();
+    expect(redacted.request.strategy.pluginId).toBeUndefined();
+    expect(redacted.request.strategy.signalName).toBeUndefined();
     expect(text).not.toContain("BINANCE:BTCUSDT");
     expect(text).not.toContain("1800000000000");
     expect(redacted.startTs).not.toBe(ANONYMIZED_EPOCH_MS);

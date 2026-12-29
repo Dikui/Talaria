@@ -1654,7 +1654,7 @@ export async function screenInstrumentsForGateway(
                 limitBars: lookbackBars,
                 includeDerivatives: true,
                 persistOverlays: false,
-                strictCutoff: analysisMode === "BACKTEST",
+                strictCutoff: true,
                 includeClimate: false,
                 pluginIds: endBarPluginsToBackstep,
               },

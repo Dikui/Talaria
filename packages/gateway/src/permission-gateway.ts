@@ -90,6 +90,7 @@ import {
   type DecimalStr,
   type DecisionTrace,
   type DeleteArchivedDatasetResult,
+  type DeterministicCorePort,
   type DerivativeKind,
   type DerivativeRecord,
   type DownloadJob,
@@ -507,9 +508,94 @@ const HistoricalScanRequestSchema = z.object({
 const HumanOverlayPatchSchema = z.object({
   title: z.string().trim().min(1).optional(),
   geometry: ChartOverlayGeometrySchema.optional(),
-  newOverlayId: z.string().min(1).optional(),
   editedTs: z.number().int().nonnegative().optional(),
 });
+
+const KNOWN_QUOTE_SUFFIXES = [
+  "USDT",
+  "USDC",
+  "FDUSD",
+  "BUSD",
+  "USD",
+  "EUR",
+  "PERP",
+  "SWAP",
+] as const;
+
+function normalizeAliasToken(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+export function isLeakyAnonymizedAlias(
+  aliasSymbol: string,
+  realInstrumentId: string,
+): boolean {
+  const normAlias = normalizeAliasToken(aliasSymbol);
+  if (normAlias.length === 0) {
+    return true;
+  }
+  const normFull = normalizeAliasToken(realInstrumentId);
+  if (normFull.length > 0 && (normAlias === normFull || normAlias.includes(normFull))) {
+    return true;
+  }
+  const colonIdx = realInstrumentId.indexOf(":");
+  const symbolPart = colonIdx >= 0 ? realInstrumentId.slice(colonIdx + 1) : realInstrumentId;
+  const normSymbol = normalizeAliasToken(symbolPart);
+  if (normSymbol.length > 0 && (normAlias === normSymbol || normAlias.includes(normSymbol))) {
+    return true;
+  }
+  const parts = symbolPart.split(/[-_/]/).filter((p) => p.length > 0);
+  if (parts.length >= 2) {
+    const base = normalizeAliasToken(parts[0]!);
+    const quote = normalizeAliasToken(parts[1]!);
+    const pair = `${base}${quote}`;
+    if (pair.length > 0 && (normAlias === pair || normAlias.includes(pair))) {
+      return true;
+    }
+    if (
+      base.length > 0 &&
+      (normAlias === base || (base.length >= 2 && normAlias.includes(base)))
+    ) {
+      return true;
+    }
+  } else if (parts.length === 1) {
+    let stripped = parts[0]!.toUpperCase();
+    for (const suffix of KNOWN_QUOTE_SUFFIXES) {
+      if (stripped.endsWith(suffix) && stripped.length - suffix.length >= 2) {
+        stripped = stripped.slice(0, -suffix.length);
+      }
+    }
+    const normBase = normalizeAliasToken(stripped);
+    if (
+      normBase.length > 0 &&
+      (normAlias === normBase || (normBase.length >= 2 && normAlias.includes(normBase)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function areLineageChainsEqual(
+  a: ChartOverlay["lineage"],
+  b: ChartOverlay["lineage"],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.parentOverlayId !== right.parentOverlayId ||
+      left.rootOverlayId !== right.rootOverlayId ||
+      left.previousSource !== right.previousSource ||
+      left.editedBy !== right.editedBy ||
+      left.editedTs !== right.editedTs
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
 
 const AiOverlayPatchSchema = z.object({
   title: z.string().trim().min(1).optional(),
@@ -1625,11 +1711,18 @@ export class PermissionGateway {
     }
     try {
       const pluginContext = this.resolveSnapshotPluginContext(parsedFreezeOptions?.data);
-      const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
-        parsedOptions.data,
-        parsedReason.data,
-        { pluginContext },
-      );
+      const corePort: DeterministicCorePort = this.core;
+      const snapshot = corePort.freezeEvidenceSnapshot
+        ? await corePort.freezeEvidenceSnapshot(
+            parsedOptions.data,
+            parsedReason.data,
+            { ...parsedFreezeOptions?.data, pluginContext },
+          )
+        : await this.dataFoundation.freezeEvidenceSnapshot(
+            parsedOptions.data,
+            parsedReason.data,
+            { pluginContext },
+          );
       this.recordAudit(
         ctx,
         "snapshot.read",
@@ -2494,7 +2587,7 @@ export class PermissionGateway {
   async editOverlayAsHuman(
     ctx: GatewayCallerContext,
     overlayId: string,
-    patch: Omit<HumanOverlayEditPatch, "editedBy" | "editedTs"> & {
+    patch: Omit<HumanOverlayEditPatch, "editedBy" | "editedTs" | "newOverlayId"> & {
       readonly editedTs?: number;
     },
   ): Promise<ChartOverlay> {
@@ -2510,13 +2603,31 @@ export class PermissionGateway {
         `Principal ${ctx.principal} is not permitted to perform human overlay edits`,
       );
     }
+    if (
+      patch &&
+      typeof patch === "object" &&
+      "newOverlayId" in patch &&
+      (patch as Record<string, unknown>).newOverlayId !== undefined
+    ) {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "Client-supplied newOverlayId is forbidden for human overlay edits",
+      );
+    }
     const parsedPatch = HumanOverlayPatchSchema.safeParse(patch);
     if (!parsedPatch.success) {
       this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, parsedPatch.error.message);
     }
     try {
+      // SCRIPT/AI originals are governed separately via deactivateOverlay/clearAiOutputs (ADR-0009),
+      // which return impactedAlertRules; human edits derive a server-assigned HUMAN fork ID.
       const saved = await this.core.editOverlayAsHuman(overlayId, {
-        ...parsedPatch.data,
+        ...(parsedPatch.data.title !== undefined ? { title: parsedPatch.data.title } : {}),
+        ...(parsedPatch.data.geometry !== undefined ? { geometry: parsedPatch.data.geometry } : {}),
         editedBy: ctx.actorId,
         editedTs: parsedPatch.data.editedTs ?? this.now(),
       });
@@ -3481,6 +3592,15 @@ export class PermissionGateway {
     snapRef: string | null,
   ): void {
     if (overlay.lineage.length === 0) {
+      return;
+    }
+    const existing = this.core.getOverlay?.(overlay.overlayId);
+    if (
+      existing &&
+      existing.source === overlay.source &&
+      areLineageChainsEqual(overlay.lineage, existing.lineage)
+    ) {
+      // Preserve read-only cross-source provenance created by editOverlayAsHuman on same-source updates.
       return;
     }
     const visited = new Set<string>();
@@ -6764,31 +6884,24 @@ export class PermissionGateway {
     const maxQuoteAgeMs = Math.max(2 * 60_000, timeframeToMs(timeframe) * 2);
     const quote = this.core.executionSeam.getLatestIndependentQuote?.(instrumentId);
     if (quote && quote.tsAvailable >= 0) {
-      const quoteAgeMs = asOfTs - quote.tsAvailable;
-      const isFresh = quoteAgeMs >= 0 && quoteAgeMs <= maxQuoteAgeMs;
-      let isNewerThanSnapshot = true;
+      const receptionAgeMs = asOfTs - quote.tsAvailable;
+      const isReceptionFresh = receptionAgeMs >= 0 && receptionAgeMs <= maxQuoteAgeMs;
+      let isEventFresh = false;
+      let isNewerThanSnapshot = false;
       if (quote.source === "bar_close") {
-        if (
-          snapshotCutoffTs !== undefined &&
-          (quote.tsEvent === undefined || quote.timeframe === undefined)
-        ) {
-          // Fail closed when bar-derived quote lacks bar-close identity.
-          isNewerThanSnapshot = false;
-        } else if (
-          snapshotCutoffTs !== undefined &&
-          quote.tsEvent !== undefined &&
-          quote.timeframe !== undefined
-        ) {
-          isNewerThanSnapshot = barCloseTs(quote.tsEvent, quote.timeframe) > snapshotCutoffTs;
+        if (quote.tsEvent !== undefined && quote.tsEvent >= 0 && quote.timeframe !== undefined) {
+          const quoteCloseTs = barCloseTs(quote.tsEvent, quote.timeframe);
+          const maxBarQuoteAgeMs = Math.max(2 * 60_000, timeframeToMs(quote.timeframe) * 2);
+          const eventAgeMs = asOfTs - quoteCloseTs;
+          isEventFresh = eventAgeMs >= 0 && eventAgeMs <= maxBarQuoteAgeMs;
+          isNewerThanSnapshot = snapshotCutoffTs === undefined || quoteCloseTs > snapshotCutoffTs;
         }
-      } else if (
-        snapshotCutoffTs !== undefined &&
-        quote.tsEvent !== undefined &&
-        quote.timeframe !== undefined
-      ) {
-        isNewerThanSnapshot = barCloseTs(quote.tsEvent, quote.timeframe) > snapshotCutoffTs;
+      } else if (quote.tsEvent !== undefined && quote.tsEvent >= 0) {
+        const eventAgeMs = asOfTs - quote.tsEvent;
+        isEventFresh = eventAgeMs >= 0 && eventAgeMs <= maxQuoteAgeMs;
+        isNewerThanSnapshot = snapshotCutoffTs === undefined || quote.tsEvent > snapshotCutoffTs;
       }
-      if (isFresh && isNewerThanSnapshot) {
+      if (isReceptionFresh && isEventFresh && isNewerThanSnapshot) {
         try {
           if (new Decimal(quote.price).gt(0)) {
             return quote.price;
@@ -6808,14 +6921,21 @@ export class PermissionGateway {
           includeDerivatives: false,
         });
         const bar = pit.bars.at(-1);
-        if (!bar) continue;
+        if (!bar || !bar.isClosed || bar.tsEvent < 0 || bar.tsAvailable < 0) continue;
         const barEndTs = barCloseTs(bar.tsEvent, tf);
         const maxBarAgeMs = Math.max(2 * 60_000, timeframeToMs(tf) * 2);
         const isStrictlyNewerThanSnapshot =
           snapshotCutoffTs === undefined || barEndTs > snapshotCutoffTs;
-        const barAgeMs = asOfTs - bar.tsAvailable;
-        const isFresh = bar.tsAvailable >= 0 && barAgeMs >= 0 && barAgeMs <= maxBarAgeMs;
-        if (isStrictlyNewerThanSnapshot && isFresh && new Decimal(bar.close).gt(0)) {
+        const receptionAgeMs = asOfTs - bar.tsAvailable;
+        const eventAgeMs = asOfTs - barEndTs;
+        const isReceptionFresh = receptionAgeMs >= 0 && receptionAgeMs <= maxBarAgeMs;
+        const isEventFresh = eventAgeMs >= 0 && eventAgeMs <= maxBarAgeMs;
+        if (
+          isStrictlyNewerThanSnapshot &&
+          isReceptionFresh &&
+          isEventFresh &&
+          new Decimal(bar.close).gt(0)
+        ) {
           return bar.close;
         }
       } catch {
@@ -7529,6 +7649,20 @@ export class PermissionGateway {
         "UNKNOWN_INSTRUMENT",
         404,
         `Unknown instrumentId: ${parsed.data.instrumentId}`,
+      );
+    }
+    if (
+      parsed.data.anonymize?.enabled &&
+      parsed.data.anonymize.aliasSymbol !== undefined &&
+      isLeakyAnonymizedAlias(parsed.data.anonymize.aliasSymbol, parsed.data.instrumentId)
+    ) {
+      this.denyGate(
+        ctx,
+        "research.backtest",
+        resource,
+        "INVALID_ANONYMIZATION",
+        400,
+        `anonymize.aliasSymbol '${parsed.data.anonymize.aliasSymbol}' leaks real instrument identity`,
       );
     }
 
