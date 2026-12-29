@@ -529,7 +529,7 @@ describe("Tiered Data Storage & Venue Capabilities E2E Acceptance (Ticket 04)", 
       const res = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${daemon.descriptor.tokens.RESEARCH_SCRIPT}`,
+          authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
           "content-type": "application/json",
         },
         body: JSON.stringify(body),

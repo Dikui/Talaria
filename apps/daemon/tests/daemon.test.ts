@@ -87,7 +87,7 @@ describe("TalariaDaemon", () => {
     const scanRes = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${daemon.descriptor.tokens.RESEARCH_SCRIPT}`,
+        authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
@@ -163,7 +163,7 @@ describe("TalariaDaemon", () => {
     const scanRes = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${daemon.descriptor.tokens.RESEARCH_SCRIPT}`,
+        authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
@@ -535,7 +535,7 @@ describe("TalariaDaemon", () => {
     const scanRes = await fetch(`${daemon.descriptor.baseUrl}/api/research/scan`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${daemon.descriptor.tokens.RESEARCH_SCRIPT}`,
+        authorization: `Bearer ${daemon.descriptor.tokens.EXTERNAL_AGENT}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
