@@ -1845,6 +1845,19 @@ export class PermissionGateway {
         "strictCutoff must be a boolean",
       );
     }
+    if (
+      params.options?.includeClimate !== undefined &&
+      typeof params.options.includeClimate !== "boolean"
+    ) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "includeClimate must be a boolean",
+      );
+    }
     try {
       const persistOverlays = params.options?.persistOverlays === true;
       const sanitizedOptions: ChartStateOptions = {
@@ -1854,6 +1867,9 @@ export class PermissionGateway {
           : {}),
         ...(params.options?.strictCutoff !== undefined
           ? { strictCutoff: params.options.strictCutoff }
+          : {}),
+        ...(params.options?.includeClimate !== undefined
+          ? { includeClimate: params.options.includeClimate }
           : {}),
         persistOverlays,
       };
@@ -2371,6 +2387,7 @@ export class PermissionGateway {
           JSON.stringify(existing.geometry) !== JSON.stringify(parsed.data.geometry)) {
         this.denyGate(ctx, "overlay.write", resource, "BAD_REQUEST", 400, "Create a new overlay for changed anchors", snapRef);
       }
+      this.assertLineageSourceIsolation(ctx, parsed.data, snapRef);
       const { instrument, snapshot } = await this.requireInstrumentAndSnapshot(
         ctx,
         "overlay.write",
@@ -2445,6 +2462,7 @@ export class PermissionGateway {
         snapRef,
       );
     }
+    this.assertLineageSourceIsolation(ctx, parsed.data, snapRef);
     try {
       const saved = await this.core.upsertOverlay(parsed.data, ctx.actorId);
       this.recordAudit(
@@ -2674,26 +2692,7 @@ export class PermissionGateway {
         ctx.principal === "EXTERNAL_AGENT" ? ["AI"] : undefined,
         reason,
       );
-      const impactedAlertRules: ImpactedOverlayAlert[] =
-        deactivated.source === "AI"
-          ? (
-              await this.core.listAlertRules(deactivated.instrumentId, {
-                statuses: ["active"],
-              })
-            )
-              .filter(
-                (rule) =>
-                  rule.condition.kind === "overlay_touch" &&
-                  rule.condition.overlayId === deactivated.overlayId,
-              )
-              .map((rule) => ({
-                alertId: rule.alertId,
-                name: rule.name,
-                source: resolveAlertSource(rule),
-                instrumentId: rule.instrumentId,
-                timeframe: rule.timeframe,
-              }))
-          : [];
+      const impactedAlertRules = await this.findImpactedOverlayAlerts([deactivated]);
       const impactSuffix =
         impactedAlertRules.length > 0
           ? ` (impactedAlerts=${impactedAlertRules.map((a) => a.alertId).join(",")})`
@@ -3476,12 +3475,81 @@ export class PermissionGateway {
     }
   }
 
+  private assertLineageSourceIsolation(
+    ctx: GatewayCallerContext,
+    overlay: ChartOverlay,
+    snapRef: string | null,
+  ): void {
+    if (overlay.lineage.length === 0) {
+      return;
+    }
+    const visited = new Set<string>();
+    const queue = overlay.lineage.map((entry) => entry.parentOverlayId);
+    while (queue.length > 0) {
+      const parentId = queue.shift()!;
+      if (!parentId || visited.has(parentId)) continue;
+      visited.add(parentId);
+      const parent = this.core.getOverlay(parentId);
+      if (!parent) continue;
+      if (parent.source !== overlay.source) {
+        this.denyGate(
+          ctx,
+          "overlay.write",
+          `overlay:${overlay.overlayId}`,
+          "SOURCE_ISOLATION_VIOLATION",
+          403,
+          `Cross-source lineage denied: ${overlay.source} overlay '${overlay.overlayId}' cannot reference ${parent.source} parent overlay '${parent.overlayId}'`,
+          snapRef,
+        );
+      }
+      for (const ancestor of parent.lineage) {
+        if (!visited.has(ancestor.parentOverlayId)) {
+          queue.push(ancestor.parentOverlayId);
+        }
+      }
+    }
+  }
+
+  private async findImpactedOverlayAlerts(
+    overlays: readonly ChartOverlay[],
+  ): Promise<ImpactedOverlayAlert[]> {
+    const aiOverlays = overlays.filter((ov) => ov.source === "AI");
+    if (aiOverlays.length === 0) {
+      return [];
+    }
+    const aiOverlayIds = new Set(aiOverlays.map((ov) => ov.overlayId));
+    const instrumentIds = new Set(aiOverlays.map((ov) => ov.instrumentId));
+    const seenAlertIds = new Set<string>();
+    const impacted: ImpactedOverlayAlert[] = [];
+    for (const instId of instrumentIds) {
+      const rules = await this.core.listAlertRules(instId, { statuses: ["active"] });
+      for (const rule of rules) {
+        if (
+          rule.condition.kind === "overlay_touch" &&
+          aiOverlayIds.has(rule.condition.overlayId) &&
+          !seenAlertIds.has(rule.alertId)
+        ) {
+          seenAlertIds.add(rule.alertId);
+          impacted.push({
+            alertId: rule.alertId,
+            name: rule.name,
+            source: resolveAlertSource(rule),
+            instrumentId: rule.instrumentId,
+            timeframe: rule.timeframe,
+          });
+        }
+      }
+    }
+    return impacted;
+  }
+
   async clearAiOutputs(
     ctx: GatewayCallerContext,
     input?: { readonly instrumentId?: string },
   ): Promise<{
     readonly overlays: readonly ChartOverlay[];
     readonly briefings: readonly MarketBriefing[];
+    readonly impactedAlertRules?: readonly ImpactedOverlayAlert[];
   }> {
     const instrumentId =
       input && typeof input.instrumentId === "string" && input.instrumentId.trim().length > 0
@@ -3500,14 +3568,19 @@ export class PermissionGateway {
       );
     }
     const res = await this.core.deactivateAiOutputs(instrumentId);
+    const impactedAlertRules = await this.findImpactedOverlayAlerts(res.overlays);
+    const impactSuffix =
+      impactedAlertRules.length > 0
+        ? ` (impactedAlerts=${impactedAlertRules.map((a) => a.alertId).join(",")})`
+        : "";
     this.recordAudit(
       ctx,
       "overlay.write",
       resource,
       "ALLOW",
-      `Cleared ${res.overlays.length} AI overlay(s) and ${res.briefings.length} AI briefing(s)`,
+      `Cleared ${res.overlays.length} AI overlay(s) and ${res.briefings.length} AI briefing(s)${impactSuffix}`,
     );
-    return res;
+    return impactedAlertRules.length > 0 ? { ...res, impactedAlertRules } : res;
   }
 
   private getAlertWatchlistHost(): AlertWatchlistHost {
@@ -6619,38 +6692,40 @@ export class PermissionGateway {
       reviewedTs: number;
       acknowledgeStale?: boolean;
     },
-  ): Promise<DecimalStr | undefined> {
+  ): Promise<DecimalStr> {
     const { action, resource, plan, snapshot, snapshotId, reviewedTs } = input;
     const isMarket = plan.entryType === "MARKET";
     const snapshotPrice = snapshot?.view?.bars.at(-1)?.close;
     // LIMIT, POST_ONLY, and STOP_MARKET use entryPrice for sizing and matching only.
     const referencePrice = isMarket ? plan.entryPrice ?? snapshotPrice : snapshotPrice;
-    const ref = referencePrice && new Decimal(referencePrice);
-    if (!isMarket && (!ref || ref.lte(0))) {
+    const ref = referencePrice ? new Decimal(referencePrice) : undefined;
+    if (!ref || ref.lte(0)) {
       this.denyGate(
         ctx,
         action,
         resource,
         "SNAPSHOT_INVALID",
         400,
-        `Cannot check ${plan.entryType} price drift without a positive snapshot close`,
+        `Cannot check ${plan.entryType} price drift without a positive reference price`,
         snapshotId,
       );
     }
 
-    // Only MARKET keeps the legacy fallback to the frozen quote.
     const snapshotBar = snapshot?.view?.bars.at(-1);
-    const currentPrice = await this.resolveCurrentExecutionPrice(
+    const snapshotCutoffTs = snapshot
+      ? Math.max(
+          snapshot.cutoffTs,
+          snapshotBar ? barCloseTs(snapshotBar.tsEvent, snapshot.timeframe) : 0,
+        )
+      : undefined;
+    const latestPrice = await this.resolveCurrentExecutionPrice(
       plan.instrumentId,
       reviewedTs,
       isMarket ? snapshot?.timeframe : "1m",
-      snapshot && snapshotBar
-        ? { timeframe: snapshot.timeframe, tsEvent: snapshotBar.tsEvent }
-        : undefined,
+      snapshotCutoffTs,
     );
-    const latestPrice = currentPrice ?? (isMarket ? snapshotPrice : undefined);
-    const latest = latestPrice && new Decimal(latestPrice);
-    if (!isMarket && (!latest || latest.lte(0))) {
+    const latest = latestPrice ? new Decimal(latestPrice) : undefined;
+    if (!latestPrice || !latest || latest.lte(0)) {
       this.denyGate(
         ctx,
         action,
@@ -6661,7 +6736,6 @@ export class PermissionGateway {
         snapshotId,
       );
     }
-    if (!latest || !ref || ref.lte(0)) return latestPrice;
 
     const driftBps = latest.minus(ref).abs().dividedBy(ref).times(10_000);
     const maxPriceDriftBps = plan.maxPriceDriftBps ?? 50;
@@ -6685,22 +6759,45 @@ export class PermissionGateway {
     instrumentId: string,
     asOfTs: number,
     timeframe: Timeframe = "1m",
-    snapshotBar?: { readonly timeframe: Timeframe; readonly tsEvent: number },
+    snapshotCutoffTs?: number,
   ): Promise<DecimalStr | undefined> {
     const maxQuoteAgeMs = Math.max(2 * 60_000, timeframeToMs(timeframe) * 2);
     const quote = this.core.executionSeam.getLatestIndependentQuote?.(instrumentId);
-    if (quote && quote.tsAvailable >= 0 && asOfTs - quote.tsAvailable <= maxQuoteAgeMs) {
-      try {
-        if (new Decimal(quote.price).gt(0)) {
-          return quote.price;
+    if (quote && quote.tsAvailable >= 0) {
+      const quoteAgeMs = asOfTs - quote.tsAvailable;
+      const isFresh = quoteAgeMs >= 0 && quoteAgeMs <= maxQuoteAgeMs;
+      let isNewerThanSnapshot = true;
+      if (quote.source === "bar_close") {
+        if (
+          snapshotCutoffTs !== undefined &&
+          (quote.tsEvent === undefined || quote.timeframe === undefined)
+        ) {
+          // Fail closed when bar-derived quote lacks bar-close identity.
+          isNewerThanSnapshot = false;
+        } else if (
+          snapshotCutoffTs !== undefined &&
+          quote.tsEvent !== undefined &&
+          quote.timeframe !== undefined
+        ) {
+          isNewerThanSnapshot = barCloseTs(quote.tsEvent, quote.timeframe) > snapshotCutoffTs;
         }
-      } catch {
-        // Ignore malformed quote price and fall back to PIT bar check
+      } else if (
+        snapshotCutoffTs !== undefined &&
+        quote.tsEvent !== undefined &&
+        quote.timeframe !== undefined
+      ) {
+        isNewerThanSnapshot = barCloseTs(quote.tsEvent, quote.timeframe) > snapshotCutoffTs;
+      }
+      if (isFresh && isNewerThanSnapshot) {
+        try {
+          if (new Decimal(quote.price).gt(0)) {
+            return quote.price;
+          }
+        } catch {
+          // Ignore malformed quote price and fall back to PIT bar check
+        }
       }
     }
-    const snapshotBarCloseTs = snapshotBar
-      ? barCloseTs(snapshotBar.tsEvent, snapshotBar.timeframe)
-      : undefined;
     for (const tf of new Set<Timeframe>([timeframe, "1m"])) {
       try {
         const pit = await this.dataFoundation.queryPit({
@@ -6715,8 +6812,9 @@ export class PermissionGateway {
         const barEndTs = barCloseTs(bar.tsEvent, tf);
         const maxBarAgeMs = Math.max(2 * 60_000, timeframeToMs(tf) * 2);
         const isStrictlyNewerThanSnapshot =
-          snapshotBarCloseTs === undefined || barEndTs > snapshotBarCloseTs;
-        const isFresh = asOfTs - bar.tsAvailable <= maxBarAgeMs;
+          snapshotCutoffTs === undefined || barEndTs > snapshotCutoffTs;
+        const barAgeMs = asOfTs - bar.tsAvailable;
+        const isFresh = bar.tsAvailable >= 0 && barAgeMs >= 0 && barAgeMs <= maxBarAgeMs;
         if (isStrictlyNewerThanSnapshot && isFresh && new Decimal(bar.close).gt(0)) {
           return bar.close;
         }

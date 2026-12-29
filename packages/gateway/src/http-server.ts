@@ -1856,6 +1856,7 @@ export class GatewayServer {
         const includeDerivatives = url.searchParams.get("includeDerivatives");
         const persistOverlays = url.searchParams.get("persistOverlays");
         const strictCutoff = url.searchParams.get("strictCutoff");
+        const includeClimate = url.searchParams.get("includeClimate");
         const state = await this.gateway.computeChartState(ctx, {
           instrumentId,
           timeframe,
@@ -1867,6 +1868,7 @@ export class GatewayServer {
               : {}),
             ...(persistOverlays !== null ? { persistOverlays: persistOverlays === "true" } : {}),
             ...(strictCutoff !== null ? { strictCutoff: strictCutoff === "true" } : {}),
+            ...(includeClimate !== null ? { includeClimate: includeClimate === "true" } : {}),
           },
         });
         sendJson(res, 200, state);

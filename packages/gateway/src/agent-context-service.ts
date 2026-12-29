@@ -253,6 +253,11 @@ export interface ScreenerMatchItem {
   readonly contractType: ContractType;
   readonly score: number;
   readonly latestBar: BarRecord | null;
+  readonly effectiveCutoffTs?: number;
+  readonly signalLookbackCutoffs?: readonly {
+    readonly barTsEvent: number;
+    readonly effectiveCutoffTs: number;
+  }[];
   readonly matchedSignals: readonly EmittedPluginSignal[];
   readonly matchedStructures: readonly ChartOverlay[];
   readonly derivativesSummary: DerivativesSummaryPayload;
@@ -1548,6 +1553,21 @@ export async function screenInstrumentsForGateway(
     const signalMinBarTs = bars[Math.max(0, bars.length - signalLookbackBars)]!.tsEvent;
     let recentSignals: EmittedPluginSignal[] = [];
     let recentStructures: ChartOverlay[] = [];
+    const latestBar = bars[bars.length - 1] ?? null;
+    let effectiveCutoffTs = latestBar
+      ? Math.min(
+          cutoffTs,
+          Math.max(
+            barCloseTs(latestBar.tsEvent, timeframe),
+            latestBar.sourceTsAvailable ?? 0,
+            latestBar.tsAvailable,
+          ),
+        )
+      : cutoffTs;
+    const signalLookbackCutoffs: Array<{
+      readonly barTsEvent: number;
+      readonly effectiveCutoffTs: number;
+    }> = [];
 
     if (needPlugins) {
       const projection = await host.core.computeChartState(
@@ -1564,6 +1584,7 @@ export async function screenInstrumentsForGateway(
             : {}),
         },
       );
+      effectiveCutoffTs = projection.cutoffTs;
 
       const filterMatchesSignal = (s: EmittedPluginSignal): boolean => {
         if (s.signal.tsEvent < signalMinBarTs || s.signal.tsEvent > cutoffTs) {
@@ -1617,7 +1638,14 @@ export async function screenInstrumentsForGateway(
           const startIdx = Math.max(0, bars.length - signalLookbackBars);
           for (let idx = startIdx; idx < bars.length - 1; idx += 1) {
             const stepBar = bars[idx]!;
-            const stepCutoffTs = Math.min(cutoffTs, barCloseTs(stepBar.tsEvent, timeframe));
+            const stepCutoffTs = Math.min(
+              cutoffTs,
+              Math.max(
+                barCloseTs(stepBar.tsEvent, timeframe),
+                stepBar.sourceTsAvailable ?? 0,
+                stepBar.tsAvailable,
+              ),
+            );
             const stepProjection = await host.core.computeChartState(
               inst.instrumentId,
               timeframe,
@@ -1631,8 +1659,18 @@ export async function screenInstrumentsForGateway(
                 pluginIds: endBarPluginsToBackstep,
               },
             );
+            if (stepProjection.cutoffTs > cutoffTs) {
+              continue;
+            }
+            signalLookbackCutoffs.push({
+              barTsEvent: stepBar.tsEvent,
+              effectiveCutoffTs: stepProjection.cutoffTs,
+            });
             for (const s of stepProjection.signals) {
-              pushSignal(s);
+              // Verify end-bar identity so missing stepBar cannot alias an earlier bar's signal.
+              if (s.signal.tsEvent === stepBar.tsEvent) {
+                pushSignal(s);
+              }
             }
           }
           recentSignals.sort((a, b) => a.signal.tsEvent - b.signal.tsEvent);
@@ -1677,7 +1715,6 @@ export async function screenInstrumentsForGateway(
       continue;
     }
 
-    const latestBar = bars[bars.length - 1] ?? null;
     const matchReasons: string[] = [
       ...recentSignals.map((s) => `signal:${s.pluginId}:${s.signal.signalName}(${s.signal.direction})`),
       ...recentStructures.map((ov) => `structure:${ov.kind}:${ov.title}`),
@@ -1705,6 +1742,8 @@ export async function screenInstrumentsForGateway(
       contractType: inst.contractType,
       score,
       latestBar,
+      effectiveCutoffTs,
+      ...(signalLookbackCutoffs.length > 0 ? { signalLookbackCutoffs } : {}),
       matchedSignals: recentSignals,
       matchedStructures: recentStructures,
       derivativesSummary,

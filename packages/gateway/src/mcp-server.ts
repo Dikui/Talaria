@@ -18,6 +18,7 @@ import {
   AnomalySourceLayerSchema,
   AnomalyStatusSchema,
   AutonomousInterventionKindSchema,
+  BacktestAvailabilityModeSchema,
   BacktestParameterSetSchema,
   BacktestSlippageModelSchema,
   BacktestStrategyConfigSchema,
@@ -164,15 +165,16 @@ export interface CreateMcpServerOptions {
 }
 
 const ANONYMIZED_EPOCH_MS = 946_684_800_000;
+const ANONYMIZED_ZERO_SHIFT_FALLBACK_MS = -31_536_000_000;
 
 function scrubAnonymizedText(text: string, realInstrumentId: string, alias: string): string {
   let scrubbed = text;
   if (realInstrumentId.length > 0 && realInstrumentId !== alias) {
     scrubbed = scrubbed.split(realInstrumentId).join(alias);
     const colonIdx = realInstrumentId.indexOf(":");
+    const symbol = colonIdx > 0 ? realInstrumentId.slice(colonIdx + 1) : realInstrumentId;
     if (colonIdx > 0) {
       const venue = realInstrumentId.slice(0, colonIdx);
-      const symbol = realInstrumentId.slice(colonIdx + 1);
       if (symbol.length > 0 && symbol !== alias) {
         scrubbed = scrubbed.split(symbol).join(alias);
       }
@@ -180,8 +182,21 @@ function scrubAnonymizedText(text: string, realInstrumentId: string, alias: stri
         scrubbed = scrubbed.split(`${venue}:`).join("");
       }
     }
+    const parts = symbol.split(/[-_/]/).filter((p) => p.length > 0);
+    if (parts.length >= 2) {
+      const base = parts[0]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const quote = parts[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      scrubbed = scrubbed.replace(
+        new RegExp(`\\b${base}[-_/]?${quote}(?:[-_/]?(?:PERP|SWAP))?\\b`, "gi"),
+        alias,
+      );
+    }
   }
-  // Redact 10+ digit epoch timestamps inside free-form error text.
+  // Redact explicit venue-prefixed symbol tokens and 10+ digit epoch timestamps inside free-form text.
+  scrubbed = scrubbed.replace(
+    /\b(?:BINANCE|OKX|BYBIT|COINBASE|BITGET|GATE|DERIBIT|KRAKEN):[A-Z0-9._-]+/gi,
+    alias,
+  );
   return scrubbed.replace(/\b\d{10,13}\b/g, "[ts]");
 }
 
@@ -198,12 +213,22 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
     );
   }
   const alias = anonymizeCfg?.aliasSymbol ?? "ASSET-A";
-  const timeShift =
+  const derivedTimeShift = ANONYMIZED_EPOCH_MS - record.startTs;
+  const effectiveTimeShiftMs =
     anonymizeCfg?.timeOffsetMs !== undefined
       ? anonymizeCfg.timeOffsetMs
-      : ANONYMIZED_EPOCH_MS - record.startTs;
+      : derivedTimeShift !== 0
+        ? derivedTimeShift
+        : ANONYMIZED_ZERO_SHIFT_FALLBACK_MS;
+  if (effectiveTimeShiftMs === 0) {
+    throw new GatewayError(
+      "INVALID_ANONYMIZATION",
+      400,
+      "effectiveTimeShiftMs must be non-zero when anonymization is enabled",
+    );
+  }
 
-  const shiftTs = (ts: number): number => Math.max(0, ts + timeShift);
+  const shiftTs = (ts: number): number => Math.max(0, ts + effectiveTimeShiftMs);
   const realInstrumentId = record.instrumentId;
 
   const redactTraces = (traces: AgentReplaySessionRecord["activeRunTraces"]) =>
@@ -380,13 +405,52 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
       }
     : undefined;
 
+  const {
+    pluginParams: _omittedPluginParams,
+    indicatorConditions: _omittedIndicatorConditions,
+    extraSignalPlugins: rawExtraSignalPlugins,
+    takeProfitTargets: rawTakeProfitTargets,
+    pluginId: rawPluginId,
+    signalName: rawSignalName,
+    ...safeStrategyRest
+  } = record.request.strategy;
+  const redactedStrategy: AgentReplaySessionRecord["request"]["strategy"] = {
+    ...safeStrategyRest,
+    ...(rawPluginId !== undefined
+      ? { pluginId: scrubAnonymizedText(rawPluginId, realInstrumentId, alias) }
+      : {}),
+    ...(rawSignalName !== undefined
+      ? { signalName: scrubAnonymizedText(rawSignalName, realInstrumentId, alias) }
+      : {}),
+    ...(rawExtraSignalPlugins !== undefined
+      ? {
+          extraSignalPlugins: rawExtraSignalPlugins.map((entry) => ({
+            pluginId: scrubAnonymizedText(entry.pluginId, realInstrumentId, alias),
+            ...(entry.signalName !== undefined
+              ? { signalName: scrubAnonymizedText(entry.signalName, realInstrumentId, alias) }
+              : {}),
+          })),
+        }
+      : {}),
+    ...(rawTakeProfitTargets !== undefined
+      ? {
+          takeProfitTargets: rawTakeProfitTargets.map((target) => ({
+            ...target,
+            ...(target.label !== undefined
+              ? { label: scrubAnonymizedText(target.label, realInstrumentId, alias) }
+              : {}),
+          })),
+        }
+      : {}),
+  };
+
   const redactedRequest: AgentReplaySessionRecord["request"] = {
     instrumentId: alias,
     timeframe: record.request.timeframe,
     startTs: shiftTs(record.request.startTs),
     endTs: shiftTs(record.request.endTs),
     driverMode: record.request.driverMode,
-    strategy: record.request.strategy,
+    strategy: redactedStrategy,
     ...(record.request.initialCapital !== undefined
       ? { initialCapital: record.request.initialCapital }
       : {}),
@@ -410,6 +474,12 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
       : {}),
     ...(record.request.orderLatencyMs !== undefined
       ? { orderLatencyMs: record.request.orderLatencyMs }
+      : {}),
+    ...(record.request.eventClockDelayMs !== undefined
+      ? { eventClockDelayMs: record.request.eventClockDelayMs }
+      : {}),
+    ...(record.request.strictPitMaxFirstArrivalDelayMs !== undefined
+      ? { strictPitMaxFirstArrivalDelayMs: record.request.strictPitMaxFirstArrivalDelayMs }
       : {}),
     ...(record.request.availabilityMode !== undefined
       ? { availabilityMode: record.request.availabilityMode }
@@ -2003,6 +2073,9 @@ export function createMcpServer(
         initialCapital: DecimalStrSchema.optional(),
         warmupBars: z.number().int().nonnegative().optional(),
         orderLatencyMs: z.number().int().nonnegative().optional(),
+        eventClockDelayMs: z.number().int().nonnegative().max(3_600_000).optional(),
+        strictPitMaxFirstArrivalDelayMs: z.number().int().positive().max(3_600_000).optional(),
+        availabilityMode: BacktestAvailabilityModeSchema.optional(),
         makerFeeRate: DecimalStrSchema.optional(),
         takerFeeRate: DecimalStrSchema.optional(),
         liquidationFeeRate: DecimalStrSchema.optional(),
@@ -2075,6 +2148,9 @@ export function createMcpServer(
         maxWakeups: z.number().int().min(1).max(1000).optional(),
         thinkingLatencyMs: z.number().int().nonnegative().max(3_600_000).optional(),
         orderLatencyMs: z.number().int().nonnegative().optional(),
+        eventClockDelayMs: z.number().int().nonnegative().max(3_600_000).optional(),
+        strictPitMaxFirstArrivalDelayMs: z.number().int().positive().max(3_600_000).optional(),
+        availabilityMode: BacktestAvailabilityModeSchema.optional(),
         makerFeeRate: DecimalStrSchema.optional(),
         takerFeeRate: DecimalStrSchema.optional(),
         liquidationFeeRate: DecimalStrSchema.optional(),

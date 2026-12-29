@@ -448,9 +448,23 @@ describe("Trade plan price drift", () => {
     return { ...env, plan };
   }
 
+  async function emitFreshQuoteTick(
+    env: Awaited<ReturnType<typeof setupPhase2Gateway>>,
+    price: string,
+    tsEvent = env.getClock(),
+  ): Promise<void> {
+    const tick = makeTick(tsEvent, price);
+    await env.df.ingestBar(tick.bar!);
+    await env.core.processMarketTick(tick);
+    if (env.getClock() < tick.tsAvailable) {
+      env.setClock(tick.tsAvailable);
+    }
+  }
+
   it.each(["LIMIT", "POST_ONLY"])("rests a distant %s at its own price at exactly 50 bps of drift", async (entryType) => {
-    const { gateway, core, getClock, plan } = await setupTrade();
-    await core.processMarketTick(makeTick(getClock(), "50250"));
+    const env = await setupTrade();
+    const { gateway, plan } = env;
+    await emitFreshQuoteTick(env, "50250");
     const result = await gateway.executePaperTradePlan(agent, {
       ...plan, payload: { ...plan.payload, entryType },
     });
@@ -461,8 +475,9 @@ describe("Trade plan price drift", () => {
   });
 
   it("blocks autonomous execution when the market drifts close to the limit but far from the snapshot", async () => {
-    const { gateway, core, getClock, plan } = await setupTrade();
-    await core.processMarketTick(makeTick(getClock(), "50750"));
+    const env = await setupTrade();
+    const { gateway, plan } = env;
+    await emitFreshQuoteTick(env, "50750");
     await expect(gateway.executePaperTradePlan(agent, plan)).rejects.toMatchObject({
       code: "DRAFT_STALE",
       details: { referencePrice: "50000", latestPrice: "50750", driftBps: "150.00", maxPriceDriftBps: 50 },
@@ -470,7 +485,8 @@ describe("Trade plan price drift", () => {
   });
 
   it("fills a reviewed buy limit at its target only after the market trades through it", async () => {
-    const { gateway, core, getClock, plan } = await setupTrade();
+    const env = await setupTrade();
+    const { gateway, core, getClock, plan } = env;
     const draft = await gateway.submitDraft(agent, {
       ...plan,
       title: "Long on pullback",
@@ -483,6 +499,7 @@ describe("Trade plan price drift", () => {
         takeProfitTargets: [{ price: "52000", ratioPct: "100" }],
       },
     });
+    await emitFreshQuoteTick(env, "50000");
     await gateway.reviewDraft(human, draft.draftId, { decision: "APPROVED" });
     await core.processMarketTick(makeTick(getClock(), "49000"));
     expect(await gateway.listExecutionFills(human)).toHaveLength(0);
@@ -497,11 +514,12 @@ describe("Trade plan price drift", () => {
   });
 
   it("checks human approval against the snapshot with the configured threshold and explicit override", async () => {
-    const { gateway, core, getClock, plan } = await setupTrade();
+    const env = await setupTrade();
+    const { gateway, plan } = env;
     const draft = await gateway.submitDraft(agent, {
       ...plan, payload: { ...plan.payload, maxPriceDriftBps: 10 },
     });
-    await core.processMarketTick(makeTick(getClock(), "50100"));
+    await emitFreshQuoteTick(env, "50100");
     await expect(gateway.reviewDraft(human, draft.draftId, { decision: "APPROVED" })).rejects.toMatchObject({
       code: "DRAFT_STALE",
       details: { referencePrice: "50000", driftBps: "20.00", maxPriceDriftBps: 10 },
@@ -513,7 +531,9 @@ describe("Trade plan price drift", () => {
   });
 
   it("keeps an explicit MARKET reference price ahead of the snapshot close", async () => {
-    const { gateway, plan } = await setupTrade();
+    const env = await setupTrade();
+    const { gateway, plan } = env;
+    await emitFreshQuoteTick(env, "50000");
     await expect(gateway.executePaperTradePlan(agent, {
       ...plan, payload: { ...plan.payload, entryType: "MARKET" },
     })).rejects.toMatchObject({ code: "DRAFT_STALE", details: { referencePrice: "51000" } });
@@ -692,8 +712,15 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
     });
     expect(conflictRes.status).toBe(409);
 
-    // 6. DRAFT_STALE check: market moves +200 bps (50000 -> 51000 > 50 bps)
-    await core.processMarketTick(makeTick(nowTs + 5_000, "51000"));
+    // 6. DRAFT_STALE check: market moves +200 bps (50000 -> 51000 > 50 bps) via fresh mark_price quote before validUntilTs
+    await core.executionEngine!.processDerivativeRecord({
+      instrumentId: "BTC-USDT-PERP",
+      kind: "mark_price",
+      tsEvent: nowTs + 5_000,
+      tsAvailable: nowTs + 5_000,
+      value: assertDecimalStr("51000"),
+    });
+    setClock(nowTs + 5_000);
     const staleRes = await fetch(`${baseUrl}/api/drafts/${draft.draftId}/review`, {
       method: "POST",
       headers: { ...humanAuth, "content-type": "application/json" },
@@ -838,7 +865,11 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
     ) as ProposalDraft;
     expect(submittedDraft.status).toBe("PENDING_REVIEW");
 
-    // 3. HUMAN approves trade_plan with version/hash/deliberationMs
+    // 3. HUMAN approves trade_plan with version/hash/deliberationMs after fresh post-snapshot quote
+    const freshTick = makeTick(getClock(), "50000");
+    await env.df.ingestBar(freshTick.bar!);
+    await env.core.processMarketTick(freshTick);
+    env.setClock(freshTick.tsAvailable);
     const approveRes = await fetch(`${baseUrl}/api/drafts/${submittedDraft.draftId}/review`, {
       method: "POST",
       headers: { ...humanAuth, "content-type": "application/json" },
@@ -1115,7 +1146,11 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
       expect(errBody.code).toBe("PAPER_AUTONOMY_REQUIRED");
     }
 
-    // 4. Execute autonomously on paper-agent-lab
+    // 4. Execute autonomously on paper-agent-lab after fresh post-snapshot quote
+    const autoFreshTick = makeTick(getClock(), "50000");
+    await env.df.ingestBar(autoFreshTick.bar!);
+    await core.processMarketTick(autoFreshTick);
+    setClock(autoFreshTick.tsAvailable);
     const execRes = await mcpClient.callTool({
       name: "execute_paper_trade_plan",
       arguments: {
@@ -1175,7 +1210,7 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
     ).rejects.toThrow(/FORBIDDEN_AUTONOMOUS_INTERVENTION/);
 
     // 6. TIGHTEN_STOP -> REDUCE_RATIO -> CLOSE_ALL succeed on paper-agent-lab and emit lifecycle wakeups
-    setClock(nowTs + 1_000);
+    setClock(getClock() + 1_000);
     const tightenRes = await mcpClient.callTool({
       name: "intervene_paper_position",
       arguments: {
@@ -1189,7 +1224,7 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
     expect(tightenRes.isError).toBeFalsy();
     expect((parseMcpText(tightenRes as never) as { status: string }).status).toBe("APPLIED");
 
-    setClock(nowTs + 2_000);
+    setClock(getClock() + 1_000);
     const reduceRes = await mcpClient.callTool({
       name: "intervene_paper_position",
       arguments: {
@@ -1285,7 +1320,11 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
     });
     expect(modeRes.status).toBe(200);
 
-    // 1. Open an active round on paper-agent-lab while healthy, then push +20 bps profitable tick (within 50 bps drift)
+    // 1. Open an active round on paper-agent-lab while healthy after fresh post-snapshot quote, then push +20 bps profitable tick (within 50 bps drift)
+    const healthyFreshTick = makeTick(getClock(), "50000");
+    await env.df.ingestBar(healthyFreshTick.bar!);
+    await core.processMarketTick(healthyFreshTick);
+    setClock(healthyFreshTick.tsAvailable);
     const openRes = await mcpClient.callTool({
       name: "execute_paper_trade_plan",
       arguments: {
@@ -1315,7 +1354,7 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
       parseMcpText(openRes as never) as { executionResult: { round: { roundId: string } } }
     ).executionResult.round.roundId;
 
-    await core.processMarketTick(makeTick(nowTs, "50100"));
+    await core.processMarketTick(makeTick(getClock(), "50100"));
 
     // 2. Global degraded state (warn anomaly on another venue) -> EXTERNAL_AGENT entry/draft/sizing BLOCKED
     healthHub.reportAnomaly({
@@ -1764,6 +1803,10 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
     });
     expect(recoveredDraft.isError).toBeFalsy();
 
+    const recoveredTick = makeTick(getClock(), "50100");
+    await env.df.ingestBar(recoveredTick.bar!);
+    await core.processMarketTick(recoveredTick);
+    setClock(recoveredTick.tsAvailable);
     const recoveredExec = await mcpClient.callTool({
       name: "execute_paper_trade_plan",
       arguments: {
