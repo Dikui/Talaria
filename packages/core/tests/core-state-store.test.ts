@@ -260,7 +260,8 @@ describe("CoreStateStore", () => {
       newOverlayId: "ov-human-1",
     });
 
-    expect(edited.overlayId).toBe("ov-human-1");
+    expect(edited.overlayId).not.toBe("ov-human-1");
+    expect(edited.overlayId).toMatch(/^ov-human-/);
     expect(edited.source).toBe("HUMAN");
     expect(edited.active).toBe(true);
     expect(edited.lineage).toEqual([
@@ -273,20 +274,13 @@ describe("CoreStateStore", () => {
       },
     ]);
 
-    // Active single-layer list only includes the new HUMAN version
+    // ADR-0009: non-HUMAN SCRIPT original stays active and untouched alongside the HUMAN fork
     const activeOverlays = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
-    expect(activeOverlays).toHaveLength(1);
-    expect(activeOverlays[0]?.overlayId).toBe("ov-human-1");
+    expect(activeOverlays).toHaveLength(2);
+    expect(activeOverlays.find((o) => o.overlayId === "ov-script-1")?.active).toBe(true);
+    expect(activeOverlays.find((o) => o.overlayId === edited.overlayId)?.source).toBe("HUMAN");
 
-    // Original remains preserved in store as inactive
-    const allIncludingHidden = store.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", {
-      includeInactive: true,
-    });
-    expect(allIncludingHidden).toHaveLength(2);
-    const hiddenOriginal = allIncludingHidden.find((o) => o.overlayId === "ov-script-1");
-    expect(hiddenOriginal?.active).toBe(false);
-
-    // Editing via upsertOverlay with source: "HUMAN" on an AI overlay ID also creates a HUMAN child and hides the AI original
+    // Editing via upsertOverlay with source: "HUMAN" on an AI overlay ID also forks with a fresh ID and leaves the AI original active
     const aiOverlay: ChartOverlay = {
       ...original,
       overlayId: "ov-ai-1",
@@ -304,7 +298,7 @@ describe("CoreStateStore", () => {
     expect(viaUpsert.source).toBe("HUMAN");
     expect(viaUpsert.lineage[0]?.parentOverlayId).toBe("ov-ai-1");
     expect(viaUpsert.lineage[0]?.previousSource).toBe("AI");
-    expect(store.getOverlay("ov-ai-1")?.active).toBe(false);
+    expect(store.getOverlay("ov-ai-1")?.active).toBe(true);
     store.close();
   });
 
@@ -931,10 +925,13 @@ describe("CoreStateStore", () => {
     const allRows = store.listOverlays(instrumentId, "1m", { includeInactive: true });
     const ids = allRows.map((o) => o.overlayId).sort();
 
-    // Ephemeral unreferenced SCRIPT overlays (1 and 2) were pruned; active + protected + HUMAN child remain
+    // Ephemeral unreferenced SCRIPT overlays (1 and 2) were pruned; active + protected + server-minted HUMAN fork remain
+    const humanChildId = ids.find((id) => id.startsWith("ov-human-"));
+    expect(humanChildId).toBeDefined();
+    expect(humanChildId).not.toBe("ov-human-child");
     expect(ids).toEqual([
       "ov-ephemeral-3",
-      "ov-human-child",
+      humanChildId!,
       "ov-lineage",
       "ov-rule",
       "ov-trigger",

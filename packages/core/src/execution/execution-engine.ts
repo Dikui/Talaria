@@ -33,6 +33,7 @@ import {
   type SubAccountSummary,
   type SystemAnomalyRecord,
   type SystemTradingMode,
+  type Timeframe,
   type TradeJournalEntry,
   type TradeJournalSummary,
   type TradePlanPayload,
@@ -40,6 +41,7 @@ import {
 import { NOOP_HEALTH_READER, NOOP_HEALTH_REPORTER } from "@talaria/types";
 import type { CoreEventStreamImpl } from "../event-stream.js";
 import type { ModeChangeMeta } from "../execution-seam.js";
+import { expectedBarCloseTs } from "../chart-analytics.js";
 import {
   dec,
   fmtDec,
@@ -60,11 +62,15 @@ import { previewSizing } from "./sizer.js";
 import {
   TwoPhaseLedger,
   createDefaultSubAccountConfig,
+  type InterventionIntentAction,
+  type InterventionIntentRecord,
 } from "./two-phase-ledger.js";
 import {
   PaperExecutionAdapter,
   type ExecutionVenuePort,
+  type ReadOnlyExecutionVenuePort,
   type VenueOrderAck,
+  type VenueOrderSnapshot,
   type VenueSubmitOrderRequest,
 } from "./venue-port.js";
 
@@ -125,6 +131,63 @@ function isFundingSettlementRecord(record: DerivativeRecord): boolean {
   return true;
 }
 
+function computeIncrementalFillPrice(params: {
+  readonly prevFilledQty: DecimalStr;
+  readonly prevAvgFillPrice?: DecimalStr;
+  readonly venueCumFilledQty: DecimalStr;
+  readonly venueAvgFillPrice?: DecimalStr;
+}):
+  | { readonly kind: "none" }
+  | { readonly kind: "fill"; readonly deltaQty: DecimalStr; readonly fillPrice: DecimalStr }
+  | { readonly kind: "invalid"; readonly reason: string } {
+  const prevQty = dec(params.prevFilledQty);
+  const venueQty = dec(params.venueCumFilledQty);
+  if (venueQty.lt(prevQty)) {
+    return {
+      kind: "invalid",
+      reason: `venue cumulative filledQty (${params.venueCumFilledQty}) regressed below local filledQty (${params.prevFilledQty})`,
+    };
+  }
+  const deltaQty = venueQty.minus(prevQty);
+  if (deltaQty.lte("0")) {
+    return { kind: "none" };
+  }
+  if (!params.venueAvgFillPrice || !dec(params.venueAvgFillPrice).gt("0")) {
+    return {
+      kind: "invalid",
+      reason: `missing or non-positive venue avgFillPrice for cumulative fill ${params.venueCumFilledQty}`,
+    };
+  }
+  const venueAvg = dec(params.venueAvgFillPrice);
+  if (prevQty.lte("0")) {
+    return {
+      kind: "fill",
+      deltaQty: fmtDec(deltaQty),
+      fillPrice: fmtDec(venueAvg),
+    };
+  }
+  if (!params.prevAvgFillPrice || !dec(params.prevAvgFillPrice).gt("0")) {
+    return {
+      kind: "invalid",
+      reason: `missing local avgFillPrice for previously recorded fillQty=${params.prevFilledQty}`,
+    };
+  }
+  const prevAvg = dec(params.prevAvgFillPrice);
+  const deltaNotional = venueQty.times(venueAvg).minus(prevQty.times(prevAvg));
+  const incrementalPrice = deltaNotional.dividedBy(deltaQty);
+  if (incrementalPrice.lte("0")) {
+    return {
+      kind: "invalid",
+      reason: `derived incremental fill price (${fmtDec(incrementalPrice)}) is non-positive`,
+    };
+  }
+  return {
+    kind: "fill",
+    deltaQty: fmtDec(deltaQty),
+    fillPrice: fmtDec(incrementalPrice),
+  };
+}
+
 export class ExecutionEngine implements ExecutionSeam {
   readonly ledger: TwoPhaseLedger;
   readonly outbox: ExecutionOutbox;
@@ -146,9 +209,15 @@ export class ExecutionEngine implements ExecutionSeam {
   /** Cold-start fallback prices (entryAvgPrice / plan entryPrice) used solely for valuation. */
   private readonly valuationFallbackByInstrument = new Map<string, DecimalStr>();
   /** Independent live quotes populated strictly by market bar closes/ticks. */
-  private readonly latestBarQuoteByInstrument = new Map<string, IndependentMarketQuote>();
+  private readonly latestBarQuoteByInstrument = new Map<
+    string,
+    IndependentMarketQuote & { readonly tsEvent: number; readonly timeframe: Timeframe }
+  >();
   /** Independent live quotes populated strictly by mark_price derivative events. */
-  private readonly latestMarkQuoteByInstrument = new Map<string, IndependentMarketQuote>();
+  private readonly latestMarkQuoteByInstrument = new Map<
+    string,
+    IndependentMarketQuote & { readonly tsEvent: number }
+  >();
   /** Desired target stop prices tracked separately from active venue stop prices. */
   private readonly desiredStopPriceByRoundId = new Map<string, DecimalStr>();
   private readonly latestPredictedFundingByInstrument = new Map<
@@ -231,6 +300,20 @@ export class ExecutionEngine implements ExecutionSeam {
         });
       }
     }
+
+    const openIntents = this.ledger.listInterventionIntents({
+      phases: ["PENDING", "UNKNOWN"],
+    });
+    if (openIntents.length > 0) {
+      this.healthReporter.reportAnomaly({
+        code: "PENDING_INTERVENTION_RECOVERY_REQUIRED",
+        category: "gateway",
+        severity: "warn",
+        sourceLayer: "core",
+        message: `Found ${openIntents.length} open intervention intent(s) awaiting venue reconciliation on startup`,
+        ts: this.now(),
+      });
+    }
   }
 
   get mode(): SystemTradingMode {
@@ -258,16 +341,11 @@ export class ExecutionEngine implements ExecutionSeam {
     }
   }
 
-  getVenueAdapter(
-    subAccount: SubAccountConfig,
-    options?: { readonly allowReadOnlyLive?: boolean },
-  ): ExecutionVenuePort {
+  getVenueAdapter(subAccount: SubAccountConfig): ExecutionVenuePort {
     if (subAccount.mode === "paper" || subAccount.mode === "backtest") {
       return this.paperAdapter;
     }
-    if (!options?.allowReadOnlyLive) {
-      this.assertLiveMutationAllowed(subAccount);
-    }
+    this.assertLiveMutationAllowed(subAccount);
     const adapter =
       this.liveAdapters.get(subAccount.subAccountId) ??
       this.liveAdapters.get(subAccount.venue);
@@ -277,6 +355,38 @@ export class ExecutionEngine implements ExecutionSeam {
       );
     }
     return adapter;
+  }
+
+  private getReadOnlyVenueAdapter(subAccount: SubAccountConfig): ReadOnlyExecutionVenuePort {
+    const baseAdapter: ExecutionVenuePort | undefined =
+      subAccount.mode === "paper" || subAccount.mode === "backtest"
+        ? this.paperAdapter
+        : (this.liveAdapters.get(subAccount.subAccountId) ??
+          this.liveAdapters.get(subAccount.venue));
+    if (!baseAdapter) {
+      throw new Error(
+        `NO_LIVE_ADAPTER: no live venue adapter configured for ${subAccount.subAccountId} (${subAccount.venue})`,
+      );
+    }
+    const readOnly: ReadOnlyExecutionVenuePort = {
+      venue: baseAdapter.venue,
+      isLive: baseAdapter.isLive,
+      queryOrder: (params) => baseAdapter.queryOrder(params),
+      queryOpenOrders: (instrument) => baseAdapter.queryOpenOrders(instrument),
+      queryOpenAlgoOrders: (instrument) => baseAdapter.queryOpenAlgoOrders(instrument),
+      queryPositions: (instrument) => baseAdapter.queryPositions(instrument),
+      queryBalances: () => baseAdapter.queryBalances(),
+      ...(baseAdapter.queryFundingHistory
+        ? { queryFundingHistory: (sinceTs?: number) => baseAdapter.queryFundingHistory!(sinceTs) }
+        : {}),
+      ...(baseAdapter.queryLeverageBrackets
+        ? {
+            queryLeverageBrackets: (instrument: Instrument) =>
+              baseAdapter.queryLeverageBrackets!(instrument),
+          }
+        : {}),
+    };
+    return Object.freeze(readOnly);
   }
 
   close(): void {
@@ -624,7 +734,7 @@ export class ExecutionEngine implements ExecutionSeam {
 
   // A stop intervention can update the round before the venue acknowledges replacement.
   private hasConfirmedProtection(round: PositionRound): boolean {
-    if (this.desiredStopPriceByRoundId.has(round.roundId)) {
+    if (!round.venueStopOrderId || this.desiredStopPriceByRoundId.has(round.roundId)) {
       return false;
     }
     return this.ledger.listOrders({ roundId: round.roundId, activeOnly: true }).some((order) =>
@@ -1228,6 +1338,7 @@ export class ExecutionEngine implements ExecutionSeam {
     readonly subAccount: SubAccountConfig;
     readonly instrument: Instrument;
     readonly pendingTransferId?: string;
+    readonly skipVenueMutations?: boolean;
   }) {
     const preRound = this.ledger.getRound(params.roundId);
     const preQty = preRound ? dec(preRound.currentQty) : dec("0");
@@ -1245,34 +1356,43 @@ export class ExecutionEngine implements ExecutionSeam {
       await this.evaluateSubAccountCircuitBreakers(params.subAccount, params.tsUtc);
     }
 
-    const isEntry = result.order.purpose === "ENTRY" || result.order.purpose === "ADD_ON";
-    if ((result.protectiveStopNeeded || !isEntry) && dec(result.round.currentQty).gt("0")) {
-      await this.syncProtectiveBarriers(result.round, params.subAccount, params.instrument, params.tsUtc);
+    let finalRound = result.round;
+    if (!params.skipVenueMutations) {
+      const isEntry = result.order.purpose === "ENTRY" || result.order.purpose === "ADD_ON";
+      if ((result.protectiveStopNeeded || !isEntry) && dec(result.round.currentQty).gt("0")) {
+        const stopRes = await this.syncProtectiveBarriers(
+          result.round,
+          params.subAccount,
+          params.instrument,
+          params.tsUtc,
+        );
+        finalRound = stopRes.round;
+      }
+
+      if (
+        result.order.purpose === "INTERVENTION_REDUCE" &&
+        dec(finalRound.currentQty).gt("0") &&
+        preQty.gt("0")
+      ) {
+        await this.rescaleOpenTakeProfitOrders(
+          finalRound,
+          params.subAccount,
+          params.instrument,
+          preQty,
+          params.tsUtc,
+        );
+      }
+
+      if (
+        finalRound.status === "CLOSED" ||
+        finalRound.status === "CANCELLED" ||
+        finalRound.status === "LIQUIDATED"
+      ) {
+        await this.cancelActiveProtectiveOrders(finalRound, params.subAccount, params.instrument, params.tsUtc);
+      }
     }
 
-    if (
-      result.order.purpose === "INTERVENTION_REDUCE" &&
-      dec(result.round.currentQty).gt("0") &&
-      preQty.gt("0")
-    ) {
-      await this.rescaleOpenTakeProfitOrders(
-        result.round,
-        params.subAccount,
-        params.instrument,
-        preQty,
-        params.tsUtc,
-      );
-    }
-
-    if (
-      result.round.status === "CLOSED" ||
-      result.round.status === "CANCELLED" ||
-      result.round.status === "LIQUIDATED"
-    ) {
-      await this.cancelActiveProtectiveOrders(result.round, params.subAccount, params.instrument, params.tsUtc);
-    }
-
-    return result;
+    return { ...result, round: finalRound };
   }
 
   private async syncProtectiveBarriers(
@@ -1479,9 +1599,10 @@ export class ExecutionEngine implements ExecutionSeam {
       this.ledger.saveRound(updatedRound, tsUtc);
       this.eventStream.emit({ type: "execution.round_updated", tsUtc, round: updatedRound });
       resultRound = updatedRound;
-    } else if (oldStopCancelled) {
-      // Old stop is confirmed gone on venue and replacement failed -> position is UNPROTECTED.
-      if (existingStop) {
+    } else if (oldStopCancelled || !existingStop) {
+      // Either old stop is confirmed gone on venue OR initial protection failed with no prior stop
+      // -> position has currentQty > 0 and NO confirmed protective stop.
+      if (oldStopCancelled && existingStop) {
         const cancelledOld: ExecutionOrder = {
           ...existingStop,
           status: "CANCELLED",
@@ -1512,13 +1633,17 @@ export class ExecutionEngine implements ExecutionSeam {
         sourceLayer: "core",
         venue: subAccount.venue,
         instrumentId: round.instrumentId,
-        message: `Old protective stop cancelled on ${round.instrumentId} (${round.roundId}) but replacement stop ${newClientOrderId} failed (${ack.status}: ${ack.rejectReason ?? "unknown"}); triggering LATCHED_STOP`,
+        message: oldStopCancelled
+          ? `Old protective stop cancelled on ${round.instrumentId} (${round.roundId}) but replacement stop ${newClientOrderId} failed (${ack.status}: ${ack.rejectReason ?? "unknown"}); triggering LATCHED_STOP`
+          : `Initial protective stop ${newClientOrderId} failed on ${round.instrumentId} (${round.roundId}) (${ack.status}: ${ack.rejectReason ?? "unknown"}); position is unprotected, triggering LATCHED_STOP`,
         ts: ack.tsUtc,
       });
       this.transitionMode(
         "LATCHED_STOP",
         "execution-engine",
-        `Unprotected position after stop replacement failed on round ${round.roundId}: ${ack.rejectReason ?? ack.status}`,
+        oldStopCancelled
+          ? `Unprotected position after stop replacement failed on round ${round.roundId}: ${ack.rejectReason ?? ack.status}`
+          : `Unprotected position after initial protective stop failed on round ${round.roundId}: ${ack.rejectReason ?? ack.status}`,
       );
       resultRound = unprotectedRound;
     }
@@ -1526,7 +1651,7 @@ export class ExecutionEngine implements ExecutionSeam {
     // Place take-profit orders only if none have ever been placed on this round yet
     const allRoundOrders = this.ledger.listOrders({ roundId: round.roundId });
     const anyTpPlaced = allRoundOrders.some((o) => o.purpose === "TAKE_PROFIT");
-    if (!anyTpPlaced && round.takeProfitTargets.length > 0 && !oldStopCancelled) {
+    if (!anyTpPlaced && round.takeProfitTargets.length > 0 && !oldStopCancelled && !(replacementFailed && !existingStop)) {
       if (adapter.isLive) {
         this.assertNoAmbiguousOutbox(subAccount.subAccountId, round.roundId, "TAKE_PROFIT");
       }
@@ -1823,29 +1948,50 @@ export class ExecutionEngine implements ExecutionSeam {
     readonly phase: "APPLIED" | "REJECTED" | "UNKNOWN";
     readonly receipt: ExecutionInterventionReceipt;
     readonly previousRound?: PositionRound;
+    readonly action?: InterventionIntentAction;
+    readonly rollback?: () => PositionRound;
     readonly tsUtc: number;
   }): ExecutionInterventionReceipt {
-    const persistedReceipt: ExecutionInterventionReceipt =
-      params.phase === "UNKNOWN"
-        ? {
-            ...params.receipt,
-            status: "REJECTED",
-            message: params.receipt.message.startsWith("INTERVENTION_UNKNOWN:")
-              ? params.receipt.message
-              : `INTERVENTION_UNKNOWN: ${params.receipt.message}`,
-          }
+    let persistedReceipt!: ExecutionInterventionReceipt;
+    let rolledBackRound: PositionRound | undefined;
+    this.ledger.runInTransaction(() => {
+      if (params.rollback) {
+        rolledBackRound = params.rollback();
+      }
+      const receiptWithRound: ExecutionInterventionReceipt = rolledBackRound
+        ? { ...params.receipt, round: rolledBackRound, ledgerSeq: rolledBackRound.ledgerSeq }
         : params.receipt;
-    this.ledger.saveInterventionReceipt(params.subAccountId, persistedReceipt, params.tsUtc);
-    this.ledger.saveInterventionIntent({
-      commandId: persistedReceipt.commandId,
-      subAccountId: params.subAccountId,
-      roundId: persistedReceipt.roundId,
-      phase: params.phase,
-      receipt: persistedReceipt,
-      ...(params.previousRound ? { previousRound: params.previousRound } : {}),
-      message: persistedReceipt.message,
-      tsUtc: params.tsUtc,
+      persistedReceipt =
+        params.phase === "UNKNOWN"
+          ? {
+              ...receiptWithRound,
+              status: "REJECTED",
+              message: receiptWithRound.message.startsWith("INTERVENTION_UNKNOWN:")
+                ? receiptWithRound.message
+                : `INTERVENTION_UNKNOWN: ${receiptWithRound.message}`,
+            }
+          : receiptWithRound;
+      this.ledger.saveInterventionReceipt(params.subAccountId, persistedReceipt, params.tsUtc);
+      this.ledger.saveInterventionIntent({
+        commandId: persistedReceipt.commandId,
+        subAccountId: params.subAccountId,
+        roundId: persistedReceipt.roundId,
+        phase: params.phase,
+        kind: persistedReceipt.kind,
+        receipt: persistedReceipt,
+        ...(params.previousRound ? { previousRound: params.previousRound } : {}),
+        ...(params.action ? { action: params.action } : {}),
+        message: persistedReceipt.message,
+        tsUtc: params.tsUtc,
+      });
     });
+    if (rolledBackRound) {
+      this.eventStream.emit({
+        type: "execution.round_updated",
+        tsUtc: params.tsUtc,
+        round: rolledBackRound,
+      });
+    }
     this.eventStream.emit({
       type: "execution.intervention",
       tsUtc: params.tsUtc,
@@ -1977,21 +2123,36 @@ export class ExecutionEngine implements ExecutionSeam {
 
       const previousRound = result.previousRound ?? round;
       const updatedRound = result.receipt.round ?? round;
+      const existingAction: InterventionIntentAction =
+        this.ledger.getInterventionIntent(intervention.commandId)?.action ?? {
+          kind: intervention.kind,
+          ...(result.cancelPendingEntryOrders ? { cancelPendingEntryOrders: true } : {}),
+          ...(result.exitOrderSpec ? { exitOrderSpec: result.exitOrderSpec } : {}),
+          ...(result.stopUpdated ? { stopUpdated: true } : {}),
+        };
+      let trackedAction: InterventionIntentAction = existingAction;
       let latestRound: PositionRound = updatedRound;
       let latestOrder: ExecutionOrder | undefined;
+      let effectiveExitOrderSpec = result.exitOrderSpec;
 
-      const rollbackRound = (tsRollback: number): PositionRound => {
+      const buildRollbackFn = (tsRollback: number) => (): PositionRound => {
         const current = this.ledger.getRound(previousRound.roundId);
-        // Only roll back when no fill changed quantity/entry state since intent creation.
+        const allowRollbackFromCancelled =
+          updatedRound.status === "CANCELLED" && previousRound.status !== "CANCELLED";
+        // Roll back only when no fill changed quantity since intent creation and the round
+        // was not moved to a terminal state by a separate event.
         if (
           current &&
           dec(current.currentQty).eq(dec(previousRound.currentQty)) &&
           current.status !== "CLOSED" &&
-          current.status !== "CANCELLED" &&
-          current.status !== "LIQUIDATED"
+          current.status !== "LIQUIDATED" &&
+          (current.status !== "CANCELLED" || allowRollbackFromCancelled)
         ) {
+          const { closedTs: _droppedClosedTs, ...currentWithoutClosed } = current;
           const restored: PositionRound = {
-            ...current,
+            ...(previousRound.closedTs !== undefined
+              ? { ...current, closedTs: previousRound.closedTs }
+              : currentWithoutClosed),
             status: previousRound.status,
             stopLossPrice: previousRound.stopLossPrice,
             interventionCount: previousRound.interventionCount,
@@ -1999,14 +2160,19 @@ export class ExecutionEngine implements ExecutionSeam {
             ledgerSeq: this.ledger.getCurrentSeq(),
           };
           this.ledger.saveRound(restored, tsRollback);
-          this.eventStream.emit({
-            type: "execution.round_updated",
-            tsUtc: tsRollback,
-            round: restored,
-          });
           return restored;
         }
         return current ?? previousRound;
+      };
+
+      const rollbackRound = (tsRollback: number): PositionRound => {
+        const restored = buildRollbackFn(tsRollback)();
+        this.eventStream.emit({
+          type: "execution.round_updated",
+          tsUtc: tsRollback,
+          round: restored,
+        });
+        return restored;
       };
 
       if (result.stopUpdated && dec(updatedRound.currentQty).gt("0")) {
@@ -2042,14 +2208,13 @@ export class ExecutionEngine implements ExecutionSeam {
           if (stopRes.status === "FAILED") {
             this.desiredStopPriceByRoundId.delete(updatedRound.roundId);
           }
-          if (!stopRes.oldStopCancelled) {
-            latestRound = rollbackRound(outcomeTs);
-          }
           const phase = stopRes.status === "UNKNOWN" ? "UNKNOWN" : "REJECTED";
           return this.finalizeInterventionOutcome({
             subAccountId: subAccount.subAccountId,
             phase,
             previousRound,
+            action: trackedAction,
+            ...(!stopRes.oldStopCancelled ? { rollback: buildRollbackFn(outcomeTs) } : {}),
             tsUtc: outcomeTs,
             receipt: {
               ...result.receipt,
@@ -2069,8 +2234,9 @@ export class ExecutionEngine implements ExecutionSeam {
         const openOrders = this.ledger.listOrders({ roundId: updatedRound.roundId, activeOnly: true });
         for (const ord of openOrders) {
           if (ord.purpose === "ENTRY" || ord.purpose === "ADD_ON") {
+            let cancelRes: { readonly cancelled: boolean };
             try {
-              await adapter.cancelOrder({
+              cancelRes = await adapter.cancelOrder({
                 instrument,
                 clientOrderId: ord.clientOrderId,
                 exchangeOrderId: ord.exchangeOrderId,
@@ -2084,13 +2250,12 @@ export class ExecutionEngine implements ExecutionSeam {
                 typeof (error as { readonly definiteReject?: unknown })?.definiteReject ===
                   "boolean" &&
                 (error as { readonly definiteReject: boolean }).definiteReject;
-              if (definiteReject && !result.exitOrderSpec) {
-                latestRound = rollbackRound(outcomeTs);
-              }
               return this.finalizeInterventionOutcome({
                 subAccountId: subAccount.subAccountId,
                 phase: definiteReject ? "REJECTED" : "UNKNOWN",
                 previousRound,
+                action: trackedAction,
+                ...(definiteReject ? { rollback: buildRollbackFn(outcomeTs) } : {}),
                 tsUtc: outcomeTs,
                 receipt: {
                   ...result.receipt,
@@ -2100,6 +2265,135 @@ export class ExecutionEngine implements ExecutionSeam {
                   message: `Failed to cancel pending entry order ${ord.clientOrderId}: ${errMsg}`,
                 },
               });
+            }
+            if (!cancelRes.cancelled) {
+              const outcomeTs = this.now();
+              let snap: VenueOrderSnapshot | null;
+              try {
+                snap = await adapter.queryOrder({
+                  instrument,
+                  clientOrderId: ord.clientOrderId,
+                  isAlgo: ord.type === "STOP_MARKET" || ord.type === "TAKE_PROFIT_MARKET",
+                });
+              } catch (error) {
+                const errMsg = error instanceof Error ? error.message : String(error);
+                return this.finalizeInterventionOutcome({
+                  subAccountId: subAccount.subAccountId,
+                  phase: "UNKNOWN",
+                  previousRound,
+                  action: trackedAction,
+                  tsUtc: outcomeTs,
+                  receipt: {
+                    ...result.receipt,
+                    status: "REJECTED",
+                    round: latestRound,
+                    ledgerSeq: this.ledger.getCurrentSeq(),
+                    message: `Entry order ${ord.clientOrderId} cancel returned cancelled=false and verification query failed: ${errMsg}`,
+                  },
+                });
+              }
+              if (snap && (snap.status === "FILLED" || snap.status === "PARTIALLY_FILLED" || dec(snap.filledQty).gt("0"))) {
+                const deltaResult = computeIncrementalFillPrice({
+                  prevFilledQty: ord.filledQty,
+                  prevAvgFillPrice: ord.avgFillPrice,
+                  venueCumFilledQty: snap.filledQty,
+                  venueAvgFillPrice: snap.avgFillPrice,
+                });
+                if (deltaResult.kind === "invalid") {
+                  const unknownOrd: ExecutionOrder = { ...ord, status: "UNKNOWN", updatedTs: outcomeTs };
+                  this.ledger.saveOrder(unknownOrd);
+                  this.eventStream.emit({ type: "execution.order_updated", tsUtc: outcomeTs, order: unknownOrd });
+                  return this.finalizeInterventionOutcome({
+                    subAccountId: subAccount.subAccountId,
+                    phase: "UNKNOWN",
+                    previousRound,
+                    action: trackedAction,
+                    tsUtc: outcomeTs,
+                    receipt: {
+                      ...result.receipt,
+                      status: "REJECTED",
+                      round: latestRound,
+                      order: unknownOrd,
+                      ledgerSeq: this.ledger.getCurrentSeq(),
+                      message: `Entry order ${ord.clientOrderId} cancel returned cancelled=false with invalid fill data: ${deltaResult.reason}`,
+                    },
+                  });
+                }
+                if (deltaResult.kind === "fill") {
+                  const fillRes = await this.handleFillInternal({
+                    roundId: updatedRound.roundId,
+                    orderId: ord.orderId,
+                    fillPrice: deltaResult.fillPrice,
+                    fillQty: deltaResult.deltaQty,
+                    fee: ZERO_DEC,
+                    feeAsset: instrument.quoteAsset,
+                    isMaker: false,
+                    tsUtc: snap.updatedTs,
+                    subAccount,
+                    instrument,
+                    pendingTransferId: ord.planId ? `pend-${ord.planId}` : undefined,
+                  });
+                  latestRound = fillRes.round;
+                  latestOrder = fillRes.order;
+                }
+                if (snap.status === "FILLED") {
+                  if (!effectiveExitOrderSpec) {
+                    return this.finalizeInterventionOutcome({
+                      subAccountId: subAccount.subAccountId,
+                      phase: "REJECTED",
+                      previousRound,
+                      action: trackedAction,
+                      tsUtc: outcomeTs,
+                      receipt: {
+                        ...result.receipt,
+                        status: "REJECTED",
+                        round: latestRound,
+                        ...(latestOrder ? { order: latestOrder } : {}),
+                        ledgerSeq: latestRound.ledgerSeq,
+                        message: `Entry order ${ord.clientOrderId} already FILLED before cancel completed; fill applied and margin retained`,
+                      },
+                    });
+                  }
+                  const refreshed = this.ledger.getRound(updatedRound.roundId) ?? latestRound;
+                  latestRound = refreshed;
+                  effectiveExitOrderSpec = {
+                    purpose: effectiveExitOrderSpec.purpose,
+                    qty: refreshed.currentQty,
+                  };
+                  continue;
+                }
+                return this.finalizeInterventionOutcome({
+                  subAccountId: subAccount.subAccountId,
+                  phase: "UNKNOWN",
+                  previousRound,
+                  action: trackedAction,
+                  tsUtc: outcomeTs,
+                  receipt: {
+                    ...result.receipt,
+                    status: "REJECTED",
+                    round: latestRound,
+                    ...(latestOrder ? { order: latestOrder } : {}),
+                    ledgerSeq: this.ledger.getCurrentSeq(),
+                    message: `Entry order ${ord.clientOrderId} was not cancelled (status=${snap.status}); reconcile before proceeding`,
+                  },
+                });
+              }
+              if (snap !== null && snap.status !== "CANCELLED") {
+                return this.finalizeInterventionOutcome({
+                  subAccountId: subAccount.subAccountId,
+                  phase: "UNKNOWN",
+                  previousRound,
+                  action: trackedAction,
+                  tsUtc: outcomeTs,
+                  receipt: {
+                    ...result.receipt,
+                    status: "REJECTED",
+                    round: latestRound,
+                    ledgerSeq: this.ledger.getCurrentSeq(),
+                    message: `Entry order ${ord.clientOrderId} cancel returned cancelled=false and venue reports status=${snap.status}`,
+                  },
+                });
+              }
             }
             const cancelled = { ...ord, status: "CANCELLED" as const, updatedTs: intervention.tsUtc };
             this.ledger.saveOrder(cancelled);
@@ -2124,22 +2418,23 @@ export class ExecutionEngine implements ExecutionSeam {
         }
       }
 
-      if (result.exitOrderSpec) {
+      if (effectiveExitOrderSpec) {
         const adapter = this.getVenueAdapter(subAccount);
         if (adapter.isLive) {
           try {
             this.assertNoAmbiguousOutbox(
               subAccount.subAccountId,
               updatedRound.roundId,
-              result.exitOrderSpec.purpose,
+              effectiveExitOrderSpec.purpose,
             );
           } catch (error) {
             const outcomeTs = this.now();
-            latestRound = rollbackRound(outcomeTs);
             return this.finalizeInterventionOutcome({
               subAccountId: subAccount.subAccountId,
               phase: "REJECTED",
               previousRound,
+              action: trackedAction,
+              rollback: buildRollbackFn(outcomeTs),
               tsUtc: outcomeTs,
               receipt: {
                 ...result.receipt,
@@ -2164,9 +2459,14 @@ export class ExecutionEngine implements ExecutionSeam {
         const exitCid = makeClientOrderId(
           "int",
           updatedRound.roundId,
-          result.exitOrderSpec.purpose,
-          this.nextLegSeq(updatedRound.roundId, result.exitOrderSpec.purpose),
+          effectiveExitOrderSpec.purpose,
+          this.nextLegSeq(updatedRound.roundId, effectiveExitOrderSpec.purpose),
         );
+        trackedAction = {
+          ...trackedAction,
+          exitOrderSpec: effectiveExitOrderSpec,
+          exitClientOrderId: exitCid,
+        };
         const exitOrder: ExecutionOrder = {
           orderId: `ord-${randomUUID()}`,
           clientOrderId: exitCid,
@@ -2175,9 +2475,9 @@ export class ExecutionEngine implements ExecutionSeam {
           instrumentId: updatedRound.instrumentId,
           side: exitSide,
           type: "MARKET",
-          purpose: result.exitOrderSpec.purpose,
+          purpose: effectiveExitOrderSpec.purpose,
           status: "OPEN",
-          requestedQty: result.exitOrderSpec.qty,
+          requestedQty: effectiveExitOrderSpec.qty,
           filledQty: ZERO_DEC,
           fee: ZERO_DEC,
           feeAsset: instrument.quoteAsset,
@@ -2186,7 +2486,20 @@ export class ExecutionEngine implements ExecutionSeam {
           createdTs: intervention.tsUtc,
           updatedTs: intervention.tsUtc,
         };
-        this.ledger.saveOrder(exitOrder);
+        this.ledger.runInTransaction(() => {
+          this.ledger.saveOrder(exitOrder);
+          this.ledger.saveInterventionIntent({
+            commandId: intervention.commandId,
+            subAccountId: subAccount.subAccountId,
+            roundId: updatedRound.roundId,
+            phase: "PENDING",
+            kind: intervention.kind,
+            previousRound,
+            action: trackedAction,
+            message: result.receipt.message,
+            tsUtc: intervention.tsUtc,
+          });
+        });
         const exitReq: VenueSubmitOrderRequest = {
           subAccountId: subAccount.subAccountId,
           roundId: updatedRound.roundId,
@@ -2194,8 +2507,8 @@ export class ExecutionEngine implements ExecutionSeam {
           clientOrderId: exitCid,
           side: exitSide,
           type: "MARKET",
-          purpose: result.exitOrderSpec.purpose,
-          qty: result.exitOrderSpec.qty,
+          purpose: effectiveExitOrderSpec.purpose,
+          qty: effectiveExitOrderSpec.qty,
           reduceOnly: true,
           postOnly: false,
           marginMode: updatedRound.marginMode,
@@ -2225,13 +2538,14 @@ export class ExecutionEngine implements ExecutionSeam {
                 subAccount,
                 updatedRound.instrumentId,
                 exitCid,
-                result.exitOrderSpec.purpose,
+                effectiveExitOrderSpec.purpose,
                 outcomeTs,
               );
               return this.finalizeInterventionOutcome({
                 subAccountId: subAccount.subAccountId,
                 phase: "UNKNOWN",
                 previousRound,
+                action: trackedAction,
                 tsUtc: outcomeTs,
                 receipt: {
                   ...result.receipt,
@@ -2243,11 +2557,12 @@ export class ExecutionEngine implements ExecutionSeam {
                 },
               });
             }
-            latestRound = rollbackRound(outcomeTs);
             return this.finalizeInterventionOutcome({
               subAccountId: subAccount.subAccountId,
               phase: "REJECTED",
               previousRound,
+              action: trackedAction,
+              rollback: buildRollbackFn(outcomeTs),
               tsUtc: outcomeTs,
               receipt: {
                 ...result.receipt,
@@ -2281,13 +2596,12 @@ export class ExecutionEngine implements ExecutionSeam {
               tsUtc: outcomeTs,
               order: failedOrder,
             });
-            if (definiteReject) {
-              latestRound = rollbackRound(outcomeTs);
-            }
             return this.finalizeInterventionOutcome({
               subAccountId: subAccount.subAccountId,
               phase: definiteReject ? "REJECTED" : "UNKNOWN",
               previousRound,
+              action: trackedAction,
+              ...(definiteReject ? { rollback: buildRollbackFn(outcomeTs) } : {}),
               tsUtc: outcomeTs,
               receipt: {
                 ...result.receipt,
@@ -2295,7 +2609,7 @@ export class ExecutionEngine implements ExecutionSeam {
                 message: definiteReject
                   ? `Intervention exit order ${exitCid} rejected: ${errMsg}`
                   : `Intervention exit order ${exitCid} failed ambiguously: ${errMsg}; reconcile first`,
-                round: definiteReject ? latestRound : updatedRound,
+                round: updatedRound,
                 order: failedOrder,
                 ledgerSeq: this.ledger.getCurrentSeq(),
               },
@@ -2321,7 +2635,7 @@ export class ExecutionEngine implements ExecutionSeam {
               subAccount,
               updatedRound.instrumentId,
               exitCid,
-              result.exitOrderSpec.purpose,
+              effectiveExitOrderSpec.purpose,
               outcomeTs,
             );
           }
@@ -2329,6 +2643,7 @@ export class ExecutionEngine implements ExecutionSeam {
             subAccountId: subAccount.subAccountId,
             phase: "UNKNOWN",
             previousRound,
+            action: trackedAction,
             tsUtc: outcomeTs,
             receipt: {
               ...result.receipt,
@@ -2353,11 +2668,12 @@ export class ExecutionEngine implements ExecutionSeam {
             tsUtc: ack.tsUtc,
             order: rejectedExit,
           });
-          latestRound = rollbackRound(ack.tsUtc);
           return this.finalizeInterventionOutcome({
             subAccountId: subAccount.subAccountId,
             phase: "REJECTED",
             previousRound,
+            action: trackedAction,
+            rollback: buildRollbackFn(ack.tsUtc),
             tsUtc: ack.tsUtc,
             receipt: {
               ...result.receipt,
@@ -2389,17 +2705,19 @@ export class ExecutionEngine implements ExecutionSeam {
         }
       }
 
-      if (!result.exitOrderSpec && !result.stopUpdated) {
+      if (!effectiveExitOrderSpec && !result.stopUpdated) {
         this.eventStream.emit({
           type: "execution.round_updated",
           tsUtc: intervention.tsUtc,
           round: latestRound,
         });
       }
+      void rollbackRound;
       return this.finalizeInterventionOutcome({
         subAccountId: subAccount.subAccountId,
         phase: "APPLIED",
         previousRound,
+        action: trackedAction,
         tsUtc: intervention.tsUtc,
         receipt: {
           ...result.receipt,
@@ -2414,11 +2732,14 @@ export class ExecutionEngine implements ExecutionSeam {
   async processMarketBar(bar: BarRecord, tsUtc = this.now()): Promise<void> {
     await this.enqueue(async () => {
       const prevBarQuote = this.latestBarQuoteByInstrument.get(bar.instrumentId);
+      const nextBarCloseEndTs = expectedBarCloseTs(bar.tsEvent, bar.timeframe);
+      const prevBarCloseEndTs = prevBarQuote
+        ? expectedBarCloseTs(prevBarQuote.tsEvent, prevBarQuote.timeframe)
+        : -1;
       if (
         !prevBarQuote ||
-        bar.tsAvailable > prevBarQuote.tsAvailable ||
-        (bar.tsAvailable === prevBarQuote.tsAvailable &&
-          bar.tsEvent >= (prevBarQuote.tsEvent ?? 0))
+        nextBarCloseEndTs > prevBarCloseEndTs ||
+        (nextBarCloseEndTs === prevBarCloseEndTs && bar.tsAvailable >= prevBarQuote.tsAvailable)
       ) {
         this.latestBarQuoteByInstrument.set(bar.instrumentId, {
           instrumentId: bar.instrumentId,
@@ -2547,13 +2868,92 @@ export class ExecutionEngine implements ExecutionSeam {
                   stillInFlight = true;
                   continue;
                 }
+                const invalidFilled =
+                  (snap.status === "FILLED" &&
+                    (!dec(snap.filledQty).gt("0") ||
+                      !snap.avgFillPrice ||
+                      !dec(snap.avgFillPrice).gt("0"))) ||
+                  (snap.status === "PARTIALLY_FILLED" && !dec(snap.filledQty).gt("0"));
+                if (invalidFilled) {
+                  const unknownExit: ExecutionOrder = {
+                    ...existingExit,
+                    ...(snap.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
+                    status: "UNKNOWN",
+                    updatedTs: snap.updatedTs,
+                  };
+                  this.ledger.saveOrder(unknownExit);
+                  this.eventStream.emit({
+                    type: "execution.order_updated",
+                    tsUtc: snap.updatedTs,
+                    order: unknownExit,
+                  });
+                  this.healthReporter.reportAnomaly({
+                    code: "TIME_STOP_RECONCILE_ANOMALY",
+                    category: "gateway",
+                    severity: "warn",
+                    sourceLayer: "core",
+                    venue: subAccount.venue,
+                    instrumentId: targetRound.instrumentId,
+                    message: `Exit order ${existingExit.clientOrderId} returned ${snap.status} with incomplete fill details (filledQty=${snap.filledQty}, avgFillPrice=${snap.avgFillPrice ?? "missing"}); blocking TIME_STOP re-emission`,
+                    ts: tsUtc,
+                  });
+                  stillInFlight = true;
+                  continue;
+                }
+                const deltaResult = computeIncrementalFillPrice({
+                  prevFilledQty: existingExit.filledQty,
+                  prevAvgFillPrice: existingExit.avgFillPrice,
+                  venueCumFilledQty: snap.filledQty,
+                  venueAvgFillPrice: snap.avgFillPrice,
+                });
+                if (deltaResult.kind === "invalid") {
+                  const unknownExit: ExecutionOrder = {
+                    ...existingExit,
+                    ...(snap.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
+                    status: "UNKNOWN",
+                    updatedTs: snap.updatedTs,
+                  };
+                  this.ledger.saveOrder(unknownExit);
+                  this.eventStream.emit({
+                    type: "execution.order_updated",
+                    tsUtc: snap.updatedTs,
+                    order: unknownExit,
+                  });
+                  this.healthReporter.reportAnomaly({
+                    code: "TIME_STOP_RECONCILE_ANOMALY",
+                    category: "gateway",
+                    severity: "warn",
+                    sourceLayer: "core",
+                    venue: subAccount.venue,
+                    instrumentId: targetRound.instrumentId,
+                    message: `Invalid incremental fill on exit order ${existingExit.clientOrderId}: ${deltaResult.reason}; blocking TIME_STOP re-emission`,
+                    ts: tsUtc,
+                  });
+                  stillInFlight = true;
+                  continue;
+                }
+                if (deltaResult.kind === "fill") {
+                  await this.handleFillInternal({
+                    roundId: targetRound.roundId,
+                    orderId: existingExit.orderId,
+                    fillPrice: deltaResult.fillPrice,
+                    fillQty: deltaResult.deltaQty,
+                    fee: ZERO_DEC,
+                    feeAsset: inst.quoteAsset,
+                    isMaker: false,
+                    tsUtc: snap.updatedTs,
+                    subAccount,
+                    instrument: inst,
+                  });
+                }
                 if (
                   snap.status === "REJECTED" ||
                   snap.status === "CANCELLED" ||
                   snap.status === "EXPIRED"
                 ) {
+                  const latestOrd = this.ledger.getOrder(existingExit.orderId) ?? existingExit;
                   const terminalExit: ExecutionOrder = {
-                    ...existingExit,
+                    ...latestOrd,
                     ...(snap.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
                     status: snap.status,
                     updatedTs: snap.updatedTs,
@@ -2565,21 +2965,6 @@ export class ExecutionEngine implements ExecutionSeam {
                     order: terminalExit,
                   });
                   continue;
-                }
-                const deltaFill = dec(snap.filledQty).minus(dec(existingExit.filledQty));
-                if (deltaFill.gt("0") && snap.avgFillPrice) {
-                  await this.handleFillInternal({
-                    roundId: targetRound.roundId,
-                    orderId: existingExit.orderId,
-                    fillPrice: snap.avgFillPrice,
-                    fillQty: fmtDec(deltaFill),
-                    fee: ZERO_DEC,
-                    feeAsset: inst.quoteAsset,
-                    isMaker: false,
-                    tsUtc: snap.updatedTs,
-                    subAccount,
-                    instrument: inst,
-                  });
                 }
                 const refreshedRound = this.ledger.getRound(targetRound.roundId);
                 if (
@@ -2627,31 +3012,41 @@ export class ExecutionEngine implements ExecutionSeam {
               continue;
             }
           }
+          const effectiveTimeStopRound = this.ledger.getRound(targetRound.roundId);
+          if (
+            !effectiveTimeStopRound ||
+            effectiveTimeStopRound.status === "CLOSED" ||
+            effectiveTimeStopRound.status === "CANCELLED" ||
+            effectiveTimeStopRound.status === "LIQUIDATED" ||
+            dec(effectiveTimeStopRound.currentQty).lte("0")
+          ) {
+            continue;
+          }
           if (adapter.isLive) {
             this.assertNoAmbiguousOutbox(
               subAccount.subAccountId,
-              targetRound.roundId,
+              effectiveTimeStopRound.roundId,
               "TIME_STOP",
             );
           }
-          const exitSide = targetRound.direction === "long" ? "SELL" : "BUY";
+          const exitSide = effectiveTimeStopRound.direction === "long" ? "SELL" : "BUY";
           const cid = makeClientOrderId(
             "ts",
-            targetRound.roundId,
+            effectiveTimeStopRound.roundId,
             "TIME_STOP",
-            this.nextLegSeq(targetRound.roundId, "TIME_STOP"),
+            this.nextLegSeq(effectiveTimeStopRound.roundId, "TIME_STOP"),
           );
           const timeOrder: ExecutionOrder = {
             orderId: `ord-${randomUUID()}`,
             clientOrderId: cid,
             subAccountId: subAccount.subAccountId,
-            roundId: targetRound.roundId,
-            instrumentId: targetRound.instrumentId,
+            roundId: effectiveTimeStopRound.roundId,
+            instrumentId: effectiveTimeStopRound.instrumentId,
             side: exitSide,
             type: "MARKET",
             purpose: "TIME_STOP",
             status: "OPEN",
-            requestedQty: targetRound.currentQty,
+            requestedQty: effectiveTimeStopRound.currentQty,
             filledQty: ZERO_DEC,
             fee: ZERO_DEC,
             feeAsset: inst.quoteAsset,
@@ -2663,17 +3058,17 @@ export class ExecutionEngine implements ExecutionSeam {
           this.ledger.saveOrder(timeOrder);
           const timeReq: VenueSubmitOrderRequest = {
             subAccountId: subAccount.subAccountId,
-            roundId: targetRound.roundId,
+            roundId: effectiveTimeStopRound.roundId,
             instrument: inst,
             clientOrderId: cid,
             side: exitSide,
             type: "MARKET",
             purpose: "TIME_STOP",
-            qty: targetRound.currentQty,
+            qty: effectiveTimeStopRound.currentQty,
             reduceOnly: true,
             postOnly: false,
-            marginMode: targetRound.marginMode,
-            leverage: targetRound.leverage,
+            marginMode: effectiveTimeStopRound.marginMode,
+            leverage: effectiveTimeStopRound.leverage,
             tsUtc,
           };
           let ack: VenueOrderAck;
@@ -2823,12 +3218,17 @@ export class ExecutionEngine implements ExecutionSeam {
     await this.enqueue(async () => {
       if (record.kind === "mark_price") {
         const prevMark = this.latestMarkQuoteByInstrument.get(record.instrumentId);
-        if (!prevMark || record.tsAvailable >= prevMark.tsAvailable) {
+        if (
+          !prevMark ||
+          record.tsEvent > prevMark.tsEvent ||
+          (record.tsEvent === prevMark.tsEvent && record.tsAvailable >= prevMark.tsAvailable)
+        ) {
           this.latestMarkQuoteByInstrument.set(record.instrumentId, {
             instrumentId: record.instrumentId,
             price: record.value,
             source: "mark_price",
             tsAvailable: record.tsAvailable,
+            tsEvent: record.tsEvent,
           });
         }
         this.paperAdapter.updateMarkPrice(record);
@@ -2930,6 +3330,505 @@ export class ExecutionEngine implements ExecutionSeam {
     });
   }
 
+  private async reconcilePendingInterventionIntents(
+    subAccount: SubAccountConfig,
+    adapter: ReadOnlyExecutionVenuePort,
+    checkedTs: number,
+  ): Promise<void> {
+    const openIntents = this.ledger.listInterventionIntents({
+      subAccountId: subAccount.subAccountId,
+      phases: ["PENDING", "UNKNOWN"],
+    });
+    for (const intent of openIntents) {
+      await this.reconcileSingleInterventionIntent(intent, subAccount, adapter, checkedTs);
+    }
+  }
+
+  private async reconcileSingleInterventionIntent(
+    intent: InterventionIntentRecord,
+    subAccount: SubAccountConfig,
+    adapter: ReadOnlyExecutionVenuePort,
+    checkedTs: number,
+  ): Promise<void> {
+    const round = this.ledger.getRound(intent.roundId);
+    const previousRound = intent.previousRound ?? round;
+    const kind = (intent.kind ?? intent.action?.kind ?? intent.receipt?.kind ?? "CLOSE_ALL") as ExecutionIntervention["kind"];
+    if (!round || !previousRound) {
+      return;
+    }
+    const instrument = this.instrumentCatalog?.get(round.instrumentId) ?? null;
+    if (!instrument) {
+      return;
+    }
+    const buildRestore = () => {
+      const current = this.ledger.getRound(previousRound.roundId);
+      const allowFromCancelled =
+        (kind === "CANCEL_ENTRY" || kind === "CLOSE_ALL") && previousRound.status !== "CANCELLED";
+      if (
+        current &&
+        dec(current.currentQty).eq(dec(previousRound.currentQty)) &&
+        current.status !== "CLOSED" &&
+        current.status !== "LIQUIDATED" &&
+        (current.status !== "CANCELLED" || allowFromCancelled)
+      ) {
+        const { closedTs: _dropped, ...withoutClosed } = current;
+        const restored: PositionRound = {
+          ...(previousRound.closedTs !== undefined
+            ? { ...current, closedTs: previousRound.closedTs }
+            : withoutClosed),
+          status: previousRound.status,
+          stopLossPrice: previousRound.stopLossPrice,
+          interventionCount: previousRound.interventionCount,
+          complianceStatus: previousRound.complianceStatus,
+          ledgerSeq: this.ledger.getCurrentSeq(),
+        };
+        this.ledger.saveRound(restored, checkedTs);
+        return restored;
+      }
+      return current ?? previousRound;
+    };
+    const baseReceipt = (
+      status: ExecutionInterventionReceipt["status"],
+      message: string,
+      ord?: ExecutionOrder,
+      r: PositionRound = this.ledger.getRound(round.roundId) ?? round,
+    ): ExecutionInterventionReceipt => ({
+      commandId: intent.commandId,
+      roundId: intent.roundId,
+      kind,
+      status,
+      message,
+      ledgerSeq: r.ledgerSeq,
+      round: r,
+      ...(ord ? { order: ord } : {}),
+    });
+
+    const roundOrders = this.ledger.listOrders({ roundId: intent.roundId });
+
+    if (kind === "CANCEL_ENTRY") {
+      const targetCids = intent.action?.cancelClientOrderIds;
+      const entryOrders = roundOrders.filter(
+        (o) =>
+          (o.purpose === "ENTRY" || o.purpose === "ADD_ON") &&
+          (!targetCids || targetCids.length === 0 || targetCids.includes(o.clientOrderId)),
+      );
+      let anyStillOpen = false;
+      let anyFilled = false;
+      let lastOrder: ExecutionOrder | undefined;
+      for (const ord of entryOrders) {
+        const snap = await adapter.queryOrder({
+          instrument,
+          clientOrderId: ord.clientOrderId,
+          isAlgo: ord.type === "STOP_MARKET" || ord.type === "TAKE_PROFIT_MARKET",
+        });
+        if (!snap || snap.status === "CANCELLED") {
+          const cancelledOrd: ExecutionOrder = {
+            ...ord,
+            status: "CANCELLED",
+            updatedTs: snap?.updatedTs ?? checkedTs,
+          };
+          this.ledger.saveOrder(cancelledOrd);
+          if (ord.planId) {
+            const pendId = `pend-${ord.planId}`;
+            const tx = this.ledger.getTransfer(pendId);
+            if (tx && tx.status === "pending") {
+              this.ledger.voidPendingReserve(pendId, checkedTs, "void");
+            }
+          }
+          lastOrder = cancelledOrd;
+          continue;
+        }
+        if (snap.status === "FILLED" || snap.status === "PARTIALLY_FILLED" || dec(snap.filledQty).gt("0")) {
+          const deltaResult = computeIncrementalFillPrice({
+            prevFilledQty: ord.filledQty,
+            prevAvgFillPrice: ord.avgFillPrice,
+            venueCumFilledQty: snap.filledQty,
+            venueAvgFillPrice: snap.avgFillPrice,
+          });
+          if (deltaResult.kind === "invalid") {
+            return;
+          }
+          if (deltaResult.kind === "fill") {
+            const fillRes = await this.handleFillInternal({
+              roundId: round.roundId,
+              orderId: ord.orderId,
+              fillPrice: deltaResult.fillPrice,
+              fillQty: deltaResult.deltaQty,
+              fee: ZERO_DEC,
+              feeAsset: instrument.quoteAsset,
+              isMaker: false,
+              tsUtc: snap.updatedTs,
+              subAccount,
+              instrument,
+              pendingTransferId: ord.planId ? `pend-${ord.planId}` : undefined,
+              skipVenueMutations: true,
+            });
+            lastOrder = fillRes.order;
+          }
+          if (snap.status === "FILLED") {
+            anyFilled = true;
+          } else {
+            anyStillOpen = true;
+          }
+          continue;
+        }
+        anyStillOpen = true;
+      }
+      if (anyStillOpen) {
+        this.finalizeInterventionOutcome({
+          subAccountId: subAccount.subAccountId,
+          phase: "REJECTED",
+          previousRound,
+          action: intent.action,
+          rollback: buildRestore,
+          tsUtc: checkedTs,
+          receipt: baseReceipt(
+            "REJECTED",
+            "Reconciled: pending entry order remains open on venue",
+            lastOrder,
+          ),
+        });
+        return;
+      }
+      if (anyFilled) {
+        this.finalizeInterventionOutcome({
+          subAccountId: subAccount.subAccountId,
+          phase: "REJECTED",
+          previousRound,
+          action: intent.action,
+          tsUtc: checkedTs,
+          receipt: baseReceipt(
+            "REJECTED",
+            "Reconciled: entry order already filled before cancel",
+            lastOrder,
+          ),
+        });
+        return;
+      }
+      this.finalizeInterventionOutcome({
+        subAccountId: subAccount.subAccountId,
+        phase: "APPLIED",
+        previousRound,
+        action: intent.action,
+        tsUtc: checkedTs,
+        receipt: baseReceipt(
+          "APPLIED",
+          "Reconciled: entry order(s) confirmed cancelled on venue",
+          lastOrder,
+        ),
+      });
+      return;
+    }
+
+    if (kind === "CLOSE_ALL" || kind === "REDUCE_RATIO") {
+      const targetPurpose = kind === "CLOSE_ALL" ? "INTERVENTION_CLOSE" : "INTERVENTION_REDUCE";
+      const exitOrder =
+        (intent.action?.exitClientOrderId
+          ? roundOrders.find((o) => o.clientOrderId === intent.action!.exitClientOrderId)
+          : undefined) ??
+        [...roundOrders]
+          .filter((o) => o.purpose === targetPurpose && o.createdTs >= intent.tsUtc)
+          .sort((a, b) => b.createdTs - a.createdTs)[0];
+
+      if (!exitOrder) {
+        if (kind === "CLOSE_ALL" && dec(previousRound.currentQty).lte("0")) {
+          const entryOrders = roundOrders.filter((o) => o.purpose === "ENTRY" || o.purpose === "ADD_ON");
+          let anyOpen = false;
+          let anyFilled = false;
+          for (const ord of entryOrders) {
+            const snap = await adapter.queryOrder({
+              instrument,
+              clientOrderId: ord.clientOrderId,
+              isAlgo: false,
+            });
+            if (!snap || snap.status === "CANCELLED") {
+              this.ledger.saveOrder({ ...ord, status: "CANCELLED", updatedTs: checkedTs });
+              if (ord.planId) {
+                const pendId = `pend-${ord.planId}`;
+                const tx = this.ledger.getTransfer(pendId);
+                if (tx && tx.status === "pending") {
+                  this.ledger.voidPendingReserve(pendId, checkedTs, "void");
+                }
+              }
+            } else if (snap.status === "FILLED" || snap.status === "PARTIALLY_FILLED" || dec(snap.filledQty).gt("0")) {
+              const deltaResult = computeIncrementalFillPrice({
+                prevFilledQty: ord.filledQty,
+                prevAvgFillPrice: ord.avgFillPrice,
+                venueCumFilledQty: snap.filledQty,
+                venueAvgFillPrice: snap.avgFillPrice,
+              });
+              if (deltaResult.kind === "invalid") {
+                return;
+              }
+              if (deltaResult.kind === "fill") {
+                await this.handleFillInternal({
+                  roundId: round.roundId,
+                  orderId: ord.orderId,
+                  fillPrice: deltaResult.fillPrice,
+                  fillQty: deltaResult.deltaQty,
+                  fee: ZERO_DEC,
+                  feeAsset: instrument.quoteAsset,
+                  isMaker: false,
+                  tsUtc: snap.updatedTs,
+                  subAccount,
+                  instrument,
+                  pendingTransferId: ord.planId ? `pend-${ord.planId}` : undefined,
+                  skipVenueMutations: true,
+                });
+              }
+              if (snap.status === "FILLED") {
+                anyFilled = true;
+              } else {
+                anyOpen = true;
+              }
+            } else {
+              anyOpen = true;
+            }
+          }
+          if (anyFilled) {
+            this.finalizeInterventionOutcome({
+              subAccountId: subAccount.subAccountId,
+              phase: "REJECTED",
+              previousRound,
+              action: intent.action,
+              tsUtc: checkedTs,
+              receipt: baseReceipt(
+                "REJECTED",
+                "Reconciled: entry order already filled before CLOSE_ALL cancel",
+              ),
+            });
+            return;
+          }
+          if (!anyOpen && !anyFilled) {
+            this.finalizeInterventionOutcome({
+              subAccountId: subAccount.subAccountId,
+              phase: "APPLIED",
+              previousRound,
+              action: intent.action,
+              tsUtc: checkedTs,
+              receipt: baseReceipt("APPLIED", "Reconciled: unfilled round entry cancelled on venue"),
+            });
+            return;
+          }
+        }
+        this.finalizeInterventionOutcome({
+          subAccountId: subAccount.subAccountId,
+          phase: "REJECTED",
+          previousRound,
+          action: intent.action,
+          rollback: buildRestore,
+          tsUtc: checkedTs,
+          receipt: baseReceipt("REJECTED", "Reconciled: no exit order submitted on venue"),
+        });
+        return;
+      }
+
+      const snap = await adapter.queryOrder({
+        instrument,
+        clientOrderId: exitOrder.clientOrderId,
+        isAlgo: false,
+      });
+      if (!snap) {
+        const voidedExit: ExecutionOrder = {
+          ...exitOrder,
+          status: "CANCELLED",
+          updatedTs: checkedTs,
+        };
+        this.ledger.saveOrder(voidedExit);
+        this.finalizeInterventionOutcome({
+          subAccountId: subAccount.subAccountId,
+          phase: "REJECTED",
+          previousRound,
+          action: intent.action,
+          rollback: buildRestore,
+          tsUtc: checkedTs,
+          receipt: baseReceipt(
+            "REJECTED",
+            `Reconciled: exit order ${exitOrder.clientOrderId} absent on venue`,
+            voidedExit,
+          ),
+        });
+        return;
+      }
+      const deltaResult = computeIncrementalFillPrice({
+        prevFilledQty: exitOrder.filledQty,
+        prevAvgFillPrice: exitOrder.avgFillPrice,
+        venueCumFilledQty: snap.filledQty,
+        venueAvgFillPrice: snap.avgFillPrice,
+      });
+      if (deltaResult.kind === "invalid") {
+        return;
+      }
+      let latestOrd: ExecutionOrder = exitOrder;
+      let latestRound: PositionRound = round;
+      if (deltaResult.kind === "fill") {
+        const fillRes = await this.handleFillInternal({
+          roundId: round.roundId,
+          orderId: exitOrder.orderId,
+          fillPrice: deltaResult.fillPrice,
+          fillQty: deltaResult.deltaQty,
+          fee: ZERO_DEC,
+          feeAsset: instrument.quoteAsset,
+          isMaker: false,
+          tsUtc: snap.updatedTs,
+          subAccount,
+          instrument,
+          skipVenueMutations: true,
+        });
+        latestOrd = fillRes.order;
+        latestRound = fillRes.round;
+      }
+      if (snap.status === "FILLED") {
+        this.finalizeInterventionOutcome({
+          subAccountId: subAccount.subAccountId,
+          phase: "APPLIED",
+          previousRound,
+          action: intent.action,
+          tsUtc: checkedTs,
+          receipt: baseReceipt(
+            "APPLIED",
+            `Reconciled: exit order ${exitOrder.clientOrderId} confirmed FILLED on venue`,
+            latestOrd,
+            latestRound,
+          ),
+        });
+        return;
+      }
+      if (snap.status === "REJECTED" || snap.status === "CANCELLED" || snap.status === "EXPIRED") {
+        const terminalOrd: ExecutionOrder = {
+          ...latestOrd,
+          ...(snap.exchangeOrderId ? { exchangeOrderId: snap.exchangeOrderId } : {}),
+          status: snap.status,
+          updatedTs: snap.updatedTs,
+        };
+        this.ledger.saveOrder(terminalOrd);
+        const hadFill = dec(terminalOrd.filledQty).gt("0");
+        this.finalizeInterventionOutcome({
+          subAccountId: subAccount.subAccountId,
+          phase: hadFill ? "APPLIED" : "REJECTED",
+          previousRound,
+          action: intent.action,
+          ...(!hadFill ? { rollback: buildRestore } : {}),
+          tsUtc: checkedTs,
+          receipt: baseReceipt(
+            hadFill ? "APPLIED" : "REJECTED",
+            hadFill
+              ? `Reconciled: exit order ${exitOrder.clientOrderId} partially filled (${terminalOrd.filledQty}) before ${snap.status}`
+              : `Reconciled: exit order ${exitOrder.clientOrderId} confirmed ${snap.status} with zero fill`,
+            terminalOrd,
+            latestRound,
+          ),
+        });
+      }
+      return;
+    }
+
+    if (kind === "TIGHTEN_STOP" || kind === "MOVE_TO_BREAKEVEN" || kind === "WIDEN_STOP") {
+      const stopOrder =
+        (intent.action?.stopClientOrderId
+          ? roundOrders.find((o) => o.clientOrderId === intent.action!.stopClientOrderId)
+          : undefined) ??
+        [...roundOrders]
+          .filter((o) => o.purpose === "HARD_STOP" && o.createdTs >= intent.tsUtc)
+          .sort((a, b) => b.createdTs - a.createdTs)[0];
+      if (stopOrder) {
+        const snap = await adapter.queryOrder({
+          instrument,
+          clientOrderId: stopOrder.clientOrderId,
+          isAlgo: true,
+        });
+        if (snap && (snap.status === "OPEN" || snap.status === "FILLED")) {
+          const confirmedOrder: ExecutionOrder = {
+            ...stopOrder,
+            ...(snap.algoOrderId ? { algoOrderId: snap.algoOrderId } : {}),
+            status: snap.status,
+            updatedTs: snap.updatedTs,
+          };
+          this.ledger.saveOrder(confirmedOrder);
+          const updatedRound: PositionRound = {
+            ...round,
+            venueStopOrderId: snap.algoOrderId ?? snap.exchangeOrderId ?? stopOrder.clientOrderId,
+          };
+          this.ledger.saveRound(updatedRound, checkedTs);
+          this.desiredStopPriceByRoundId.delete(round.roundId);
+          this.finalizeInterventionOutcome({
+            subAccountId: subAccount.subAccountId,
+            phase: "APPLIED",
+            previousRound,
+            action: intent.action,
+            tsUtc: checkedTs,
+            receipt: baseReceipt(
+              "APPLIED",
+              `Reconciled: stop order ${stopOrder.clientOrderId} confirmed ${snap.status} on venue`,
+              confirmedOrder,
+              updatedRound,
+            ),
+          });
+          return;
+        }
+        const openAlgos = await adapter.queryOpenAlgoOrders(instrument);
+        const stopSide = round.direction === "long" ? "SELL" : "BUY";
+        const hasAnyActiveStop = openAlgos.some(
+          (ao) =>
+            (ao.instrumentId === round.instrumentId || ao.symbol === instrument.symbol) &&
+            ao.side === stopSide &&
+            ao.type === "STOP_MARKET",
+        );
+        if (hasAnyActiveStop) {
+          this.desiredStopPriceByRoundId.delete(round.roundId);
+          this.finalizeInterventionOutcome({
+            subAccountId: subAccount.subAccountId,
+            phase: "REJECTED",
+            previousRound,
+            action: intent.action,
+            rollback: buildRestore,
+            tsUtc: checkedTs,
+            receipt: baseReceipt(
+              "REJECTED",
+              `Reconciled: replacement stop ${stopOrder.clientOrderId} absent/rejected; previous stop remains active`,
+              stopOrder,
+            ),
+          });
+        } else if (dec(round.currentQty).gt("0")) {
+          const { venueStopOrderId: _removed, ...withoutStop } = round;
+          const unprotected: PositionRound = {
+            ...withoutStop,
+            ledgerSeq: this.ledger.getCurrentSeq(),
+          };
+          this.ledger.saveRound(unprotected, checkedTs);
+          this.healthReporter.reportAnomaly({
+            code: "UNPROTECTED_POSITION_STOP_MISSING",
+            category: "gateway",
+            severity: "critical",
+            sourceLayer: "core",
+            venue: subAccount.venue,
+            instrumentId: round.instrumentId,
+            message: `Reconciliation found no active protective stop for ${round.instrumentId} (${round.roundId}); triggering LATCHED_STOP`,
+            ts: checkedTs,
+          });
+          this.transitionMode(
+            "LATCHED_STOP",
+            "reconciler",
+            `Missing protective stop while reconciling intervention ${intent.commandId}`,
+          );
+          this.finalizeInterventionOutcome({
+            subAccountId: subAccount.subAccountId,
+            phase: "REJECTED",
+            previousRound,
+            action: intent.action,
+            tsUtc: checkedTs,
+            receipt: baseReceipt(
+              "REJECTED",
+              `Reconciled: no active stop on venue; position unprotected and LATCHED_STOP triggered`,
+              stopOrder,
+              unprotected,
+            ),
+          });
+        }
+      }
+    }
+  }
+
   async reconcileWithVenue(
     subAccountId = "paper-default",
     trigger: ReconciliationReport["trigger"] = "manual",
@@ -2941,7 +3840,8 @@ export class ExecutionEngine implements ExecutionSeam {
     const sub = this.ledger.getSubAccount(subAccountId);
     if (sub && sub.mode === "live") {
       try {
-        const adapter = this.getVenueAdapter(sub, { allowReadOnlyLive: true });
+        const adapter = this.getReadOnlyVenueAdapter(sub);
+        await this.reconcilePendingInterventionIntents(sub, adapter, this.now());
         const report = await this.reconciliationEngine.reconcile({
           subAccount: sub,
           adapter,
@@ -2992,6 +3892,13 @@ export class ExecutionEngine implements ExecutionSeam {
         });
         return failedReport;
       }
+    }
+    if (sub) {
+      await this.reconcilePendingInterventionIntents(
+        sub,
+        this.getReadOnlyVenueAdapter(sub),
+        this.now(),
+      );
     }
     const report: ReconciliationReport = {
       reportId: `rec-${randomUUID()}`,

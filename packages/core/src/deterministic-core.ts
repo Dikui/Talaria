@@ -45,6 +45,7 @@ import {
   type MarketTickerSnapshot,
   type ObservationWatchlist,
   type OutputSource,
+  type PitQueryOptions,
   type PluginConfig,
   type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
@@ -52,6 +53,7 @@ import {
   type RealtimeSubscriptionOptions,
   type ScannerConfig,
   type SnapshotPluginContextEntry,
+  type SnapshotReason,
   type SnapshotReplayInstance,
   type SnapshotReplayParameterSource,
   type SnapshotReplayPayload,
@@ -1285,7 +1287,8 @@ export class DeterministicCore implements DeterministicCorePort {
     targetOverlayId: string,
     patch: HumanOverlayEditPatch,
   ): Promise<ChartOverlay> {
-    const saved = this.store.editOverlayAsHuman(targetOverlayId, patch);
+    const { newOverlayId: _ignoredNewOverlayId, ...serverSafePatch } = patch;
+    const saved = this.store.editOverlayAsHuman(targetOverlayId, serverSafePatch);
     this.eventStreamImpl.emit({
       type: "overlay.updated",
       tsUtc: this.now(),
@@ -2315,17 +2318,41 @@ export class DeterministicCore implements DeterministicCorePort {
         baseView.pairedSpotInstrumentId ?? snapshot.pairedSpotInstrumentId;
       const persistedPairedSpotBars =
         baseView.pairedSpotBars ?? snapshot.pairedSpotBars;
-      const effectivePairedSpotId = persistedPairedSpotId ?? paired.pairedSpotInstrumentId;
-      const effectiveSpotBars =
-        persistedPairedSpotBars ?? (paired.activeIsSpot ? view.bars : undefined);
-      if (
-        baseView.instrument.contractType === "perpetual" &&
-        paired.peer &&
-        persistedPairedSpotBars === undefined
-      ) {
-        pluginWarnings.push(
-          `Incomplete reproducibility: snapshot '${snapshot.snapshotId}' lacks persisted pairedSpotBars for '${paired.peer.instrumentId}'.`,
-        );
+      const peerId = paired.peer?.instrumentId;
+      const effectivePairedPeerBars =
+        peerId !== undefined && persistedPairedSpotBars !== undefined
+          ? persistedPairedSpotBars.filter(
+              (bar) => bar.isClosed && bar.instrumentId === peerId,
+            )
+          : undefined;
+      const primaryPeerBars =
+        effectivePairedPeerBars !== undefined
+          ? effectivePairedPeerBars.filter((bar) => bar.timeframe === timeframe)
+          : undefined;
+      const effectivePairedSpotId = paired.activeIsSpot
+        ? baseView.instrument.instrumentId
+        : (persistedPairedSpotId ?? paired.pairedSpotInstrumentId);
+      const effectiveSpotBars = paired.activeIsSpot ? view.bars : primaryPeerBars;
+      if (paired.peer) {
+        if (persistedPairedSpotBars === undefined) {
+          pluginWarnings.push(
+            `Incomplete reproducibility: snapshot '${snapshot.snapshotId}' lacks persisted pairedSpotBars for '${paired.peer.instrumentId}'.`,
+          );
+        } else {
+          const requiredTfs = new Set<Timeframe>([timeframe, ...CLIMATE_HUD_TIMEFRAMES]);
+          const missingPeerTfs: Timeframe[] = [];
+          for (const tf of requiredTfs) {
+            const hasTfBars = (effectivePairedPeerBars ?? []).some((bar) => bar.timeframe === tf);
+            if (!hasTfBars) {
+              missingPeerTfs.push(tf);
+            }
+          }
+          if (missingPeerTfs.length > 0) {
+            pluginWarnings.push(
+              `Missing local paired bars for '${paired.peer.instrumentId}' on snapshot '${snapshot.snapshotId}' timeframe(s): ${missingPeerTfs.join(", ")}.`,
+            );
+          }
+        }
       }
       const marketDataSeries = computeMarketDataSeries({
         bars: view.bars,
@@ -2341,7 +2368,7 @@ export class DeterministicCore implements DeterministicCorePort {
         view,
         seriesByPlugin["indicator.market-regime"],
         effectivePairedSpotId,
-        effectiveSpotBars,
+        effectivePairedPeerBars,
       );
       const hasExtraBars =
         view.extraTimeframeBars !== undefined &&
@@ -2500,6 +2527,65 @@ export class DeterministicCore implements DeterministicCorePort {
     return { active: activeRoundInstruments, promoted, failed };
   }
 
+  /**
+   * Unified evidence snapshot freeze entrypoint shared by manual freezes and alert triggers.
+   * Freezes active HUD timeframes and counterpart peer bars (perp<->spot) across all required
+   * timeframes so replay reproduces the full HUD and market data series offline.
+   */
+  async freezeEvidenceSnapshot(
+    options: PitQueryOptions,
+    reason: SnapshotReason,
+    freezeOptions?: FreezeEvidenceSnapshotOptions,
+  ): Promise<EvidenceSnapshot> {
+    const freezeView = freezeOptions?.evaluatedView ?? null;
+    const limitBars =
+      freezeView && freezeView.bars.length > 0
+        ? Math.max(options.limitBars, freezeView.bars.length)
+        : options.limitBars;
+    const analyticsFreezeOpts = await this.buildSnapshotAnalyticsFreezeOptions({
+      instrumentId: options.instrumentId,
+      timeframe: options.timeframe,
+      cutoffTs: freezeView?.cutoffTs ?? options.cutoffTs,
+      limitBars,
+      freezeView,
+    });
+    const mergedExtraTimeframeBars: Partial<Record<Timeframe, readonly BarRecord[]>> = {
+      ...(analyticsFreezeOpts.extraTimeframeBars ?? {}),
+      ...(freezeOptions?.extraTimeframeBars ?? {}),
+    };
+    const mergedFrozenTfs = Array.from(
+      new Set<Timeframe>([
+        ...(analyticsFreezeOpts.frozenExtraTimeframes ?? []),
+        ...(freezeOptions?.frozenExtraTimeframes ?? []),
+      ]),
+    );
+    const mergedFreezeOptions: FreezeEvidenceSnapshotOptions = {
+      ...(freezeOptions ?? {}),
+      ...(Object.keys(mergedExtraTimeframeBars).length > 0
+        ? { extraTimeframeBars: mergedExtraTimeframeBars }
+        : {}),
+      ...(mergedFrozenTfs.length > 0 ? { frozenExtraTimeframes: mergedFrozenTfs } : {}),
+      ...(freezeOptions?.pairedSpotInstrumentId !== undefined
+        ? { pairedSpotInstrumentId: freezeOptions.pairedSpotInstrumentId }
+        : analyticsFreezeOpts.pairedSpotInstrumentId !== undefined
+          ? { pairedSpotInstrumentId: analyticsFreezeOpts.pairedSpotInstrumentId }
+          : {}),
+      ...(freezeOptions?.pairedSpotBars !== undefined
+        ? { pairedSpotBars: freezeOptions.pairedSpotBars }
+        : analyticsFreezeOpts.pairedSpotBars !== undefined
+          ? { pairedSpotBars: analyticsFreezeOpts.pairedSpotBars }
+          : {}),
+    };
+    return this.dataFoundation.freezeEvidenceSnapshot(
+      {
+        ...options,
+        limitBars,
+      },
+      reason,
+      mergedFreezeOptions,
+    );
+  }
+
   private async buildSnapshotAnalyticsFreezeOptions(params: {
     readonly instrumentId: string;
     readonly timeframe: Timeframe;
@@ -2518,6 +2604,7 @@ export class DeterministicCore implements DeterministicCorePort {
     const extraTimeframeBars: Partial<Record<Timeframe, readonly BarRecord[]>> = {
       ...(freezeView?.extraTimeframeBars ?? {}),
     };
+    const requiredTfs = new Set<Timeframe>([timeframe, ...CLIMATE_HUD_TIMEFRAMES]);
     const frozenTfSet = new Set<Timeframe>(Object.keys(extraTimeframeBars) as Timeframe[]);
     for (const hudTf of CLIMATE_HUD_TIMEFRAMES) {
       if (hudTf !== timeframe) {
@@ -2539,8 +2626,17 @@ export class DeterministicCore implements DeterministicCorePort {
           localOnly: true,
         });
         extraTimeframeBars[extraTf] = res.bars;
-      } catch {
+      } catch (error) {
         extraTimeframeBars[extraTf] = [];
+        this.healthReporter.reportAnomaly({
+          code: "SNAPSHOT_EXTRA_TF_QUERY_FAILED",
+          category: "storage",
+          severity: "warn",
+          sourceLayer: "core",
+          instrumentId,
+          message: `Failed to query local ${extraTf} bars while freezing snapshot for ${instrumentId}: ${error instanceof Error ? error.message : String(error)}`,
+          ts: this.now(),
+        });
       }
     }
     const frozenExtraTimeframes = Array.from(frozenTfSet).filter((tf) => tf !== timeframe);
@@ -2552,37 +2648,50 @@ export class DeterministicCore implements DeterministicCorePort {
         activeInstrument,
         this.dataFoundation.instruments.list(),
       );
-      if (paired.activeIsSpot) {
+      if (paired.peer) {
+        const peerId = paired.peer.instrumentId;
+        pairedSpotInstrumentId = peerId;
+        const collected = new Map<string, BarRecord>();
+        for (const tf of requiredTfs) {
+          try {
+            const peerView = await this.dataFoundation.queryPit({
+              instrumentId: peerId,
+              timeframe: tf,
+              cutoffTs,
+              limitBars: tf === timeframe ? limitBars : Math.max(limitBars, 120),
+              includeDerivatives: false,
+              strictCutoff: true,
+              localOnly: true,
+            });
+            for (const bar of peerView.bars) {
+              if (
+                bar.isClosed &&
+                bar.instrumentId === peerId &&
+                bar.timeframe === tf &&
+                bar.tsAvailable <= cutoffTs
+              ) {
+                collected.set(`${tf}|${bar.tsEvent}`, bar);
+              }
+            }
+          } catch (error) {
+            this.healthReporter.reportAnomaly({
+              code: "SNAPSHOT_PAIRED_BARS_QUERY_FAILED",
+              category: "storage",
+              severity: "warn",
+              sourceLayer: "core",
+              instrumentId: peerId,
+              message: `Failed to query paired counterpart bars for ${peerId} (${tf}) while freezing snapshot for ${instrumentId}: ${error instanceof Error ? error.message : String(error)}`,
+              ts: this.now(),
+            });
+          }
+        }
+        pairedSpotBars = Array.from(collected.values()).sort((a, b) =>
+          a.timeframe === b.timeframe
+            ? a.tsEvent - b.tsEvent
+            : a.timeframe.localeCompare(b.timeframe),
+        );
+      } else if (paired.activeIsSpot) {
         pairedSpotInstrumentId = activeInstrument.instrumentId;
-        if (freezeView) {
-          pairedSpotBars = freezeView.bars.filter(
-            (bar) =>
-              bar.isClosed &&
-              bar.instrumentId === activeInstrument.instrumentId &&
-              bar.tsAvailable <= cutoffTs,
-          );
-        }
-      } else if (paired.peer) {
-        pairedSpotInstrumentId = paired.peer.instrumentId;
-        try {
-          const peerView = await this.dataFoundation.queryPit({
-            instrumentId: paired.peer.instrumentId,
-            timeframe,
-            cutoffTs,
-            limitBars,
-            includeDerivatives: false,
-            strictCutoff: true,
-            localOnly: true,
-          });
-          pairedSpotBars = peerView.bars.filter(
-            (bar) =>
-              bar.isClosed &&
-              bar.instrumentId === paired.peer!.instrumentId &&
-              bar.tsAvailable <= cutoffTs,
-          );
-        } catch {
-          pairedSpotBars = [];
-        }
       }
     }
 
@@ -2598,7 +2707,7 @@ export class DeterministicCore implements DeterministicCorePort {
     view: PointInTimeView,
     activeTfRegimePoints: readonly CoreIndicatorPoint[] | undefined,
     pairedSpotInstrumentIdOverride?: string,
-    pairedSpotBars?: readonly BarRecord[],
+    pairedPeerBars?: readonly BarRecord[],
   ): ClimateSummaryProjection {
     const activeInstrument = view.instrument;
     const paired = resolvePairedCounterpartInstrument(
@@ -2606,18 +2715,21 @@ export class DeterministicCore implements DeterministicCorePort {
       this.dataFoundation.instruments.list(),
     );
     const effectivePairedSpotId = pairedSpotInstrumentIdOverride ?? paired.pairedSpotInstrumentId;
+    const peerId = paired.peer?.instrumentId;
     const regimePlugin = this.registry.get("indicator.market-regime");
     const timeframes: ClimateTimeframeInput[] = CLIMATE_HUD_TIMEFRAMES.map((tf) => {
       const activeBars =
         tf === view.timeframe
           ? view.bars
           : (view.extraTimeframeBars?.[tf] ?? []);
-      const spotBars =
-        tf === view.timeframe
-          ? (pairedSpotBars ?? (paired.activeIsSpot ? activeBars : undefined))
+      const peerBarsForTf =
+        peerId !== undefined && pairedPeerBars !== undefined
+          ? pairedPeerBars.filter(
+              (bar) => bar.timeframe === tf && bar.instrumentId === peerId,
+            )
           : undefined;
-      const perpBars =
-        tf === view.timeframe && !paired.activeIsSpot ? activeBars : undefined;
+      const spotBars = paired.activeIsSpot ? activeBars : peerBarsForTf;
+      const perpBars = paired.activeIsSpot ? peerBarsForTf : activeBars;
       let regimePoints = tf === view.timeframe ? activeTfRegimePoints : undefined;
       if (regimePoints === undefined && regimePlugin && activeBars.length > 0) {
         try {
@@ -2895,7 +3007,7 @@ export class DeterministicCore implements DeterministicCorePort {
       projection: {
         instrumentId,
         timeframe,
-        cutoffTs,
+        cutoffTs: evaluatedView?.cutoffTs ?? cutoffTs,
         seriesByPlugin: {},
         seriesMetaByPlugin: {},
         instances: [],
@@ -3115,10 +3227,18 @@ export class DeterministicCore implements DeterministicCorePort {
       return this.buildEmptyChartStateWithAnalytics(instrumentId, timeframe, cutoffTs, options);
     }
 
+    const shouldComputeRichAnalytics =
+      options.pluginIds === undefined && options.instances === undefined;
+    const activeInstrument = this.dataFoundation.instruments.get(instrumentId);
+    const isDerivativeCapable =
+      activeInstrument !== null && activeInstrument.contractType !== "spot";
     const extraTimeframesSet = new Set<Timeframe>();
     const computablePlugins: Array<(typeof enabledPlugins)[number]> = [];
     const allowAux = options.includeDerivatives ?? true;
-    let needDerivatives = false;
+    let needDerivatives =
+      allowAux &&
+      isDerivativeCapable &&
+      (shouldComputeRichAnalytics || options.includeClimate === true);
 
     for (const entry of enabledPlugins) {
       try {
@@ -3163,7 +3283,7 @@ export class DeterministicCore implements DeterministicCorePort {
     const view = await this.attachExtraTimeframeBars(
       baseView,
       instrumentId,
-      cutoffTs,
+      baseView.cutoffTs,
       limitBars,
       extraTimeframesSet,
       options.strictCutoff,
@@ -3299,7 +3419,7 @@ export class DeterministicCore implements DeterministicCorePort {
           timeframe,
           pluginId: plugin.manifest.id,
           ...(rawInstanceId !== undefined ? { instanceId: rawInstanceId } : {}),
-          cutoffTs,
+          cutoffTs: view.cutoffTs,
           overlays: instanceOverlays,
           series,
           ...(seriesMeta ? { seriesMeta } : {}),
@@ -3308,8 +3428,6 @@ export class DeterministicCore implements DeterministicCorePort {
     }
 
     const aggregatedSignals = computeAggregatedSignals(allSignals);
-    const shouldComputeRichAnalytics =
-      options.pluginIds === undefined && options.instances === undefined;
     const includeClimate =
       options.includeClimate ?? (!options.persistOverlays && shouldComputeRichAnalytics);
     const richAnalytics =
@@ -3326,7 +3444,7 @@ export class DeterministicCore implements DeterministicCorePort {
       projection: {
         instrumentId,
         timeframe,
-        cutoffTs,
+        cutoffTs: view.cutoffTs,
         seriesByPlugin,
         seriesMetaByPlugin,
         instances,
@@ -3751,14 +3869,7 @@ export class DeterministicCore implements DeterministicCorePort {
         freezeView && freezeView.bars.length > 0
           ? freezeView.bars.length
           : this.defaultLimitBars;
-      const analyticsFreezeOpts = await this.buildSnapshotAnalyticsFreezeOptions({
-        instrumentId: tick.instrumentId,
-        timeframe: tick.timeframe,
-        cutoffTs: tick.tsAvailable,
-        limitBars: alertLimitBars,
-        freezeView,
-      });
-      const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
+      const snapshot = await this.freezeEvidenceSnapshot(
         {
           instrumentId: tick.instrumentId,
           timeframe: tick.timeframe,
@@ -3775,7 +3886,6 @@ export class DeterministicCore implements DeterministicCorePort {
         {
           pluginContext,
           ...(freezeView ? { evaluatedView: freezeView } : {}),
-          ...analyticsFreezeOpts,
         },
       );
 
@@ -4014,14 +4124,7 @@ export class DeterministicCore implements DeterministicCorePort {
           : Math.min(this.defaultLimitBars, 300);
       let snapshot: EvidenceSnapshot;
       try {
-        const analyticsFreezeOpts = await this.buildSnapshotAnalyticsFreezeOptions({
-          instrumentId: tick.instrumentId,
-          timeframe: tick.timeframe,
-          cutoffTs: tick.tsAvailable,
-          limitBars: wlLimitBars,
-          freezeView,
-        });
-        snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
+        snapshot = await this.freezeEvidenceSnapshot(
           {
             instrumentId: tick.instrumentId,
             timeframe: tick.timeframe,
@@ -4039,7 +4142,6 @@ export class DeterministicCore implements DeterministicCorePort {
           {
             pluginContext,
             ...(freezeView ? { evaluatedView: freezeView } : {}),
-            ...analyticsFreezeOpts,
           },
         );
       } catch (error) {

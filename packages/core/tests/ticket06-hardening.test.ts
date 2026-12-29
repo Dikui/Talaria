@@ -792,6 +792,7 @@ describe("Ticket 06 — live lock, execution hardening, archive promotion, alert
       price: "60050",
       source: "mark_price",
       tsAvailable: 1_700_000_003_000,
+      tsEvent: 1_700_000_003_000,
     });
 
     const rounds = await engine.listRounds({ subAccountId: "paper-eq", activeOnly: true });

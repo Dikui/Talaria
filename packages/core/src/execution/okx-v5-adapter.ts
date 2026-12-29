@@ -565,13 +565,22 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
   }): Promise<VenueOrderAck> {
     let oldStopCancelled = false;
     if (params.oldAlgoOrderId || params.oldClientOrderId) {
-      // Do NOT swallow cancel errors: ambiguous/failed cancel must block submitting a duplicate stop.
-      await this.cancelOrder({
+      // Do NOT swallow cancel errors or uncancelled results: block submitting a duplicate stop.
+      const cancelRes = await this.cancelOrder({
         instrument: params.instrument,
         clientOrderId: params.oldClientOrderId ?? "",
         algoOrderId: params.oldAlgoOrderId,
         isAlgo: true,
       });
+      if (!cancelRes.cancelled) {
+        const err = new Error(
+          `OLD_STOP_NOT_CANCELLED: old stop ${params.oldClientOrderId || params.oldAlgoOrderId} was not cancelled (likely ALREADY_FILLED); refusing duplicate stop ${params.newClientOrderId}`,
+        ) as Error & { code?: string; definiteReject?: boolean; oldStopCancelled?: boolean };
+        err.code = "OLD_STOP_NOT_CANCELLED";
+        err.definiteReject = false;
+        err.oldStopCancelled = false;
+        throw err;
+      }
       oldStopCancelled = true;
     }
     try {
@@ -614,6 +623,82 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
     readonly clientOrderId: string;
     readonly isAlgo?: boolean;
   }): Promise<VenueOrderSnapshot | null> {
+    const parseRequiredNonNegDecimal = (
+      raw: unknown,
+      fieldName: string,
+      orderLabel: string,
+    ): DecimalStr => {
+      if (raw === undefined || raw === null || String(raw).trim() === "") {
+        throw new Error(
+          `OKX order query missing required ${fieldName} for ${orderLabel}; treating as ambiguous`,
+        );
+      }
+      const parsed = normalizeApiDecimalStr(raw);
+      if (dec(parsed).lt("0")) {
+        throw new Error(
+          `OKX order query returned negative ${fieldName}=${parsed} for ${orderLabel}; treating as ambiguous`,
+        );
+      }
+      return parsed;
+    };
+
+    const validateRowCommon = (
+      first: Record<string, unknown>,
+      isAlgo: boolean,
+    ): {
+      readonly venueId: string | undefined;
+      readonly clientOrderId: string;
+      readonly status: ExecutionOrderStatus;
+    } | null => {
+      if (first.sCode !== undefined && first.sCode !== null && String(first.sCode).trim() !== "") {
+        const sCode = String(first.sCode).trim();
+        if (sCode === "51603") {
+          return null;
+        }
+        throw new Error(
+          `OKX ${isAlgo ? "order-algo" : "order"} query failed for ${params.clientOrderId} (sCode=${sCode}): ${String(first.sMsg ?? "unknown error")}`,
+        );
+      }
+
+      const rawVenueId = isAlgo ? first.algoId : first.ordId;
+      const venueId =
+        rawVenueId !== undefined && rawVenueId !== null && String(rawVenueId).trim() !== ""
+          ? String(rawVenueId).trim()
+          : undefined;
+      const rawClientId = isAlgo ? first.algoClOrdId : first.clOrdId;
+      const returnedClientId =
+        rawClientId !== undefined && rawClientId !== null && String(rawClientId).trim() !== ""
+          ? String(rawClientId).trim()
+          : undefined;
+      if (returnedClientId !== undefined && returnedClientId !== params.clientOrderId) {
+        throw new Error(
+          `OKX ${isAlgo ? "order-algo" : "order"} query identity mismatch: expected ${params.clientOrderId}, got ${returnedClientId}`,
+        );
+      }
+      if (!venueId && returnedClientId !== params.clientOrderId) {
+        throw new Error(
+          `OKX ${isAlgo ? "order-algo" : "order"} query row missing venue order ID and matching clientOrderId for ${params.clientOrderId}; treating as ambiguous`,
+        );
+      }
+
+      if (typeof first.state !== "string" || first.state.trim() === "") {
+        throw new Error(
+          `OKX ${isAlgo ? "order-algo" : "order"} query row missing required state for ${params.clientOrderId}; treating as ambiguous`,
+        );
+      }
+      const status = mapOkxState(first.state.trim());
+      if (status === "UNKNOWN") {
+        throw new Error(
+          `OKX ${isAlgo ? "order-algo" : "order"} query row has unrecognized state='${first.state}' for ${params.clientOrderId}; treating as ambiguous`,
+        );
+      }
+      return {
+        venueId,
+        clientOrderId: returnedClientId ?? params.clientOrderId,
+        status,
+      };
+    };
+
     const instId = toOkxInstId(params.instrument);
     try {
       if (params.isAlgo) {
@@ -627,23 +712,55 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
             `OKX order-algo query returned empty data without explicit 51603 for ${params.clientOrderId}; treating as ambiguous`,
           );
         }
-        if (first.sCode !== undefined && String(first.sCode) === "51603") {
+        const validated = validateRowCommon(first, true);
+        if (validated === null) {
           return null;
         }
+        const rawAlgoFill = first.actualSz ?? first.accFillSz ?? first.fillSz;
+        const rawAlgoSz = first.sz;
+        const hasFillField =
+          rawAlgoFill !== undefined && rawAlgoFill !== null && String(rawAlgoFill).trim() !== "";
+        const qtyContracts = parseRequiredNonNegDecimal(rawAlgoSz, "sz", params.clientOrderId);
+        const filledContracts = hasFillField
+          ? parseRequiredNonNegDecimal(rawAlgoFill, "accFillSz/fillSz", params.clientOrderId)
+          : ZERO_DEC;
+        const filledQty = okxContractsToCoins(filledContracts, params.instrument);
+        let avgFillPrice: DecimalStr | undefined;
+        if (
+          validated.status === "FILLED" ||
+          validated.status === "PARTIALLY_FILLED" ||
+          dec(filledQty).gt("0")
+        ) {
+          if (!dec(filledQty).gt("0")) {
+            throw new Error(
+              `OKX order-algo query returned non-positive filledQty (${filledQty}) for state=${validated.status} (${params.clientOrderId})`,
+            );
+          }
+          const rawAvgPx = first.actualPx ?? first.avgPx ?? first.fillPx;
+          const parsedPx = parseRequiredNonNegDecimal(rawAvgPx, "avgPx/fillPx", params.clientOrderId);
+          if (!dec(parsedPx).gt("0")) {
+            throw new Error(
+              `OKX order-algo query returned non-positive avgPx (${parsedPx}) for state=${validated.status} (${params.clientOrderId})`,
+            );
+          }
+          avgFillPrice = parsedPx;
+        }
+        const updatedTs = first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now();
         return {
-          clientOrderId: String(first.algoClOrdId ?? params.clientOrderId),
-          algoOrderId: first.algoId !== undefined ? String(first.algoId) : undefined,
+          clientOrderId: validated.clientOrderId,
+          ...(validated.venueId ? { algoOrderId: validated.venueId } : {}),
           instrumentId: params.instrument.instrumentId,
           symbol: params.instrument.symbol,
           side: String(first.side ?? "sell").toUpperCase() === "BUY" ? "BUY" : "SELL",
           type: "STOP_MARKET",
           isAlgo: true,
-          status: mapOkxState(String(first.state ?? "live")),
-          qty: okxContractsToCoins(normalizeApiDecimalStr(first.sz ?? "0"), params.instrument),
-          filledQty: ZERO_DEC,
+          status: validated.status,
+          qty: okxContractsToCoins(qtyContracts, params.instrument),
+          filledQty,
+          ...(avgFillPrice ? { avgFillPrice } : {}),
           stopPrice: normalizeApiDecimalStr(first.triggerPx ?? first.slTriggerPx ?? first.tpTriggerPx ?? "0"),
           reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
-          updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
+          updatedTs: Number.isFinite(updatedTs) ? updatedTs : this.now(),
         };
       }
       const rows = await this.requestJson<Record<string, unknown>[]>(
@@ -656,29 +773,57 @@ export class OkxV5ExecutionAdapter implements ExecutionVenuePort {
           `OKX order query returned empty data without explicit 51603 for ${params.clientOrderId}; treating as ambiguous`,
         );
       }
-      if (first.sCode !== undefined && String(first.sCode) === "51603") {
+      const validated = validateRowCommon(first, false);
+      if (validated === null) {
         return null;
       }
+      const rawFill = first.accFillSz ?? first.fillSz;
+      const filledContracts = parseRequiredNonNegDecimal(rawFill, "accFillSz/fillSz", params.clientOrderId);
+      const filledQty = okxContractsToCoins(filledContracts, params.instrument);
+      const qtyContracts = parseRequiredNonNegDecimal(first.sz, "sz", params.clientOrderId);
+      let avgFillPrice: DecimalStr | undefined;
+      if (
+        validated.status === "FILLED" ||
+        validated.status === "PARTIALLY_FILLED" ||
+        dec(filledQty).gt("0")
+      ) {
+        if (!dec(filledQty).gt("0")) {
+          throw new Error(
+            `OKX order query returned non-positive filledQty (${filledQty}) for state=${validated.status} (${params.clientOrderId})`,
+          );
+        }
+        const rawAvgPx = first.avgPx ?? first.fillPx;
+        const parsedPx = parseRequiredNonNegDecimal(rawAvgPx, "avgPx/fillPx", params.clientOrderId);
+        if (!dec(parsedPx).gt("0")) {
+          throw new Error(
+            `OKX order query returned non-positive avgPx (${parsedPx}) for state=${validated.status} (${params.clientOrderId})`,
+          );
+        }
+        avgFillPrice = parsedPx;
+      } else if (first.avgPx !== undefined && first.avgPx !== null && String(first.avgPx).trim() !== "") {
+        const candidatePx = normalizeApiDecimalStr(first.avgPx);
+        if (dec(candidatePx).gt("0")) {
+          avgFillPrice = candidatePx;
+        }
+      }
+      const updatedTs = first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now();
       return {
-        clientOrderId: String(first.clOrdId ?? params.clientOrderId),
-        exchangeOrderId: first.ordId !== undefined ? String(first.ordId) : undefined,
+        clientOrderId: validated.clientOrderId,
+        ...(validated.venueId ? { exchangeOrderId: validated.venueId } : {}),
         instrumentId: params.instrument.instrumentId,
         symbol: params.instrument.symbol,
         side: String(first.side ?? "buy").toUpperCase() === "SELL" ? "SELL" : "BUY",
         type: String(first.ordType ?? "limit").toUpperCase() === "MARKET" ? "MARKET" : "LIMIT",
         isAlgo: false,
-        status: mapOkxState(String(first.state ?? "live")),
-        qty: okxContractsToCoins(normalizeApiDecimalStr(first.sz ?? "0"), params.instrument),
-        filledQty: okxContractsToCoins(
-          normalizeApiDecimalStr(first.accFillSz ?? "0"),
-          params.instrument,
-        ),
-        ...(first.px ? { price: normalizeApiDecimalStr(first.px) } : {}),
-        ...(first.avgPx && dec(normalizeApiDecimalStr(first.avgPx)).gt("0")
-          ? { avgFillPrice: normalizeApiDecimalStr(first.avgPx) }
+        status: validated.status,
+        qty: okxContractsToCoins(qtyContracts, params.instrument),
+        filledQty,
+        ...(first.px !== undefined && first.px !== null && String(first.px).trim() !== ""
+          ? { price: normalizeApiDecimalStr(first.px) }
           : {}),
+        ...(avgFillPrice ? { avgFillPrice } : {}),
         reduceOnly: first.reduceOnly === true || first.reduceOnly === "true",
-        updatedTs: first.uTime ? Number.parseInt(String(first.uTime), 10) : this.now(),
+        updatedTs: Number.isFinite(updatedTs) ? updatedTs : this.now(),
       };
     } catch (error) {
       const errObj = error as { readonly okxCode?: unknown; readonly okxSCode?: unknown } | null;

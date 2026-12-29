@@ -99,7 +99,7 @@ function fmtFixedDec(value: AnalyticsDec, maxDecimals = 4): DecimalStr | null {
   return assertDecimalStr(rounded.isZero() ? "0" : rounded.toFixed());
 }
 
-function expectedBarCloseTs(tsOpen: number, timeframe: Timeframe): number {
+export function expectedBarCloseTs(tsOpen: number, timeframe: Timeframe): number {
   if (timeframe === "1M") {
     const d = new Date(tsOpen);
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);

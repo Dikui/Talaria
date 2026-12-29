@@ -11,7 +11,7 @@ import type {
 import { dec, fmtDec } from "./decimal-math.js";
 import type { ExecutionOutbox } from "./outbox.js";
 import type { TwoPhaseLedger } from "./two-phase-ledger.js";
-import type { ExecutionVenuePort } from "./venue-port.js";
+import type { ReadOnlyExecutionVenuePort } from "./venue-port.js";
 
 export interface ReconciliationEngineOptions {
   readonly ledger: TwoPhaseLedger;
@@ -49,7 +49,7 @@ export class ReconciliationEngine {
 
   async reconcile(params: {
     readonly subAccount: SubAccountConfig;
-    readonly adapter: ExecutionVenuePort;
+    readonly adapter: ReadOnlyExecutionVenuePort;
     readonly trigger: ReconciliationReport["trigger"];
     readonly currentMode: SystemTradingMode;
   }): Promise<ReconciliationReport> {

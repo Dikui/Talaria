@@ -1364,6 +1364,10 @@ describe("Execution defects regression suite (01, 02, 03, 04, 05, 06, 10)", () =
     expect(entryOrd.status).toBe("FILLED");
     expect(engine.ledger.getTransfer(planPostFillErr.pendingTransferId)?.status).toBe("posted");
     expect(engine.ledger.verifyAllTransfersBalanced().globalSum).toBe("0");
+    // H12: initial protective stop failure latches LATCHED_STOP; release before step 6
+    expect(engine.mode).toBe("LATCHED_STOP");
+    await engine.releaseLatchingStop("human-1", "HUMAN");
+    await engine.setMode("ACTIVE", "human-1", "reset after simulated stop failure", "HUMAN");
 
     // 6. Live sub-account with NO registered venue adapter -> throws NO_LIVE_ADAPTER,
     // immediately voids pending reserve, restores ASSET_AVAILABLE, and clears pending entry lock

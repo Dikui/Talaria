@@ -684,35 +684,72 @@ export class PositionRoundMachine {
         readonly exitOrderSpec?: { readonly purpose: OrderPurpose; readonly qty: DecimalStr };
         readonly cancelPendingEntryOrders?: boolean;
         readonly stopUpdated?: boolean;
+        readonly transitionalRound?: PositionRound;
       },
     ) => {
       const requiresVenueAction = Boolean(
         extra?.exitOrderSpec || extra?.cancelPendingEntryOrders || extra?.stopUpdated,
       );
+      const { transitionalRound, ...publicExtra } = extra ?? {};
       if (deferFinalReceipt && receipt.status === "APPLIED" && requiresVenueAction) {
+        const previousReserves = this.ledger.listTransfers({
+          roundId: round.roundId,
+          status: "pending",
+          limit: 200,
+        });
+        const cancelClientOrderIds = extra?.cancelPendingEntryOrders
+          ? this.ledger
+              .listOrders({ roundId: round.roundId, activeOnly: true })
+              .filter((o) => o.purpose === "ENTRY" || o.purpose === "ADD_ON")
+              .map((o) => o.clientOrderId)
+          : undefined;
+        // Persist pre-intervention snapshot + PENDING intent + transitional round atomically,
+        // writing the intent BEFORE the transitional round row.
+        this.ledger.runInTransaction(() => {
+          this.ledger.saveInterventionIntent({
+            commandId: receipt.commandId,
+            subAccountId: subAccount.subAccountId,
+            roundId: receipt.roundId,
+            phase: "PENDING",
+            kind: intervention.kind,
+            previousRound: round,
+            previousReserves,
+            action: {
+              kind: intervention.kind,
+              ...(extra?.cancelPendingEntryOrders ? { cancelPendingEntryOrders: true } : {}),
+              ...(cancelClientOrderIds && cancelClientOrderIds.length > 0
+                ? { cancelClientOrderIds }
+                : {}),
+              ...(extra?.exitOrderSpec ? { exitOrderSpec: extra.exitOrderSpec } : {}),
+              ...(extra?.stopUpdated ? { stopUpdated: true } : {}),
+            },
+            message: receipt.message,
+            tsUtc: intervention.tsUtc,
+          });
+          if (transitionalRound) {
+            this.ledger.saveRound(transitionalRound, intervention.tsUtc);
+          }
+        });
+        return { receipt, ...publicExtra, deferredIntent: true, previousRound: round };
+      }
+      this.ledger.runInTransaction(() => {
+        if (transitionalRound) {
+          this.ledger.saveRound(transitionalRound, intervention.tsUtc);
+        }
+        this.ledger.saveInterventionReceipt(subAccount.subAccountId, receipt, intervention.tsUtc);
         this.ledger.saveInterventionIntent({
           commandId: receipt.commandId,
           subAccountId: subAccount.subAccountId,
           roundId: receipt.roundId,
-          phase: "PENDING",
+          phase: receipt.status,
+          kind: intervention.kind,
+          receipt,
           previousRound: round,
           message: receipt.message,
           tsUtc: intervention.tsUtc,
         });
-        return { receipt, ...extra, deferredIntent: true, previousRound: round };
-      }
-      this.ledger.saveInterventionReceipt(subAccount.subAccountId, receipt, intervention.tsUtc);
-      this.ledger.saveInterventionIntent({
-        commandId: receipt.commandId,
-        subAccountId: subAccount.subAccountId,
-        roundId: receipt.roundId,
-        phase: receipt.status,
-        receipt,
-        previousRound: round,
-        message: receipt.message,
-        tsUtc: intervention.tsUtc,
       });
-      return { receipt, ...extra };
+      return { receipt, ...publicExtra };
     };
 
     const curStop = dec(round.stopLossPrice);
@@ -769,7 +806,6 @@ export class PositionRoundMachine {
           interventionCount: round.interventionCount + 1,
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
-        this.ledger.saveRound(updated, intervention.tsUtc);
         return recordAndReturn(
           {
             commandId: intervention.commandId,
@@ -780,7 +816,7 @@ export class PositionRoundMachine {
             ledgerSeq: updated.ledgerSeq,
             round: updated,
           },
-          { stopUpdated: true },
+          { stopUpdated: true, transitionalRound: updated },
         );
       }
 
@@ -845,7 +881,6 @@ export class PositionRoundMachine {
           interventionCount: round.interventionCount + 1,
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
-        this.ledger.saveRound(updated, intervention.tsUtc);
         return recordAndReturn(
           {
             commandId: intervention.commandId,
@@ -856,7 +891,7 @@ export class PositionRoundMachine {
             ledgerSeq: updated.ledgerSeq,
             round: updated,
           },
-          { stopUpdated: true },
+          { stopUpdated: true, transitionalRound: updated },
         );
       }
 
@@ -886,7 +921,6 @@ export class PositionRoundMachine {
           interventionCount: round.interventionCount + 1,
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
-        this.ledger.saveRound(updated, intervention.tsUtc);
         return recordAndReturn(
           {
             commandId: intervention.commandId,
@@ -897,7 +931,7 @@ export class PositionRoundMachine {
             ledgerSeq: updated.ledgerSeq,
             round: updated,
           },
-          { cancelPendingEntryOrders: true },
+          { cancelPendingEntryOrders: true, transitionalRound: updated },
         );
       }
 
@@ -952,7 +986,6 @@ export class PositionRoundMachine {
               : round.complianceStatus,
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
-        this.ledger.saveRound(updated, intervention.tsUtc);
         return recordAndReturn(
           {
             commandId: intervention.commandId,
@@ -963,7 +996,7 @@ export class PositionRoundMachine {
             ledgerSeq: updated.ledgerSeq,
             round: updated,
           },
-          { exitOrderSpec: { purpose: "INTERVENTION_REDUCE", qty: reduceQty } },
+          { exitOrderSpec: { purpose: "INTERVENTION_REDUCE", qty: reduceQty }, transitionalRound: updated },
         );
       }
 
@@ -977,7 +1010,6 @@ export class PositionRoundMachine {
             interventionCount: round.interventionCount + 1,
             ledgerSeq: this.ledger.getCurrentSeq(),
           };
-          this.ledger.saveRound(updated, intervention.tsUtc);
           return recordAndReturn(
             {
               commandId: intervention.commandId,
@@ -988,7 +1020,7 @@ export class PositionRoundMachine {
               ledgerSeq: updated.ledgerSeq,
               round: updated,
             },
-            { cancelPendingEntryOrders: true },
+            { cancelPendingEntryOrders: true, transitionalRound: updated },
           );
         }
         const updated: PositionRound = {
@@ -1001,7 +1033,6 @@ export class PositionRoundMachine {
               : round.complianceStatus,
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
-        this.ledger.saveRound(updated, intervention.tsUtc);
         return recordAndReturn(
           {
             commandId: intervention.commandId,
@@ -1015,6 +1046,7 @@ export class PositionRoundMachine {
           {
             cancelPendingEntryOrders: true,
             exitOrderSpec: { purpose: "INTERVENTION_CLOSE", qty: round.currentQty },
+            transitionalRound: updated,
           },
         );
       }
@@ -1076,7 +1108,6 @@ export class PositionRoundMachine {
           complianceStatus: "VIOLATION_WIDENED_STOP",
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
-        this.ledger.saveRound(updated, intervention.tsUtc);
         return recordAndReturn(
           {
             commandId: intervention.commandId,
@@ -1087,7 +1118,7 @@ export class PositionRoundMachine {
             ledgerSeq: updated.ledgerSeq,
             round: updated,
           },
-          { stopUpdated: true },
+          { stopUpdated: true, transitionalRound: updated },
         );
       }
 
@@ -1109,16 +1140,18 @@ export class PositionRoundMachine {
           interventionCount: round.interventionCount + 1,
           ledgerSeq: this.ledger.getCurrentSeq(),
         };
-        this.ledger.saveRound(updated, intervention.tsUtc);
-        return recordAndReturn({
-          commandId: intervention.commandId,
-          roundId: round.roundId,
-          kind: intervention.kind,
-          status: "APPLIED",
-          message: `Updated ${intervention.takeProfitTargets.length} take-profit target(s)`,
-          ledgerSeq: updated.ledgerSeq,
-          round: updated,
-        });
+        return recordAndReturn(
+          {
+            commandId: intervention.commandId,
+            roundId: round.roundId,
+            kind: intervention.kind,
+            status: "APPLIED",
+            message: `Updated ${intervention.takeProfitTargets.length} take-profit target(s)`,
+            ledgerSeq: updated.ledgerSeq,
+            round: updated,
+          },
+          { transitionalRound: updated },
+        );
       }
     }
   }

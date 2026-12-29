@@ -1,7 +1,7 @@
 import type { Instrument, OutboxRecord } from "@talaria/types";
 import type { TwoPhaseLedger } from "./two-phase-ledger.js";
 import type {
-  ExecutionVenuePort,
+  ReadOnlyExecutionVenuePort,
   VenueOrderAck,
   VenueOrderSnapshot,
   VenueSubmitOrderRequest,
@@ -94,17 +94,18 @@ export class ExecutionOutbox {
 
     try {
       const ack = await submitFn(request);
+      const isAmbiguous = ack.status === "UNKNOWN";
       const isTerminalFail = ack.status === "REJECTED";
       const next: OutboxRecord = {
         ...dispatching,
-        status: isTerminalFail ? "FAILED" : "CONFIRMED",
+        status: isAmbiguous ? "UNKNOWN" : isTerminalFail ? "FAILED" : "CONFIRMED",
         ...(ack.exchangeOrderId ? { exchangeOrderId: ack.exchangeOrderId } : {}),
         ...(ack.algoOrderId ? { algoOrderId: ack.algoOrderId } : {}),
         ...(ack.rejectReason ? { lastError: ack.rejectReason } : {}),
         updatedTs: ack.tsUtc,
       };
       this.ledger.upsertOutboxRecord(next);
-      return { ambiguous: false, record: next, ack };
+      return { ambiguous: isAmbiguous, record: next, ack };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       const isDefiniteClientReject =
@@ -126,7 +127,7 @@ export class ExecutionOutbox {
 
   async resolveUnknownOrders(
     subAccountId: string,
-    adapter: ExecutionVenuePort,
+    adapter: ReadOnlyExecutionVenuePort,
     resolveInstrument: (instrumentId: string) => Instrument | null,
   ): Promise<readonly ResolvedUnknownOutboxItem[]> {
     const unknown = this.ledger.listOutboxRecords({

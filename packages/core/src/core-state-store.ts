@@ -1040,6 +1040,34 @@ export class CoreStateStore {
     return overlay;
   }
 
+  private insertOverlayRow(overlay: ChartOverlay): void {
+    this.db
+      .prepare(
+        `INSERT INTO chart_overlays (
+           overlay_id, instrument_id, timeframe, kind, source, title,
+           geometry_json, lineage_json, plugin_id, snapshot_id,
+           created_ts, updated_ts, active, lifecycle_json, history_json
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        overlay.overlayId,
+        overlay.instrumentId,
+        overlay.timeframe ?? null,
+        overlay.kind,
+        overlay.source,
+        overlay.title,
+        JSON.stringify(overlay.geometry),
+        JSON.stringify(overlay.lineage),
+        overlay.pluginId ?? null,
+        overlay.snapshotId ?? null,
+        overlay.createdTs,
+        overlay.updatedTs,
+        overlay.active ? 1 : 0,
+        overlay.lifecycle ? JSON.stringify(overlay.lifecycle) : null,
+        overlay.history ? JSON.stringify(overlay.history) : null,
+      );
+  }
+
   private writeOverlayRow(overlay: ChartOverlay): void {
     this.db
       .prepare(
@@ -1281,10 +1309,16 @@ export class CoreStateStore {
         throw new CrossSourceMutationError(parsed.overlayId, existing.source, parsed.source);
       }
 
-      for (const link of parsed.lineage) {
-        const parent = this.getOverlay(link.parentOverlayId);
-        if (parent && parent.source !== parsed.source) {
-          throw new CrossSourceMutationError(parent.overlayId, parent.source, parsed.source);
+      const lineageChanged =
+        !existing ||
+        existing.source !== parsed.source ||
+        JSON.stringify(existing.lineage) !== JSON.stringify(parsed.lineage);
+      if (lineageChanged) {
+        for (const link of parsed.lineage) {
+          const parent = this.getOverlay(link.parentOverlayId);
+          if (parent && parent.source !== parsed.source) {
+            throw new CrossSourceMutationError(parent.overlayId, parent.source, parsed.source);
+          }
         }
       }
 
@@ -1554,17 +1588,13 @@ export class CoreStateStore {
     existing: ChartOverlay,
     patch: HumanOverlayEditPatch,
   ): ChartOverlay {
-    const hiddenOriginal = ChartOverlaySchema.parse({
-      ...existing,
-      active: false,
-      updatedTs: patch.editedTs,
-    });
-    this.saveRevision(hiddenOriginal, existing, "人工创建新版本");
-
+    // ADR-0009: non-HUMAN originals (SCRIPT / AI) remain active and untouched;
+    // human edits always fork as a pure INSERT with a fresh server-generated ID.
     const rootOverlayId = existing.lineage[0]?.rootOverlayId ?? existing.overlayId;
+    const { history: _ignoredHistory, ...base } = existing;
     const nextOverlay = ChartOverlaySchema.parse({
-      ...existing,
-      overlayId: patch.newOverlayId ?? `ov-human-${randomUUID()}`,
+      ...base,
+      overlayId: `ov-human-${randomUUID()}`,
       source: "HUMAN",
       title: patch.title ?? existing.title,
       geometry: patch.geometry ?? existing.geometry,
@@ -1582,7 +1612,7 @@ export class CoreStateStore {
       updatedTs: patch.editedTs,
       active: true,
     });
-    this.writeOverlayRow(nextOverlay);
+    this.insertOverlayRow(nextOverlay);
     return nextOverlay;
   }
 

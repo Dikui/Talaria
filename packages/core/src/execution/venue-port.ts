@@ -155,6 +155,20 @@ export interface ExecutionVenuePort {
   queryLeverageBrackets?(instrument: Instrument): Promise<readonly LeverageBracket[]>;
 }
 
+/** Query-only subset of `ExecutionVenuePort` exposed to reconciliation paths. */
+export type ReadOnlyExecutionVenuePort = Pick<
+  ExecutionVenuePort,
+  | "venue"
+  | "isLive"
+  | "queryOrder"
+  | "queryOpenOrders"
+  | "queryOpenAlgoOrders"
+  | "queryPositions"
+  | "queryBalances"
+  | "queryFundingHistory"
+  | "queryLeverageBrackets"
+>;
+
 export interface PaperFillEvent {
   readonly clientOrderId: string;
   readonly subAccountId: string;

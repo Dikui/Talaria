@@ -503,23 +503,30 @@ describe("DeterministicCore", () => {
     await core.consumeRealtimeOnce("binance_usdm:BTC/USDT:USDT", "15m");
 
     const activeAfter = await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m");
-    expect(activeAfter).toHaveLength(1);
-    expect(activeAfter[0]?.overlayId).toBe(humanVersion.overlayId);
-    expect(activeAfter[0]?.source).toBe("HUMAN");
+    expect(activeAfter.find((o) => o.overlayId === humanVersion.overlayId)?.source).toBe("HUMAN");
+    // Original SCRIPT overlay stayed active upon human edit; syncScriptOverlays then retired it as superseded (preserved in history)
+    const allAfter = await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m", {
+      includeInactive: true,
+    });
+    expect(allAfter.find((o) => o.overlayId === detId)).toBeDefined();
 
     const evaluatedEvt = eventsAfterHuman.find(
       (e) => e.type === "plugin.evaluated" && e.pluginId === "structure.swing-key-level",
     );
     expect(evaluatedEvt?.type === "plugin.evaluated" && evaluatedEvt.overlays).toEqual([]);
 
-    // Disabling the plugin triggers recompute of tracked view and clears stale deterministic overlays
+    // Disabling the plugin triggers recompute of tracked view; both untouched SCRIPT original and HUMAN fork remain preserved
     await core.setPluginConfig({
       pluginId: "structure.swing-key-level",
       enabled: false,
       params: {},
       updatedTs: 1_700_004_000_000,
     });
-    expect(await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m")).toHaveLength(1);
+    expect(
+      (await core.listOverlays("binance_usdm:BTC/USDT:USDT", "15m")).some(
+        (o) => o.overlayId === humanVersion.overlayId && o.source === "HUMAN",
+      ),
+    ).toBe(true);
 
     core.close();
   });
@@ -1764,8 +1771,9 @@ describe("DeterministicCore", () => {
     await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
     const primaryCalls = recordedCalls.filter((c) => !c.localOnly);
     expect(primaryCalls).toHaveLength(1);
+    // H16: unfiltered computeChartState computes marketDataSeries on perpetuals, so derivatives are fetched even for pure-OHLCV plugins
     expect(primaryCalls[0]).toMatchObject({
-      includeDerivatives: false,
+      includeDerivatives: true,
     });
     const passiveClimateCalls = recordedCalls.filter((c) => c.localOnly);
     for (const call of passiveClimateCalls) {
@@ -1775,6 +1783,13 @@ describe("DeterministicCore", () => {
         includeDerivatives: false,
       });
     }
+    recordedCalls.length = 0;
+    await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable, {
+      pluginIds: ["structure.pure-ohlcv"],
+    });
+    expect(recordedCalls.filter((c) => !c.localOnly)[0]).toMatchObject({
+      includeDerivatives: false,
+    });
 
     core.close();
   });
