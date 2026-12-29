@@ -47,6 +47,8 @@ export interface ProjectSystemModeBandsOptions {
   readonly overlay?: boolean;
   /** Optional viewport time range `[fromTs, toTs]` to clamp rendered spans. */
   readonly clampRange?: { readonly fromTs: number; readonly toTs: number };
+  /** Optional replay PIT cutoff; clips bands to `ts <= cutoffTs` and drops bands starting after it. */
+  readonly cutoffTs?: number | null;
 }
 
 /** Formats a non-negative millisecond duration as a compact localized string. */
@@ -97,6 +99,10 @@ export function projectSystemModeBands(
   const locale: WorkbenchLocale = options.locale ?? "zh-CN";
   const messages = options.labelResolver ? null : getWorkbenchMessages(locale);
   const clampRange = options.clampRange;
+  const cutoffTs =
+    typeof options.cutoffTs === "number" && Number.isFinite(options.cutoffTs)
+      ? options.cutoffTs
+      : null;
   const bands: SystemModeBandProjection[] = [];
 
   for (let i = 0; i < intervals.length; i += 1) {
@@ -110,6 +116,12 @@ export function projectSystemModeBands(
 
     let startTs = interval.startTs;
     let endTs = interval.endTs;
+    if (cutoffTs !== null) {
+      if (startTs > cutoffTs) {
+        continue;
+      }
+      endTs = Math.min(endTs, cutoffTs);
+    }
     if (clampRange) {
       startTs = Math.max(startTs, clampRange.fromTs);
       endTs = Math.min(endTs, clampRange.toTs);

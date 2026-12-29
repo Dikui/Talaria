@@ -553,11 +553,33 @@ describe("vela-core-projections", () => {
       timeframe: "1h",
       enabledMarketSubpanes: [...MARKET_DATA_SUBPANE_KEYS],
     });
+    const marketDataSeries = {
+      cvdMode: "single" as const,
+      points: [
+        {
+          tsEvent: barRecords[0]!.tsEvent,
+          openInterestUsd: assertDecimalStr("120000000"),
+          basisBps: assertDecimalStr("5"),
+          fundingBps: assertDecimalStr("1"),
+          topTraderLsRatio: assertDecimalStr("1.85"),
+          cvdUsd: assertDecimalStr("1500"),
+        },
+        {
+          tsEvent: barRecords[1]!.tsEvent,
+          openInterestUsd: assertDecimalStr("121000000"),
+          basisBps: assertDecimalStr("6"),
+          fundingBps: assertDecimalStr("1.2"),
+          topTraderLsRatio: assertDecimalStr("1.9"),
+          cvdUsd: assertDecimalStr("2300"),
+        },
+      ],
+    };
     controller.syncMarketData("c1", {
       bars: barRecords,
       timeframe: "1h",
       contractType: "perpetual",
       derivatives,
+      marketDataSeries,
     });
 
     await new Promise((r) => setTimeout(r, 0));
@@ -595,6 +617,7 @@ describe("vela-core-projections", () => {
         timeframe: "1h",
         contractType: "perpetual",
         derivatives,
+        marketDataSeries,
       },
     });
     const basisSeries = ratesOut.series?.find((s) => s.id === "market:market-data.rates:basisBps");
@@ -1642,7 +1665,8 @@ describe("vela-core-projections", () => {
         .find((h) => h.nativeType === BACKTEST_TRADES_NATIVE_TYPE);
       expect(handle).toBeTruthy();
       const model = harness.getLatestModel(handle!.id);
-      expect(model?.priceLines?.length).toBeGreaterThan(0);
+      // Live PositionRound SL/TP barriers are hidden during backtest trade replay
+      expect(model?.priceLines).toEqual([]);
       expect(model?.trades?.length).toBe(2);
     });
 
@@ -1781,6 +1805,27 @@ it("M4/M5/M10: clears signals on market change, restores legacy snapshot signals
         signal: { signalName: "ema_cross_bullish", tsEvent: bars[1]!.time, direction: "bullish", price: "105" },
       },
     ],
+    aggregatedSignals: [
+      {
+        id: `agg-sig:${bars[1]!.time}:bullish`,
+        tsEvent: bars[1]!.time,
+        direction: "bullish",
+        tier: 1,
+        signalCount: 1,
+        familyCount: 1,
+        families: [emaPluginId],
+        anchorPrice: assertDecimalStr("105"),
+        items: [
+          {
+            pluginId: emaPluginId,
+            signalName: "ema_cross_bullish",
+            direction: "bullish",
+            family: emaPluginId,
+            price: assertDecimalStr("105"),
+          },
+        ],
+      },
+    ],
     activePlugins: [emaDesc],
   });
   await new Promise((r) => setTimeout(r, 0));
@@ -1850,6 +1895,27 @@ it("M4/M5/M10: clears signals on market change, restores legacy snapshot signals
         signal: { signalName: "ema_cross_bullish", tsEvent: bars[1]!.time, direction: "bullish", price: "105" },
       },
     ],
+    aggregatedSignals: [
+      {
+        id: `agg-sig:${bars[1]!.time}:bullish`,
+        tsEvent: bars[1]!.time,
+        direction: "bullish",
+        tier: 1,
+        signalCount: 1,
+        familyCount: 1,
+        families: [emaPluginId],
+        anchorPrice: assertDecimalStr("105"),
+        items: [
+          {
+            pluginId: emaPluginId,
+            signalName: "ema_cross_bullish",
+            direction: "bullish",
+            family: emaPluginId,
+            price: assertDecimalStr("105"),
+          },
+        ],
+      },
+    ],
     activePlugins: [emaDesc],
   });
   await new Promise((r) => setTimeout(r, 0));
@@ -1873,6 +1939,27 @@ it("M4/M5/M10: clears signals on market change, restores legacy snapshot signals
       {
         pluginId: emaPluginId,
         signal: { signalName: "ema_cross_bearish", tsEvent: bars[2]!.time, direction: "bearish", price: "110" },
+      },
+    ],
+    aggregatedSignals: [
+      {
+        id: `agg-sig:${bars[2]!.time}:bearish`,
+        tsEvent: bars[2]!.time,
+        direction: "bearish",
+        tier: 1,
+        signalCount: 1,
+        familyCount: 1,
+        families: [emaPluginId],
+        anchorPrice: assertDecimalStr("110"),
+        items: [
+          {
+            pluginId: emaPluginId,
+            signalName: "ema_cross_bearish",
+            direction: "bearish",
+            family: emaPluginId,
+            price: assertDecimalStr("110"),
+          },
+        ],
       },
     ],
     activePlugins: [emaDesc],
@@ -2006,6 +2093,13 @@ it("R3 #9 & #10: keeps empty snapshot overlay filter strict (0 boxes) and re-reg
     bars: marketBars,
     timeframe: "1h",
     contractType: "perpetual",
+    marketDataSeries: {
+      cvdMode: "single",
+      points: marketBars.map((b, i) => ({
+        tsEvent: b.tsEvent,
+        cvdUsd: assertDecimalStr(String((i + 1) * 1000)),
+      })),
+    },
   });
   const cvdSeries = harness.getLatestModel(cvdHandleBefore!.id)?.series?.[0];
   expect(cvdSeries?.kind).toBe("line");
@@ -2121,10 +2215,19 @@ it("R4 #5a: requests spot bars spanning missing intermediate perp bar gaps again
     bars: perpBars,
     timeframe: "1h",
     contractType: "perpetual",
+    marketDataSeries: {
+      pairedSpotInstrumentId: spotInst.instrumentId,
+      cvdMode: "paired",
+      points: [
+        { tsEvent: t0, spotCvdUsd: assertDecimalStr("400"), perpCvdUsd: assertDecimalStr("600") },
+        { tsEvent: t2, spotCvdUsd: assertDecimalStr("800"), perpCvdUsd: assertDecimalStr("800") },
+      ],
+    },
   });
   await new Promise((r) => setTimeout(r, 15));
 
-  expect(seenLimits[0] ?? 0).toBeGreaterThanOrEqual(3);
+  // Core supplies paired marketDataSeries, so renderer skips client-side spot queryBars fetch
+  expect(queryBars).not.toHaveBeenCalled();
   const cvdHandle = harness.chart
     .indicators()
     .find((h) => h.nativeType === marketSubpaneToNativeType("cvd-usd"))!;
@@ -2195,7 +2298,18 @@ it("R4 #10: tracks dual charts both assigned native-1 by NativeIndicatorContext 
     takerBuyVolume: assertDecimalStr("53"),
     isClosed: true,
   }));
-  controller.syncMarketData("B", { bars: barsB, timeframe: "1h", contractType: "perpetual" });
+  controller.syncMarketData("B", {
+    bars: barsB,
+    timeframe: "1h",
+    contractType: "perpetual",
+    marketDataSeries: {
+      cvdMode: "single",
+      points: barsB.map((b, i) => ({
+        tsEvent: b.tsEvent,
+        cvdUsd: assertDecimalStr(String((i + 1) * 600)),
+      })),
+    },
+  });
   const bInitial = harnessB.getLatestModel(handleB.id)?.series[0];
   expect(bInitial?.kind === "line" ? bInitial.points.map((p) => p.value) : null).toEqual([600, 1200]);
 
@@ -2219,7 +2333,18 @@ it("R4 #10: tracks dual charts both assigned native-1 by NativeIndicatorContext 
     takerBuyVolume: assertDecimalStr("46"),
     isClosed: true,
   }));
-  controller.syncMarketData("A", { bars: barsA, timeframe: "1h", contractType: "perpetual" });
+  controller.syncMarketData("A", {
+    bars: barsA,
+    timeframe: "1h",
+    contractType: "perpetual",
+    marketDataSeries: {
+      cvdMode: "single",
+      points: barsA.map((b, i) => ({
+        tsEvent: b.tsEvent,
+        cvdUsd: assertDecimalStr(String((i + 1) * -800)),
+      })),
+    },
+  });
   const aAfter = harnessA.getLatestModel(handleA.id)?.series[0];
   const bAfter = harnessB.getLatestModel(handleB.id)?.series[0];
   expect(aAfter?.kind === "line" ? aAfter.points.map((p) => p.value) : null).toEqual([-800, -1600]);

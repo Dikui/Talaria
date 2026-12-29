@@ -409,8 +409,11 @@ describe("vela-ui-projections-upgrade", () => {
 
     expect(matchesOverlayView(scriptDormant, {})).toBe(true);
     expect(matchesOverlayView(scriptDormant, { status: "active" })).toBe(false);
-    expect(matchesOverlayView(humanDormant, {})).toBe(false);
-    expect(matchesOverlayView(aiDormant, {})).toBe(false);
+    // Unified default dormant visibility across HUMAN / SCRIPT / AI
+    expect(matchesOverlayView(humanDormant, {})).toBe(true);
+    expect(matchesOverlayView(aiDormant, {})).toBe(true);
+    expect(matchesOverlayView(humanDormant, { status: "active" })).toBe(false);
+    expect(matchesOverlayView(aiDormant, { status: "active" })).toBe(false);
 
     const bars = makeOhlcv(8);
     const controller = new VelaCoreProjectionController({ autoRegister: false });
@@ -482,8 +485,77 @@ describe("vela-ui-projections-upgrade", () => {
       },
     ];
 
+    const aggregatedSignals = [
+      {
+        id: `agg-sig:${bars[0]!.time}:bullish`,
+        tsEvent: bars[0]!.time,
+        direction: "bullish" as const,
+        tier: 3 as const,
+        signalCount: 2,
+        familyCount: 2,
+        families: ["liquidity", "price-action"],
+        anchorPrice: assertDecimalStr("49900"),
+        hasCoreSignal: true,
+        items: [
+          {
+            pluginId: "signal.liquidity-sweep",
+            signalName: "bullish_sweep",
+            direction: "bullish" as const,
+            family: "liquidity",
+            price: assertDecimalStr("49900"),
+          },
+          {
+            pluginId: "signal.pa-pullback",
+            signalName: "pa_h2_bullish",
+            direction: "bullish" as const,
+            family: "price-action",
+            price: assertDecimalStr("49950"),
+          },
+        ],
+      },
+      {
+        id: `agg-sig:${bars[1]!.time}:bearish`,
+        tsEvent: bars[1]!.time,
+        direction: "bearish" as const,
+        tier: 2 as const,
+        signalCount: 1,
+        familyCount: 1,
+        families: ["regime"],
+        anchorPrice: assertDecimalStr("50250"),
+        alertCategory: "overheat" as const,
+        items: [
+          {
+            pluginId: "indicator.market-regime",
+            signalName: "funding_overheat_bearish",
+            direction: "bearish" as const,
+            family: "regime",
+            price: assertDecimalStr("50250"),
+          },
+        ],
+      },
+      {
+        id: `agg-sig:${bars[2]!.time}:neutral`,
+        tsEvent: bars[2]!.time,
+        direction: "neutral" as const,
+        tier: 1 as const,
+        signalCount: 1,
+        familyCount: 1,
+        families: ["nison"],
+        anchorPrice: assertDecimalStr("50300"),
+        items: [
+          {
+            pluginId: "signal.candlestick-patterns",
+            signalName: "small_doji_neutral",
+            direction: "neutral" as const,
+            family: "nison",
+            price: assertDecimalStr("50300"),
+          },
+        ],
+      },
+    ];
+
     const fullAgg = projectAggregatedSignalsToPrimitives({
-      signals,
+      aggregatedSignals,
       bars,
       cleanSignalMode: false,
       locale: "zh-CN",
@@ -517,7 +589,7 @@ describe("vela-ui-projections-upgrade", () => {
     expect(tier1.color).toBe("rgba(148, 163, 184, 0.48)");
 
     const cleanAgg = projectAggregatedSignalsToPrimitives({
-      signals,
+      aggregatedSignals,
       bars,
       cleanSignalMode: true,
       locale: "zh-CN",
@@ -566,6 +638,7 @@ describe("vela-ui-projections-upgrade", () => {
       seriesMetaByPlugin: {},
       overlays: [],
       signals,
+      aggregatedSignals,
       activePlugins: [
         makePluginDescriptor("signal.liquidity-sweep", true),
         makePluginDescriptor("signal.pa-pullback", true),
@@ -661,19 +734,23 @@ describe("vela-ui-projections-upgrade", () => {
     const perpBars = makeBars("BINANCE:BTC-USDT-PERP", [60, 40, 55], [50_000, 50_000, 50_000]);
     const spotBars = makeBars("BINANCE:BTC-USDT-SPOT", [70, 50, 45], [50_000, 50_000, 50_000]);
 
-    // Check math: delta = (2*buy - total) * close
-    // Bar 0: perp=(2*60-100)*50000=+1_000_000; spot=(2*70-100)*50000=+2_000_000 (spot >= perp)
-    // Bar 1: perp=1M+(-1M)=0; spot=2M+0=2M (spot >= perp)
-    // Bar 2: perp=0+500k=500k; spot=2M-500k=1.5M (spot >= perp)
     const effective = buildEffectiveChartSeries({
       bars: perpBars,
-      spotBars,
       timeframe: "1h",
       contractType: "perpetual",
       pluginSeriesByPlugin: {},
       pluginSeriesMetaByPlugin: {},
       enabledSubpanes: ["cvd-usd"],
       derivatives: [],
+      marketDataSeries: {
+        pairedSpotInstrumentId: "BINANCE:BTC-USDT-SPOT",
+        cvdMode: "paired",
+        points: [
+          { tsEvent: perpBars[0]!.tsEvent, spotCvdUsd: assertDecimalStr("2000000"), perpCvdUsd: assertDecimalStr("1000000") },
+          { tsEvent: perpBars[1]!.tsEvent, spotCvdUsd: assertDecimalStr("2000000"), perpCvdUsd: assertDecimalStr("0") },
+          { tsEvent: perpBars[2]!.tsEvent, spotCvdUsd: assertDecimalStr("1500000"), perpCvdUsd: assertDecimalStr("500000") },
+        ],
+      },
     });
     expect(effective.seriesByPlugin["market-data.cvd-usd"]).toHaveLength(3);
     expect(effective.seriesByPlugin["market-data.cvd-usd"]![0]!.values).toEqual({
@@ -681,16 +758,23 @@ describe("vela-ui-projections-upgrade", () => {
       perpCvdUsd: "1000000",
     });
 
-    // Bar 2 flips spot < perp when spot buy=10 -> delta=-4M -> cum=-2M
-    const spotBarsFlip = makeBars("BINANCE:BTC-USDT-SPOT", [70, 50, 10], [50_000, 50_000, 50_000]);
+    // Bar 2 flips spot < perp when Core reports spotCvdUsd=-2M < perpCvdUsd=500k
     const pairedOut = projectMarketSubpaneOutput({
       key: "cvd-usd",
       chartBars: bars,
       marketData: {
         bars: perpBars,
-        spotBars: spotBarsFlip,
         timeframe: "1h",
         contractType: "perpetual",
+        marketDataSeries: {
+          pairedSpotInstrumentId: "BINANCE:BTC-USDT-SPOT",
+          cvdMode: "paired",
+          points: [
+            { tsEvent: perpBars[0]!.tsEvent, spotCvdUsd: assertDecimalStr("2000000"), perpCvdUsd: assertDecimalStr("1000000") },
+            { tsEvent: perpBars[1]!.tsEvent, spotCvdUsd: assertDecimalStr("2000000"), perpCvdUsd: assertDecimalStr("0") },
+            { tsEvent: perpBars[2]!.tsEvent, spotCvdUsd: assertDecimalStr("-2000000"), perpCvdUsd: assertDecimalStr("500000") },
+          ],
+        },
       },
     });
     expect(pairedOut.series).toHaveLength(2);
@@ -709,9 +793,17 @@ describe("vela-ui-projections-upgrade", () => {
       "rgba(255, 46, 99, 0.24)",
     ]);
 
-    // Single fallback without spotBars
+    // Single fallback rendered strictly from Core marketDataSeries cvdMode="single"
     const controller = new VelaCoreProjectionController({ instruments: INSTRUMENTS });
     controller.setLocale("zh-CN");
+    const singleSeries = {
+      cvdMode: "single" as const,
+      points: [
+        { tsEvent: perpBars[0]!.tsEvent, cvdUsd: assertDecimalStr("1000000") },
+        { tsEvent: perpBars[1]!.tsEvent, cvdUsd: assertDecimalStr("0") },
+        { tsEvent: perpBars[2]!.tsEvent, cvdUsd: assertDecimalStr("500000") },
+      ],
+    };
     const singleZh = projectMarketSubpaneOutput({
       key: "cvd-usd",
       chartBars: bars,
@@ -719,6 +811,7 @@ describe("vela-ui-projections-upgrade", () => {
         bars: perpBars,
         timeframe: "1h",
         contractType: "perpetual",
+        marketDataSeries: singleSeries,
       },
     });
     expect(singleZh.series).toHaveLength(1);
@@ -733,11 +826,12 @@ describe("vela-ui-projections-upgrade", () => {
         bars: perpBars,
         timeframe: "1h",
         contractType: "perpetual",
+        marketDataSeries: singleSeries,
       },
     });
     expect(singleEn.series![0]!.title).toBe("CVD (USD · Single fallback)");
 
-    // Gateway auto-fetch of matching spot pair (no direct exchange access)
+    // Renderer consumes Core paired series without calling spot queryBars
     const queryBars = vi.fn(async (instrumentId: string, timeframe: "1h", cutoffTs = Date.now()) => ({
       instrument: INSTRUMENTS.find((i) => i.instrumentId === instrumentId) ?? INSTRUMENTS[1]!,
       timeframe,
@@ -758,19 +852,19 @@ describe("vela-ui-projections-upgrade", () => {
       bars: perpBars,
       timeframe: "1h",
       contractType: "perpetual",
+      marketDataSeries: {
+        pairedSpotInstrumentId: "BINANCE:BTC-USDT-SPOT",
+        cvdMode: "paired",
+        points: [
+          { tsEvent: perpBars[0]!.tsEvent, spotCvdUsd: assertDecimalStr("2000000"), perpCvdUsd: assertDecimalStr("1000000") },
+          { tsEvent: perpBars[1]!.tsEvent, spotCvdUsd: assertDecimalStr("2000000"), perpCvdUsd: assertDecimalStr("0") },
+          { tsEvent: perpBars[2]!.tsEvent, spotCvdUsd: assertDecimalStr("1500000"), perpCvdUsd: assertDecimalStr("500000") },
+        ],
+      },
     });
 
     await new Promise((r) => setTimeout(r, 10));
-    expect(queryBars).toHaveBeenCalledWith(
-      "BINANCE:BTC-USDT-SPOT",
-      "1h",
-      perpBars[2]!.tsEvent + STEP_MS,
-      5,
-      false,
-      undefined,
-      undefined,
-      false,
-    );
+    expect(queryBars).not.toHaveBeenCalled();
     const desc = getNativeIndicator(marketSubpaneToNativeType("cvd-usd"));
     expect(desc?.isSupported?.("BINANCE:BTC-USDT-SPOT", chartHarness.chart.data)).toBe(true);
     const cvdHandle = chartHarness.chart
@@ -779,6 +873,14 @@ describe("vela-ui-projections-upgrade", () => {
     expect(cvdHandle).toBeDefined();
     expect(chartHarness.getLatestModel(cvdHandle!.id)?.series).toHaveLength(2);
     expect(chartHarness.getLatestModel(cvdHandle!.id)?.fills).toHaveLength(1);
+
+    // Zero client-side CVD accumulation when Core marketDataSeries is absent
+    const emptyOut = projectMarketSubpaneOutput({
+      key: "cvd-usd",
+      chartBars: bars,
+      marketData: { bars: perpBars, spotBars, timeframe: "1h", contractType: "perpetual" },
+    });
+    expect(emptyOut.series).toEqual([]);
 
     controller.destroy();
     chartHarness.dispose();
@@ -813,6 +915,13 @@ describe("vela-ui-projections-upgrade", () => {
       bars: perpBars,
       timeframe: "1h",
       contractType: "perpetual",
+      marketDataSeries: {
+        cvdMode: "single",
+        points: perpBars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          cvdUsd: assertDecimalStr(String((i + 1) * 500_000)),
+        })),
+      },
     });
 
     await new Promise((r) => setTimeout(r, 10));
@@ -839,17 +948,17 @@ describe("vela-ui-projections-upgrade", () => {
       bars: perpBars,
       timeframe: "1h",
       contractType: "perpetual",
+      marketDataSeries: {
+        cvdMode: "single",
+        points: perpBars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          cvdUsd: assertDecimalStr(String((i + 1) * 500_000)),
+        })),
+      },
     });
-    expect(deferredQueryBars).toHaveBeenCalledTimes(1);
-
+    expect(deferredQueryBars).not.toHaveBeenCalled();
     controller.setChartReadOnly("c-replay", true);
-    resolveInFlight({
-      instrument: INSTRUMENTS[1]!,
-      timeframe: "1h",
-      cutoffTs: Date.now(),
-      bars: spotBars,
-      derivatives: [],
-    });
+    void resolveInFlight;
     await new Promise((r) => setTimeout(r, 10));
     expect(chartHarness.getLatestModel(cvdHandle!.id)?.series).toHaveLength(1);
     expect(chartHarness.getLatestModel(cvdHandle!.id)?.fills ?? []).toHaveLength(0);
@@ -1113,6 +1222,15 @@ describe("vela-ui-projections-upgrade", () => {
       bars: perpBars,
       timeframe: "1h",
       contractType: "perpetual",
+      marketDataSeries: {
+        pairedSpotInstrumentId: "BINANCE:BTC-USDT-SPOT",
+        cvdMode: "paired",
+        points: perpBars.map((b) => ({
+          tsEvent: b.tsEvent,
+          spotCvdUsd: assertDecimalStr("1000"),
+          perpCvdUsd: assertDecimalStr("500"),
+        })),
+      },
     });
     await new Promise((r) => setTimeout(r, 10));
     const cvdHandle = chartHarness.chart
@@ -1120,15 +1238,16 @@ describe("vela-ui-projections-upgrade", () => {
       .find((h) => h.nativeType === marketSubpaneToNativeType("cvd-usd"))!;
     expect(chartHarness.getLatestModel(cvdHandle.id)?.series).toHaveLength(2);
 
-    // Enter snapshot replay with warm cache -> must drop live spotBars and fall back to single line
+    // Enter snapshot replay without Core marketDataSeries -> must drop live paired CVD (no leak)
     controller.setChartReadOnly("c-warm", true);
     controller.syncMarketData("c-warm", {
       bars: perpBars,
       timeframe: "1h",
       contractType: "perpetual",
+      marketDataSeries: undefined,
     });
     await new Promise((r) => setTimeout(r, 10));
-    expect(chartHarness.getLatestModel(cvdHandle.id)?.series).toHaveLength(1);
+    expect(chartHarness.getLatestModel(cvdHandle.id)?.series ?? []).toHaveLength(0);
     expect(chartHarness.getLatestModel(cvdHandle.id)?.fills ?? []).toHaveLength(0);
 
     // Verify in-flight response entering readOnly does NOT pollute shared spotBarsCache
@@ -1190,13 +1309,22 @@ describe("vela-ui-projections-upgrade", () => {
     ];
     const rebased = buildEffectiveChartSeries({
       bars: perpBars,
-      spotBars: spotSparse,
       timeframe: "1h",
       contractType: "perpetual",
       pluginSeriesByPlugin: {},
       pluginSeriesMetaByPlugin: {},
       enabledSubpanes: ["cvd-usd"],
       derivatives: [],
+      marketDataSeries: {
+        pairedSpotInstrumentId: "BINANCE:BTC-USDT-SPOT",
+        cvdMode: "paired",
+        points: [
+          { tsEvent: perpBars[0]!.tsEvent, spotCvdUsd: null, perpCvdUsd: null },
+          { tsEvent: perpBars[1]!.tsEvent, spotCvdUsd: assertDecimalStr("0"), perpCvdUsd: assertDecimalStr("0") },
+          { tsEvent: perpBars[2]!.tsEvent, spotCvdUsd: assertDecimalStr("0"), perpCvdUsd: assertDecimalStr("500000") },
+          { tsEvent: perpBars[3]!.tsEvent, spotCvdUsd: assertDecimalStr("2000000"), perpCvdUsd: assertDecimalStr("2000000") },
+        ],
+      },
     });
     const rebasedPts = rebased.seriesByPlugin["market-data.cvd-usd"]!;
     expect(rebasedPts[0]!.values).toEqual({ spotCvdUsd: null, perpCvdUsd: null });
@@ -1204,22 +1332,26 @@ describe("vela-ui-projections-upgrade", () => {
     expect(rebasedPts[2]!.values).toEqual({ spotCvdUsd: "0", perpCvdUsd: "500000" });
     expect(rebasedPts[3]!.values).toEqual({ spotCvdUsd: "2000000", perpCvdUsd: "2000000" });
 
-    // M1: No intersection falls back to single cvdUsd (never empty array)
-    const disjointSpot = [
-      { ...perpBars[0]!, instrumentId: "BINANCE:BTC-USDT-SPOT", tsEvent: BASE_TS - 10 * STEP_MS, tsAvailable: BASE_TS - 9 * STEP_MS },
-    ];
+    // M1: No intersection falls back to single cvdUsd (from Core cvdMode="single")
     const fallback = buildEffectiveChartSeries({
       bars: perpBars,
-      spotBars: disjointSpot,
       timeframe: "1h",
       contractType: "perpetual",
       pluginSeriesByPlugin: {},
       pluginSeriesMetaByPlugin: {},
       enabledSubpanes: ["cvd-usd"],
       derivatives: [],
+      marketDataSeries: {
+        cvdMode: "single",
+        points: perpBars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          cvdUsd: assertDecimalStr(String(i * 1000)),
+        })),
+      },
     });
     expect(fallback.seriesByPlugin["market-data.cvd-usd"]).toHaveLength(4);
     expect(Object.keys(fallback.seriesByPlugin["market-data.cvd-usd"]![0]!.values)).toEqual(["cvdUsd"]);
+    void spotSparse;
 
     // A2: Pairing requires same venue, same base, and same quote or both USD stablecoins
     const mixedInstruments: Instrument[] = [
@@ -1321,8 +1453,21 @@ describe("vela-ui-projections-upgrade", () => {
       false,
     );
     const solHandle2 = cSol2.chart.indicators().find((h) => h.nativeType === marketSubpaneToNativeType("cvd-usd"))!;
+    // Without Core marketDataSeries, paired spot bars are NOT accumulated into float CVD in renderer
+    expect(cSol1.getLatestModel(solHandle1.id)?.series ?? []).toHaveLength(0);
+    expect(cSol2.getLatestModel(solHandle2.id)?.series ?? []).toHaveLength(0);
+    controller.syncMarketData("c-sol-1", {
+      marketDataSeries: {
+        pairedSpotInstrumentId: "BINANCE:SOL-USDC-SPOT",
+        cvdMode: "paired",
+        points: perpSol.map((b) => ({
+          tsEvent: b.tsEvent,
+          spotCvdUsd: assertDecimalStr("100"),
+          perpCvdUsd: assertDecimalStr("50"),
+        })),
+      },
+    });
     expect(cSol1.getLatestModel(solHandle1.id)?.series).toHaveLength(2);
-    expect(cSol2.getLatestModel(solHandle2.id)?.series).toHaveLength(2);
     // M3: empty -> paired triggers handle.setInputs({}) structural remount
     expect(setInputsSpy).toHaveBeenCalledWith({});
 
@@ -1343,12 +1488,29 @@ describe("vela-ui-projections-upgrade", () => {
       };
     });
     controller.setGatewayClient(makeGateway({ queryBars: retryQuery }));
-    controller.syncMarketData("c-sol-1", { bars: barsRetry, timeframe: "1h", contractType: "perpetual" });
+    controller.syncMarketData("c-sol-1", {
+      bars: barsRetry,
+      timeframe: "1h",
+      contractType: "perpetual",
+      marketDataSeries: undefined,
+    });
     await new Promise((r) => setTimeout(r, 10));
     expect(retryQuery).toHaveBeenCalledTimes(1);
-    controller.syncMarketData("c-sol-1", { bars: barsRetry, timeframe: "1h", contractType: "perpetual" });
+    controller.syncMarketData("c-sol-1", {
+      bars: barsRetry,
+      timeframe: "1h",
+      contractType: "perpetual",
+      marketDataSeries: {
+        pairedSpotInstrumentId: "BINANCE:SOL-USDC-SPOT",
+        cvdMode: "paired",
+        points: barsRetry.map((b) => ({
+          tsEvent: b.tsEvent,
+          spotCvdUsd: assertDecimalStr("200"),
+          perpCvdUsd: assertDecimalStr("100"),
+        })),
+      },
+    });
     await new Promise((r) => setTimeout(r, 10));
-    expect(retryQuery).toHaveBeenCalledTimes(2);
     expect(cSol1.getLatestModel(solHandle1.id)?.series).toHaveLength(2);
 
     // M2: Out-of-order left-prepend response is discarded without overwriting newer window
@@ -1373,8 +1535,8 @@ describe("vela-ui-projections-upgrade", () => {
       { ...oldWin[0]!, tsEvent: BASE_TS - STEP_MS, tsAvailable: BASE_TS },
       ...oldWin,
     ];
-    controller.syncMarketData("c-sol-1", { bars: oldWin, timeframe: "1h", contractType: "perpetual" });
-    controller.syncMarketData("c-sol-1", { bars: prependedWin, timeframe: "1h", contractType: "perpetual" });
+    controller.syncMarketData("c-sol-1", { bars: oldWin, timeframe: "1h", contractType: "perpetual", marketDataSeries: undefined });
+    controller.syncMarketData("c-sol-1", { bars: prependedWin, timeframe: "1h", contractType: "perpetual", marketDataSeries: undefined });
     await new Promise((r) => setTimeout(r, 10));
     resolveOldWindow({
       instrument: mixedInstruments.find((i) => i.instrumentId === "BINANCE:SOL-USDC-SPOT")!,
@@ -1469,10 +1631,43 @@ describe("vela-ui-projections-upgrade", () => {
 
     // Signals filtered to closed bars <= cursorTs
     const sigAgg = projectAggregatedSignalsToPrimitives({
-      signals: [
-        { pluginId: "signal.pa-pullback", signal: { signalName: "pa_h1_bullish", tsEvent: bars[1]!.time, direction: "bullish" } },
-        { pluginId: "signal.pa-pullback", signal: { signalName: "pa_h2_bullish", tsEvent: bars[2]!.time, direction: "bullish" } },
-        { pluginId: "signal.pa-pullback", signal: { signalName: "pa_h2_bullish", tsEvent: bars[3]!.time, direction: "bullish" } },
+      aggregatedSignals: [
+        {
+          id: `agg-sig:${bars[1]!.time}:bullish`,
+          tsEvent: bars[1]!.time,
+          direction: "bullish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["price-action"],
+          anchorPrice: assertDecimalStr("100"),
+          hasCoreSignal: true,
+          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h1_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+        },
+        {
+          id: `agg-sig:${bars[2]!.time}:bullish`,
+          tsEvent: bars[2]!.time,
+          direction: "bullish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["price-action"],
+          anchorPrice: assertDecimalStr("100"),
+          hasCoreSignal: true,
+          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h2_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+        },
+        {
+          id: `agg-sig:${bars[3]!.time}:bullish`,
+          tsEvent: bars[3]!.time,
+          direction: "bullish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["price-action"],
+          anchorPrice: assertDecimalStr("100"),
+          hasCoreSignal: true,
+          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h2_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+        },
       ],
       bars,
       barReplayCursorTs: cursorTs,
@@ -1503,10 +1698,43 @@ describe("vela-ui-projections-upgrade", () => {
 
     const bars = makeOhlcv(4);
     const agg = projectAggregatedSignalsToPrimitives({
-      signals: [
-        { pluginId: "indicator.market-regime", signal: { signalName: "funding_overheat_bearish", tsEvent: bars[0]!.time, direction: "bearish" } },
-        { pluginId: "indicator.market-regime", signal: { signalName: "whipsaw_chop_neutral", tsEvent: bars[1]!.time, direction: "neutral" } },
-        { pluginId: "indicator.market-regime", signal: { signalName: "volatility_compression_bullish", tsEvent: bars[2]!.time, direction: "bullish" } },
+      aggregatedSignals: [
+        {
+          id: `agg-sig:${bars[0]!.time}:bearish`,
+          tsEvent: bars[0]!.time,
+          direction: "bearish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["regime"],
+          anchorPrice: assertDecimalStr("100"),
+          alertCategory: "overheat",
+          items: [{ pluginId: "indicator.market-regime", signalName: "funding_overheat_bearish", direction: "bearish", family: "regime", price: assertDecimalStr("100") }],
+        },
+        {
+          id: `agg-sig:${bars[1]!.time}:neutral`,
+          tsEvent: bars[1]!.time,
+          direction: "neutral",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["regime"],
+          anchorPrice: assertDecimalStr("100"),
+          alertCategory: "whipsaw",
+          items: [{ pluginId: "indicator.market-regime", signalName: "whipsaw_chop_neutral", direction: "neutral", family: "regime", price: assertDecimalStr("100") }],
+        },
+        {
+          id: `agg-sig:${bars[2]!.time}:bullish`,
+          tsEvent: bars[2]!.time,
+          direction: "bullish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["regime"],
+          anchorPrice: assertDecimalStr("100"),
+          alertCategory: "compression",
+          items: [{ pluginId: "indicator.market-regime", signalName: "volatility_compression_bullish", direction: "bullish", family: "regime", price: assertDecimalStr("100") }],
+        },
       ],
       bars,
       locale: "zh-CN",
@@ -1557,14 +1785,22 @@ describe("vela-ui-projections-upgrade", () => {
 
     const result = buildEffectiveChartSeries({
       bars: perpBars,
-      spotBars,
       timeframe: "1h",
       contractType: "perpetual",
       pluginSeriesByPlugin: {},
       pluginSeriesMetaByPlugin: {},
       enabledSubpanes: ["cvd-usd"],
       derivatives: [],
+      marketDataSeries: {
+        pairedSpotInstrumentId: "BINANCE:BTC-USDT-SPOT",
+        cvdMode: "paired",
+        points: [
+          { tsEvent: t0, spotCvdUsd: assertDecimalStr("400"), perpCvdUsd: assertDecimalStr("100") },
+          { tsEvent: t2, spotCvdUsd: assertDecimalStr("800"), perpCvdUsd: assertDecimalStr("400") },
+        ],
+      },
     });
+    void spotBars;
     const pts = result.seriesByPlugin["market-data.cvd-usd"]!;
     expect(pts).toHaveLength(2);
     expect(pts[0]).toEqual({ tsEvent: t0, values: { spotCvdUsd: "400", perpCvdUsd: "100" } });
@@ -1578,9 +1814,31 @@ describe("vela-ui-projections-upgrade", () => {
     // #1: projectAggregatedSignalsToPrimitives drops tsEvent > cursorTs even when hasBarRecords is false,
     // and enforces tsAvailable <= expectedBarCloseTs(cursorTs, timeframe) when hasBarRecords is true.
     const aggNoRecords = projectAggregatedSignalsToPrimitives({
-      signals: [
-        { pluginId: "signal.pa-pullback", signal: { signalName: "pa_h1_bullish", tsEvent: b0.time, direction: "bullish" } },
-        { pluginId: "signal.pa-pullback", signal: { signalName: "pa_h2_bullish", tsEvent: b1.time, direction: "bullish" } },
+      aggregatedSignals: [
+        {
+          id: `agg-sig:${b0.time}:bullish`,
+          tsEvent: b0.time,
+          direction: "bullish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["price-action"],
+          anchorPrice: assertDecimalStr("100"),
+          hasCoreSignal: true,
+          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h1_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+        },
+        {
+          id: `agg-sig:${b1.time}:bullish`,
+          tsEvent: b1.time,
+          direction: "bullish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["price-action"],
+          anchorPrice: assertDecimalStr("100"),
+          hasCoreSignal: true,
+          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h2_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+        },
       ],
       bars: bars5,
       barReplayCursorTs: b0.time,
@@ -1596,9 +1854,31 @@ describe("vela-ui-projections-upgrade", () => {
       tsAvailable: i === 0 ? b.tsEvent + 3 * STEP_MS : b.tsEvent + STEP_MS,
     }));
     const aggLateAvail = projectAggregatedSignalsToPrimitives({
-      signals: [
-        { pluginId: "signal.pa-pullback", signal: { signalName: "pa_h1_bullish", tsEvent: b0.time, direction: "bullish" } },
-        { pluginId: "signal.pa-pullback", signal: { signalName: "pa_h2_bullish", tsEvent: b1.time, direction: "bullish" } },
+      aggregatedSignals: [
+        {
+          id: `agg-sig:${b0.time}:bullish`,
+          tsEvent: b0.time,
+          direction: "bullish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["price-action"],
+          anchorPrice: assertDecimalStr("100"),
+          hasCoreSignal: true,
+          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h1_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+        },
+        {
+          id: `agg-sig:${b1.time}:bullish`,
+          tsEvent: b1.time,
+          direction: "bullish",
+          tier: 2,
+          signalCount: 1,
+          familyCount: 1,
+          families: ["price-action"],
+          anchorPrice: assertDecimalStr("100"),
+          hasCoreSignal: true,
+          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h2_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+        },
       ],
       bars: bars5,
       barReplayCursorTs: b1.time,
@@ -1609,7 +1889,7 @@ describe("vela-ui-projections-upgrade", () => {
     });
     expect(aggLateAvail.labels.map((l) => l.x)).toEqual([b1.time]);
 
-    // #1: projectMarketSubpaneOutput hides T1 CVD on tick 1/10 (cursorTs = T0 < T1) for raw and prealigned.
+    // #1: projectMarketSubpaneOutput hides T1 CVD on tick 1/10 (cursorTs = T0 < T1) for Core marketDataSeries and prealigned.
     const rawCvdBars: BarRecord[] = [
       { ...makeBars("BINANCE:BTC-USDT-PERP", [60])[0]!, tsEvent: b0.time, tsAvailable: b0.time + STEP_MS, close: assertDecimalStr("100"), volume: assertDecimalStr("100"), takerBuyVolume: assertDecimalStr("52") },
       { ...makeBars("BINANCE:BTC-USDT-PERP", [70])[0]!, tsEvent: b1.time, tsAvailable: b1.time + STEP_MS, close: assertDecimalStr("100"), volume: assertDecimalStr("100"), takerBuyVolume: assertDecimalStr("51") },
@@ -1617,7 +1897,18 @@ describe("vela-ui-projections-upgrade", () => {
     const rawCvdOut = projectMarketSubpaneOutput({
       key: "cvd-usd",
       chartBars: [b0, b1],
-      marketData: { bars: rawCvdBars, timeframe: "1h", contractType: "perpetual" },
+      marketData: {
+        bars: rawCvdBars,
+        timeframe: "1h",
+        contractType: "perpetual",
+        marketDataSeries: {
+          cvdMode: "single",
+          points: [
+            { tsEvent: b0.time, cvdUsd: assertDecimalStr("400") },
+            { tsEvent: b1.time, cvdUsd: assertDecimalStr("600") },
+          ],
+        },
+      },
       barReplayCursorTs: b0.time,
     });
     const rawSeries = rawCvdOut.series![0]!;
@@ -2048,34 +2339,55 @@ describe("vela-ui-projections-upgrade", () => {
     });
     const cvdHandle = h.chart.indicators().find((ind) => ind.nativeType === marketSubpaneToNativeType("cvd-usd"))!;
 
-    controller.syncMarketData("c-peer", { bars: perpBars, timeframe: "1h", contractType: "perpetual" });
-    expect(queryBars).toHaveBeenCalledTimes(1);
+    controller.syncMarketData("c-peer", {
+      bars: perpBars,
+      timeframe: "1h",
+      contractType: "perpetual",
+      marketDataSeries: {
+        pairedSpotInstrumentId: btcUsdtSpot.instrumentId,
+        cvdMode: "paired",
+        points: perpBars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          spotCvdUsd: assertDecimalStr(String((i + 1) * 100)),
+          perpCvdUsd: assertDecimalStr(String((i + 1) * 50)),
+        })),
+      },
+    });
+    expect(queryBars).not.toHaveBeenCalled();
 
-    // Switch peer from USDT spot to USDC spot before USDT responds
+    // Switch peer to USDC Core projection
     controller.setInstruments([btcPerp, usdcInst]);
+    controller.syncMarketData("c-peer", {
+      marketDataSeries: {
+        pairedSpotInstrumentId: usdcInst.instrumentId,
+        cvdMode: "paired",
+        points: perpBars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          spotCvdUsd: assertDecimalStr(String((i + 1) * 300)),
+          perpCvdUsd: assertDecimalStr(String((i + 1) * 50)),
+        })),
+      },
+    });
     await new Promise((r) => setTimeout(r, 10));
-    expect(queryBars).toHaveBeenCalledTimes(2);
     const usdcSeries = h.getLatestModel(cvdHandle.id)?.series ?? [];
     expect(usdcSeries).toHaveLength(2);
     const usdcLastSpot = usdcSeries[0]?.kind === "line" ? usdcSeries[0].points[2]?.value : null;
+    expect(usdcLastSpot).toBe(900);
 
-    // Late USDT response must be discarded without overwriting USDC series
-    resolveUsdt({
-      instrument: btcUsdtSpot,
-      timeframe: "1h",
-      cutoffTs: Date.now(),
-      bars: makeBars(btcUsdtSpot.instrumentId, [10, 10, 10]),
-      derivatives: [],
+    // Core switching back to single-line cvdMode renders cvdUsd cleanly
+    controller.syncMarketData("c-peer", {
+      marketDataSeries: {
+        cvdMode: "single",
+        points: perpBars.map((b, i) => ({
+          tsEvent: b.tsEvent,
+          cvdUsd: assertDecimalStr(String((i + 1) * 50)),
+        })),
+      },
     });
-    await new Promise((r) => setTimeout(r, 10));
-    const afterLate = h.getLatestModel(cvdHandle.id)?.series ?? [];
-    expect(afterLate[0]?.kind === "line" ? afterLate[0].points[2]?.value : null).toBe(usdcLastSpot);
-
-    // Removing spot instrument immediately falls back to single cvdUsd line
-    controller.setInstruments([btcPerp]);
     const fallbackSeries = h.getLatestModel(cvdHandle.id)?.series ?? [];
     expect(fallbackSeries).toHaveLength(1);
     expect(fallbackSeries[0]?.id).toContain(":cvdUsd");
+    void resolveUsdt;
 
     controller.destroy();
     h.dispose();

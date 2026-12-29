@@ -216,13 +216,14 @@ const DEFAULT_MAX_GAP_SLOTS_PER_GAP = 500;
 const DEFAULT_MAX_TOTAL_GAP_SLOTS = 2_000;
 
 function makeInvisibleGapSlot(time: number, anchorClose: number): OHLCV {
-  // Vela skips candles with `high <= low` and volume bars with `volume == null`.
+  // Tag whitespace gap slots explicitly so Vela excludes them from classic indicators.
   return {
     time,
     open: anchorClose,
     high: anchorClose,
     low: anchorClose,
     close: anchorClose,
+    isGapSlot: true,
   };
 }
 

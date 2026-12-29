@@ -48,6 +48,10 @@ export function ExecutionAccountPanel({
     instrumentId = "BINANCE:BTC-USDT-PERP",
     bars = [],
     systemMode,
+    focusedReplay = null,
+    inBarReplay = false,
+    activeBacktestReplay = null,
+    isAnyReplayActive: ctxAnyReplayActive,
     subAccounts = [],
     activeSubAccountId = "paper-default",
     setActiveSubAccountId,
@@ -65,6 +69,10 @@ export function ExecutionAccountPanel({
     previewPositionSizing,
     submitTradePlanDraft,
   } = useWorkbench();
+
+  const isAnyReplayActive =
+    ctxAnyReplayActive ??
+    (Boolean(focusedReplay) || Boolean(inBarReplay) || Boolean(activeBacktestReplay));
 
   const ep = t.executionPanel;
   const bu = t.benchmarkUi;
@@ -140,6 +148,7 @@ export function ExecutionAccountPanel({
 
   const handleToggleAutonomy = async () => {
     if (
+      isAnyReplayActive ||
       !upsertSubAccount ||
       !selectedSubAccount ||
       selectedSubAccount.mode !== "paper" ||
@@ -178,7 +187,7 @@ export function ExecutionAccountPanel({
       readonly humanConfirmedRiskIncrease?: boolean;
     },
   ) => {
-    if (!interveneExecution) return;
+    if (!interveneExecution || isAnyReplayActive) return;
     if (round.subAccountId !== activeSubAccountId) return;
     setInterventionError(null);
     try {
@@ -204,6 +213,7 @@ export function ExecutionAccountPanel({
   };
 
   const handleStopAdjust = async (round: PositionRound) => {
+    if (isAnyReplayActive) return;
     const raw = (stopInputs[round.roundId] ?? "").trim();
     if (!raw) return;
     let stopDec;
@@ -262,7 +272,7 @@ export function ExecutionAccountPanel({
   };
 
   const handleCreateTicketDraft = async () => {
-    if (!submitTradePlanDraft || ticketBusy) return;
+    if (!submitTradePlanDraft || ticketBusy || isAnyReplayActive) return;
     const targetSub = activeSubAccountId;
     setTicketBusy(true);
     setTicketStatus(null);
@@ -305,7 +315,7 @@ export function ExecutionAccountPanel({
   };
 
   const handleSelectMode = async (mode: SystemTradingMode) => {
-    if (!setTradingMode) return;
+    if (!setTradingMode || isAnyReplayActive) return;
     setModeError(null);
     const res = await setTradingMode(mode, `Workbench mode -> ${mode}`);
     if (res && !res.ok) {
@@ -347,7 +357,7 @@ export function ExecutionAccountPanel({
               type="button"
               data-testid={`execution-mode-btn-${mode}`}
               className={systemMode === mode ? "btn-primary btn-xs" : "btn-secondary btn-xs"}
-              disabled={!setTradingMode || (systemMode === "LATCHED_STOP" && mode !== "LATCHED_STOP")}
+              disabled={isAnyReplayActive || !setTradingMode || (systemMode === "LATCHED_STOP" && mode !== "LATCHED_STOP")}
               onClick={() => void handleSelectMode(mode)}
             >
               {t.systemMode[mode]}
@@ -466,7 +476,7 @@ export function ExecutionAccountPanel({
                   autonomyMode === "PAPER_AUTONOMOUS" ? "btn-secondary btn-xs" : "btn-primary btn-xs"
                 }
                 data-testid="execution-autonomy-toggle-btn"
-                disabled={togglingAutonomy}
+                disabled={togglingAutonomy || isAnyReplayActive}
                 onClick={() => void handleToggleAutonomy()}
               >
                 {autonomyMode === "PAPER_AUTONOMOUS"
@@ -619,6 +629,7 @@ export function ExecutionAccountPanel({
                             className="compact-input"
                             data-testid={`execution-stop-input-${round.roundId}`}
                             placeholder={ep.newStopPlaceholder}
+                            disabled={isAnyReplayActive}
                             value={stopInputs[round.roundId] ?? ""}
                             onChange={(e) =>
                               setStopInputs((prev) => ({
@@ -632,6 +643,7 @@ export function ExecutionAccountPanel({
                             type="button"
                             className="btn-secondary btn-xs"
                             data-testid={`execution-stop-btn-${round.roundId}`}
+                            disabled={isAnyReplayActive}
                             onClick={() => void handleStopAdjust(round)}
                           >
                             {ep.tightenStopBtn}
@@ -650,7 +662,9 @@ export function ExecutionAccountPanel({
                                 type="button"
                                 className="btn-danger-outline btn-xs"
                                 data-testid={`execution-widen-confirm-btn-${round.roundId}`}
+                                disabled={isAnyReplayActive}
                                 onClick={() => {
+                                  if (isAnyReplayActive) return;
                                   const target = pendingWiden.newStopLossPrice;
                                   setPendingWiden(null);
                                   void dispatchIntervention(round, "WIDEN_STOP", {
@@ -677,6 +691,7 @@ export function ExecutionAccountPanel({
                             type="button"
                             className="btn-secondary btn-xs"
                             data-testid={`execution-MOVE_TO_BREAKEVEN-${round.roundId}`}
+                            disabled={isAnyReplayActive}
                             onClick={() => void dispatchIntervention(round, "MOVE_TO_BREAKEVEN")}
                           >
                             {ep.moveToBreakevenBtn}
@@ -685,6 +700,7 @@ export function ExecutionAccountPanel({
                             type="button"
                             className="btn-secondary btn-xs"
                             data-testid={`execution-REDUCE_RATIO-${round.roundId}`}
+                            disabled={isAnyReplayActive}
                             onClick={() =>
                               void dispatchIntervention(round, "REDUCE_RATIO", {
                                 reduceRatioPct: "50",
@@ -697,6 +713,7 @@ export function ExecutionAccountPanel({
                             type="button"
                             className="btn-danger-outline btn-xs"
                             data-testid={`execution-CLOSE_ALL-${round.roundId}`}
+                            disabled={isAnyReplayActive}
                             onClick={() => void dispatchIntervention(round, "CLOSE_ALL")}
                           >
                             {ep.closeAllBtn}
@@ -706,6 +723,7 @@ export function ExecutionAccountPanel({
                               type="button"
                               className="btn-danger-outline btn-xs"
                               data-testid={`execution-CANCEL_ENTRY-${round.roundId}`}
+                              disabled={isAnyReplayActive}
                               onClick={() => void dispatchIntervention(round, "CANCEL_ENTRY")}
                             >
                               {ep.cancelEntryBtn}
@@ -926,7 +944,7 @@ export function ExecutionAccountPanel({
               type="button"
               className="btn-primary btn-xs"
               data-testid="execution-ticket-submit-draft-btn"
-              disabled={!submitTradePlanDraft || ticketBusy}
+              disabled={!submitTradePlanDraft || ticketBusy || isAnyReplayActive}
               onClick={() => void handleCreateTicketDraft()}
             >
               {bu.ticket.createDraftBtn}

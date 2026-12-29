@@ -45,7 +45,9 @@ describe("overlay-drawing-codec", () => {
       style: { lineWidth: 2.5, lineColor: "#a855f7" }, text: { value: "[1D] Test Overlay" },
     });
     trend.lifecycle!.status = "dormant";
-    expect(matchesOverlayView(trend)).toBe(false);
+    // Unified default dormant visibility across HUMAN / SCRIPT / AI
+    expect(matchesOverlayView(trend)).toBe(true);
+    expect(matchesOverlayView(trend, { status: "active" })).toBe(false);
     expect(matchesOverlayView(trend, { status: "dormant" })).toBe(true);
     expect(overlayToSerializedDrawing(trend)?.style.lineColor).toBe("#a855f780");
   });

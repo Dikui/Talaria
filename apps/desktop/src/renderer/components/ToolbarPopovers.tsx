@@ -125,6 +125,11 @@ function toPosStyle(pos: AnchoredPos): CSSProperties {
 export interface LayersPopoverProps {
   readonly view?: OverlayView;
   readonly onView?: (view: OverlayView) => void;
+  readonly onEditOverlayLifecycle?: (
+    overlayId: string,
+    lifecycle: NonNullable<ChartOverlay["lifecycle"]>,
+  ) => Promise<void> | void;
+  readonly isReadOnly?: boolean;
   readonly historyClient?: TalariaGatewayClient;
   readonly instrumentId?: string;
   readonly timeframe?: Timeframe;
@@ -146,7 +151,7 @@ export function LayersPopover({
   anchorEl,
   hostEl,
   activeSources,
-  view, onView, historyClient, instrumentId, timeframe,
+  view, onView, onEditOverlayLifecycle, isReadOnly, historyClient, instrumentId, timeframe,
   overlays,
   onToggleSource,
   onClose,
@@ -198,15 +203,142 @@ export function LayersPopover({
           );
         })}
       </div>
-      {onView && <OverlayControls {...{ locale, activeSources, overlays, view, onView, historyClient, instrumentId, timeframe }} />}
+      {onView && <OverlayControls {...{ locale, activeSources, overlays, view, onView, onEditOverlayLifecycle, isReadOnly, historyClient, instrumentId, timeframe }} />}
       <div className="talaria-topbar-popover-note">{mt.layersDisplayOnlyNote}</div>
     </div>
   );
 }
 
+function HumanOverlayLifecycleEditor({
+  overlay,
+  locale,
+  disabled,
+  onSave,
+}: {
+  readonly overlay: ChartOverlay;
+  readonly locale: WorkbenchLocale;
+  readonly disabled?: boolean;
+  readonly onSave: (
+    overlayId: string,
+    lifecycle: NonNullable<ChartOverlay["lifecycle"]>,
+  ) => Promise<void> | void;
+}) {
+  const zh = locale === "zh-CN";
+  const current = overlay.lifecycle;
+  const [level, setLevel] = useState<string>(current?.level ?? "");
+  const [status, setStatus] = useState<"active" | "dormant">(
+    current?.status === "dormant" ? "dormant" : "active",
+  );
+  const [purposeKinds, setPurposeKinds] = useState<Set<"structure" | "trade" | "observation">>(
+    () =>
+      new Set(
+        current && current.purposes.length > 0
+          ? current.purposes.map((p) => p.kind)
+          : ["observation"],
+      ),
+  );
+  const [saving, setSaving] = useState(false);
+
+  const purposeLabels = zh
+    ? { structure: "市场结构", trade: "交易计划", observation: "临时观察" }
+    : { structure: "Structure", trade: "Trade plan", observation: "Observation" };
+
+  const togglePurpose = (kind: "structure" | "trade" | "observation") => {
+    setPurposeKinds((prev) => {
+      const next = new Set(prev);
+      if (next.has(kind)) {
+        if (next.size > 1) next.delete(kind);
+      } else {
+        next.add(kind);
+      }
+      return next;
+    });
+  };
+
+  const handleSave = async () => {
+    if (disabled || saving || purposeKinds.size === 0) return;
+    setSaving(true);
+    try {
+      const existingByKind = new Map((current?.purposes ?? []).map((p) => [p.kind, p]));
+      const nextPurposes = Array.from(purposeKinds).map((kind) => {
+        const prev = existingByKind.get(kind);
+        return prev ?? { kind, description: purposeLabels[kind] };
+      });
+      await onSave(overlay.overlayId, {
+        ...(level ? { level: level as Timeframe } : {}),
+        ...(current?.role ? { role: current.role } : {}),
+        status,
+        reason:
+          status === "dormant"
+            ? zh
+              ? "人工标记为休眠"
+              : "Marked dormant by human"
+            : current?.reason || (zh ? "人工更新生命周期" : "Updated by human"),
+        purposes: nextPurposes,
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="overlay-lifecycle-editor" data-testid={`overlay-lifecycle-editor-${overlay.overlayId}`}>
+      <label>
+        {zh ? "级别" : "Level"}
+        <select
+          data-testid={`overlay-lifecycle-level-${overlay.overlayId}`}
+          value={level}
+          disabled={disabled || saving}
+          onChange={(e) => setLevel(e.target.value)}
+        >
+          <option value="">{zh ? "未分级" : "Unclassified"}</option>
+          {TIMEFRAMES.map((tf) => (
+            <option key={tf} value={tf}>{levelLabel(tf)}</option>
+          ))}
+        </select>
+      </label>
+      <label>
+        {zh ? "状态" : "Status"}
+        <select
+          data-testid={`overlay-lifecycle-status-${overlay.overlayId}`}
+          value={status}
+          disabled={disabled || saving}
+          onChange={(e) => setStatus(e.target.value === "dormant" ? "dormant" : "active")}
+        >
+          <option value="active">{zh ? "活跃" : "Active"}</option>
+          <option value="dormant">{zh ? "休眠" : "Dormant"}</option>
+        </select>
+      </label>
+      <div className="overlay-lifecycle-purposes">
+        {(["structure", "trade", "observation"] as const).map((kind) => (
+          <label key={kind}>
+            <input
+              type="checkbox"
+              data-testid={`overlay-lifecycle-purpose-${overlay.overlayId}-${kind}`}
+              checked={purposeKinds.has(kind)}
+              disabled={disabled || saving}
+              onChange={() => togglePurpose(kind)}
+            />
+            {purposeLabels[kind]}
+          </label>
+        ))}
+      </div>
+      <button
+        type="button"
+        className="btn-secondary btn-xs"
+        data-testid={`overlay-lifecycle-save-${overlay.overlayId}`}
+        disabled={disabled || saving || purposeKinds.size === 0}
+        onClick={() => void handleSave()}
+      >
+        {zh ? (saving ? "保存中…" : "保存生命周期") : saving ? "Saving…" : "Save lifecycle"}
+      </button>
+    </div>
+  );
+}
+
 function OverlayControls({
-  locale, activeSources, overlays, view = {}, onView, historyClient, instrumentId, timeframe,
-}: Pick<LayersPopoverProps, "locale" | "activeSources" | "overlays" | "view" | "onView" | "historyClient" | "instrumentId" | "timeframe">) {
+  locale, activeSources, overlays, view = {}, onView, onEditOverlayLifecycle, isReadOnly, historyClient, instrumentId, timeframe,
+}: Pick<LayersPopoverProps, "locale" | "activeSources" | "overlays" | "view" | "onView" | "onEditOverlayLifecycle" | "isReadOnly" | "historyClient" | "instrumentId" | "timeframe">) {
   const zh = locale === "zh-CN";
   const purposes = zh
     ? { structure: "市场结构", trade: "交易计划", observation: "临时观察" }
@@ -250,7 +382,7 @@ function OverlayControls({
       </select>
     </label>
     <label>{zh ? "状态" : "Status"}
-      <select value={view.status ?? "active"} onChange={e => onView?.({ ...view, status: e.target.value as OverlayView["status"] })}>
+      <select value={view.status ?? "all"} onChange={e => onView?.({ ...view, status: e.target.value as OverlayView["status"] })}>
         <option value="active">{statuses.active}</option>
         <option value="dormant">{statuses.dormant}</option>
         <option value="all">{zh ? "活跃和休眠" : "Active & dormant"}</option>
@@ -277,6 +409,14 @@ function OverlayControls({
           </div>)}
           {r.lifecycle && <div>{zh ? "原因" : "Reason"} · {r.lifecycle.reason}</div>}
         </div>)}
+        {!archived && ov.active && ov.source === "HUMAN" && onEditOverlayLifecycle && (
+          <HumanOverlayLifecycleEditor
+            overlay={ov}
+            locale={locale}
+            disabled={isReadOnly}
+            onSave={onEditOverlayLifecycle}
+          />
+        )}
       </details>)}
     </details>
   </div>;

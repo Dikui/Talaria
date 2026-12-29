@@ -327,16 +327,25 @@ export function buildAgentTrajectoryMarkGroups(
 export function filterTrajectoryConclusionsForInstrument(
   conclusions: readonly AnalysisConclusion[],
   instrumentId?: string,
+  cutoffTs?: number | null,
 ): AnalysisConclusion[] {
-  if (!instrumentId) {
-    return [...conclusions];
-  }
-  return conclusions.filter((c) => c.instrumentIds.includes(instrumentId));
+  const effectiveCutoff =
+    typeof cutoffTs === "number" && Number.isFinite(cutoffTs) ? cutoffTs : null;
+  return conclusions.filter((c) => {
+    if (instrumentId && !c.instrumentIds.includes(instrumentId)) {
+      return false;
+    }
+    if (effectiveCutoff !== null && resolveConclusionTimestamp(c) > effectiveCutoff) {
+      return false;
+    }
+    return true;
+  });
 }
 
 export function countConclusionsByTrajectoryGroup(
   conclusions: readonly AnalysisConclusion[],
   instrumentId?: string,
+  cutoffTs?: number | null,
 ): Record<AgentTrajectoryGroupId, number> {
   const counts: Record<AgentTrajectoryGroupId, number> = {
     trade: 0,
@@ -344,7 +353,7 @@ export function countConclusionsByTrajectoryGroup(
     setup: 0,
     noise: 0,
   };
-  for (const c of filterTrajectoryConclusionsForInstrument(conclusions, instrumentId)) {
+  for (const c of filterTrajectoryConclusionsForInstrument(conclusions, instrumentId, cutoffTs)) {
     counts[classifyConclusionMarkGroup(c)] += 1;
   }
   return counts;
@@ -354,6 +363,7 @@ export interface MapConclusionsToTimelineMarksOptions {
   readonly instrumentId?: string;
   readonly locale?: WorkbenchLocale;
   readonly visible?: boolean;
+  readonly cutoffTs?: number | null;
 }
 
 /**
@@ -370,7 +380,11 @@ export function mapConclusionsToTimelineMarks(
   }
   const locale: WorkbenchLocale = options.locale ?? "zh-CN";
   const dtLabels = getWorkbenchMessages(locale).decisionTrace;
-  const scoped = filterTrajectoryConclusionsForInstrument(conclusions, options.instrumentId);
+  const scoped = filterTrajectoryConclusionsForInstrument(
+    conclusions,
+    options.instrumentId,
+    options.cutoffTs,
+  );
 
   const marks: TimelineMark[] = [];
   for (const c of scoped) {
@@ -400,9 +414,14 @@ export function getVisibleOrderedTrajectoryConclusions(
   options: {
     readonly instrumentId?: string;
     readonly groups: Readonly<Record<AgentTrajectoryGroupId, boolean>>;
+    readonly cutoffTs?: number | null;
   },
 ): AnalysisConclusion[] {
-  const scoped = filterTrajectoryConclusionsForInstrument(conclusions, options.instrumentId);
+  const scoped = filterTrajectoryConclusionsForInstrument(
+    conclusions,
+    options.instrumentId,
+    options.cutoffTs,
+  );
   return scoped
     .filter((c) => options.groups[classifyConclusionMarkGroup(c)])
     .sort((a, b) => {
@@ -489,7 +508,11 @@ function parseFinitePositivePrice(raw: DecimalStr | undefined): number | null {
  */
 export function buildGhostSetupDrawing(
   conclusion: AnalysisConclusion,
-  options: { readonly barDurationMs?: number; readonly paneId?: string } = {},
+  options: {
+    readonly barDurationMs?: number;
+    readonly paneId?: string;
+    readonly cutoffTs?: number | null;
+  } = {},
 ): SerializedDrawing | null {
   const setup = conclusion.decisionTrace?.consideredSetup;
   if (!setup) return null;
@@ -501,8 +524,18 @@ export function buildGhostSetupDrawing(
 
   const startTs = resolveConclusionTimestamp(conclusion);
   if (!Number.isFinite(startTs) || startTs <= 0) return null;
+  if (
+    typeof options.cutoffTs === "number" &&
+    Number.isFinite(options.cutoffTs) &&
+    startTs > options.cutoffTs
+  ) {
+    return null;
+  }
   const spanMs = Math.max(options.barDurationMs ?? 3_600_000, 60_000) * 12;
-  const endTs = startTs + spanMs;
+  const endTs =
+    typeof options.cutoffTs === "number" && Number.isFinite(options.cutoffTs)
+      ? Math.min(startTs + spanMs, options.cutoffTs)
+      : startTs + spanMs;
 
   return {
     id: `${AGENT_TRAJECTORY_GHOST_DRAWING_PREFIX}${conclusion.conclusionId}`,
@@ -543,9 +576,21 @@ export function buildGhostSetupDrawing(
 export function buildGhostSetupPriceLines(
   conclusion: AnalysisConclusion | null,
   locale: WorkbenchLocale = "zh-CN",
-  options: { readonly visible?: boolean; readonly paneId?: string } = {},
+  options: {
+    readonly visible?: boolean;
+    readonly paneId?: string;
+    readonly cutoffTs?: number | null;
+  } = {},
 ): PriceLine[] {
   if (options.visible === false || !conclusion?.decisionTrace?.consideredSetup) {
+    return [];
+  }
+  const startTs = resolveConclusionTimestamp(conclusion);
+  if (
+    typeof options.cutoffTs === "number" &&
+    Number.isFinite(options.cutoffTs) &&
+    startTs > options.cutoffTs
+  ) {
     return [];
   }
   const setup = conclusion.decisionTrace.consideredSetup;

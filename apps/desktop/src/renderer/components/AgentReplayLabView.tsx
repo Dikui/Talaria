@@ -473,11 +473,13 @@ export function AgentReplayLabView() {
     }
   };
 
-  const handleJumpTs = (ts: number, inst: string, tf: Timeframe, report?: BacktestReport) => {
+  const handleJumpTs = async (ts: number, inst: string, tf: Timeframe, report?: BacktestReport) => {
     if (report) {
-      enterBacktestTradeReplay?.(report);
+      await enterBacktestTradeReplay?.(report);
+    } else if (activeBacktestReplay) {
+      exitBacktestTradeReplay?.();
     }
-    void navigateToTimestamp?.(ts, { instrumentId: inst, timeframe: tf });
+    await navigateToTimestamp?.(ts, { instrumentId: inst, timeframe: tf });
     setActiveWorkspaceMode?.("trade");
   };
 
@@ -1257,8 +1259,9 @@ export function AgentReplayLabView() {
                   if (activeBacktestReplay?.runId === selectedRun.report.runId) {
                     exitBacktestTradeReplay();
                   } else {
-                    enterBacktestTradeReplay(selectedRun.report);
-                    setActiveWorkspaceMode?.("trade");
+                    void Promise.resolve(enterBacktestTradeReplay(selectedRun.report)).then(() => {
+                      setActiveWorkspaceMode?.("trade");
+                    });
                   }
                 }}
               >

@@ -1,5 +1,6 @@
 import { assertDecimalStr } from "@talaria/types";
 import type {
+  AggregatedSignalCluster,
   AgentReplayDecisionInput,
   AgentReplayRequest,
   AgentReplaySessionRecord,
@@ -24,6 +25,7 @@ import type {
   ChartOverlayGeometry,
   ChartOverlayKind,
   ClearViewingCacheResult,
+  ClimateSummaryProjection,
   ContractType,
   CoreEvent,
   CoreIndicatorPoint,
@@ -48,6 +50,7 @@ import type {
   LocalDatasetSummary,
   MarketBriefing,
   MarketDataRefreshResult,
+  MarketDataSeriesProjection,
   MarketTickerSnapshot,
   NotificationRoutingState,
   ObservationWatchlist,
@@ -300,6 +303,26 @@ export interface RemoveUserPluginResponse {
   readonly reload: PluginReloadSummaryResponse;
 }
 
+export interface ChartStateRequestOptions {
+  readonly strictCutoff?: boolean;
+  readonly includeClimate?: boolean;
+}
+
+export interface ImpactedOverlayAlertInfo {
+  readonly alertId: string;
+  readonly name?: string;
+  readonly title?: string;
+  readonly source?: OutputSource;
+  readonly instrumentId?: string;
+  readonly timeframe?: Timeframe;
+}
+
+export type DeactivateOverlayResponse = ChartOverlay & {
+  readonly impactedAlertRules?: readonly ImpactedOverlayAlertInfo[];
+  readonly impactedAlerts?: readonly ImpactedOverlayAlertInfo[];
+  readonly impactedAlertIds?: readonly string[];
+};
+
 export interface ChartStateResponse {
   readonly instrumentId: string;
   readonly timeframe: Timeframe;
@@ -313,6 +336,9 @@ export interface ChartStateResponse {
     readonly pluginId: string;
     readonly signal: unknown;
   }>;
+  readonly climateSummary?: ClimateSummaryProjection;
+  readonly aggregatedSignals?: readonly AggregatedSignalCluster[];
+  readonly marketDataSeries?: MarketDataSeriesProjection;
   readonly activePlugins: readonly PluginDescriptor[];
 }
 
@@ -398,6 +424,7 @@ export interface CleanupAiOutputsResponse {
 export interface HumanOverlayEditInput {
   readonly title?: string;
   readonly geometry?: ChartOverlayGeometry;
+  readonly lifecycle?: ChartOverlay["lifecycle"];
 }
 
 export interface FreezeSnapshotInput {
@@ -512,6 +539,7 @@ export interface TalariaGatewayClient {
     cutoffTs?: number,
     limitBars?: number,
     signal?: AbortSignal,
+    options?: ChartStateRequestOptions,
   ): Promise<ChartStateResponse>;
   listPlugins(): Promise<readonly PluginDescriptor[]>;
   setPluginConfig(
@@ -537,7 +565,7 @@ export interface TalariaGatewayClient {
   ): Promise<readonly ChartOverlay[]>;
   upsertOverlay(overlay: ChartOverlay): Promise<ChartOverlay>;
   editOverlayAsHuman(overlayId: string, patch: HumanOverlayEditInput): Promise<ChartOverlay>;
-  deactivateOverlay?(overlayId: string): Promise<ChartOverlay>;
+  deactivateOverlay?(overlayId: string): Promise<DeactivateOverlayResponse>;
   listBriefings?(filter?: BriefingFilterInput): Promise<readonly MarketBriefing[]>;
   deactivateBriefing?(briefingId: string): Promise<MarketBriefing>;
   listConclusions?(filter?: AnalysisConclusionListFilter): Promise<AnalysisConclusionPage>;
@@ -899,6 +927,7 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     cutoffTs?: number,
     limitBars = 200,
     signal?: AbortSignal,
+    options?: ChartStateRequestOptions,
   ): Promise<ChartStateResponse> {
     const params = new URLSearchParams({
       instrumentId,
@@ -908,6 +937,12 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     });
     if (cutoffTs !== undefined) {
       params.set("cutoffTs", String(cutoffTs));
+    }
+    if (options?.strictCutoff) {
+      params.set("strictCutoff", "true");
+    }
+    if (options?.includeClimate !== undefined) {
+      params.set("includeClimate", options.includeClimate ? "true" : "false");
     }
     return this.requestJson(
       `/api/chart-state?${params.toString()}`,
@@ -997,7 +1032,7 @@ export class HttpGatewayClient implements TalariaGatewayClient {
     });
   }
 
-  deactivateOverlay(overlayId: string): Promise<ChartOverlay> {
+  deactivateOverlay(overlayId: string): Promise<DeactivateOverlayResponse> {
     return this.requestJson(`/api/overlays/${encodeURIComponent(overlayId)}`, {
       method: "DELETE",
     });

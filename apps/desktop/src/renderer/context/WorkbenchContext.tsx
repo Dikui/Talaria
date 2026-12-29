@@ -272,6 +272,8 @@ export interface WorkbenchContextValue {
   readonly audits: readonly AuditRecord[];
   readonly inspectedSnapshot: EvidenceSnapshot | null;
   readonly focusedReplay?: ChartPaneReplayBinding | null;
+  readonly inBarReplay?: boolean;
+  readonly isAnyReplayActive?: boolean;
   readonly indicatorAlertPrefill?: IndicatorAlertPrefill | null;
   readonly wakeupFocus?: WakeupFocusState;
   readonly recentWakeups?: readonly WakeupEvent[];
@@ -441,7 +443,7 @@ export interface WorkbenchContextValue {
     decision: AgentReplayDecisionInput,
   ): Promise<AgentReplaySessionRecord>;
   cancelAgentReplaySession?(sessionId: string): Promise<AgentReplaySessionRecord>;
-  enterBacktestTradeReplay?(report: BacktestReport): void;
+  enterBacktestTradeReplay?(report: BacktestReport): Promise<void> | void;
   exitBacktestTradeReplay?(): void;
 }
 

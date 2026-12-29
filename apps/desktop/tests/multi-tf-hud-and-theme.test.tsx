@@ -469,6 +469,52 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
       seriesByPlugin: {
         "indicator.market-regime": regimePoints[timeframe] ?? [],
       },
+      climateSummary: {
+        instrumentId,
+        cutoffTs: reqCutoff ?? cutoffTs,
+        pairedSpotInstrumentId: SPOT_INSTRUMENT.instrumentId,
+        rows: [
+          {
+            timeframe: "1d" as Timeframe,
+            ema20: assertDecimalStr("65000"),
+            ema50: assertDecimalStr("64000"),
+            maSpreadPct: assertDecimalStr("1.56"),
+            bftr: assertDecimalStr("0.58"),
+            volRatio: assertDecimalStr("0.80"),
+            regimeCode: 1,
+            climate: "bullish" as const,
+            volState: "compressed" as const,
+            driver: "spot" as const,
+            asOfTs: baseTs,
+          },
+          {
+            timeframe: "4h" as Timeframe,
+            ema20: assertDecimalStr("65000"),
+            ema50: assertDecimalStr("64000"),
+            maSpreadPct: assertDecimalStr("1.56"),
+            bftr: assertDecimalStr("0.71"),
+            volRatio: assertDecimalStr("1.40"),
+            regimeCode: 2,
+            climate: "expansion" as const,
+            volState: "expanded" as const,
+            driver: "spot" as const,
+            asOfTs: baseTs,
+          },
+          {
+            timeframe: "1h" as Timeframe,
+            ema20: assertDecimalStr("65000"),
+            ema50: assertDecimalStr("64900"),
+            maSpreadPct: assertDecimalStr("0.15"),
+            bftr: assertDecimalStr("0.41"),
+            volRatio: assertDecimalStr("1.02"),
+            regimeCode: 0,
+            climate: "range" as const,
+            volState: "normal" as const,
+            driver: "balanced" as const,
+            asOfTs: baseTs,
+          },
+        ],
+      },
       overlays: [],
       signals: [],
       activePlugins: [],
@@ -524,9 +570,11 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
     });
     expect(computeChartState).toHaveBeenCalledWith(
       PERP_INSTRUMENT.instrumentId,
-      "1d",
+      "1h",
       cutoffTs,
       200,
+      undefined,
+      { includeClimate: true, strictCutoff: true },
     );
 
     // Expand matrix
@@ -809,6 +857,26 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
               },
             ],
           },
+          climateSummary: {
+            instrumentId,
+            cutoffTs: reqCutoff ?? cutoffA,
+            pairedSpotInstrumentId: SPOT_INSTRUMENT.instrumentId,
+            rows: [
+              {
+                timeframe: "1d",
+                ema20: assertDecimalStr("65000"),
+                ema50: assertDecimalStr("64000"),
+                maSpreadPct: assertDecimalStr("1.5"),
+                bftr: assertDecimalStr("0.60"),
+                volRatio: assertDecimalStr("1.10"),
+                regimeCode: reqCutoff === cutoffB ? 2 : 1,
+                climate: reqCutoff === cutoffB ? "expansion" : "bullish",
+                volState: "normal",
+                driver: "spot",
+                asOfTs: baseTs,
+              },
+            ],
+          },
           overlays: [],
           signals: [],
           activePlugins: [],
@@ -1016,6 +1084,25 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
         signals: [],
         seriesByPlugin: {},
         seriesMetaByPlugin: {},
+        climateSummary: {
+          instrumentId: PERP_INSTRUMENT.instrumentId,
+          cutoffTs: snapCutoff,
+          rows: [
+            {
+              timeframe: "1d" as Timeframe,
+              ema20: null,
+              ema50: null,
+              maSpreadPct: null,
+              bftr: assertDecimalStr("0.64"),
+              volRatio: null,
+              regimeCode: 1,
+              climate: "bullish" as const,
+              volState: "unknown" as const,
+              driver: "unavailable" as const,
+              asOfTs: snapCutoff,
+            },
+          ],
+        },
         parameterSource: "SNAPSHOT_CONTEXT" as const,
         pluginWarnings: [],
       })),
@@ -1071,13 +1158,11 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
       />,
     );
     await waitFor(() => {
-      expect(computeChartState).toHaveBeenCalledWith(
-        PERP_INSTRUMENT.instrumentId,
-        "1d",
-        snapCutoff,
-        200,
-      );
+      const toggle = screen.getByTestId("multi-tf-climate-hud-toggle");
+      expect(toggle.textContent).toContain("1D 偏多");
     });
+    // Snapshot Replay consumes payload.climateSummary directly without extra live fetch
+    expect(computeChartState).not.toHaveBeenCalled();
   });
 
   it("includes peer instrument & plugin config in HUD cache key, refreshes live every 30s with cleanup, and skips caching failures", async () => {
@@ -1101,6 +1186,25 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
             },
           ],
         },
+        climateSummary: {
+          instrumentId,
+          cutoffTs: baseTs,
+          rows: [
+            {
+              timeframe: "1d" as Timeframe,
+              ema20: null,
+              ema50: null,
+              maSpreadPct: null,
+              bftr: assertDecimalStr("0.55"),
+              volRatio: assertDecimalStr("1.00"),
+              regimeCode: 1,
+              climate: "bullish" as const,
+              volState: "normal" as const,
+              driver: "unavailable" as const,
+              asOfTs: baseTs,
+            },
+          ],
+        },
         overlays: [],
         signals: [],
         activePlugins: [],
@@ -1121,7 +1225,7 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
       />,
     );
     await waitFor(() => {
-      expect(computeChartState).toHaveBeenCalledTimes(3);
+      expect(computeChartState).toHaveBeenCalledTimes(1);
     });
     first.unmount();
 
@@ -1137,7 +1241,7 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
       />,
     );
     await waitFor(() => {
-      expect(computeChartState).toHaveBeenCalledTimes(6);
+      expect(computeChartState).toHaveBeenCalledTimes(2);
       expect(screen.getByTestId("multi-tf-climate-hud-toggle").textContent).toContain("1D 偏多");
     });
 
@@ -1153,7 +1257,7 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
       />,
     );
     await waitFor(() => {
-      expect(computeChartState).toHaveBeenCalledTimes(9);
+      expect(computeChartState).toHaveBeenCalledTimes(3);
     });
 
     // Changing pluginConfigVersion invalidates cache key and triggers refetch
@@ -1169,7 +1273,7 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
       />,
     );
     await waitFor(() => {
-      expect(computeChartState).toHaveBeenCalledTimes(12);
+      expect(computeChartState).toHaveBeenCalledTimes(4);
     });
     second.unmount();
 
@@ -1191,20 +1295,20 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
       await act(async () => {
         await Promise.resolve();
       });
-      expect(computeChartState).toHaveBeenCalledTimes(3);
+      expect(computeChartState).toHaveBeenCalledTimes(1);
 
       await act(async () => {
         vi.advanceTimersByTime(30_000);
         await Promise.resolve();
       });
-      expect(computeChartState).toHaveBeenCalledTimes(6);
+      expect(computeChartState).toHaveBeenCalledTimes(2);
 
       timed.unmount();
       await act(async () => {
         vi.advanceTimersByTime(60_000);
         await Promise.resolve();
       });
-      expect(computeChartState).toHaveBeenCalledTimes(6);
+      expect(computeChartState).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }

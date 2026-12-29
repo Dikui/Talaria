@@ -205,6 +205,8 @@ export interface VelaWorkbenchHostProps {
   ) => () => void;
   readonly onRegisterFullscreenExit?: (exitFn: () => void) => () => void;
   readonly onRegisterWakeupOpener?: (openFn: () => void) => () => void;
+  readonly onRegisterReplayExiter?: (exitFn: () => Promise<void>) => () => void;
+  readonly onBarReplayStateChange?: (active: boolean) => void;
   readonly onChartFullscreenChange?: (isFullscreen: boolean) => void;
   readonly isNarrowViewport?: boolean;
   readonly onAlertsUnreadCountChange?: (count: number) => void;
@@ -354,6 +356,8 @@ export function VelaWorkbenchHost({
   onRegisterChartReloader,
   onRegisterFullscreenExit,
   onRegisterWakeupOpener,
+  onRegisterReplayExiter,
+  onBarReplayStateChange,
   onChartFullscreenChange,
   isNarrowViewport = false,
   onAlertsUnreadCountChange,
@@ -651,6 +655,34 @@ export function VelaWorkbenchHost({
       hasBounds: bounds !== null && bounds.last > bounds.first,
     });
   }, []);
+
+  useEffect(() => {
+    onBarReplayStateChange?.(replayState.active);
+  }, [onBarReplayStateChange, replayState.active]);
+
+  useEffect(() => {
+    if (!onRegisterReplayExiter) return;
+    return onRegisterReplayExiter(async () => {
+      const ws = workspaceRef.current;
+      if (ws?.replay.state.active) {
+        ws.replay.stop();
+        refreshReplaySnapshot();
+      }
+      const bridge = bridgeRef.current;
+      if (bridge) {
+        const snapState = bridge.getSnapshotReplayState();
+        if (
+          snapState.active ||
+          snapState.phase === "entering" ||
+          snapState.phase === "exiting" ||
+          snapState.snapshotId !== null
+        ) {
+          await bridge.exitSnapshotReplay();
+          refreshReplaySnapshot();
+        }
+      }
+    });
+  }, [onRegisterReplayExiter, refreshReplaySnapshot]);
 
   const watchedHumanInstrumentIds = useMemo(() => {
     const seen = new Set<string>();
@@ -2251,25 +2283,45 @@ export function VelaWorkbenchHost({
     }
   }, [workbenchCtx?.activeBacktestReplay]);
 
+  const activeReplayCutoffTs = useMemo<number | null>(() => {
+    if (snapshotReplayState.active && snapshotReplayState.snapshot) {
+      return snapshotReplayState.snapshot.cutoffTs;
+    }
+    if (replayState.active) {
+      const cur = replayState.cursorTime;
+      if (typeof cur === "number" && Number.isFinite(cur)) {
+        return cur;
+      }
+    }
+    return null;
+  }, [replayState.active, replayState.cursorTime, snapshotReplayState.active, snapshotReplayState.snapshot]);
+
   const scopedTrajectoryConclusions = useMemo(
     () =>
       filterTrajectoryConclusionsForInstrument(
         effectiveConclusions,
         activeInstrumentId || undefined,
+        activeReplayCutoffTs,
       ),
-    [activeInstrumentId, effectiveConclusions],
+    [activeInstrumentId, activeReplayCutoffTs, effectiveConclusions],
   );
   const trajectoryGroupCounts = useMemo(
-    () => countConclusionsByTrajectoryGroup(effectiveConclusions, activeInstrumentId || undefined),
-    [activeInstrumentId, effectiveConclusions],
+    () =>
+      countConclusionsByTrajectoryGroup(
+        effectiveConclusions,
+        activeInstrumentId || undefined,
+        activeReplayCutoffTs,
+      ),
+    [activeInstrumentId, activeReplayCutoffTs, effectiveConclusions],
   );
   const visibleOrderedTrajectoryConclusions = useMemo(
     () =>
       getVisibleOrderedTrajectoryConclusions(effectiveConclusions, {
         instrumentId: activeInstrumentId || undefined,
         groups: trajectoryPrefs.groups,
+        cutoffTs: activeReplayCutoffTs,
       }),
-    [activeInstrumentId, effectiveConclusions, trajectoryPrefs.groups],
+    [activeInstrumentId, activeReplayCutoffTs, effectiveConclusions, trajectoryPrefs.groups],
   );
   const selectedTrajectoryConclusion = useMemo(
     () =>
@@ -2300,8 +2352,15 @@ export function VelaWorkbenchHost({
       projectSystemModeBands(effectiveModeIntervals, {
         visible: trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.modeBands,
         locale,
+        cutoffTs: activeReplayCutoffTs,
       }),
-    [effectiveModeIntervals, locale, trajectoryPrefs.masterVisible, trajectoryPrefs.subLayers.modeBands],
+    [
+      activeReplayCutoffTs,
+      effectiveModeIntervals,
+      locale,
+      trajectoryPrefs.masterVisible,
+      trajectoryPrefs.subLayers.modeBands,
+    ],
   );
 
   const trajectoryDockSide = useMemo(() => {
@@ -2428,6 +2487,7 @@ export function VelaWorkbenchHost({
       instrumentId: activeInstrumentId || undefined,
       locale,
       visible: trajectoryPrefs.masterVisible,
+      cutoffTs: activeReplayCutoffTs,
     });
     bridge.setTrajectoryMarks(marks, groups, {
       [AGENT_TRAJECTORY_PARENT_GROUP_ID]: trajectoryPrefs.masterVisible,
@@ -2438,6 +2498,7 @@ export function VelaWorkbenchHost({
     });
   }, [
     activeInstrumentId,
+    activeReplayCutoffTs,
     bridgeVersion,
     effectiveConclusions,
     locale,
@@ -2479,9 +2540,11 @@ export function VelaWorkbenchHost({
     const backgrounds = projectedModeBands.map((band) => band.background);
     const priceLines = buildGhostSetupPriceLines(selectedTrajectoryConclusion, locale, {
       visible: trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.runAlerts,
+      cutoffTs: activeReplayCutoffTs,
     });
     bridge.setTrajectoryOverlay(backgrounds, priceLines);
   }, [
+    activeReplayCutoffTs,
     bridgeVersion,
     locale,
     mountedMode,
@@ -2502,10 +2565,12 @@ export function VelaWorkbenchHost({
     const drawing = showGhost
       ? buildGhostSetupDrawing(selectedTrajectoryConclusion, {
           barDurationMs: timeframeToMs(activeTimeframe),
+          cutoffTs: activeReplayCutoffTs,
         })
       : null;
     bridge.setGhostSetupDrawing(drawing);
   }, [
+    activeReplayCutoffTs,
     activeTimeframe,
     bridgeVersion,
     mountedMode,
@@ -3479,6 +3544,9 @@ export function VelaWorkbenchHost({
               theme={theme}
               cutoffTs={hudCutoffTs}
               pluginConfigVersion={pluginConfigVersion}
+              {...(snapshotReplayState.active
+                ? { climateSummary: snapshotReplayState.climateSummary ?? null }
+                : {})}
             />
           );
         })()}
@@ -3713,6 +3781,14 @@ export function VelaWorkbenchHost({
                 overlays={workbenchCtx.overlays}
                 view={workbenchCtx.overlayView}
                 onView={workbenchCtx.setOverlayView}
+                isReadOnly={
+                  snapshotReplayState.active ||
+                  replayState.active ||
+                  Boolean(workbenchCtx.activeBacktestReplay)
+                }
+                onEditOverlayLifecycle={async (overlayId, lifecycle) => {
+                  await workbenchCtx.editOverlayAsHuman(overlayId, { lifecycle });
+                }}
                 historyClient={snapshotReplayState.active || replayState.active || effectiveSnapshotReplayRequest || effectiveSnapshotId ? undefined : gatewayClient}
                 instrumentId={activeInstrumentId}
                 timeframe={activeTimeframe}

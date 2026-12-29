@@ -28,6 +28,9 @@ export function ProposalDraftInboxPanel({
     drafts,
     inspectedSnapshot,
     focusedReplay = null,
+    inBarReplay = false,
+    activeBacktestReplay = null,
+    isAnyReplayActive: ctxAnyReplayActive,
     toggleSourceFilter,
     deactivateOverlay,
     deactivateBriefing,
@@ -51,10 +54,15 @@ export function ProposalDraftInboxPanel({
     }
   };
 
+  const isAnyReplayActive =
+    ctxAnyReplayActive ??
+    (Boolean(focusedReplay) || Boolean(inBarReplay) || Boolean(activeBacktestReplay));
+
   const approveWithConcurrency = async (
     draft: (typeof drafts)[number],
     acknowledgeStale = false,
   ) => {
+    if (isAnyReplayActive) return;
     try {
       await reviewDraft(draft.draftId, "APPROVED", {
         ...(draft.version !== undefined ? { expectedVersion: draft.version } : {}),
@@ -92,7 +100,7 @@ export function ProposalDraftInboxPanel({
   const pendingDrafts = drafts.filter((d) => d.status === "PENDING_REVIEW");
 
   const handleClearAi = async () => {
-    if (!clearAiOutputs || clearingAi) return;
+    if (!clearAiOutputs || clearingAi || isAnyReplayActive) return;
     setClearingAi(true);
     try {
       await clearAiOutputs();
@@ -124,7 +132,7 @@ export function ProposalDraftInboxPanel({
                 type="button"
                 className="btn-danger-outline btn-xs"
                 data-testid="panel-clear-ai-btn"
-                disabled={Boolean(focusedReplay) || clearingAi || aiOutputCount === 0}
+                disabled={isAnyReplayActive || clearingAi || aiOutputCount === 0}
                 onClick={() => void handleClearAi()}
               >
                 {clearingAi ? t.clearingAiOutputsBtn : t.clearAiOutputsBtn}
@@ -237,6 +245,7 @@ export function ProposalDraftInboxPanel({
                       type="button"
                       className="btn-secondary btn-xs"
                       data-testid={`deactivate-briefing-${brief.briefingId}`}
+                      disabled={isAnyReplayActive}
                       onClick={() => void deactivateBriefing(brief.briefingId)}
                     >
                       {t.deactivateBtn}
@@ -284,7 +293,7 @@ export function ProposalDraftInboxPanel({
                       <span className="kind-badge">{t.scriptProtectedBadge}</span>
                     ) : (
                       deactivateOverlay &&
-                      !focusedReplay && (
+                      !isAnyReplayActive && (
                         <button
                           type="button"
                           className="btn-secondary btn-xs"
@@ -401,6 +410,7 @@ export function ProposalDraftInboxPanel({
                       type="button"
                       className="btn-danger-outline btn-xs"
                       data-testid="draft-stale-ack-btn"
+                      disabled={isAnyReplayActive}
                       onClick={() => void approveWithConcurrency(draft, true)}
                     >
                       {t.executionPanel.draftStaleAckBtn}
@@ -433,6 +443,7 @@ export function ProposalDraftInboxPanel({
                   <button
                     type="button"
                     className="btn-primary btn-xs"
+                    disabled={isAnyReplayActive}
                     onClick={() => void approveWithConcurrency(draft, false)}
                   >
                     {t.confirmPromoteBtn}

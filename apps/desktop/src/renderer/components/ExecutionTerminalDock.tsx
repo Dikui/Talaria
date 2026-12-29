@@ -58,11 +58,18 @@ export function ExecutionTerminalDock({
     accountSummary = null,
     executionRounds = [],
     drafts = [],
+    focusedReplay = null,
+    inBarReplay = false,
+    activeBacktestReplay = null,
+    isAnyReplayActive: ctxAnyReplayActive,
     interveneExecution,
     reconcileExecutionVenue,
     reviewDraft,
     setActiveWorkspaceMode,
   } = useWorkbench();
+  const isAnyReplayActive =
+    ctxAnyReplayActive ??
+    (Boolean(focusedReplay) || Boolean(inBarReplay) || Boolean(activeBacktestReplay));
 
   const bu = t.benchmarkUi;
   const ep = t.executionPanel;
@@ -121,7 +128,7 @@ export function ExecutionTerminalDock({
       readonly humanConfirmedRiskIncrease?: boolean;
     },
   ) => {
-    if (!interveneExecution) return;
+    if (!interveneExecution || isAnyReplayActive) return;
     setDockError(null);
     try {
       await interveneExecution({
@@ -146,6 +153,7 @@ export function ExecutionTerminalDock({
   };
 
   const handleStopAdjust = async (round: PositionRound) => {
+    if (isAnyReplayActive) return;
     const raw = (stopInputs[round.roundId] ?? "").trim();
     if (!raw) return;
     let stopDec;
@@ -165,12 +173,14 @@ export function ExecutionTerminalDock({
   };
 
   const handleBeAll = async () => {
+    if (isAnyReplayActive) return;
     for (const round of activeRounds) {
       await dispatchIntervention(round, "MOVE_TO_BREAKEVEN");
     }
   };
 
   const handleApproveDraft = async (draft: ProposalDraft, acknowledgeStale = false) => {
+    if (isAnyReplayActive) return;
     setDockError(null);
     try {
       await reviewDraft(draft.draftId, "APPROVED", {
@@ -330,6 +340,7 @@ export function ExecutionTerminalDock({
               type="button"
               className="btn-secondary btn-xs"
               data-testid="dock-be-all-btn"
+              disabled={isAnyReplayActive}
               onClick={() => void handleBeAll()}
             >
               {bu.dock.beAllBtn}
@@ -394,7 +405,9 @@ export function ExecutionTerminalDock({
                   type="button"
                   className="btn-danger-outline btn-xs"
                   data-testid={`dock-widen-confirm-btn-${pendingWiden.roundId}`}
+                  disabled={isAnyReplayActive}
                   onClick={() => {
+                    if (isAnyReplayActive) return;
                     const targetRound = executionRounds.find(
                       (r) => r.roundId === pendingWiden.roundId,
                     );
@@ -486,6 +499,7 @@ export function ExecutionTerminalDock({
                               className="compact-input dock-stop-input"
                               data-testid={`dock-stop-input-${round.roundId}`}
                               placeholder={ep.newStopPlaceholder}
+                              disabled={isAnyReplayActive}
                               value={stopInputs[round.roundId] ?? ""}
                               onChange={(e) =>
                                 setStopInputs((prev) => ({
@@ -498,6 +512,7 @@ export function ExecutionTerminalDock({
                               type="button"
                               className="btn-secondary btn-xs"
                               data-testid={`dock-stop-btn-${round.roundId}`}
+                              disabled={isAnyReplayActive}
                               onClick={() => void handleStopAdjust(round)}
                             >
                               {ep.tightenStopBtn}
@@ -506,6 +521,7 @@ export function ExecutionTerminalDock({
                               type="button"
                               className="btn-secondary btn-xs"
                               data-testid={`dock-MOVE_TO_BREAKEVEN-${round.roundId}`}
+                              disabled={isAnyReplayActive}
                               onClick={() =>
                                 void dispatchIntervention(round, "MOVE_TO_BREAKEVEN")
                               }
@@ -516,6 +532,7 @@ export function ExecutionTerminalDock({
                               type="button"
                               className="btn-secondary btn-xs"
                               data-testid={`dock-REDUCE_RATIO-${round.roundId}`}
+                              disabled={isAnyReplayActive}
                               onClick={() =>
                                 void dispatchIntervention(round, "REDUCE_RATIO", {
                                   reduceRatioPct: "50",
@@ -528,6 +545,7 @@ export function ExecutionTerminalDock({
                               type="button"
                               className="btn-danger-outline btn-xs"
                               data-testid={`dock-CLOSE_ALL-${round.roundId}`}
+                              disabled={isAnyReplayActive}
                               onClick={() => void dispatchIntervention(round, "CLOSE_ALL")}
                             >
                               {ep.closeAllBtn}
@@ -639,6 +657,7 @@ export function ExecutionTerminalDock({
                               type="button"
                               className="btn-primary btn-xs"
                               data-testid={`dock-approve-draft-${draft.draftId}`}
+                              disabled={isAnyReplayActive}
                               onClick={() => void handleApproveDraft(draft)}
                             >
                               {t.confirmPromoteBtn}
@@ -648,6 +667,7 @@ export function ExecutionTerminalDock({
                                 type="button"
                                 className="btn-danger-outline btn-xs"
                                 data-testid={`dock-ack-stale-${draft.draftId}`}
+                                disabled={isAnyReplayActive}
                                 onClick={() => void handleApproveDraft(draft, true)}
                               >
                                 {ep.draftStaleAckBtn}

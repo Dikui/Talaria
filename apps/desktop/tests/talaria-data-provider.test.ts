@@ -548,6 +548,7 @@ describe("TalariaGatewayProvider", () => {
         high: 47306.5,
         low: 47306.5,
         close: 47306.5,
+        isGapSlot: true,
       });
     }
 

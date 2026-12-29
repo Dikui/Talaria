@@ -815,6 +815,13 @@ export function App({
     readonly ReconciliationReport[]
   >([]);
   const [activeBacktestReplay, setActiveBacktestReplay] = useState<BacktestReport | null>(null);
+  const activeBacktestReplayRef = useRef<BacktestReport | null>(null);
+  activeBacktestReplayRef.current = activeBacktestReplay;
+  const [inBarReplay, setInBarReplay] = useState<boolean>(false);
+  const inBarReplayRef = useRef<boolean>(false);
+  inBarReplayRef.current = inBarReplay;
+  const replayExiterRef = useRef<(() => Promise<void>) | null>(null);
+  const snapshotInspectSeqRef = useRef<number>(0);
   const [activeWorkspaceMode, setActiveWorkspaceMode] = useState<WorkbenchWorkspaceMode>("trade");
   const [activeLabMode, setActiveLabMode] = useState<StrategyLabMode>("deterministic");
   const [systemHealth, setSystemHealth] = useState<SystemHealthSummary>(() =>
@@ -987,6 +994,9 @@ export function App({
   const [focusedReplay, setFocusedReplay] = useState<ReplayRuntimeState | null>(null);
   const focusedReplayRef = useRef<ReplayRuntimeState | null>(null);
   focusedReplayRef.current = focusedReplay;
+  const isAnyReplayActive = Boolean(focusedReplay) || inBarReplay || Boolean(activeBacktestReplay);
+  const isAnyReplayActiveRef = useRef<boolean>(false);
+  isAnyReplayActiveRef.current = isAnyReplayActive;
   const [indicatorAlertPrefill, setIndicatorAlertPrefill] =
     useState<IndicatorAlertPrefill | null>(null);
   const indicatorAlertPrefillSeqRef = useRef<number>(0);
@@ -2812,6 +2822,16 @@ export function App({
       patch: HumanOverlayEditInput,
       existing?: ChartOverlay,
     ): Promise<ChartOverlay> => {
+      if (patch.lifecycle !== undefined && existing && existing.source === "HUMAN") {
+        return gatewayClient.upsertOverlay({
+          ...existing,
+          ...(patch.title !== undefined ? { title: patch.title } : {}),
+          ...(patch.geometry !== undefined ? { geometry: patch.geometry } : {}),
+          lifecycle: patch.lifecycle,
+          active: patch.lifecycle.status !== "invalid",
+          updatedTs: Date.now(),
+        });
+      }
       try {
         return await gatewayClient.editOverlayAsHuman(overlayId, patch);
       } catch (error) {
@@ -2849,7 +2869,7 @@ export function App({
 
   const addHumanKeyLevel = useCallback(
     async (title: string, price: DecimalStr) => {
-      if (focusedReplayRef.current) return;
+      if (isAnyReplayActiveRef.current) return;
       await runMutation(async () => {
         const market = activeMarketRef.current;
         const nowTs = Date.now();
@@ -2883,7 +2903,7 @@ export function App({
       titleOrPatch: string | HumanOverlayEditInput,
       price?: DecimalStr,
     ) => {
-      if (focusedReplayRef.current) return;
+      if (isAnyReplayActiveRef.current) return;
       await runMutation(async () => {
         const market = activeMarketRef.current;
         const existing = overlays.find((o) => o.overlayId === overlayId);
@@ -2909,9 +2929,30 @@ export function App({
 
   const deactivateOverlay = useCallback(
     async (overlayId: string) => {
-      if (focusedReplayRef.current || !gatewayClient.deactivateOverlay) return;
+      if (isAnyReplayActiveRef.current || !gatewayClient.deactivateOverlay) return;
       await runMutation(async () => {
         const deactivated = await gatewayClient.deactivateOverlay!(overlayId);
+        const impactedRules = Array.isArray(deactivated.impactedAlertRules)
+          ? deactivated.impactedAlertRules
+          : Array.isArray(deactivated.impactedAlerts)
+            ? deactivated.impactedAlerts
+            : null;
+        const impactedCount = impactedRules
+          ? impactedRules.length
+          : Array.isArray(deactivated.impactedAlertIds)
+            ? deactivated.impactedAlertIds.length
+            : 0;
+        if (impactedCount > 0) {
+          const names = impactedRules
+            ?.map((r) => r.name ?? r.title ?? r.alertId)
+            .filter(Boolean)
+            .join(", ");
+          setErrorBanner(
+            localeRef.current === "zh-CN"
+              ? `已软停用图元，但有 ${impactedCount} 条活跃预警仍引用该图元（未自动修改）${names ? `：${names}` : ""}。`
+              : `Overlay soft-deactivated, but ${impactedCount} active alert(s) still reference it${names ? `: ${names}` : ""}.`,
+          );
+        }
         await refreshOverlaysForInstrument(deactivated.instrumentId);
       });
     },
@@ -2920,7 +2961,7 @@ export function App({
 
   const deactivateBriefing = useCallback(
     async (briefingId: string) => {
-      if (!gatewayClient.deactivateBriefing) return;
+      if (isAnyReplayActiveRef.current || !gatewayClient.deactivateBriefing) return;
       await runMutation(async () => {
         const deactivated = await gatewayClient.deactivateBriefing!(briefingId);
         setBriefings((prev) =>
@@ -2954,7 +2995,7 @@ export function App({
   );
 
   const clearAiOutputs = useCallback(async () => {
-    if (focusedReplayRef.current) return;
+    if (isAnyReplayActiveRef.current) return;
     await runMutation(async () => {
       const market = activeMarketRef.current;
       if (gatewayClient.clearAiOutputs) {
@@ -3070,6 +3111,9 @@ export function App({
 
   const reviewDraft = useCallback(
     async (draftId: string, decision: "APPROVED" | "REJECTED", options?: ReviewDraftOptions) => {
+      if (decision === "APPROVED" && isAnyReplayActiveRef.current) {
+        return;
+      }
       setErrorBanner(null);
       try {
         await gatewayClient.reviewDraft(draftId, decision, options);
@@ -3260,13 +3304,33 @@ export function App({
     [gatewayClient, instrumentId, runMutation],
   );
 
+  const handleRegisterReplayExiter = useCallback((exitFn: () => Promise<void>) => {
+    replayExiterRef.current = exitFn;
+    return () => {
+      if (replayExiterRef.current === exitFn) {
+        replayExiterRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleBarReplayStateChange = useCallback((active: boolean) => {
+    setInBarReplay(active);
+  }, []);
+
   const inspectSnapshot = useCallback(
     async (snapshotId: string, triggerMeta?: SnapshotReplayTriggerMeta) => {
+      const reqSeq = ++snapshotInspectSeqRef.current;
       setErrorBanner(null);
       setActiveBacktestReplay(null);
+      activeBacktestReplayRef.current = null;
+      if (replayExiterRef.current) {
+        await replayExiterRef.current().catch(() => {});
+        if (snapshotInspectSeqRef.current !== reqSeq) return;
+      }
       try {
         if (gatewayClient.replaySnapshot) {
           const payload = await gatewayClient.replaySnapshot(snapshotId);
+          if (snapshotInspectSeqRef.current !== reqSeq) return;
           const market = activeMarketRef.current;
           const replayState = buildReplayState(
             payload,
@@ -3282,8 +3346,10 @@ export function App({
           return;
         }
         const snapshot = await gatewayClient.getSnapshot(snapshotId);
+        if (snapshotInspectSeqRef.current !== reqSeq) return;
         setInspectedSnapshot(snapshot);
       } catch (error) {
+        if (snapshotInspectSeqRef.current !== reqSeq) return;
         setErrorBanner(error instanceof Error ? error.message : String(error));
       }
     },
@@ -3291,6 +3357,7 @@ export function App({
   );
 
   const exitSnapshotReplay = useCallback(() => {
+    snapshotInspectSeqRef.current += 1;
     if (!focusedReplayRef.current) {
       return;
     }
@@ -3361,6 +3428,14 @@ export function App({
         rawTimeframe && TIMEFRAMES.includes(rawTimeframe) ? rawTimeframe : undefined;
       const centerTs = conclusion.cutoffTs ?? conclusion.createdTs;
       const snapshotId = conclusion.snapshotIds[0];
+      setActiveBacktestReplay(null);
+      activeBacktestReplayRef.current = null;
+      if (replayExiterRef.current) {
+        await replayExiterRef.current().catch(() => {});
+      }
+      if (!snapshotId && focusedReplayRef.current) {
+        exitSnapshotReplay();
+      }
       setFocusedConclusionId(conclusion.conclusionId);
       setActiveWorkspaceMode("trade");
       if (!snapshotId) {
@@ -3393,7 +3468,7 @@ export function App({
         });
       }
     },
-    [inspectSnapshot, setInstrumentId, setTimeframe],
+    [exitSnapshotReplay, inspectSnapshot, setInstrumentId, setTimeframe],
   );
 
   const openConclusionInAudit = useCallback((conclusionId: string) => {
@@ -3460,7 +3535,7 @@ export function App({
   );
 
   const freezeCurrentSnapshot = useCallback(async (): Promise<EvidenceSnapshot | null> => {
-    if (!gatewayClient.freezeSnapshot || focusedReplayRef.current) {
+    if (!gatewayClient.freezeSnapshot || isAnyReplayActiveRef.current) {
       return null;
     }
     const market = activeMarketRef.current;
@@ -4184,6 +4259,9 @@ export function App({
 
   const setTradingModeAction = useCallback(
     async (mode: SystemTradingMode, reason: string): Promise<SystemModeActionResult> => {
+      if (isAnyReplayActiveRef.current) {
+        return { ok: false, error: messages.apiUnavailableError("Trading mode switch during replay") };
+      }
       if (!gatewayClient.setTradingMode) {
         return { ok: false, error: messages.gatewayModeApiUnavailable };
       }
@@ -4248,7 +4326,7 @@ export function App({
       readonly rationale: string;
       readonly payload: TradePlanPayload;
     }): Promise<ProposalDraft | null> => {
-      if (!gatewayClient.submitDraft || !gatewayClient.freezeSnapshot) {
+      if (isAnyReplayActiveRef.current || !gatewayClient.submitDraft || !gatewayClient.freezeSnapshot) {
         return null;
       }
       let created: ProposalDraft | null = null;
@@ -4286,7 +4364,7 @@ export function App({
 
   const interveneExecutionAction = useCallback(
     async (intervention: ExecutionIntervention): Promise<ExecutionInterventionReceipt | null> => {
-      if (!gatewayClient.interveneExecution) return null;
+      if (isAnyReplayActiveRef.current || !gatewayClient.interveneExecution) return null;
       let receipt: ExecutionInterventionReceipt | null = null;
       await runMutation(async () => {
         receipt = await gatewayClient.interveneExecution!(intervention);
@@ -4404,16 +4482,33 @@ export function App({
   );
 
   const enterBacktestTradeReplay = useCallback(
-    (report: BacktestReport) => {
+    async (report: BacktestReport) => {
+      if (replayExiterRef.current) {
+        await replayExiterRef.current().catch(() => {});
+      }
       if (focusedReplayRef.current) {
         exitSnapshotReplay();
       }
+      const market = activeMarketRef.current;
+      if (
+        report.instrumentId !== market.instrumentId ||
+        report.timeframe !== market.timeframe
+      ) {
+        setErrorBanner(
+          localeRef.current === "zh-CN"
+            ? `回测报告与当前图表标的/周期不匹配：${report.instrumentId} (${report.timeframe}) ≠ ${market.instrumentId} (${market.timeframe})`
+            : `Backtest report mismatch: ${report.instrumentId} (${report.timeframe}) ≠ ${market.instrumentId} (${market.timeframe})`,
+        );
+        return;
+      }
+      activeBacktestReplayRef.current = report;
       setActiveBacktestReplay(report);
     },
     [exitSnapshotReplay],
   );
 
   const exitBacktestTradeReplay = useCallback(() => {
+    activeBacktestReplayRef.current = null;
     setActiveBacktestReplay(null);
   }, []);
 
@@ -5011,6 +5106,8 @@ export function App({
     audits,
     inspectedSnapshot,
     focusedReplay,
+    inBarReplay,
+    isAnyReplayActive,
     indicatorAlertPrefill,
     wakeupFocus,
     recentWakeups,
@@ -6155,6 +6252,8 @@ export function App({
               onRegisterChartReloader={handleRegisterChartReloader}
               onRegisterFullscreenExit={handleRegisterFullscreenExit}
               onRegisterWakeupOpener={handleRegisterWakeupOpener}
+              onRegisterReplayExiter={handleRegisterReplayExiter}
+              onBarReplayStateChange={handleBarReplayStateChange}
               onChartFullscreenChange={setIsChartFullscreen}
               isNarrowViewport={isNarrowViewport}
               onAlertsUnreadCountChange={handleAlertsUnreadCountChange}

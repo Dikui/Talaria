@@ -29,6 +29,7 @@ import {
 } from "@talaria/vela/plugin";
 import {
   overlayStatus,
+  type AggregatedSignalCluster,
   type BacktestReport,
   type BarRecord,
   type ChartOverlay,
@@ -37,11 +38,13 @@ import {
   type CoreIndicatorPoint,
   type DerivativeRecord,
   type Instrument,
+  type MarketDataSeriesProjection,
   type OutputSource,
   type PluginInstanceDescriptor,
   type PluginSeriesRenderMeta,
   type PluginSignalDirection,
   type PositionRound,
+  type SignalTier,
   type SnapshotReplayInstance,
   type SnapshotReplayPayload,
   type Timeframe,
@@ -173,6 +176,9 @@ function safeReplayCutoffTs(cursorTs: number, timeframe: Timeframe): number {
  * causality checks never treat synthetic gap padding as real closed bars.
  */
 export function isSyntheticGapSlotOhlcv(bar: OHLCV): boolean {
+  if (bar.isGapSlot !== undefined) {
+    return bar.isGapSlot;
+  }
   return (
     bar.volume === undefined &&
     bar.open === bar.high &&
@@ -1061,69 +1067,6 @@ function formatDormantSuffix(
   return "";
 }
 
-function resolveSignalFamily(pluginId: string): string {
-  switch (pluginId) {
-    case "structure.fvg":
-      return "imbalance";
-    case "structure.bos-choch":
-    case "signal.bos-pullback":
-    case "signal.structure-touch":
-    case "structure.trading-range":
-      return "structure";
-    case "structure.confluence-band":
-      return "mtf-confluence";
-    case "structure.liquidation-clusters":
-    case "signal.liquidity-sweep":
-      return "liquidity";
-    case "signal.pa-pullback":
-      return "price-action";
-    case "indicator.market-regime":
-      return "regime";
-    case "structure.nison-zones":
-    case "signal.candlestick-patterns":
-    case "signal.record-sessions":
-    case "indicator.three-line-break":
-    case "indicator.renko-state":
-    case "indicator.kagi-state":
-      return "nison";
-    case "indicator.orderflow-cvd":
-    case "indicator.perp-derivatives":
-      return "orderflow";
-    case "structure.auto-trendlines":
-    case "structure.auto-fibonacci":
-      return "geometry";
-    default:
-      return pluginId;
-  }
-}
-
-type Tier2AlertCategory = "overheat" | "whipsaw" | "compression";
-
-function classifyAlertSignalCategory(signalName: string): Tier2AlertCategory | null {
-  if (/overheat|exhaust|climax|overbought/i.test(signalName)) return "overheat";
-  if (/whipsaw|chop/i.test(signalName)) return "whipsaw";
-  if (/oversold|compression|squeeze/i.test(signalName)) return "compression";
-  return null;
-}
-
-function isCoreTier2Signal(pluginId: string, signalName: string): boolean {
-  if (
-    pluginId === "structure.bos-choch" ||
-    pluginId === "structure.fvg" ||
-    pluginId === "structure.confluence-band" ||
-    pluginId === "structure.trading-range" ||
-    pluginId === "signal.bos-pullback" ||
-    pluginId === "signal.pa-pullback" ||
-    pluginId === "signal.structure-touch" ||
-    pluginId === "signal.liquidity-sweep"
-  ) {
-    return true;
-  }
-  return /\b(bos|choch|sweep|fvg|ob|order.?block|h1|h2|l1|l2|reclaim|golden.?pocket|breakout)\b|_h1|_h2|_l1|_l2/i.test(
-    signalName,
-  );
-}
-
 function compactSignalTag(signalName: string, locale: WorkbenchLocale): string {
   if (/sweep/i.test(signalName)) return "Sweep";
   if (/\bh2\b|_h2/i.test(signalName)) return "H2";
@@ -1161,10 +1104,11 @@ function estimateBarStepMs(barTimes: readonly number[]): number {
   return Number.isFinite(minStep) ? minStep : 3_600_000;
 }
 
-export type SignalTier = 1 | 2 | 3;
+export type { SignalTier };
 
 export interface ProjectAggregatedSignalsInput {
-  readonly signals: ReadonlyArray<{ readonly pluginId: string; readonly signal: unknown }>;
+  /** Core-computed Tier 1/2/3 confluence clusters (`DeterministicCore.aggregatedSignals`). */
+  readonly aggregatedSignals?: readonly AggregatedSignalCluster[];
   readonly bars: readonly OHLCV[];
   readonly enabledPluginIds?: ReadonlySet<string>;
   readonly cleanSignalMode?: boolean;
@@ -1184,10 +1128,9 @@ export interface AggregatedSignalPrimitivesOutput {
 }
 
 /**
- * Aggregates cross-plugin signals per `(barTime, direction)` into 3 visual tiers:
- * - Tier-3 (`★A+` resonance): `>= 3` signals or `>= 2` distinct plugin families
- * - Tier-2: dual-factor merge, core structure/sweep/PA signal, or overheat/exhaustion alert
- * - Tier-1: remaining single-factor signals (hidden when `cleanSignalMode` is `true`)
+ * Renders Core-computed `AggregatedSignalCluster` projections into Vela labels
+ * and resonance background highlights. Performs zero client-side tiering,
+ * regex classification, or family scoring.
  */
 export function projectAggregatedSignalsToPrimitives(
   input: ProjectAggregatedSignalsInput,
@@ -1198,7 +1141,8 @@ export function projectAggregatedSignalsToPrimitives(
   let tier2Count = 0;
   let tier3Count = 0;
 
-  if (input.signals.length === 0 || input.bars.length === 0) {
+  const clusters = input.aggregatedSignals;
+  if (!clusters || clusters.length === 0 || input.bars.length === 0) {
     return {
       labels,
       backgrounds,
@@ -1240,26 +1184,26 @@ export function projectAggregatedSignalsToPrimitives(
       ? new Map(input.barRecords.map((b) => [b.tsEvent, b]))
       : null;
 
-  const buckets = new Map<string, CoreSignalEmissionLike[]>();
-  for (const raw of input.signals) {
-    if (input.enabledPluginIds && !input.enabledPluginIds.has(raw.pluginId)) {
-      continue;
-    }
-    const parsed = parseCoreSignalEmission(raw);
-    if (!parsed) continue;
-    if (parsed.signal.tsEvent < minTime || parsed.signal.tsEvent > maxTime) {
+  const sortedClusters = [...clusters].sort((a, b) => {
+    const diff = a.tsEvent - b.tsEvent;
+    return diff !== 0 ? diff : a.direction.localeCompare(b.direction);
+  });
+
+  for (const cluster of sortedClusters) {
+    const barTime = cluster.tsEvent;
+    if (barTime < minTime || barTime > maxTime) {
       continue;
     }
     if (cursorTs !== null) {
-      if (parsed.signal.tsEvent > cursorTs) {
+      if (barTime > cursorTs) {
         continue;
       }
       if (input.hasBarRecords) {
-        if (input.closedBarTimes && !input.closedBarTimes.has(parsed.signal.tsEvent)) {
+        if (input.closedBarTimes && !input.closedBarTimes.has(barTime)) {
           continue;
         }
         if (barRecordByTime && pitCutoffTs !== null && input.timeframe) {
-          const rec = barRecordByTime.get(parsed.signal.tsEvent);
+          const rec = barRecordByTime.get(barTime);
           if (!rec) {
             continue;
           }
@@ -1270,50 +1214,16 @@ export function projectAggregatedSignalsToPrimitives(
         }
       }
     }
-    const key = `${parsed.signal.tsEvent}:${parsed.signal.direction}`;
-    const bucket = buckets.get(key);
-    if (bucket) {
-      bucket.push(parsed);
-    } else {
-      buckets.set(key, [parsed]);
+    const items = input.enabledPluginIds
+      ? cluster.items.filter((item) => input.enabledPluginIds!.has(item.pluginId))
+      : cluster.items;
+    if (items.length === 0) {
+      continue;
     }
-  }
 
-  const sortedEntries = Array.from(buckets.entries()).sort((a, b) => {
-    const [ta, da] = a[0].split(":");
-    const [tb, db] = b[0].split(":");
-    const diff = Number(ta) - Number(tb);
-    return diff !== 0 ? diff : da!.localeCompare(db!);
-  });
-
-  for (const [, items] of sortedEntries) {
-    const first = items[0]!;
-    const barTime = first.signal.tsEvent;
-    const dir = first.signal.direction;
-    const families = new Set(items.map((item) => resolveSignalFamily(item.pluginId)));
-    let alertCategory: Tier2AlertCategory | null = null;
-    for (const item of items) {
-      const cat = classifyAlertSignalCategory(item.signal.signalName);
-      if (cat === "overheat") {
-        alertCategory = "overheat";
-        break;
-      }
-      if (cat === "whipsaw") {
-        alertCategory = "whipsaw";
-      } else if (cat === "compression" && alertCategory === null) {
-        alertCategory = "compression";
-      }
-    }
-    const hasCoreSignal = items.some((item) =>
-      isCoreTier2Signal(item.pluginId, item.signal.signalName),
-    );
-
-    const tier: SignalTier =
-      items.length >= 3 || families.size >= 2
-        ? 3
-        : items.length === 2 || alertCategory !== null || hasCoreSignal
-          ? 2
-          : 1;
+    const dir = cluster.direction;
+    const tier = cluster.tier;
+    const alertCategory = cluster.alertCategory ?? null;
 
     if (tier === 1) {
       tier1Count += 1;
@@ -1325,7 +1235,7 @@ export function projectAggregatedSignalsToPrimitives(
     }
 
     const bar = barByTime.get(barTime);
-    const parsedPrice = first.signal.price !== undefined ? Number(first.signal.price) : NaN;
+    const parsedPrice = Number(cluster.anchorPrice);
     const anchorY = Number.isFinite(parsedPrice)
       ? parsedPrice
       : dir === "bullish"
@@ -1336,7 +1246,7 @@ export function projectAggregatedSignalsToPrimitives(
     const uniqueTags: string[] = [];
     const seenTags = new Set<string>();
     for (const item of items) {
-      const tag = compactSignalTag(item.signal.signalName, locale);
+      const tag = compactSignalTag(item.signalName, locale);
       if (!seenTags.has(tag)) {
         seenTags.add(tag);
         uniqueTags.push(tag);
@@ -1374,26 +1284,26 @@ export function projectAggregatedSignalsToPrimitives(
     const header =
       tier === 3
         ? locale === "zh-CN"
-          ? `★A+ 多流派共振 (${dirText} · ${items.length} 因子 / ${families.size} 家族)`
-          : `★A+ Resonance (${dirText} · ${items.length} signals / ${families.size} families)`
+          ? `★A+ 多流派共振 (${dirText} · ${cluster.signalCount} 因子 / ${cluster.familyCount} 家族)`
+          : `★A+ Resonance (${dirText} · ${cluster.signalCount} signals / ${cluster.familyCount} families)`
         : tier === 2
           ? locale === "zh-CN"
-            ? `${tier2HeaderZh} (${dirText} · ${items.length} 因子)`
-            : `${tier2HeaderEn} (${dirText} · ${items.length} signals)`
+            ? `${tier2HeaderZh} (${dirText} · ${cluster.signalCount} 因子)`
+            : `${tier2HeaderEn} (${dirText} · ${cluster.signalCount} signals)`
           : locale === "zh-CN"
             ? `单因子信号 (${dirText})`
             : `Single-factor Signal (${dirText})`;
     const detailLines = items.map((item) => {
       const shortTitle =
         BUILTIN_CORE_PLUGIN_MAP.get(item.pluginId)?.shortTitle ?? item.pluginId;
-      const sigLabel = localizePluginSignalLabel(locale, item.signal.signalName);
-      return `• [${shortTitle}] ${sigLabel} (${item.signal.signalName})`;
+      const sigLabel = localizePluginSignalLabel(locale, item.signalName);
+      return `• [${shortTitle}] ${sigLabel} (${item.signalName})`;
     });
     const tooltip = [header, ...detailLines].join("\n");
 
     if (tier === 3) {
       labels.push({
-        id: `agg-sig:${barTime}:${dir}`,
+        id: cluster.id,
         paneId: "price",
         xloc: "bar_time",
         x: barTime,
@@ -1440,7 +1350,7 @@ export function projectAggregatedSignalsToPrimitives(
               ? "#0b1215"
               : "#ffffff";
       labels.push({
-        id: `agg-sig:${barTime}:${dir}`,
+        id: cluster.id,
         paneId: "price",
         xloc: "bar_time",
         x: barTime,
@@ -1475,7 +1385,7 @@ export function projectAggregatedSignalsToPrimitives(
       }
     } else {
       labels.push({
-        id: `agg-sig:${barTime}:${dir}`,
+        id: cluster.id,
         paneId: "price",
         xloc: "bar_time",
         x: barTime,
@@ -1684,8 +1594,19 @@ export function projectOverlaysForBarReplayCursor(
     closedBarTimes && closedBarTimes.length > 0
       ? new Map(closedBarTimes.map((ts, idx) => [ts, idx]))
       : null;
+  const pitCutoffTs =
+    options?.timeframe !== undefined
+      ? safeReplayCutoffTs(cursorTs, options.timeframe)
+      : cursorTs;
   const result: ChartOverlay[] = [];
   for (const overlay of overlays) {
+    if (
+      (overlay.source === "HUMAN" || overlay.source === "AI") &&
+      Number.isFinite(overlay.createdTs) &&
+      overlay.createdTs > pitCutoffTs
+    ) {
+      continue;
+    }
     const confirmTs = resolveOverlayConfirmTs(overlay, options, closedBarTimes, closedIndexByTs);
     if (confirmTs !== null && confirmTs > cursorTs) {
       continue;
@@ -2237,6 +2158,7 @@ export interface MarketDataProjectionInput {
   readonly contractType?: ContractType;
   readonly enabledSubpanes?: readonly MarketDataSubpaneKey[];
   readonly derivatives?: readonly DerivativeRecord[];
+  readonly marketDataSeries?: MarketDataSeriesProjection;
   readonly prealignedSeriesByPlugin?: Readonly<Record<string, readonly CoreIndicatorPoint[]>>;
   readonly prealignedSeriesMetaByPlugin?: Readonly<
     Record<string, Readonly<Record<string, PluginSeriesRenderMeta>>>
@@ -2436,6 +2358,16 @@ export function projectMarketSubpaneOutput(
     return { series: [] };
   }
 
+  const marketDataSeries =
+    input.marketData.marketDataSeries && cursorTs !== null
+      ? {
+          ...input.marketData.marketDataSeries,
+          points: input.marketData.marketDataSeries.points.filter(
+            (pt) => pt.tsEvent <= cursorTs,
+          ),
+        }
+      : input.marketData.marketDataSeries;
+
   const effective = buildEffectiveChartSeries({
     bars,
     spotBars,
@@ -2445,6 +2377,7 @@ export function projectMarketSubpaneOutput(
     pluginSeriesMetaByPlugin: {},
     enabledSubpanes: [input.key],
     derivatives,
+    ...(marketDataSeries !== undefined ? { marketDataSeries } : {}),
   });
 
   const points = effective.seriesByPlugin[spec.seriesPluginKey] ?? [];
@@ -2484,6 +2417,7 @@ interface ChartProjectionEntry {
   >;
   overlays: readonly ChartOverlay[];
   signals: ReadonlyArray<{ readonly pluginId: string; readonly signal: unknown }>;
+  aggregatedSignals: readonly AggregatedSignalCluster[];
   replayInstances: readonly SnapshotReplayInstance[] | null;
   readonly replayNativeTypes: Set<string>;
   marketData: MarketDataProjectionInput;
@@ -2966,11 +2900,17 @@ function buildBacktestTradesNativeDescriptor(): NativeIndicatorDescriptor {
               projectionRegistry.locale,
             )
           : [];
-        const priceLines = buildActiveRoundBarrierPriceLines(
-          entry.activeExecutionRounds,
-          entry.instrumentId,
-          projectionRegistry.locale,
-        );
+        const inAnyReplay =
+          entry.readOnly ||
+          entry.barReplayCursorTs !== null ||
+          entry.backtestReplayReport !== null;
+        const priceLines = inAnyReplay
+          ? []
+          : buildActiveRoundBarrierPriceLines(
+              entry.activeExecutionRounds,
+              entry.instrumentId,
+              projectionRegistry.locale,
+            );
         ctx.emit({
           series: [],
           priceLines,
@@ -3155,15 +3095,17 @@ function buildAggregatedSignalsNativeDescriptor(): NativeIndicatorDescriptor {
       const emitNow = () => {
         if (!ctx || suspended) return;
         const entry = projectionRegistry.findEntryForNativeContext(ctx);
-        if (!entry || entry.readOnly || entry.signals.length === 0) {
+        if (!entry || entry.aggregatedSignals.length === 0) {
           ctx.emit({ series: [] });
           return;
         }
         const enabledPluginIds = new Set<string>();
-        for (const sig of entry.signals) {
-          const desc = projectionRegistry.pluginDescriptors.get(sig.pluginId);
-          if (!desc || isPluginDescriptorEnabled(desc)) {
-            enabledPluginIds.add(sig.pluginId);
+        for (const cluster of entry.aggregatedSignals) {
+          for (const item of cluster.items) {
+            const desc = projectionRegistry.pluginDescriptors.get(item.pluginId);
+            if (!desc || isPluginDescriptorEnabled(desc)) {
+              enabledPluginIds.add(item.pluginId);
+            }
           }
         }
         const timeframe = entry.marketData.timeframe ?? entry.timeframe;
@@ -3189,7 +3131,7 @@ function buildAggregatedSignalsNativeDescriptor(): NativeIndicatorDescriptor {
             )
           : undefined;
         const agg = projectAggregatedSignalsToPrimitives({
-          signals: entry.signals,
+          aggregatedSignals: entry.aggregatedSignals,
           bars: ctx.bars(),
           enabledPluginIds,
           cleanSignalMode: entry.cleanSignalMode,
@@ -4000,6 +3942,7 @@ export class VelaCoreProjectionController {
       seriesMetaByPlugin: {},
       overlays: [],
       signals: [],
+      aggregatedSignals: [],
       replayInstances: null,
       replayNativeTypes: new Set(),
       marketData: {
@@ -4128,6 +4071,7 @@ export class VelaCoreProjectionController {
     if (entry.barReplayCursorTs === normalized) return;
     entry.barReplayCursorTs = normalized;
     this.reconcileAggregatedSignalsHandle(entry);
+    this.reconcileBacktestTradesHandle(entry);
     this.emitAll(chartId);
   }
 
@@ -4145,11 +4089,13 @@ export class VelaCoreProjectionController {
       entry.seriesMetaByPlugin = {};
       entry.overlays = [];
       entry.signals = [];
+      entry.aggregatedSignals = [];
       this.clearSpotBars(entry);
       entry.marketData = {
         ...entry.marketData,
         bars: undefined,
         spotBars: undefined,
+        marketDataSeries: undefined,
         prealignedSeriesByPlugin: undefined,
         prealignedSeriesMetaByPlugin: undefined,
         ...(instrumentChanged ? { derivatives: undefined } : {}),
@@ -4196,6 +4142,7 @@ export class VelaCoreProjectionController {
       }
     }
     this.reconcileAggregatedSignalsHandle(entry);
+    this.reconcileBacktestTradesHandle(entry);
     this.emitAll(chartId);
   }
 
@@ -4233,6 +4180,17 @@ export class VelaCoreProjectionController {
       entry.hasOverlayFilterSync = true;
     }
     entry.signals = state.signals;
+    entry.aggregatedSignals = state.aggregatedSignals ?? [];
+    if (isSnapshotPayload || state.marketDataSeries !== undefined) {
+      entry.marketData = {
+        ...entry.marketData,
+        ...(state.marketDataSeries !== undefined
+          ? { marketDataSeries: state.marketDataSeries }
+          : isSnapshotPayload
+            ? { marketDataSeries: undefined }
+            : {}),
+      };
+    }
     if (options.highlightBarRange !== undefined) {
       entry.highlightBarRange = options.highlightBarRange;
     }
@@ -4321,6 +4279,9 @@ export class VelaCoreProjectionController {
       entry.marketData = {
         ...data,
         ...(data.spotBars === undefined ? { spotBars: undefined } : {}),
+        ...(!("marketDataSeries" in data) && entry.marketData.marketDataSeries !== undefined
+          ? { marketDataSeries: entry.marketData.marketDataSeries }
+          : {}),
         timeframe: nextTimeframe,
         contractType: nextContractType,
       };
@@ -4420,7 +4381,7 @@ export class VelaCoreProjectionController {
   }
 
   private reconcileAggregatedSignalsHandle(entry: ChartProjectionEntry): void {
-    const needsHandle = !entry.readOnly && entry.signals.length > 0;
+    const needsHandle = entry.aggregatedSignals.length > 0;
     if (this.autoManageNativeHandles && typeof entry.chart.addNativeIndicator === "function") {
       const handle = this.findChartHandleByNativeType(
         entry.chart,
@@ -4509,6 +4470,7 @@ export class VelaCoreProjectionController {
   }
 
   private findPairedSpotInstrument(instrumentId: string): Instrument | null {
+    if (!instrumentId) return null;
     const normalized = instrumentId.trim();
     const upper = normalized.toUpperCase();
     const current = projectionRegistry.instruments.find(
@@ -4543,6 +4505,7 @@ export class VelaCoreProjectionController {
 
   private ensurePairedSpotBars(entry: ChartProjectionEntry): void {
     if (entry.readOnly) return;
+    if (entry.marketData.marketDataSeries !== undefined) return;
     if (!entry.enabledMarketSubpanes.has("cvd-usd")) return;
     if (entry.contractType !== "perpetual") return;
     if (entry.spotBarsExplicit) return;
@@ -4692,15 +4655,20 @@ export class VelaCoreProjectionController {
   }
 
   private reconcileBacktestTradesHandle(entry: ChartProjectionEntry): void {
+    const inAnyReplay =
+      entry.readOnly ||
+      entry.barReplayCursorTs !== null ||
+      entry.backtestReplayReport !== null;
     const needsHandle =
       entry.backtestReplayReport !== null ||
-      entry.activeExecutionRounds.some(
-        (r) =>
-          r.instrumentId === entry.instrumentId &&
-          r.status !== "CLOSED" &&
-          r.status !== "CANCELLED" &&
-          r.status !== "LIQUIDATED",
-      );
+      (!inAnyReplay &&
+        entry.activeExecutionRounds.some(
+          (r) =>
+            r.instrumentId === entry.instrumentId &&
+            r.status !== "CLOSED" &&
+            r.status !== "CANCELLED" &&
+            r.status !== "LIQUIDATED",
+        ));
     if (this.autoManageNativeHandles && typeof entry.chart.addNativeIndicator === "function") {
       const handle = this.findChartHandleByNativeType(entry.chart, BACKTEST_TRADES_NATIVE_TYPE);
       if (needsHandle && !handle) {

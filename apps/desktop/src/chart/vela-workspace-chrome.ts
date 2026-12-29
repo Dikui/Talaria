@@ -277,6 +277,7 @@ interface DockStripElements {
 interface IndicatorsDialogController {
   readonly dialog: Dialog;
   activeTab: TalariaIndicatorTabId;
+  activeOriginFilter: "ALL" | PluginOrigin;
   searchQuery: string;
   expandedPluginIds: Set<string>;
   paramDrafts: Map<string, Record<string, string>>;
@@ -1251,8 +1252,8 @@ function syncWatchButton(state: ChromeHostState): void {
       ? `已将 ${instrumentId} 加入人工观察清单（点击移出）`
       : `${instrumentId} is in Human Watchlist (click to remove)`
     : isZh
-      ? `将 ${instrumentId} 加入人工观察清单并同步常驻采集`
-      : `Add ${instrumentId} to Human Watchlist (and auto-pin perpetual collector)`;
+      ? `将 ${instrumentId} 加入人工观察清单`
+      : `Add ${instrumentId} to Human Watchlist`;
   btn.setAttribute("aria-label", `${label} · ${instrumentId}`);
   btn.title = tip;
   btn.dataset.tooltip = tip;
@@ -1672,11 +1673,16 @@ function createIndicatorsDialogController(
   tabsBar.className = "talaria-indicators-tabs";
   tabsBar.setAttribute("role", "tablist");
 
+  const originFilterBar = doc.createElement("div");
+  originFilterBar.className = "talaria-indicators-origin-filters";
+  originFilterBar.dataset.testid = "talaria-indicators-origin-filters";
+  originFilterBar.setAttribute("role", "group");
+
   const listEl = doc.createElement("div");
   listEl.className = "talaria-indicators-list";
   listEl.dataset.testid = "talaria-indicators-list";
 
-  root.append(searchWrap, presetsWrap, tabsBar, listEl);
+  root.append(searchWrap, presetsWrap, originFilterBar, tabsBar, listEl);
 
   let dialogOpen = false;
   let subscribedChart: WidgetContext["chart"] | null = null;
@@ -1763,6 +1769,7 @@ function createIndicatorsDialogController(
   const controller: IndicatorsDialogController = {
     dialog,
     activeTab: "market-data",
+    activeOriginFilter: "ALL",
     searchQuery: "",
     expandedPluginIds: new Set(),
     paramDrafts: new Map(),
@@ -1978,15 +1985,56 @@ function createIndicatorsDialogController(
       ]);
     };
 
-    const marketNativeMatches = controller.nativeStudies.filter(
-      (item) => classifyNativeStudyTab(item) === "market-data" && matchNative(item, "market-data"),
+    const originFilter = controller.activeOriginFilter;
+    const matchesOrigin = (origin: PluginOrigin): boolean =>
+      originFilter === "ALL" || originFilter === origin;
+
+    const originFilterOptions: ReadonlyArray<{
+      readonly id: "ALL" | PluginOrigin;
+      readonly labelZh: string;
+      readonly labelEn: string;
+    }> = [
+      { id: "ALL", labelZh: "全部来源", labelEn: "All Sources" },
+      { id: "BUILTIN", labelZh: "内置", labelEn: "Built-in" },
+      { id: "HUMAN", labelZh: "人工", labelEn: "Human" },
+      { id: "AI", labelZh: "AI", labelEn: "AI" },
+    ];
+    originFilterBar.setAttribute(
+      "aria-label",
+      isZh ? "按产出源筛选" : "Filter by output source",
     );
-    const technicalNativeMatches = controller.nativeStudies.filter(
-      (item) => classifyNativeStudyTab(item) === "technical" && matchNative(item, "technical"),
-    );
-    const structureNativeMatches = controller.nativeStudies.filter(
-      (item) => classifyNativeStudyTab(item) === "structure" && matchNative(item, "structure"),
-    );
+    originFilterBar.replaceChildren();
+    for (const opt of originFilterOptions) {
+      const pill = doc.createElement("button");
+      pill.type = "button";
+      const active = originFilter === opt.id;
+      pill.className = `talaria-indicators-origin-pill${active ? " is-active" : ""}`;
+      pill.dataset.originFilter = opt.id;
+      pill.dataset.testid = `talaria-indicator-origin-filter-${opt.id}`;
+      pill.setAttribute("aria-pressed", active ? "true" : "false");
+      pill.textContent = isZh ? opt.labelZh : opt.labelEn;
+      pill.addEventListener("click", () => {
+        controller.activeOriginFilter = opt.id;
+        renderDialog();
+      });
+      originFilterBar.appendChild(pill);
+    }
+
+    const marketNativeMatches = matchesOrigin("BUILTIN")
+      ? controller.nativeStudies.filter(
+          (item) => classifyNativeStudyTab(item) === "market-data" && matchNative(item, "market-data"),
+        )
+      : [];
+    const technicalNativeMatches = matchesOrigin("BUILTIN")
+      ? controller.nativeStudies.filter(
+          (item) => classifyNativeStudyTab(item) === "technical" && matchNative(item, "technical"),
+        )
+      : [];
+    const structureNativeMatches = matchesOrigin("BUILTIN")
+      ? controller.nativeStudies.filter(
+          (item) => classifyNativeStudyTab(item) === "structure" && matchNative(item, "structure"),
+        )
+      : [];
 
     const nonClassicPlugins = state.snapshot.plugins.filter((p) => !isClassicPluginDescriptor(p));
     const technicalPlugins = nonClassicPlugins.filter(
@@ -2002,23 +2050,25 @@ function createIndicatorsDialogController(
     const contractType =
       state.snapshot.activeInstrument?.contractType ??
       (state.snapshot.instrumentId.endsWith("-SPOT") ? "spot" : "perpetual");
-    const subpaneKeys = state.callbacks.onToggleMarketDataSubpane
-      ? MARKET_DATA_SUBPANE_KEYS.filter((k) =>
-          matchesSearch(query, [
-            k,
-            `market-data.${k}`,
-            getSubpaneLabel(k, "zh-CN"),
-            getSubpaneLabel(k, "en"),
-            getTabLabel("market-data", "zh-CN"),
-            getTabLabel("market-data", "en"),
-            getOriginBadgeText("BUILTIN", "zh-CN"),
-            getOriginBadgeText("BUILTIN", "en"),
-          ]),
-        )
-      : [];
+    const subpaneKeys =
+      state.callbacks.onToggleMarketDataSubpane && matchesOrigin("BUILTIN")
+        ? MARKET_DATA_SUBPANE_KEYS.filter((k) =>
+            matchesSearch(query, [
+              k,
+              `market-data.${k}`,
+              getSubpaneLabel(k, "zh-CN"),
+              getSubpaneLabel(k, "en"),
+              getTabLabel("market-data", "zh-CN"),
+              getTabLabel("market-data", "en"),
+              getOriginBadgeText("BUILTIN", "zh-CN"),
+              getOriginBadgeText("BUILTIN", "en"),
+            ]),
+          )
+        : [];
 
     const matchPlugin = (p: PluginDescriptor): boolean => {
       const origin: PluginOrigin = p.origin ?? "BUILTIN";
+      if (!matchesOrigin(origin)) return false;
       const tabId = classifyTalariaPluginTab(p);
       return matchesSearch(query, [
         p.manifest.id,

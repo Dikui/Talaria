@@ -238,7 +238,7 @@ export class DrawingBridge {
     const previous = this.context.fallbackEndTs;
     if (previous === next) return;
     this.context = { ...this.context, fallbackEndTs: next };
-    if (!this.chart || this.readOnly) return;
+    if (!this.chart) return;
     const ids = new Set<string>();
     for (const [id, overlay] of this.knownOverlayByDrawingId) {
       if (overlay.geometry.kind === "zone" && overlay.geometry.endTs === undefined) ids.add(id);

@@ -864,6 +864,11 @@ describe("Defect 09: Sub-account switching race & ExecutionAccountPanel defensiv
       }),
     );
 
+    await waitFor(() => {
+      expect(
+        (within(execPanel).getByTestId("execution-ticket-submit-draft-btn") as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
     fireEvent.click(within(execPanel).getByTestId("execution-ticket-submit-draft-btn"));
     await waitFor(() => expect(submitDraftMock).toHaveBeenCalledTimes(1));
     expect(submitDraftMock).toHaveBeenCalledWith(

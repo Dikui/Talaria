@@ -140,14 +140,31 @@ describe("market-data-subpanes", () => {
       pluginSeriesMetaByPlugin: {},
       enabledSubpanes: ["oi", "rates", "ratio"],
       derivatives,
+      marketDataSeries: {
+        cvdMode: "unavailable",
+        points: [
+          {
+            tsEvent: bars[0]!.tsEvent,
+            openInterestUsd: assertDecimalStr("10010000"),
+            basisBps: assertDecimalStr("10"),
+            fundingBps: assertDecimalStr("1"),
+            topTraderLsRatio: null,
+          },
+          {
+            tsEvent: bars[1]!.tsEvent,
+            openInterestUsd: assertDecimalStr("12000000"),
+            basisBps: null,
+            fundingBps: null,
+            topTraderLsRatio: assertDecimalStr("1.45"),
+          },
+        ],
+      },
     });
 
-    // Bar 0 computes OI USD fallback from open_interest * close (200 * 50050 = 10010000); bar 1 uses open_interest_value
     expect(res.seriesByPlugin["market-data.oi"]?.map((p) => p.values.openInterestUsd)).toEqual([
       "10010000",
       "12000000",
     ]);
-    // Basis (50050 - 50000)/50000 * 10000 = 10 bps; Funding 0.0001 * 10000 = 1 bps
     expect(res.seriesByPlugin["market-data.rates"]?.[0]?.values).toEqual({
       basisBps: "10",
       fundingBps: "1",
@@ -155,6 +172,23 @@ describe("market-data-subpanes", () => {
     expect(res.seriesByPlugin["market-data.ratio"]?.map((p) => p.values.topTraderLsRatio)).toEqual([
       null,
       "1.45",
+    ]);
+
+    // Without Core marketDataSeries, renderer never computes float basis/funding/CVD/OI*close
+    const noCoreRes = buildEffectiveChartSeries({
+      bars,
+      timeframe: "1m",
+      contractType: "perpetual",
+      pluginSeriesByPlugin: {},
+      pluginSeriesMetaByPlugin: {},
+      enabledSubpanes: ["oi", "rates", "ratio", "cvd-usd"],
+      derivatives,
+    });
+    expect(noCoreRes.seriesByPlugin["market-data.rates"]).toBeUndefined();
+    expect(noCoreRes.seriesByPlugin["market-data.cvd-usd"]).toBeUndefined();
+    expect(noCoreRes.seriesByPlugin["market-data.oi"]?.map((p) => p.values.openInterestUsd)).toEqual([
+      null,
+      "12000000",
     ]);
 
     // Spot instrument ignores perpetual-only keys

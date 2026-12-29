@@ -23,6 +23,7 @@ import {
   type ChartOverlay,
   type ChartOverlayGeometry,
   type ChartOverlayKind,
+  type ClimateSummaryProjection,
   type CoreEvent,
   type DecimalStr,
   type DerivativeRecord,
@@ -229,6 +230,7 @@ export interface SnapshotReplayState {
   readonly previousContext: SnapshotReplayPreviousContext | null;
   readonly chartOccluded?: boolean;
   readonly recoveryError?: string | null;
+  readonly climateSummary?: ClimateSummaryProjection | null;
 }
 
 function withoutSnapshotOcclusion(state: SnapshotReplayState): SnapshotReplayState {
@@ -1135,22 +1137,57 @@ export class VelaCellBridgeCoordinator {
     return { started: true };
   }
 
+  private isCellWriteLocked(record: CellBindingRecord): boolean {
+    return (
+      record.readOnly ||
+      record.barReplayActive ||
+      record.barReplayCursorTs !== null ||
+      Boolean(record.cell.chart.replay?.state.active) ||
+      this.backtestReplayReport !== null
+    );
+  }
+
+  private syncDrawingReadOnly(record: CellBindingRecord): void {
+    record.drawingBridge.setReadOnly(this.isCellWriteLocked(record));
+  }
+
+  private syncAllDrawingsReadOnly(): void {
+    for (const binding of this.cellBindings.values()) {
+      this.syncDrawingReadOnly(binding);
+    }
+  }
+
   enterBacktestTradeReplay(report: BacktestReport, cellId?: string): void {
     if (this.destroyed) return;
+    const target = this.resolveTargetCell(cellId);
+    if (!target) return;
+    const targetBinding = this.cellBindings.get(target.id);
+    if (
+      targetBinding &&
+      (targetBinding.instrumentId !== report.instrumentId ||
+        targetBinding.timeframe !== report.timeframe)
+    ) {
+      const msgText =
+        this.locale === "zh-CN"
+          ? `回测报告与当前图表标的/周期不匹配：${report.instrumentId} (${report.timeframe}) ≠ ${targetBinding.instrumentId} (${targetBinding.timeframe})`
+          : `Backtest report mismatch: ${report.instrumentId} (${report.timeframe}) ≠ ${targetBinding.instrumentId} (${targetBinding.timeframe})`;
+      this.ws.toast?.(msgText, "error");
+      this.reportError(new Error(msgText));
+      return;
+    }
     if (this.snapshotReplayState.active) {
       void this.exitSnapshotReplay();
     }
     if (this.ws.replay.state.active) {
       this.ws.replay.stop();
     }
-    const target = this.resolveTargetCell(cellId);
-    if (!target) return;
     if (this.backtestReplayCellId && this.backtestReplayCellId !== target.id) {
       this.projectionController.setBacktestTradeReplay(this.backtestReplayCellId, null);
     }
     this.backtestReplayCellId = target.id;
     this.backtestReplayReport = report;
     this.projectionController.setBacktestTradeReplay(target.id, report);
+    this.syncAllDrawingsReadOnly();
   }
 
   exitBacktestTradeReplay(): void {
@@ -1159,6 +1196,7 @@ export class VelaCellBridgeCoordinator {
     }
     this.backtestReplayCellId = null;
     this.backtestReplayReport = null;
+    this.syncAllDrawingsReadOnly();
   }
 
   setActiveExecutionRounds(rounds: readonly PositionRound[], cellId?: string): void {
@@ -1376,7 +1414,8 @@ export class VelaCellBridgeCoordinator {
     for (const child of Array.from(host.children)) {
       if (
         child === record.occludedMaskEl ||
-        child.getAttribute("data-testid") === "vela-snapshot-occlusion-mask"
+        child.getAttribute("data-testid") === "vela-snapshot-occlusion-mask" ||
+        child.getAttribute("data-vela-screenshot") === "1"
       ) {
         continue;
       }
@@ -1955,6 +1994,9 @@ export class VelaCellBridgeCoordinator {
           timeframe: payload.snapshot.timeframe,
           contractType: resolveContractTypeForSymbol(payload.snapshot.instrumentId, this.instruments),
           derivatives: binding.derivatives,
+          ...(payload.marketDataSeries !== undefined
+            ? { marketDataSeries: payload.marketDataSeries }
+            : {}),
         });
 
         this.syncBindingOverlays(binding, nextSnapshotOverlays);
@@ -1986,6 +2028,7 @@ export class VelaCellBridgeCoordinator {
           triggerLabel: triggerInfo.triggerLabel,
           locked: true,
           previousContext,
+          climateSummary: payload.climateSummary ?? null,
         };
         this.activeSnapshotTriggerOverlay = nextTriggerOverlay;
         this.activeSnapshotOverlays = nextSnapshotOverlays;
@@ -2057,7 +2100,7 @@ export class VelaCellBridgeCoordinator {
         this.restorePo3ForCell(binding);
       });
       binding.readOnly = false;
-      binding.drawingBridge.setReadOnly(false);
+      this.syncDrawingReadOnly(binding);
       this.projectionController.setChartReadOnly(binding.cell.id, false, null);
       this.syncBindingOverlays(binding);
     }
@@ -2254,7 +2297,7 @@ export class VelaCellBridgeCoordinator {
             this.restorePo3ForCell(binding);
           });
           binding.readOnly = false;
-          binding.drawingBridge.setReadOnly(false);
+          this.syncDrawingReadOnly(binding);
           this.projectionController.setChartReadOnly(binding.cell.id, false, null);
           this.activeSnapshotTriggerOverlay = null;
           this.activeSnapshotOverlays = [];
@@ -2272,7 +2315,7 @@ export class VelaCellBridgeCoordinator {
             this.restorePo3ForCell(binding);
           });
           binding.readOnly = false;
-          binding.drawingBridge.setReadOnly(false);
+          this.syncDrawingReadOnly(binding);
           this.projectionController.setChartReadOnly(binding.cell.id, false, null);
           this.activeSnapshotTriggerOverlay = null;
           this.activeSnapshotOverlays = [];
@@ -2562,6 +2605,9 @@ export class VelaCellBridgeCoordinator {
         instrumentId,
         timeframe,
         cutoffTs,
+        200,
+        undefined,
+        { strictCutoff: true },
       );
       if (
         this.destroyed ||
@@ -2578,6 +2624,11 @@ export class VelaCellBridgeCoordinator {
       }
       record.projectedOverlays = chartState.overlays;
       this.projectionController.syncChartState(record.cell.id, chartState);
+      if (chartState.marketDataSeries !== undefined) {
+        this.projectionController.syncMarketData(record.cell.id, {
+          marketDataSeries: chartState.marketDataSeries,
+        });
+      }
       this.syncBindingOverlays(record);
     } catch (error) {
       this.reportError(error);
@@ -2653,6 +2704,11 @@ export class VelaCellBridgeCoordinator {
             binding.projectedOverlays = chartState.overlays;
 
             this.projectionController.syncChartState(cellId, chartState);
+            if (chartState.marketDataSeries !== undefined) {
+              this.projectionController.syncMarketData(cellId, {
+                marketDataSeries: chartState.marketDataSeries,
+              });
+            }
             this.syncBindingOverlays(binding);
           } catch (error) {
             this.reportError(error);
@@ -3024,6 +3080,7 @@ export class VelaCellBridgeCoordinator {
     if (initialCursorTs !== null) {
       this.projectionController.setChartBarReplayCursor(cell.id, initialCursorTs);
     }
+    this.syncDrawingReadOnly(record);
 
     if (typeof cell.chart.on === "function") {
       record.unsubs.push(
@@ -3150,6 +3207,7 @@ export class VelaCellBridgeCoordinator {
           record.barReplayActive = true;
           record.barReplayCursorTs = effectiveCursorTs;
           record.barReplayCutoffTs = nextCutoffTs;
+          this.syncDrawingReadOnly(record);
           this.projectionController.setChartBarReplayCursor(cell.id, effectiveCursorTs);
           if (instrumentChanged || timeframeChanged) {
             this.projectionController.setChartMarket(cell.id, nextInstrumentId, nextTimeframe);
@@ -3172,6 +3230,7 @@ export class VelaCellBridgeCoordinator {
             Number.isFinite(cursorTime) && cursorTime > NO_CLOSED_REPLAY_BAR_TS
               ? expectedBarCloseTs(cursorTime, record.timeframe)
               : null;
+          this.syncDrawingReadOnly(record);
           this.projectionController.setChartBarReplayCursor(cell.id, cursorTime);
           if (cursorTime > NO_CLOSED_REPLAY_BAR_TS) {
             this.syncZoneEnd(record, cursorTime);
@@ -3184,6 +3243,7 @@ export class VelaCellBridgeCoordinator {
           record.barReplayActive = false;
           record.barReplayCursorTs = null;
           record.barReplayCutoffTs = null;
+          this.syncDrawingReadOnly(record);
           this.projectionController.setChartBarReplayCursor(cell.id, null);
           this.syncZoneEnd(record, lastChartBarTime(cell.chart));
           if (wasInBarReplay && !record.readOnly) {
@@ -3364,6 +3424,7 @@ export class VelaCellBridgeCoordinator {
         nextCursorTs > NO_CLOSED_REPLAY_BAR_TS
           ? expectedBarCloseTs(nextCursorTs, nextTimeframe)
           : prevCutoff;
+      this.syncDrawingReadOnly(record);
       this.projectionController.setChartBarReplayCursor(record.cell.id, nextCursorTs);
       this.projectionController.setChartMarket(record.cell.id, nextInstrumentId, nextTimeframe);
       this.syncBindingOverlays(record);
@@ -3384,6 +3445,7 @@ export class VelaCellBridgeCoordinator {
     record.barReplayCutoffTs = null;
     record.lastLiveBarOpenTs = undefined;
     record.fallbackEndTs = lastChartBarTime(record.cell.chart);
+    this.syncDrawingReadOnly(record);
     this.projectionController.setChartBarReplayCursor(record.cell.id, null);
     if (this.rangePickAnchorCellId === record.cell.id) {
       this.rangePickAnchorTs = null;
@@ -3686,7 +3748,7 @@ export class VelaCellBridgeCoordinator {
     record: CellBindingRecord,
     input: CreateCanvasOverlayInput,
   ): Promise<ChartOverlay | null> {
-    if (record.readOnly) return null;
+    if (this.isCellWriteLocked(record)) return null;
     const nowTs = Date.now();
     const overlay: ChartOverlay = {
       overlayId: input.overlayId,
@@ -3711,7 +3773,7 @@ export class VelaCellBridgeCoordinator {
     geometry: ChartOverlayGeometry,
     title?: string,
   ): Promise<ChartOverlay | null> {
-    if (record.readOnly) return null;
+    if (this.isCellWriteLocked(record)) return null;
     const patch = { geometry, ...(title !== undefined ? { title } : {}) };
     const existing = this.findOverlayInRecord(record, overlayId);
 
@@ -3772,12 +3834,34 @@ export class VelaCellBridgeCoordinator {
     record: CellBindingRecord,
     overlayId: string,
   ): Promise<ChartOverlay | null> {
-    if (record.readOnly) return null;
+    if (this.isCellWriteLocked(record)) return null;
     if (overlayId.startsWith("draft:")) {
       return null;
     }
     if (this.gatewayClient.deactivateOverlay) {
       const deactivated = await this.gatewayClient.deactivateOverlay(overlayId);
+      const impactedRules = Array.isArray(deactivated.impactedAlertRules)
+        ? deactivated.impactedAlertRules
+        : Array.isArray(deactivated.impactedAlerts)
+          ? deactivated.impactedAlerts
+          : null;
+      const impactedCount = impactedRules
+        ? impactedRules.length
+        : Array.isArray(deactivated.impactedAlertIds)
+          ? deactivated.impactedAlertIds.length
+          : 0;
+      if (impactedCount > 0) {
+        const names = impactedRules
+          ?.map((r) => r.name ?? r.title ?? r.alertId)
+          .filter(Boolean)
+          .join(", ");
+        this.ws.toast?.(
+          this.locale === "zh-CN"
+            ? `已软停用图元，但有 ${impactedCount} 条活跃预警仍引用该图元（未自动修改）${names ? `：${names}` : ""}。`
+            : `Overlay soft-deactivated, but ${impactedCount} active alert(s) still reference it${names ? `: ${names}` : ""}.`,
+          "info",
+        );
+      }
       this.upsertLocalPersistedOverlay(record.instrumentId, deactivated);
       return deactivated;
     }
@@ -3796,7 +3880,7 @@ export class VelaCellBridgeCoordinator {
     record: CellBindingRecord,
     overlay: ChartOverlay,
   ): Promise<ChartOverlay | null> {
-    if (record.readOnly) return null;
+    if (this.isCellWriteLocked(record)) return null;
     const restored = await this.gatewayClient.upsertOverlay({
       ...overlay,
       active: true,
@@ -3819,9 +3903,21 @@ export class VelaCellBridgeCoordinator {
     return all.find((ov) => ov.overlayId === overlayId);
   }
 
-  private upsertLocalPersistedOverlay(instrumentId: string, overlay: ChartOverlay): void {
+  private upsertLocalPersistedOverlay(
+    instrumentId: string,
+    overlay: ChartOverlay,
+    options?: { readonly ignoreReplayBindings?: boolean },
+  ): void {
     for (const binding of this.cellBindings.values()) {
       if (binding.instrumentId !== instrumentId || binding.readOnly) continue;
+      if (
+        options?.ignoreReplayBindings &&
+        (binding.barReplayActive ||
+          binding.barReplayCursorTs !== null ||
+          Boolean(binding.cell.chart.replay?.state.active))
+      ) {
+        continue;
+      }
       const next = binding.persistedOverlays.filter(
         (ov) => ov.overlayId !== overlay.overlayId,
       );
@@ -4101,13 +4197,15 @@ export class VelaCellBridgeCoordinator {
           return false;
         }
         const ownerBinding = coordinator.findBindingForDrawing(drawing.id);
-        if (ownerBinding?.readOnly) {
+        if (ownerBinding && coordinator.isCellWriteLocked(ownerBinding)) {
           return false;
         }
         if (
           !ownerBinding &&
-          coordinator.snapshotReplayState.active &&
-          coordinator.snapshotReplayState.cellId === coordinator.ws.active?.id
+          ((coordinator.snapshotReplayState.active &&
+            coordinator.snapshotReplayState.cellId === coordinator.ws.active?.id) ||
+            coordinator.backtestReplayReport !== null ||
+            Boolean(coordinator.ws.replay.state.active))
         ) {
           return false;
         }
@@ -4127,7 +4225,7 @@ export class VelaCellBridgeCoordinator {
       this.findBindingByChart(ctx.chart) ??
       this.findBindingForDrawing(drawing.id) ??
       this.cellBindings.get(this.ws.active?.id ?? "");
-    if (!binding || binding.readOnly) return;
+    if (!binding || this.isCellWriteLocked(binding)) return;
     const candidate = extractPositionToolPlanCandidate(drawing, binding.instrumentId);
     if (!candidate) return;
     try {
@@ -5093,7 +5191,9 @@ export class VelaCellBridgeCoordinator {
         break;
       }
       case "overlay.updated": {
-        this.upsertLocalPersistedOverlay(event.overlay.instrumentId, event.overlay);
+        this.upsertLocalPersistedOverlay(event.overlay.instrumentId, event.overlay, {
+          ignoreReplayBindings: true,
+        });
         break;
       }
       case "market.derivative": {

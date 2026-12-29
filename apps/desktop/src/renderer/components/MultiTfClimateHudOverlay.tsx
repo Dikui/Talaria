@@ -1,23 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { PricePaneViewportMetrics } from "@talaria/vela";
-import type { BarRecord, CoreIndicatorPoint, Instrument, Timeframe } from "@talaria/types";
+import type {
+  ClimateCode,
+  ClimateFlowDriver,
+  ClimateSummaryProjection,
+  ClimateTimeframeSummary,
+  ClimateVolatilityState,
+  DecimalStr,
+  Instrument,
+  Timeframe,
+} from "@talaria/types";
 import type { VelaWorkspaceCellLike } from "../../chart/vela-cell-bridge.js";
 import type { TalariaGatewayClient } from "../lib/gateway-client.js";
 import type { WorkbenchLocale } from "../lib/i18n.js";
 
-export type ClimateCode = "expansion" | "bullish" | "bearish" | "range" | "squeeze" | "chop" | "unknown";
-export type DriverSide = "spot" | "perp" | "balanced" | "unavailable";
-export type VolatilityState = "compressed" | "normal" | "expanded" | "unknown";
+export type { ClimateCode };
+export type DriverSide = ClimateFlowDriver;
+export type VolatilityState = ClimateVolatilityState;
 
 export interface MultiTfClimateRow {
   readonly timeframe: Timeframe;
   readonly label: "1D" | "4H" | "1H";
   readonly climate: ClimateCode;
-  readonly bftr: number | null;
-  readonly volRatio: number | null;
+  readonly bftr: DecimalStr | null;
+  readonly volRatio: DecimalStr | null;
   readonly volState: VolatilityState;
-  readonly maSpreadPct: number | null;
+  readonly maSpreadPct: DecimalStr | null;
   readonly driver: DriverSide;
 }
 
@@ -43,6 +52,8 @@ export interface MultiTfClimateHudOverlayProps {
   readonly theme: "dark" | "light";
   readonly cutoffTs?: number | null;
   readonly pluginConfigVersion?: string;
+  /** Optional Core-computed climate summary (e.g. from `SnapshotReplayPayload`). */
+  readonly climateSummary?: ClimateSummaryProjection | null;
 }
 
 interface ChartWithMetricsAndEvents {
@@ -153,8 +164,6 @@ const HUD_TOP_CLEARANCE_PX = 32;
 const HUD_RIGHT_MARGIN_PX = 8;
 const LIVE_CACHE_TTL_MS = 30_000;
 const MAX_CACHE_ENTRIES = 64;
-const FLOW_WINDOW_BARS = 20;
-const DRIVER_DOMINANCE_THRESHOLD = 0.58;
 
 const climateCache = new Map<string, MultiTfClimateSnapshot>();
 
@@ -201,48 +210,12 @@ function getMetrics(cell: VelaWorkspaceCellLike | null): PricePaneViewportMetric
   return chart.renderer.getPricePaneMetrics();
 }
 
-function parseFinite(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null;
-  const num = Number(value);
-  return Number.isFinite(num) ? num : null;
-}
-
-function filterCausalClosedBars(
-  bars: readonly BarRecord[],
-  cutoffTs: number | null,
-): BarRecord[] {
-  return bars
-    .filter((bar) => bar.isClosed && (cutoffTs === null || bar.tsAvailable <= cutoffTs))
-    .slice()
-    .sort((a, b) => a.tsEvent - b.tsEvent);
-}
-
-function computeEmaLast(values: readonly number[], period: number): number | null {
-  if (values.length === 0) return null;
-  const k = 2 / (period + 1);
-  let ema = values[0]!;
-  for (let i = 1; i < values.length; i += 1) {
-    ema = values[i]! * k + ema * (1 - k);
-  }
-  return Number.isFinite(ema) ? ema : null;
-}
-
-function computeMaSpreadPct(bars: readonly BarRecord[]): number | null {
-  if (bars.length < 20) return null;
-  const closes = bars.map((b) => Number(b.close)).filter((v) => Number.isFinite(v));
-  if (closes.length < 20) return null;
-  const emaFast = computeEmaLast(closes, 20);
-  const emaSlow = computeEmaLast(closes, Math.min(50, closes.length));
-  if (emaFast === null || emaSlow === null || emaSlow === 0) return null;
-  return ((emaFast - emaSlow) / emaSlow) * 100;
-}
-
 const USD_STABLE_QUOTES = new Set(["USDT", "USDC", "USD", "FDUSD", "BUSD"]);
 
 /**
  * Resolves the paired same-venue Spot (for perpetual) or Perpetual (for spot)
- * instrument used to compare USD aggressive taker flow. Returns `null` when
- * no quote-compatible peer exists.
+ * instrument metadata for HUD cache keying and fallback hints.
+ * All financial flow/spread/climate metrics are computed exclusively in DeterministicCore.
  */
 export function resolvePairedCounterpartInstrument(
   activeInstrumentId: string,
@@ -285,137 +258,6 @@ export function resolvePairedCounterpartInstrument(
   return { active, peer, activeIsSpot };
 }
 
-/**
- * Computes recent USD aggressive taker delta flow `(2 * takerBuyVolume - volume) * close`
- * per closed bar timestamp. Returns an empty map if `takerBuyVolume` is unavailable.
- */
-export function computeUsdTakerFlowByTs(bars: readonly BarRecord[]): Map<number, number> {
-  const flow = new Map<number, number>();
-  for (const bar of bars) {
-    const takerBuy = parseFinite(bar.takerBuyVolume);
-    const volume = parseFinite(bar.volume);
-    const close = parseFinite(bar.close);
-    if (takerBuy === null || volume === null || close === null) continue;
-    const deltaUsd = (2 * takerBuy - volume) * close;
-    if (Number.isFinite(deltaUsd)) {
-      flow.set(bar.tsEvent, deltaUsd);
-    }
-  }
-  return flow;
-}
-
-export function computeDriverDominance(
-  spotBars: readonly BarRecord[],
-  perpBars: readonly BarRecord[],
-): DriverSide {
-  if (spotBars.length === 0 || perpBars.length === 0) {
-    return "unavailable";
-  }
-  const spotFlow = computeUsdTakerFlowByTs(spotBars);
-  const perpFlow = computeUsdTakerFlowByTs(perpBars);
-  if (spotFlow.size === 0 || perpFlow.size === 0) {
-    return "unavailable";
-  }
-  const commonTs: number[] = [];
-  for (const ts of spotFlow.keys()) {
-    if (perpFlow.has(ts)) commonTs.push(ts);
-  }
-  if (commonTs.length === 0) {
-    return "unavailable";
-  }
-  commonTs.sort((a, b) => a - b);
-  const recent = commonTs.slice(-FLOW_WINDOW_BARS);
-  let spotAbsSum = 0;
-  let perpAbsSum = 0;
-  for (const ts of recent) {
-    spotAbsSum += Math.abs(spotFlow.get(ts) ?? 0);
-    perpAbsSum += Math.abs(perpFlow.get(ts) ?? 0);
-  }
-  const total = spotAbsSum + perpAbsSum;
-  if (total === 0) return "balanced";
-  const spotShare = spotAbsSum / total;
-  const perpShare = perpAbsSum / total;
-  if (spotShare >= DRIVER_DOMINANCE_THRESHOLD) return "spot";
-  if (perpShare >= DRIVER_DOMINANCE_THRESHOLD) return "perp";
-  return "balanced";
-}
-
-function getLatestRegimePoint(
-  points: readonly CoreIndicatorPoint[] | undefined,
-  cutoffTs: number | null,
-): CoreIndicatorPoint | null {
-  if (!points || points.length === 0) return null;
-  let latest: CoreIndicatorPoint | null = null;
-  for (const pt of points) {
-    if (cutoffTs !== null && pt.tsEvent > cutoffTs) continue;
-    if (!latest || pt.tsEvent >= latest.tsEvent) {
-      latest = pt;
-    }
-  }
-  return latest;
-}
-
-function resolveVolatilityState(volRatio: number | null, maSpreadPct: number | null): VolatilityState {
-  if (volRatio !== null) {
-    if (volRatio < 0.85) return "compressed";
-    if (volRatio > 1.25) return "expanded";
-    return "normal";
-  }
-  if (maSpreadPct !== null) {
-    const absSpread = Math.abs(maSpreadPct);
-    if (absSpread < 0.35) return "compressed";
-    if (absSpread > 1.8) return "expanded";
-    return "normal";
-  }
-  return "unknown";
-}
-
-export function extractTfClimateRow(input: {
-  readonly timeframe: Timeframe;
-  readonly label: "1D" | "4H" | "1H";
-  readonly regimePoints?: readonly CoreIndicatorPoint[];
-  readonly activeBars: readonly BarRecord[];
-  readonly spotBars: readonly BarRecord[];
-  readonly perpBars: readonly BarRecord[];
-  readonly cutoffTs: number | null;
-}): MultiTfClimateRow {
-  const latestRegime = getLatestRegimePoint(input.regimePoints, input.cutoffTs);
-  const regimeCode = parseFinite(latestRegime?.values.regimeCode);
-  const bftr = parseFinite(latestRegime?.values.bftr);
-  const volRatio = parseFinite(latestRegime?.values.volRatio);
-  const maSpreadPct = computeMaSpreadPct(input.activeBars);
-
-  let climate: ClimateCode = "unknown";
-  if (regimeCode !== null) {
-    if (regimeCode >= 2) {
-      climate = "expansion";
-    } else if (regimeCode >= 1) {
-      climate = maSpreadPct !== null && maSpreadPct < 0 ? "bearish" : "bullish";
-    } else if (regimeCode === 0) {
-      climate = "range";
-    } else if (regimeCode === -1) {
-      climate = "squeeze";
-    } else {
-      climate = "chop";
-    }
-  } else if (maSpreadPct !== null) {
-    if (maSpreadPct >= 0.6) climate = "bullish";
-    else if (maSpreadPct <= -0.6) climate = "bearish";
-    else climate = "range";
-  }
-
-  return {
-    timeframe: input.timeframe,
-    label: input.label,
-    climate,
-    bftr,
-    volRatio,
-    volState: resolveVolatilityState(volRatio, maSpreadPct),
-    maSpreadPct,
-    driver: computeDriverDominance(input.spotBars, input.perpBars),
-  };
-}
-
 function buildEmptyRows(): MultiTfClimateRow[] {
   return HUD_TIMEFRAMES.map(({ timeframe, label }) => ({
     timeframe,
@@ -427,6 +269,43 @@ function buildEmptyRows(): MultiTfClimateRow[] {
     maSpreadPct: null,
     driver: "unavailable",
   }));
+}
+
+function mapClimateSummaryRows(
+  summary: ClimateSummaryProjection | null | undefined,
+): MultiTfClimateRow[] {
+  if (!summary || !Array.isArray(summary.rows)) {
+    return buildEmptyRows();
+  }
+  const byTf = new Map<Timeframe, ClimateTimeframeSummary>();
+  for (const row of summary.rows) {
+    byTf.set(row.timeframe, row);
+  }
+  return HUD_TIMEFRAMES.map(({ timeframe, label }) => {
+    const coreRow = byTf.get(timeframe);
+    if (!coreRow) {
+      return {
+        timeframe,
+        label,
+        climate: "unknown",
+        bftr: null,
+        volRatio: null,
+        volState: "unknown",
+        maSpreadPct: null,
+        driver: "unavailable",
+      };
+    }
+    return {
+      timeframe,
+      label,
+      climate: coreRow.climate,
+      bftr: coreRow.bftr,
+      volRatio: coreRow.volRatio,
+      volState: coreRow.volState,
+      maSpreadPct: coreRow.maSpreadPct,
+      driver: coreRow.driver,
+    };
+  });
 }
 
 function getToneClass(climate: ClimateCode): string {
@@ -448,19 +327,23 @@ function getToneClass(climate: ClimateCode): string {
   }
 }
 
-function formatBftr(value: number | null): string {
-  if (value === null) return "—";
-  return value.toFixed(2);
+function formatFixedDecimalDisplay(value: DecimalStr | null): string {
+  if (value === null || value === "") return "—";
+  const num = Number(value);
+  return Number.isFinite(num) ? num.toFixed(2) : "—";
 }
 
 function formatVolDetail(row: MultiTfClimateRow, copy: HudCopy): string {
   const stateText = copy.vol[row.volState];
   if (row.volRatio !== null) {
-    return `${stateText} (${row.volRatio.toFixed(2)}x)`;
+    const formatted = formatFixedDecimalDisplay(row.volRatio);
+    return formatted === "—" ? stateText : `${stateText} (${formatted}x)`;
   }
   if (row.maSpreadPct !== null) {
-    const sign = row.maSpreadPct >= 0 ? "+" : "";
-    return `${stateText} (${sign}${row.maSpreadPct.toFixed(2)}%)`;
+    const formatted = formatFixedDecimalDisplay(row.maSpreadPct);
+    if (formatted === "—") return stateText;
+    const sign = !row.maSpreadPct.startsWith("-") ? "+" : "";
+    return `${stateText} (${sign}${formatted}%)`;
   }
   return stateText;
 }
@@ -468,6 +351,8 @@ function formatVolDetail(row: MultiTfClimateRow, copy: HudCopy): string {
 /**
  * Collapsible frosted-glass multi-timeframe climate & flow driver HUD mounted
  * via React Portal into the active Vela chart cell below `PaneControls`.
+ * Strictly renders `DeterministicCore`'s `climateSummary` projection with zero
+ * local indicator/flow math.
  */
 export function MultiTfClimateHudOverlay({
   gatewayClient,
@@ -479,6 +364,7 @@ export function MultiTfClimateHudOverlay({
   theme,
   cutoffTs = null,
   pluginConfigVersion = "default",
+  climateSummary,
 }: MultiTfClimateHudOverlayProps) {
   const copy = locale === "zh-CN" ? HUD_COPY_ZH : HUD_COPY_EN;
   const [expanded, setExpanded] = useState(false);
@@ -537,7 +423,13 @@ export function MultiTfClimateHudOverlay({
     };
   }, [cell, scheduleBumpLayout]);
 
+  const hasProvidedSummary = climateSummary !== undefined;
+
   useEffect(() => {
+    if (hasProvidedSummary) {
+      setLoading(false);
+      return;
+    }
     if (!instrumentId) {
       setSnapshot(null);
       setLoading(false);
@@ -571,91 +463,69 @@ export function MultiTfClimateHudOverlay({
       setLoading(true);
       const currentPeer = peerRef.current;
 
-      const loadAll = async () => {
-        let hasFailure = false;
-        const rows = await Promise.all(
-          HUD_TIMEFRAMES.map(async ({ timeframe, label }) => {
-            const [chartState, activeBarsView, peerBarsView] = await Promise.all([
-              typeof gatewayClient.computeChartState === "function"
-                ? gatewayClient
-                    .computeChartState(instrumentId, timeframe, normalizedCutoff ?? undefined, 200)
-                    .catch(() => {
-                      hasFailure = true;
-                      return null;
-                    })
-                : Promise.resolve(null),
-              typeof gatewayClient.queryBars === "function"
-                ? gatewayClient
-                    .queryBars(instrumentId, timeframe, normalizedCutoff ?? undefined, 120)
-                    .catch(() => {
-                      hasFailure = true;
-                      return null;
-                    })
-                : Promise.resolve(null),
-              currentPeer && typeof gatewayClient.queryBars === "function"
-                ? gatewayClient
-                    .queryBars(currentPeer.instrumentId, timeframe, normalizedCutoff ?? undefined, 120)
-                    .catch(() => {
-                      hasFailure = true;
-                      return null;
-                    })
-                : Promise.resolve(null),
-            ]);
-
-            const activeBars = filterCausalClosedBars(activeBarsView?.bars ?? [], normalizedCutoff);
-            const peerBars = filterCausalClosedBars(peerBarsView?.bars ?? [], normalizedCutoff);
-            const spotBars = activeIsSpot ? activeBars : peerBars;
-            const perpBars = activeIsSpot ? peerBars : activeBars;
-
-            return extractTfClimateRow({
-              timeframe,
-              label,
-              regimePoints: chartState?.seriesByPlugin["indicator.market-regime"],
-              activeBars,
-              spotBars,
-              perpBars,
-              cutoffTs: normalizedCutoff,
-            });
-          }),
-        );
-
-        if (cancelled || reqId !== activeRequestId) return;
-        const nextSnapshot: MultiTfClimateSnapshot = {
-          cellId: effectiveCellId,
-          instrumentId,
-          cutoffTs: normalizedCutoff,
-          pairedSpotId,
-          peerInstrumentId,
-          pluginConfigVersion,
-          fetchedAt: Date.now(),
-          hasPairedSpot: Boolean(activeIsSpot || currentPeer),
-          rows,
-        };
-        if (!hasFailure) {
-          setCacheEntry(cacheKey, nextSnapshot);
-        } else {
-          climateCache.delete(cacheKey);
+      const loadSummary = async () => {
+        if (typeof gatewayClient.computeChartState !== "function") {
+          return { summary: null as ClimateSummaryProjection | null, hasFailure: true };
         }
-        setSnapshot(nextSnapshot);
-        setLoading(false);
+        try {
+          const chartState = await gatewayClient.computeChartState(
+            instrumentId,
+            "1h",
+            normalizedCutoff ?? undefined,
+            200,
+            undefined,
+            {
+              includeClimate: true,
+              ...(normalizedCutoff !== null ? { strictCutoff: true } : {}),
+            },
+          );
+          const summary = chartState?.climateSummary ?? null;
+          return { summary, hasFailure: summary === null };
+        } catch {
+          return { summary: null as ClimateSummaryProjection | null, hasFailure: true };
+        }
       };
 
-      void loadAll().catch(() => {
-        if (cancelled || reqId !== activeRequestId) return;
-        climateCache.delete(cacheKey);
-        setSnapshot({
-          cellId: effectiveCellId,
-          instrumentId,
-          cutoffTs: normalizedCutoff,
-          pairedSpotId,
-          peerInstrumentId,
-          pluginConfigVersion,
-          fetchedAt: Date.now(),
-          hasPairedSpot: false,
-          rows: buildEmptyRows(),
+      void loadSummary()
+        .then(({ summary, hasFailure }) => {
+          if (cancelled || reqId !== activeRequestId) return;
+          const nextSnapshot: MultiTfClimateSnapshot = {
+            cellId: effectiveCellId,
+            instrumentId,
+            cutoffTs: normalizedCutoff,
+            pairedSpotId,
+            peerInstrumentId,
+            pluginConfigVersion,
+            fetchedAt: Date.now(),
+            hasPairedSpot: summary
+              ? Boolean(summary.pairedSpotInstrumentId)
+              : Boolean(activeIsSpot || currentPeer),
+            rows: mapClimateSummaryRows(summary),
+          };
+          if (!hasFailure) {
+            setCacheEntry(cacheKey, nextSnapshot);
+          } else {
+            climateCache.delete(cacheKey);
+          }
+          setSnapshot(nextSnapshot);
+          setLoading(false);
+        })
+        .catch(() => {
+          if (cancelled || reqId !== activeRequestId) return;
+          climateCache.delete(cacheKey);
+          setSnapshot({
+            cellId: effectiveCellId,
+            instrumentId,
+            cutoffTs: normalizedCutoff,
+            pairedSpotId,
+            peerInstrumentId,
+            pluginConfigVersion,
+            fetchedAt: Date.now(),
+            hasPairedSpot: false,
+            rows: buildEmptyRows(),
+          });
+          setLoading(false);
         });
-        setLoading(false);
-      });
     };
 
     runFetch(false);
@@ -677,6 +547,7 @@ export function MultiTfClimateHudOverlay({
     activeIsSpot,
     effectiveCellId,
     gatewayClient,
+    hasProvidedSummary,
     instrumentId,
     normalizedCutoff,
     pairedSpotId,
@@ -693,6 +564,32 @@ export function MultiTfClimateHudOverlay({
       : FALLBACK_RIGHT_AXIS_WIDTH_PX;
   const topPx = (metrics?.pricePaneTop ?? 0) + HUD_TOP_CLEARANCE_PX;
 
+  const providedSnapshot = useMemo<MultiTfClimateSnapshot | null>(() => {
+    if (!hasProvidedSummary) return null;
+    return {
+      cellId: effectiveCellId,
+      instrumentId,
+      cutoffTs: normalizedCutoff,
+      pairedSpotId,
+      peerInstrumentId,
+      pluginConfigVersion,
+      fetchedAt: 0,
+      hasPairedSpot: climateSummary
+        ? Boolean(climateSummary.pairedSpotInstrumentId)
+        : false,
+      rows: mapClimateSummaryRows(climateSummary),
+    };
+  }, [
+    climateSummary,
+    effectiveCellId,
+    hasProvidedSummary,
+    instrumentId,
+    normalizedCutoff,
+    pairedSpotId,
+    peerInstrumentId,
+    pluginConfigVersion,
+  ]);
+
   const isSnapshotMatching =
     snapshot !== null &&
     snapshot.cellId === effectiveCellId &&
@@ -701,8 +598,12 @@ export function MultiTfClimateHudOverlay({
     snapshot.pairedSpotId === pairedSpotId &&
     snapshot.peerInstrumentId === peerInstrumentId &&
     snapshot.pluginConfigVersion === pluginConfigVersion;
-  const activeSnapshot = isSnapshotMatching ? snapshot : null;
-  const showLoading = loading || (Boolean(instrumentId) && !activeSnapshot);
+  const activeSnapshot = hasProvidedSummary
+    ? providedSnapshot
+    : isSnapshotMatching
+      ? snapshot
+      : null;
+  const showLoading = !hasProvidedSummary && (loading || (Boolean(instrumentId) && !activeSnapshot));
 
   const emptyRows = useMemo(() => buildEmptyRows(), []);
   const rows = activeSnapshot?.rows ?? emptyRows;
@@ -781,7 +682,7 @@ export function MultiTfClimateHudOverlay({
                       {copy.climate[row.climate]}
                     </span>
                   </td>
-                  <td className="mono-small">{formatBftr(row.bftr)}</td>
+                  <td className="mono-small">{formatFixedDecimalDisplay(row.bftr)}</td>
                   <td className="multi-tf-hud-cell-vol">{formatVolDetail(row, copy)}</td>
                   <td
                     className={`multi-tf-hud-cell-driver is-${row.driver}`}

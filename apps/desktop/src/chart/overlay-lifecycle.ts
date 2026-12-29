@@ -16,7 +16,7 @@ export function matchesOverlayView(overlay: ChartOverlay, view: OverlayView = {}
   if (view.status === "all") return true;
   const status = overlayStatus(overlay);
   if (view.status === undefined) {
-    return status === "active" || (overlay.source === "SCRIPT" && status === "dormant");
+    return status === "active" || status === "dormant";
   }
   return status === view.status;
 }
