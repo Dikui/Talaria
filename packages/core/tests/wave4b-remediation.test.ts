@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   NOOP_HEALTH_READER,
   assertDecimalStr,
+  type AnomalyReportInput,
   type ArchivePromotionReason,
   type BarRecord,
   type DataFoundationPort,
@@ -16,7 +17,6 @@ import {
   type PitQueryOptions,
   type PointInTimeView,
   type SnapshotReason,
-  type SystemAnomalyRecord,
   type TradePlanPayload,
 } from "@talaria/types";
 import { createPluginReadonlyContext } from "@talaria/plugin-sdk";
@@ -179,16 +179,15 @@ function makePlan(overrides: Partial<TradePlanPayload> = {}): TradePlanPayload {
 }
 
 function makeHealthSpy() {
-  const anomalies: SystemAnomalyRecord[] = [];
+  const anomalies: AnomalyReportInput[] = [];
   return {
     anomalies,
     reporter: {
-      reportAnomaly: (a: SystemAnomalyRecord) => {
+      reportAnomaly: (a: AnomalyReportInput) => {
         anomalies.push(a);
       },
       resolveAnomaly: () => {},
-      updateVenueStatus: () => {},
-      updateStorageHealth: () => {},
+      recordComponentCheck: () => {},
     },
   };
 }
