@@ -93,6 +93,9 @@ import {
 
 export type GatewayServerMode = "live" | "demo";
 
+/** External HTTP/WS principals issued bearer tokens; `RESEARCH_SCRIPT` is internal-only (ADR-0009). */
+export type ExternalPrincipal = Exclude<Principal, "RESEARCH_SCRIPT">;
+
 export interface ServiceDescriptor {
   readonly pid: number;
   readonly host: "127.0.0.1";
@@ -102,7 +105,7 @@ export interface ServiceDescriptor {
   readonly mcpUrl: string;
   readonly startedTs: number;
   readonly mode?: GatewayServerMode;
-  readonly tokens: Readonly<Record<Principal, string>>;
+  readonly tokens: Readonly<Record<ExternalPrincipal, string>>;
 }
 
 export interface ExternalAgentClientSummary {
@@ -563,7 +566,7 @@ export class GatewayServer {
   private readonly mcpSessionSweepIntervalMs: number;
   private readonly maxMcpSessions: number;
 
-  private readonly tokens: Record<Principal, string>;
+  private readonly tokens: Record<ExternalPrincipal, string>;
   private readonly descriptorPath: string | null;
   private readonly credentialPath: string | null;
   private readonly mcpSessions = new Map<string, McpHttpSession>();
@@ -606,7 +609,6 @@ export class GatewayServer {
     this.tokens = {
       HUMAN: randomBytes(24).toString("hex"),
       EXTERNAL_AGENT: persistedCred.token,
-      RESEARCH_SCRIPT: randomBytes(24).toString("hex"),
     };
   }
 
@@ -799,10 +801,9 @@ export class GatewayServer {
 
   private authenticateToken(rawToken: string | null | undefined, actorHeader?: string): GatewayCallerContext | null {
     if (!rawToken) return null;
-    const entries: Array<[Principal, string]> = [
+    const entries: Array<[ExternalPrincipal, string]> = [
       ["HUMAN", this.tokens.HUMAN],
       ["EXTERNAL_AGENT", this.tokens.EXTERNAL_AGENT],
-      ["RESEARCH_SCRIPT", this.tokens.RESEARCH_SCRIPT],
     ];
     for (const [principal, expected] of entries) {
       if (constantTimeEquals(rawToken, expected)) {
@@ -1854,6 +1855,7 @@ export class GatewayServer {
         const limitBars = parseOptionalPositiveInt(url.searchParams.get("limitBars"), "limitBars");
         const includeDerivatives = url.searchParams.get("includeDerivatives");
         const persistOverlays = url.searchParams.get("persistOverlays");
+        const strictCutoff = url.searchParams.get("strictCutoff");
         const state = await this.gateway.computeChartState(ctx, {
           instrumentId,
           timeframe,
@@ -1864,6 +1866,7 @@ export class GatewayServer {
               ? { includeDerivatives: includeDerivatives === "true" }
               : {}),
             ...(persistOverlays !== null ? { persistOverlays: persistOverlays === "true" } : {}),
+            ...(strictCutoff !== null ? { strictCutoff: strictCutoff === "true" } : {}),
           },
         });
         sendJson(res, 200, state);

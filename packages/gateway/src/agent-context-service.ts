@@ -69,6 +69,14 @@ const DEFAULT_SCREENER_SIGNAL_LOOKBACK_BARS = 5;
 const DEFAULT_SCREENER_LIMIT = 20;
 const MAX_SCREENER_CANDIDATES = 100;
 const LIVE_TAIL_SETTLEMENT_GRACE_MS = 3_000;
+const END_BAR_ONLY_SIGNAL_PLUGIN_IDS = new Set<string>([
+  "signal.pa-pullback",
+  "signal.bos-pullback",
+  "signal.structure-touch",
+  "structure.bos-choch",
+  "structure.auto-fibonacci",
+  "structure.auto-trendlines",
+]);
 
 export const QueryMarketDataInputSchema = z.object({
   instrumentId: z.string().min(1),
@@ -1557,18 +1565,79 @@ export async function screenInstrumentsForGateway(
         },
       );
 
-      recentSignals = projection.signals.filter((s) => {
+      const filterMatchesSignal = (s: EmittedPluginSignal): boolean => {
         if (s.signal.tsEvent < signalMinBarTs || s.signal.tsEvent > cutoffTs) {
           return false;
         }
-        if (input.signalNames && input.signalNames.length > 0 && !input.signalNames.includes(s.signal.signalName)) {
+        if (
+          input.signalNames &&
+          input.signalNames.length > 0 &&
+          !input.signalNames.includes(s.signal.signalName)
+        ) {
           return false;
         }
         if (input.signalDirection && s.signal.direction !== input.signalDirection) {
           return false;
         }
         return true;
-      });
+      };
+
+      const seenSignalKeys = new Set<string>();
+      const pushSignal = (s: EmittedPluginSignal): void => {
+        if (!filterMatchesSignal(s)) return;
+        const key = `${s.pluginId}|${s.instanceId ?? ""}|${s.signal.signalName}|${s.signal.direction}|${s.signal.tsEvent}`;
+        if (seenSignalKeys.has(key)) return;
+        seenSignalKeys.add(key);
+        recentSignals.push(s);
+      };
+
+      for (const s of projection.signals) {
+        pushSignal(s);
+      }
+
+      if (signalLookbackBars > 1 && bars.length > 1) {
+        const requestedPluginIds =
+          input.pluginIds && input.pluginIds.length > 0 ? new Set(input.pluginIds) : null;
+        const pluginConfigs = host.core.listPluginConfigs
+          ? await host.core.listPluginConfigs()
+          : [];
+        const disabledPluginIds = new Set<string>(
+          pluginConfigs.filter((c) => c.enabled === false).map((c) => c.pluginId),
+        );
+        const endBarPluginsToBackstep = host.core.registry
+          .list()
+          .map((p) => p.manifest.id)
+          .filter(
+            (id) =>
+              END_BAR_ONLY_SIGNAL_PLUGIN_IDS.has(id) &&
+              (requestedPluginIds === null || requestedPluginIds.has(id)) &&
+              (requestedPluginIds !== null || !disabledPluginIds.has(id)),
+          );
+        if (endBarPluginsToBackstep.length > 0) {
+          const startIdx = Math.max(0, bars.length - signalLookbackBars);
+          for (let idx = startIdx; idx < bars.length - 1; idx += 1) {
+            const stepBar = bars[idx]!;
+            const stepCutoffTs = Math.min(cutoffTs, barCloseTs(stepBar.tsEvent, timeframe));
+            const stepProjection = await host.core.computeChartState(
+              inst.instrumentId,
+              timeframe,
+              stepCutoffTs,
+              {
+                limitBars: lookbackBars,
+                includeDerivatives: true,
+                persistOverlays: false,
+                strictCutoff: analysisMode === "BACKTEST",
+                includeClimate: false,
+                pluginIds: endBarPluginsToBackstep,
+              },
+            );
+            for (const s of stepProjection.signals) {
+              pushSignal(s);
+            }
+          }
+          recentSignals.sort((a, b) => a.signal.tsEvent - b.signal.tsEvent);
+        }
+      }
 
       recentStructures = projection.overlays.filter((ov) => {
         if (input.structureKinds && input.structureKinds.length > 0 && !input.structureKinds.includes(ov.kind)) {

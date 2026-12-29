@@ -473,13 +473,13 @@ describe("AnalysisConclusion Persistence, Wakeup Gate & PIT Briefing Fixes", () 
     expect(supplemented.resultSummary).toContain("Sweep held cleanly");
     expect(supplemented.conclusionId).toBeTruthy();
 
-    // Same-actor duplicate COMPLETED (e.g., runner fallback retry) is an idempotent no-op
+    // Exact normalized duplicate from same actor is an idempotent no-op
     const conclusionsBeforeDuplicate = await gateway.listAnalysisConclusions(HUMAN_CTX, {
       wakeupId: wakeup.wakeupId,
     });
     const duplicate = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
       status: "COMPLETED",
-      resultSummary: "Truncated runner retry: Sweep held...",
+      resultSummary: "  Sweep held cleanly;   stand aside until 50600 breakout.  ",
     });
     expect(duplicate.resultSummary).toBe(supplemented.resultSummary);
     expect(duplicate.conclusionId).toBe(supplemented.conclusionId);
@@ -487,6 +487,22 @@ describe("AnalysisConclusion Persistence, Wakeup Gate & PIT Briefing Fixes", () 
       wakeupId: wakeup.wakeupId,
     });
     expect(conclusionsAfterDuplicate.totalCount).toBe(conclusionsBeforeDuplicate.totalCount);
+
+    // Revised summary from same actor (without new conclusionId) IS appended rather than dropped
+    const revisedSameActor = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
+      status: "COMPLETED",
+      resultSummary: "Revised note: watching 50600 break.",
+    });
+    expect(revisedSameActor.resultSummary).toContain("Sweep held cleanly");
+    expect(revisedSameActor.resultSummary).toContain("Revised note: watching 50600 break.");
+    expect(revisedSameActor.conclusionId).toBe(supplemented.conclusionId);
+
+    // Substring summary is NOT swallowed by .includes()
+    const substringAppend = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
+      status: "COMPLETED",
+      resultSummary: "Sweep held cleanly",
+    });
+    expect(substringAppend.resultSummary).toContain("\n---\n[codex-desktop] Sweep held cleanly");
 
     // Cross-actor post-completion supplement IS still appended and preserves primary conclusionId
     const supplemented2 = await gateway.updateWakeupStatus(HUMAN_CTX, wakeup.wakeupId, {
@@ -505,7 +521,7 @@ describe("AnalysisConclusion Persistence, Wakeup Gate & PIT Briefing Fixes", () 
     const wakeupConclusions = await gateway.listAnalysisConclusions(HUMAN_CTX, {
       wakeupId: wakeup.wakeupId,
     });
-    expect(wakeupConclusions.items.length).toBe(2);
+    expect(wakeupConclusions.items.length).toBe(4);
   });
 
   it("reuses publish_briefing conclusion on wakeup completion and ignores same-actor truncated COMPLETED retries", async () => {
@@ -552,10 +568,10 @@ describe("AnalysisConclusion Persistence, Wakeup Gate & PIT Briefing Fixes", () 
     expect(afterComplete.totalCount).toBe(1);
     expect(afterComplete.items[0]!.verdict).toBe("stand_aside");
 
-    // 3. Same-actor truncated runner retry is an idempotent no-op
+    // 3. Exact normalized duplicate retry from same actor is an idempotent no-op
     const retried = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
       status: "COMPLETED",
-      resultSummary: "ACTION: HOLD\n- Truncated fallback...",
+      resultSummary: "  HOLD: waiting inside supply,  briefing published. ",
     });
     expect(retried.conclusionId).toBe(briefing.conclusionId);
     expect(retried.resultSummary).toBe("HOLD: waiting inside supply, briefing published.");
@@ -564,6 +580,18 @@ describe("AnalysisConclusion Persistence, Wakeup Gate & PIT Briefing Fixes", () 
       wakeupId: wakeup.wakeupId,
     });
     expect(afterRetry.totalCount).toBe(1);
+
+    // 3b. Revised summary from same actor without conclusionId is appended while preserving primary conclusionId
+    const revised = await gateway.updateWakeupStatus(AGENT_CTX, wakeup.wakeupId, {
+      status: "COMPLETED",
+      resultSummary: "Updated view: supply absorbed, breakout watch.",
+    });
+    expect(revised.conclusionId).toBe(briefing.conclusionId);
+    expect(revised.resultSummary).toContain("Updated view: supply absorbed, breakout watch.");
+    const afterRevised = await gateway.listAnalysisConclusions(HUMAN_CTX, {
+      wakeupId: wakeup.wakeupId,
+    });
+    expect(afterRevised.totalCount).toBe(2);
 
     // 4. Empty summary COMPLETED after publishBriefing auto-links existing briefing conclusion cleanly
     const { wakeup: wakeup2 } = await gateway.triggerWakeup(HUMAN_CTX, {

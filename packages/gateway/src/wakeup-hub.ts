@@ -114,6 +114,33 @@ export interface WakeupHubOptions {
   ) => void;
 }
 
+/** Normalizes whitespace in a wakeup result summary for exact idempotent comparison. */
+export function normalizeWakeupSummary(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+/** Checks whether `existingSummary` already contains an exact normalized segment matching `candidate`. */
+export function hasExactWakeupSummarySegment(
+  existingSummary: string | undefined,
+  candidate: string,
+): boolean {
+  if (!existingSummary) return false;
+  const normalizedCandidate = normalizeWakeupSummary(candidate);
+  if (normalizedCandidate.length === 0) return false;
+  const segments = existingSummary.split("\n---\n");
+  for (const segment of segments) {
+    const normalizedSeg = normalizeWakeupSummary(segment);
+    if (normalizedSeg === normalizedCandidate) {
+      return true;
+    }
+    const strippedSeg = normalizeWakeupSummary(segment.replace(/^\[[^\]]+\]\s*/, ""));
+    if (strippedSeg === normalizedCandidate) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function rowToWakeupEvent(row: WakeupRow): WakeupEvent {
   return WakeupEventSchema.parse({
     wakeupId: row.wakeup_id,
@@ -629,13 +656,9 @@ export class WakeupHub {
       const hadNoConclusion =
         (!existing.resultSummary && !existing.conclusionId) ||
         existing.closedWithoutConclusion === true;
-      if (!hadNoConclusion && existing.completedBy === actor && normalizedConclusionId === undefined) {
-        return { changed: false, supplemented: false, wakeup: existing };
-      }
       const isNewSummary =
         trimmedInputSummary !== undefined &&
-        trimmedInputSummary !== existing.resultSummary &&
-        !(existing.resultSummary?.includes(trimmedInputSummary) ?? false);
+        !hasExactWakeupSummarySegment(existing.resultSummary, trimmedInputSummary);
       const isNewConclusionId =
         normalizedConclusionId !== undefined && normalizedConclusionId !== existing.conclusionId;
 

@@ -537,7 +537,7 @@ export async function upsertAlertRuleForGateway(
   const nowTs = host.now();
   const resolvedStatus: AlertRuleStatus =
     parsed.data.status ?? (parsed.data.enabled === false ? "paused" : "active");
-  const resolvedTriggerOnce = parsed.data.triggerOnce ?? existing?.triggerOnce ?? false;
+  const resolvedTriggerOnce = parsed.data.triggerOnce ?? existing?.triggerOnce;
   const rule = AlertRuleSchema.parse({
     alertId,
     instrumentId: parsed.data.instrumentId,
@@ -548,7 +548,7 @@ export async function upsertAlertRuleForGateway(
     status: resolvedStatus,
     enabled: resolvedStatus === "active",
     cooldownMs: parsed.data.cooldownMs ?? existing?.cooldownMs ?? 60_000,
-    ...(resolvedTriggerOnce ? { triggerOnce: true } : {}),
+    ...(resolvedTriggerOnce !== undefined ? { triggerOnce: resolvedTriggerOnce } : {}),
     ...(parsed.data.snapshotId !== undefined
       ? { snapshotId: parsed.data.snapshotId }
       : existing?.snapshotId !== undefined
@@ -664,7 +664,7 @@ export async function patchAlertRuleForGateway(
   );
 
   const nextStatus = parsed.data.status ?? resolveAlertStatus(existing);
-  const nextTriggerOnce = parsed.data.triggerOnce ?? existing.triggerOnce ?? false;
+  const nextTriggerOnce = parsed.data.triggerOnce ?? existing.triggerOnce;
   const { triggerOnce: _prevTriggerOnce, ...existingBase } = existing;
   const updated = AlertRuleSchema.parse({
     ...existingBase,
@@ -672,7 +672,7 @@ export async function patchAlertRuleForGateway(
     ...(parsed.data.timeframe !== undefined ? { timeframe: parsed.data.timeframe } : {}),
     condition: nextCondition,
     cooldownMs: parsed.data.cooldownMs ?? existing.cooldownMs,
-    ...(nextTriggerOnce ? { triggerOnce: true } : {}),
+    ...(nextTriggerOnce !== undefined ? { triggerOnce: nextTriggerOnce } : {}),
     source: existingSource,
     status: nextStatus,
     enabled: nextStatus === "active",

@@ -317,6 +317,7 @@ async function setupPhase2Gateway(
         readonly ingestDirectly?: boolean;
         readonly feedMode?: "LIVE" | "DEMO";
         readonly healthReader?: HealthReader;
+        readonly allowLiveTrading?: boolean;
       } = 30,
 ) {
   const opts =
@@ -356,6 +357,7 @@ async function setupPhase2Gateway(
     execution: {
       enabled: true,
       ledgerDbPath: path.join(dir, "execution_ledger.sqlite"),
+      ...(opts.allowLiveTrading !== undefined ? { allowLiveTrading: opts.allowLiveTrading } : {}),
     },
     now,
   });
@@ -531,6 +533,12 @@ describe("Trade plan price drift", () => {
     const { gateway, core, df, plan } = await setupTrade();
     const draft = await gateway.submitDraft(agent, plan);
     // Neither the execution engine nor the historical feed can supply a quote.
+    const seamWithQuote = core.executionSeam as {
+      getLatestIndependentQuote?: (id: string) => unknown;
+    };
+    if (typeof seamWithQuote.getLatestIndependentQuote === "function") {
+      vi.spyOn(seamWithQuote, "getLatestIndependentQuote").mockReturnValue(undefined);
+    }
     vi.spyOn(core.executionSeam, "getLatestMarketPrice").mockReturnValue(undefined);
     vi.spyOn(df, "queryPit").mockRejectedValue(new Error("Feed unavailable"));
     await expect(gateway.reviewDraft(human, draft.draftId, {
@@ -983,7 +991,7 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
   });
 
   it("enforces paper-only AI autonomy on PAPER_AUTONOMOUS sub-account with lifecycle reverse wakeups while blocking DRAFT_ONLY, live, and WIDEN_STOP", async () => {
-    const env = await setupPhase2Gateway(36);
+    const env = await setupPhase2Gateway({ barCount: 36, allowLiveTrading: true });
     const { descriptor, snapshot, core, gateway, getClock, setClock } = env;
     const baseUrl = descriptor.baseUrl;
     const humanAuth = { authorization: `Bearer ${descriptor.tokens.HUMAN}` };

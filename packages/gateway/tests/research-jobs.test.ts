@@ -104,7 +104,7 @@ describe("Gateway background research scan jobs", () => {
     const unconfiguredSyncRes = await fetch(`${descriptor.baseUrl}/api/research/scan`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
@@ -156,7 +156,7 @@ describe("Gateway background research scan jobs", () => {
 
     // List jobs
     const listRes = await fetch(`${descriptor.baseUrl}/api/research/jobs?limit=5`, {
-      headers: { authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}` },
+      headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
     });
     expect(listRes.status).toBe(200);
     const list = (await listRes.json()) as ResearchScanJobSummary[];

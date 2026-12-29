@@ -52,6 +52,7 @@ import {
   maxDec,
   minDec,
   mulDec,
+  resolveAlertSource,
   resolveDownloadJobSource,
   resolveSubAccountAutonomyMode,
   roundToTick,
@@ -107,6 +108,7 @@ import {
   type HealthReporter,
   type HealthState,
   type IncrementalSyncResult,
+  type IndependentMarketQuote,
   type Instrument,
   type InstrumentHealthStatus,
   type LedgerTransfer,
@@ -247,6 +249,8 @@ import {
   WakeupNotFoundError,
   WakeupTransitionConflictError,
   WebhookValidationError,
+  hasExactWakeupSummarySegment,
+  normalizeWakeupSummary,
   type WakeupListFilter,
 } from "./wakeup-hub.js";
 import {
@@ -309,6 +313,18 @@ export interface ReviewDraftInput {
   readonly acknowledgeStale?: boolean;
   readonly deliberationMs?: number;
 }
+
+export interface ImpactedOverlayAlert {
+  readonly alertId: string;
+  readonly name: string;
+  readonly source: OutputSource;
+  readonly instrumentId: string;
+  readonly timeframe: Timeframe;
+}
+
+export type DeactivateOverlayResult = ChartOverlay & {
+  readonly impactedAlertRules?: readonly ImpactedOverlayAlert[];
+};
 
 export interface ReviewDraftResult {
   readonly draft: ProposalDraft;
@@ -1107,6 +1123,18 @@ export class PermissionGateway {
     throw new GatewayError(code, statusCode, message, details);
   }
 
+  private recordUnexpectedFailureAudit(
+    ctx: GatewayCallerContext,
+    action: GatewayAction,
+    resource: string,
+    error: unknown,
+    snapshotId: string | null = null,
+  ): void {
+    if (error instanceof GatewayError) return;
+    const msg = error instanceof Error ? error.message : String(error);
+    this.recordAudit(ctx, action, resource, "DENY", `Unexpected internal error: ${msg}`, snapshotId);
+  }
+
   private async evaluateExternalAgentEntryHealthGate(
     instrumentId: string,
     snapshot?: EvidenceSnapshot | null,
@@ -1794,12 +1822,38 @@ export class PermissionGateway {
         `Unknown instrumentId: ${params.instrumentId}`,
       );
     }
+    if (!Number.isInteger(params.cutoffTs) || params.cutoffTs < 0) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "cutoffTs must be a non-negative integer",
+      );
+    }
+    if (
+      params.options?.strictCutoff !== undefined &&
+      typeof params.options.strictCutoff !== "boolean"
+    ) {
+      this.denyGate(
+        ctx,
+        "core.read",
+        resource,
+        "BAD_REQUEST",
+        400,
+        "strictCutoff must be a boolean",
+      );
+    }
     try {
       const persistOverlays = params.options?.persistOverlays === true;
       const sanitizedOptions: ChartStateOptions = {
         ...(params.options?.limitBars !== undefined ? { limitBars: params.options.limitBars } : {}),
         ...(params.options?.includeDerivatives !== undefined
           ? { includeDerivatives: params.options.includeDerivatives }
+          : {}),
+        ...(params.options?.strictCutoff !== undefined
+          ? { strictCutoff: params.options.strictCutoff }
           : {}),
         persistOverlays,
       };
@@ -1815,7 +1869,7 @@ export class PermissionGateway {
         persistOverlays ? "overlay.write" : "core.read",
         resource,
         "ALLOW",
-        `Computed chart state for ${params.instrumentId} (${params.timeframe})`,
+        `Computed chart state for ${params.instrumentId} (${params.timeframe}, cutoffTs=${projection.cutoffTs}, strictCutoff=${String(sanitizedOptions.strictCutoff ?? false)})`,
       );
       return {
         ...projection,
@@ -2332,10 +2386,16 @@ export class PermissionGateway {
         snapshot,
         parsed.data.geometry,
       );
-      const saved = await this.core.upsertOverlay({
-        ...parsed.data,
-        ...(parsed.data.lifecycle && { active: parsed.data.lifecycle.status !== "invalid", updatedTs: nowTs }),
-      }, ctx.actorId);
+      let saved: ChartOverlay;
+      try {
+        saved = await this.core.upsertOverlay({
+          ...parsed.data,
+          ...(parsed.data.lifecycle && { active: parsed.data.lifecycle.status !== "invalid", updatedTs: nowTs }),
+        }, ctx.actorId);
+      } catch (error) {
+        this.recordUnexpectedFailureAudit(ctx, "overlay.write", `overlay:${parsed.data.overlayId}`, error, snapshot.snapshotId);
+        throw error;
+      }
       this.recordAudit(
         ctx,
         "overlay.write",
@@ -2363,14 +2423,25 @@ export class PermissionGateway {
         snapRef,
       );
     }
-    if (!existing && parsed.data.source !== "HUMAN") {
+    if (parsed.data.source !== "HUMAN") {
       this.denyGate(
         ctx,
         "overlay.write",
         `overlay:${parsed.data.overlayId}`,
         "FORBIDDEN_SOURCE",
         403,
-        `HUMAN cannot create new overlay with source '${parsed.data.source}'`,
+        `${ctx.principal} cannot write overlay with source '${parsed.data.source}'; must be HUMAN`,
+        snapRef,
+      );
+    }
+    if (existing && existing.source !== "HUMAN") {
+      this.denyGate(
+        ctx,
+        "overlay.write",
+        `overlay:${existing.overlayId}`,
+        existing.source === "SCRIPT" ? "SCRIPT_OVERLAY_PROTECTED" : "CROSS_SOURCE_MUTATION_DENIED",
+        403,
+        `Cross-source mutation denied: ${ctx.principal} (HUMAN) cannot overwrite ${existing.source} overlay '${existing.overlayId}'`,
         snapRef,
       );
     }
@@ -2397,6 +2468,7 @@ export class PermissionGateway {
           snapRef,
         );
       }
+      this.recordUnexpectedFailureAudit(ctx, "overlay.write", `overlay:${parsed.data.overlayId}`, error, snapRef);
       throw error;
     }
   }
@@ -2525,7 +2597,13 @@ export class PermissionGateway {
       snapshotId: snapshot.snapshotId,
       updatedTs: this.now(),
     });
-    const saved = await this.core.upsertOverlay(updated, ctx.actorId);
+    let saved: ChartOverlay;
+    try {
+      saved = await this.core.upsertOverlay(updated, ctx.actorId);
+    } catch (error) {
+      this.recordUnexpectedFailureAudit(ctx, "overlay.write", resource, error, snapshot.snapshotId);
+      throw error;
+    }
     this.recordAudit(
       ctx,
       "overlay.write",
@@ -2548,7 +2626,7 @@ export class PermissionGateway {
     overlayId: string,
     snapshotId?: string,
     reason?: string,
-  ): Promise<ChartOverlay> {
+  ): Promise<DeactivateOverlayResult> {
     const normalizedId = typeof overlayId === "string" ? overlayId.trim() : "";
     const resource = `overlay:${normalizedId || "unknown"}`;
     const reqSnap = typeof snapshotId === "string" && snapshotId.trim() ? snapshotId.trim() : null;
@@ -2596,15 +2674,41 @@ export class PermissionGateway {
         ctx.principal === "EXTERNAL_AGENT" ? ["AI"] : undefined,
         reason,
       );
+      const impactedAlertRules: ImpactedOverlayAlert[] =
+        deactivated.source === "AI"
+          ? (
+              await this.core.listAlertRules(deactivated.instrumentId, {
+                statuses: ["active"],
+              })
+            )
+              .filter(
+                (rule) =>
+                  rule.condition.kind === "overlay_touch" &&
+                  rule.condition.overlayId === deactivated.overlayId,
+              )
+              .map((rule) => ({
+                alertId: rule.alertId,
+                name: rule.name,
+                source: resolveAlertSource(rule),
+                instrumentId: rule.instrumentId,
+                timeframe: rule.timeframe,
+              }))
+          : [];
+      const impactSuffix =
+        impactedAlertRules.length > 0
+          ? ` (impactedAlerts=${impactedAlertRules.map((a) => a.alertId).join(",")})`
+          : "";
       this.recordAudit(
         ctx,
         "overlay.write",
         `overlay:${deactivated.overlayId}`,
         "ALLOW",
-        `Deactivated ${deactivated.source} overlay ${deactivated.overlayId}`,
+        `Deactivated ${deactivated.source} overlay ${deactivated.overlayId}${impactSuffix}`,
         deactivated.snapshotId ?? auditSnapshotId,
       );
-      return deactivated;
+      return impactedAlertRules.length > 0
+        ? { ...deactivated, impactedAlertRules }
+        : deactivated;
     } catch (error) {
       if (error instanceof GatewayError) {
         throw error;
@@ -2824,49 +2928,58 @@ export class PermissionGateway {
       }
     }
 
-    const { created, conclusion } = this.appendInternalConclusion(ctx, {
-      ...(parsed.data.analysisId !== undefined ? { analysisId: parsed.data.analysisId } : {}),
-      ...(parsed.data.idempotencyKey !== undefined
-        ? { idempotencyKey: parsed.data.idempotencyKey }
-        : {}),
-      source: resolvedSource,
-      ...(parsed.data.reportedActor !== undefined ? { reportedActor: parsed.data.reportedActor } : {}),
-      ...(parsed.data.mcpSessionId !== undefined ? { mcpSessionId: parsed.data.mcpSessionId } : {}),
-      ...(parsed.data.model !== undefined ? { model: parsed.data.model } : {}),
-      scopeKind: parsed.data.scopeKind,
-      verdict: parsed.data.verdict,
-      analysisMode: parsed.data.analysisMode ?? linkedWakeup?.analysisMode ?? "LIVE",
-      ...(parsed.data.cutoffTs !== undefined
-        ? { cutoffTs: parsed.data.cutoffTs }
-        : linkedWakeup?.cutoffTs !== undefined
-          ? { cutoffTs: linkedWakeup.cutoffTs }
+    let created: boolean;
+    let conclusion: AnalysisConclusion;
+    try {
+      const appended = this.appendInternalConclusion(ctx, {
+        ...(parsed.data.analysisId !== undefined ? { analysisId: parsed.data.analysisId } : {}),
+        ...(parsed.data.idempotencyKey !== undefined
+          ? { idempotencyKey: parsed.data.idempotencyKey }
           : {}),
-      instrumentIds,
-      timeframes: parsed.data.timeframes ?? [],
-      title: parsed.data.title,
-      summary: parsed.data.summary,
-      keyFindings: parsed.data.keyFindings ?? [],
-      ...(parsed.data.rationale !== undefined ? { rationale: parsed.data.rationale } : {}),
-      evidenceRefs:
-        parsed.data.evidenceRefs ??
-        snapshotIds.map((snapId) => `snapshot:${snapId}`),
-      snapshotIds,
-      ...(parsed.data.wakeupId !== undefined ? { wakeupId: parsed.data.wakeupId } : {}),
-      ...(parsed.data.briefingId !== undefined ? { briefingId: parsed.data.briefingId } : {}),
-      ...(parsed.data.draftId !== undefined ? { draftId: parsed.data.draftId } : {}),
-      ...(parsed.data.roundId !== undefined ? { roundId: parsed.data.roundId } : {}),
-      ...(parsed.data.replaySessionId !== undefined
-        ? { replaySessionId: parsed.data.replaySessionId }
-        : {}),
-      ...(parsed.data.triggerId !== undefined
-        ? { triggerId: parsed.data.triggerId }
-        : linkedWakeup?.triggerId
-          ? { triggerId: linkedWakeup.triggerId }
+        source: resolvedSource,
+        ...(parsed.data.reportedActor !== undefined ? { reportedActor: parsed.data.reportedActor } : {}),
+        ...(parsed.data.mcpSessionId !== undefined ? { mcpSessionId: parsed.data.mcpSessionId } : {}),
+        ...(parsed.data.model !== undefined ? { model: parsed.data.model } : {}),
+        scopeKind: parsed.data.scopeKind,
+        verdict: parsed.data.verdict,
+        analysisMode: parsed.data.analysisMode ?? linkedWakeup?.analysisMode ?? "LIVE",
+        ...(parsed.data.cutoffTs !== undefined
+          ? { cutoffTs: parsed.data.cutoffTs }
+          : linkedWakeup?.cutoffTs !== undefined
+            ? { cutoffTs: linkedWakeup.cutoffTs }
+            : {}),
+        instrumentIds,
+        timeframes: parsed.data.timeframes ?? [],
+        title: parsed.data.title,
+        summary: parsed.data.summary,
+        keyFindings: parsed.data.keyFindings ?? [],
+        ...(parsed.data.rationale !== undefined ? { rationale: parsed.data.rationale } : {}),
+        evidenceRefs:
+          parsed.data.evidenceRefs ??
+          snapshotIds.map((snapId) => `snapshot:${snapId}`),
+        snapshotIds,
+        ...(parsed.data.wakeupId !== undefined ? { wakeupId: parsed.data.wakeupId } : {}),
+        ...(parsed.data.briefingId !== undefined ? { briefingId: parsed.data.briefingId } : {}),
+        ...(parsed.data.draftId !== undefined ? { draftId: parsed.data.draftId } : {}),
+        ...(parsed.data.roundId !== undefined ? { roundId: parsed.data.roundId } : {}),
+        ...(parsed.data.replaySessionId !== undefined
+          ? { replaySessionId: parsed.data.replaySessionId }
           : {}),
-      ...(parsed.data.decisionTrace !== undefined
-        ? { decisionTrace: parsed.data.decisionTrace }
-        : {}),
-    });
+        ...(parsed.data.triggerId !== undefined
+          ? { triggerId: parsed.data.triggerId }
+          : linkedWakeup?.triggerId
+            ? { triggerId: linkedWakeup.triggerId }
+            : {}),
+        ...(parsed.data.decisionTrace !== undefined
+          ? { decisionTrace: parsed.data.decisionTrace }
+          : {}),
+      });
+      created = appended.created;
+      conclusion = appended.conclusion;
+    } catch (error) {
+      this.recordUnexpectedFailureAudit(ctx, "overlay.write", resource, error, firstSnap);
+      throw error;
+    }
 
     this.recordAudit(
       ctx,
@@ -2903,12 +3016,11 @@ export class PermissionGateway {
     return found;
   }
 
-  async listAnalysisConclusions(
+  private validateConclusionListFilterOrDeny(
     ctx: GatewayCallerContext,
-    filter: AnalysisConclusionListFilter = {},
-  ): Promise<AnalysisConclusionPage> {
-    const resource = `conclusions:${filter.instrumentId ?? "*"}`;
-    this.authorizeOrThrow(ctx, "core.read", resource);
+    resource: string,
+    filter: AnalysisConclusionListFilter,
+  ): void {
     if (
       filter.limit !== undefined &&
       (!Number.isInteger(filter.limit) || filter.limit < 1 || filter.limit > 200)
@@ -2950,7 +3062,29 @@ export class PermissionGateway {
         "Timestamp filters must be non-negative integers",
       );
     }
-    return this.store.listAnalysisConclusions(filter);
+  }
+
+  async listAnalysisConclusions(
+    ctx: GatewayCallerContext,
+    filter: AnalysisConclusionListFilter = {},
+  ): Promise<AnalysisConclusionPage> {
+    const resource = `conclusions:${filter.instrumentId ?? "*"}`;
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    this.validateConclusionListFilterOrDeny(ctx, resource, filter);
+    try {
+      const page = this.store.listAnalysisConclusions(filter);
+      this.recordAudit(
+        ctx,
+        "core.read",
+        resource,
+        "ALLOW",
+        `Listed ${page.items.length} analysis conclusion(s)`,
+      );
+      return page;
+    } catch (error) {
+      this.recordUnexpectedFailureAudit(ctx, "core.read", resource, error);
+      throw error;
+    }
   }
 
   async exportAnalysisConclusions(
@@ -2959,47 +3093,56 @@ export class PermissionGateway {
     format: AnalysisConclusionExportFormat = "markdown",
   ): Promise<AnalysisConclusionExportResult> {
     const resource = `conclusions:export:${filter.instrumentId ?? "*"}`;
-    this.authorizeOrThrow(ctx, "core.read", resource);
+    this.authorizeOrThrow(ctx, "core.read", resource, null, true);
+    this.validateConclusionListFilterOrDeny(ctx, resource, filter);
     const parsedFormat = AnalysisConclusionExportFormatSchema.safeParse(format);
     if (!parsedFormat.success) {
       this.denyGate(ctx, "core.read", resource, "BAD_REQUEST", 400, parsedFormat.error.message);
     }
 
-    const allItems: AnalysisConclusion[] = [];
-    let cursor: number | undefined = filter.beforeSeq;
-    const maxExportItems = 2000;
-    while (allItems.length < maxExportItems) {
-      const page = this.store.listAnalysisConclusions({
-        ...filter,
-        beforeSeq: cursor,
-        limit: 200,
-      });
-      allItems.push(...page.items);
-      if (page.nextCursor === null || page.items.length === 0) {
-        break;
+    try {
+      const allItems: AnalysisConclusion[] = [];
+      let cursor: number | undefined = filter.beforeSeq;
+      const maxExportItems = 2000;
+      while (allItems.length < maxExportItems) {
+        const page = this.store.listAnalysisConclusions({
+          ...filter,
+          beforeSeq: cursor,
+          limit: 200,
+        });
+        allItems.push(...page.items);
+        if (page.nextCursor === null || page.items.length === 0) {
+          break;
+        }
+        cursor = page.nextCursor;
       }
-      cursor = page.nextCursor;
-    }
-    const items = allItems.slice(0, maxExportItems);
-    const dateSlug = new Date(this.now()).toISOString().slice(0, 10);
+      const items = allItems.slice(0, maxExportItems);
+      const dateSlug = new Date(this.now()).toISOString().slice(0, 10);
 
-    if (parsedFormat.data === "json") {
-      return {
-        format: "json",
-        filename: `talaria-conclusions-${dateSlug}.json`,
-        mimeType: "application/json; charset=utf-8",
-        content: JSON.stringify(
-          {
-            exportedTs: this.now(),
-            count: items.length,
-            items,
-          },
-          null,
-          2,
-        ),
-        count: items.length,
-      };
-    }
+      if (parsedFormat.data === "json") {
+        this.recordAudit(
+          ctx,
+          "core.read",
+          resource,
+          "ALLOW",
+          `Exported ${items.length} analysis conclusion(s) as json`,
+        );
+        return {
+          format: "json",
+          filename: `talaria-conclusions-${dateSlug}.json`,
+          mimeType: "application/json; charset=utf-8",
+          content: JSON.stringify(
+            {
+              exportedTs: this.now(),
+              count: items.length,
+              items,
+            },
+            null,
+            2,
+          ),
+          count: items.length,
+        };
+      }
 
     const lines: string[] = [
       `# Talaria Analysis Conclusions (${dateSlug})`,
@@ -3081,13 +3224,24 @@ export class PermissionGateway {
       lines.push("");
     }
 
-    return {
-      format: "markdown",
-      filename: `talaria-conclusions-${dateSlug}.md`,
-      mimeType: "text/markdown; charset=utf-8",
-      content: lines.join("\n"),
-      count: items.length,
-    };
+      this.recordAudit(
+        ctx,
+        "core.read",
+        resource,
+        "ALLOW",
+        `Exported ${items.length} analysis conclusion(s) as markdown`,
+      );
+      return {
+        format: "markdown",
+        filename: `talaria-conclusions-${dateSlug}.md`,
+        mimeType: "text/markdown; charset=utf-8",
+        content: lines.join("\n"),
+        count: items.length,
+      };
+    } catch (error) {
+      this.recordUnexpectedFailureAudit(ctx, "core.read", resource, error);
+      throw error;
+    }
   }
 
   async listBriefings(
@@ -3236,6 +3390,7 @@ export class PermissionGateway {
           snapshot.snapshotId,
         );
       }
+      this.recordUnexpectedFailureAudit(ctx, "overlay.write", `briefing:${briefingId}`, error, snapshot.snapshotId);
       throw error;
     }
 
@@ -3894,8 +4049,9 @@ export class PermissionGateway {
 
         if (
           alreadyCompletedWithConclusion &&
-          existing.completedBy === actor &&
-          !parsed.data.conclusionId
+          !parsed.data.conclusionId &&
+          (!trimmedSummary ||
+            hasExactWakeupSummarySegment(existing.resultSummary, trimmedSummary))
         ) {
           this.recordAudit(
             ctx,
@@ -3954,12 +4110,15 @@ export class PermissionGateway {
         if (trimmedSummary && !linkedConclusion) {
           const alreadyHasSummary =
             existing.status === "COMPLETED" &&
-            typeof existing.resultSummary === "string" &&
-            (existing.resultSummary === trimmedSummary ||
-              existing.resultSummary.includes(trimmedSummary));
+            hasExactWakeupSummarySegment(existing.resultSummary, trimmedSummary);
           if (!alreadyHasSummary) {
+            const summaryDigest = createHash("sha256")
+              .update(normalizeWakeupSummary(trimmedSummary))
+              .digest("hex")
+              .slice(0, 16);
             const appended = this.appendInternalConclusion(ctx, {
               analysisId: existing.wakeupId,
+              idempotencyKey: `wakeup:${existing.wakeupId}:summary:${summaryDigest}`,
               source: ctx.principal === "EXTERNAL_AGENT" ? "AI" : "HUMAN",
               scopeKind: "single_instrument",
               verdict: "review",
@@ -4009,6 +4168,7 @@ export class PermissionGateway {
       if (error instanceof WakeupTransitionConflictError) {
         this.denyGate(ctx, "overlay.write", resource, "CONFLICT", 409, error.message);
       }
+      this.recordUnexpectedFailureAudit(ctx, "overlay.write", resource, error);
       throw error;
     }
   }
@@ -4063,6 +4223,7 @@ export class PermissionGateway {
       if (error instanceof WebhookValidationError) {
         this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
       }
+      this.recordUnexpectedFailureAudit(ctx, "catalog.write", resource, error);
       throw error;
     }
   }
@@ -4116,6 +4277,7 @@ export class PermissionGateway {
       if (error instanceof NotificationValidationError) {
         this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
       }
+      this.recordUnexpectedFailureAudit(ctx, "catalog.write", resource, error);
       throw error;
     }
   }
@@ -4150,6 +4312,7 @@ export class PermissionGateway {
       if (error instanceof NotificationValidationError) {
         this.denyGate(ctx, "catalog.write", resource, "BAD_REQUEST", 400, error.message);
       }
+      this.recordUnexpectedFailureAudit(ctx, "catalog.write", resource, error);
       throw error;
     }
   }
@@ -4188,6 +4351,7 @@ export class PermissionGateway {
       if (error instanceof NotificationReceiverNotFoundError) {
         this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, error.message);
       }
+      this.recordUnexpectedFailureAudit(ctx, "catalog.write", resource, error);
       throw error;
     }
   }
@@ -4222,6 +4386,7 @@ export class PermissionGateway {
       if (error instanceof NotificationReceiverNotFoundError) {
         this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, error.message);
       }
+      this.recordUnexpectedFailureAudit(ctx, "catalog.write", resource, error);
       throw error;
     }
   }
@@ -4260,6 +4425,7 @@ export class PermissionGateway {
       if (error instanceof NotificationReceiverNotFoundError) {
         this.denyGate(ctx, "catalog.write", resource, "NOT_FOUND", 404, error.message);
       }
+      this.recordUnexpectedFailureAudit(ctx, "catalog.write", resource, error);
       throw error;
     }
   }
@@ -4886,6 +5052,15 @@ export class PermissionGateway {
             existing.snapshotId,
           );
         }
+        this.recordUnexpectedFailureAudit(
+          ctx,
+          existing.kind === "trade_plan" && review.decision === "APPROVED"
+            ? "trade_plan.approve"
+            : "draft.review",
+          resource,
+          error,
+          existing.snapshotId,
+        );
         throw error;
       }
 
@@ -5376,6 +5551,7 @@ export class PermissionGateway {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       rejectDraft(`Autonomous paper execution failed: ${msg}`);
+      this.recordUnexpectedFailureAudit(ctx, "paper_agent.execute", resource, error, snapshot.snapshotId);
       throw error;
     }
 
@@ -6463,10 +6639,14 @@ export class PermissionGateway {
     }
 
     // Only MARKET keeps the legacy fallback to the frozen quote.
+    const snapshotBar = snapshot?.view?.bars.at(-1);
     const currentPrice = await this.resolveCurrentExecutionPrice(
       plan.instrumentId,
       reviewedTs,
       isMarket ? snapshot?.timeframe : "1m",
+      snapshot && snapshotBar
+        ? { timeframe: snapshot.timeframe, tsEvent: snapshotBar.tsEvent }
+        : undefined,
     );
     const latestPrice = currentPrice ?? (isMarket ? snapshotPrice : undefined);
     const latest = latestPrice && new Decimal(latestPrice);
@@ -6505,11 +6685,27 @@ export class PermissionGateway {
     instrumentId: string,
     asOfTs: number,
     timeframe: Timeframe = "1m",
+    snapshotBar?: { readonly timeframe: Timeframe; readonly tsEvent: number },
   ): Promise<DecimalStr | undefined> {
-    const enginePrice = this.core.executionSeam.getLatestMarketPrice?.(instrumentId);
-    if (enginePrice) {
-      return enginePrice;
+    const seamWithQuote = this.core.executionSeam as {
+      getLatestIndependentQuote?: (id: string) => IndependentMarketQuote | undefined;
+    };
+    const maxQuoteAgeMs = Math.max(2 * 60_000, timeframeToMs(timeframe) * 2);
+    if (typeof seamWithQuote.getLatestIndependentQuote === "function") {
+      const quote = seamWithQuote.getLatestIndependentQuote(instrumentId);
+      if (quote && quote.tsAvailable >= 0 && asOfTs - quote.tsAvailable <= maxQuoteAgeMs) {
+        try {
+          if (new Decimal(quote.price).gt(0)) {
+            return quote.price;
+          }
+        } catch {
+          // Ignore malformed quote price and fall back to PIT bar check
+        }
+      }
     }
+    const snapshotBarCloseTs = snapshotBar
+      ? barCloseTs(snapshotBar.tsEvent, snapshotBar.timeframe)
+      : undefined;
     for (const tf of new Set<Timeframe>([timeframe, "1m"])) {
       try {
         const pit = await this.dataFoundation.queryPit({
@@ -6519,8 +6715,16 @@ export class PermissionGateway {
           limitBars: 1,
           includeDerivatives: false,
         });
-        const close = pit.bars.at(-1)?.close;
-        if (close) return close;
+        const bar = pit.bars.at(-1);
+        if (!bar) continue;
+        const barEndTs = barCloseTs(bar.tsEvent, tf);
+        const maxBarAgeMs = Math.max(2 * 60_000, timeframeToMs(tf) * 2);
+        const isStrictlyNewerThanSnapshot =
+          snapshotBarCloseTs === undefined || barEndTs > snapshotBarCloseTs;
+        const isFresh = asOfTs - bar.tsAvailable <= maxBarAgeMs;
+        if (isStrictlyNewerThanSnapshot && isFresh && new Decimal(bar.close).gt(0)) {
+          return bar.close;
+        }
       } catch {
         // Fall back to next source
       }
@@ -6611,7 +6815,13 @@ export class PermissionGateway {
     }
 
     const fn = this.requireExecutionSeamCapability(ctx, "execution.intervene", resource, "intervene");
-    const receipt = await fn.call(this.core.executionSeam, parsed.data);
+    let receipt: ExecutionInterventionReceipt;
+    try {
+      receipt = await fn.call(this.core.executionSeam, parsed.data);
+    } catch (error) {
+      this.recordUnexpectedFailureAudit(ctx, "execution.intervene", resource, error);
+      throw error;
+    }
     if (receipt.status === "COMMAND_STALE") {
       this.denyGate(
         ctx,
@@ -6772,9 +6982,15 @@ export class PermissionGateway {
       );
     }
 
-    const receipt = await interveneFn.call(this.core.executionSeam, parsed.data, {
-      principal: ctx.principal,
-    });
+    let receipt: ExecutionInterventionReceipt;
+    try {
+      receipt = await interveneFn.call(this.core.executionSeam, parsed.data, {
+        principal: ctx.principal,
+      });
+    } catch (error) {
+      this.recordUnexpectedFailureAudit(ctx, "paper_agent.intervene", resource, error);
+      throw error;
+    }
     if (receipt.status === "COMMAND_STALE") {
       this.denyGate(
         ctx,
@@ -6914,7 +7130,13 @@ export class PermissionGateway {
       resource,
       "upsertSubAccount",
     );
-    const saved = await fn.call(this.core.executionSeam, parsed.data);
+    let saved: SubAccountConfig;
+    try {
+      saved = await fn.call(this.core.executionSeam, parsed.data);
+    } catch (error) {
+      this.recordUnexpectedFailureAudit(ctx, "execution.account.write", resource, error);
+      throw error;
+    }
     this.recordAudit(
       ctx,
       "execution.account.write",
@@ -7052,7 +7274,13 @@ export class PermissionGateway {
   ): Promise<unknown> {
     const resource = `execution:reconcile:${subAccountId ?? "all"}`;
     this.authorizeOrThrow(ctx, "execution.reconcile", resource, null, true);
-    const result = await this.core.executionSeam.reconcileWithVenue(subAccountId);
+    let result: unknown;
+    try {
+      result = await this.core.executionSeam.reconcileWithVenue(subAccountId);
+    } catch (error) {
+      this.recordUnexpectedFailureAudit(ctx, "execution.reconcile", resource, error);
+      throw error;
+    }
     this.recordAudit(
       ctx,
       "execution.reconcile",

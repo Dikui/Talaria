@@ -578,8 +578,8 @@ export function registerMcpResourcesAndPrompts(
     },
     async (args) => {
       const targetLine = args.wakeupId
-        ? `Target wakeupId: ${args.wakeupId}. Call get_aggregated_context({ wakeupId: "${args.wakeupId}" }) and update_wakeup_status({ wakeupId: "${args.wakeupId}", status: "READ_BY_AGENT" }).`
-        : `First call get_active_wakeup_focus({ markRead: true }) (or read resource talaria://focus/active) to inspect the active wakeupId, then call get_aggregated_context({ wakeupId }).`;
+        ? `First call get_system_health() to verify system trading mode and data/feed health (do not propose new entries if degraded/unhealthy/gaps). Target wakeupId: ${args.wakeupId}. Call get_aggregated_context({ wakeupId: "${args.wakeupId}" }); call update_wakeup_status({ wakeupId: "${args.wakeupId}", status: "READ_BY_AGENT" }) only if wakeup.status is still WAITING_AGENT.`
+        : `First call get_system_health() to verify system trading mode and data/feed health (do not propose new entries if degraded/unhealthy/gaps), then call get_active_wakeup_focus({ markRead: true }) (or read resource talaria://focus/active) to inspect the active wakeupId, and call get_aggregated_context({ wakeupId }).`;
       const questionLine = args.focusQuestion
         ? `Trader question: ${args.focusQuestion}`
         : "Summarize price action, plugin indicators/structures, 3-source overlays/alerts, and derivatives posture.";
@@ -636,9 +636,10 @@ export function registerMcpResourcesAndPrompts(
               text: [
                 `Review the alert trigger${refs ? ` (${refs})` : ""}.`,
                 "Steps:",
-                "1. Fetch get_aggregated_context (by wakeupId or instrumentId/timeframe) and inspect recentAlertTriggers, plugin signals, and derivativesSummary.",
-                "2. Check list_alerts across HUMAN/SCRIPT/AI sources to verify whether the condition aligns with active key levels or structures.",
-                "3. Record your verification conclusion via publish_briefing or record_analysis_conclusion (even if standing aside) and optionally create a follow-up AI AlertRule (upsert_alert), then mark the wakeup COMPLETED with a non-empty resultSummary or conclusionId.",
+                "1. First call get_system_health() to verify system trading mode and data/feed health (do not propose new entries if degraded/unhealthy/gaps).",
+                "2. Fetch get_aggregated_context (by wakeupId or instrumentId/timeframe) and inspect recentAlertTriggers, plugin signals, and derivativesSummary. If a wakeupId is present and wakeup.status is still WAITING_AGENT, call update_wakeup_status({ wakeupId, status: 'READ_BY_AGENT' }) (skip if already READ_BY_AGENT or COMPLETED).",
+                "3. Check list_alerts across HUMAN/SCRIPT/AI sources to verify whether the condition aligns with active key levels or structures.",
+                "4. Record your verification conclusion via publish_briefing or record_analysis_conclusion (even if standing aside) and optionally create a follow-up AI AlertRule (upsert_alert), then mark the wakeup COMPLETED with a non-empty resultSummary or conclusionId.",
               ].join("\n"),
             },
           },

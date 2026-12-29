@@ -165,56 +165,345 @@ export interface CreateMcpServerOptions {
 
 const ANONYMIZED_EPOCH_MS = 946_684_800_000;
 
+function scrubAnonymizedText(text: string, realInstrumentId: string, alias: string): string {
+  let scrubbed = text;
+  if (realInstrumentId.length > 0 && realInstrumentId !== alias) {
+    scrubbed = scrubbed.split(realInstrumentId).join(alias);
+    const colonIdx = realInstrumentId.indexOf(":");
+    if (colonIdx > 0) {
+      const venue = realInstrumentId.slice(0, colonIdx);
+      const symbol = realInstrumentId.slice(colonIdx + 1);
+      if (symbol.length > 0 && symbol !== alias) {
+        scrubbed = scrubbed.split(symbol).join(alias);
+      }
+      if (venue.length > 0 && !alias.includes(venue)) {
+        scrubbed = scrubbed.split(`${venue}:`).join("");
+      }
+    }
+  }
+  // Redact 10+ digit epoch timestamps inside free-form error text.
+  return scrubbed.replace(/\b\d{10,13}\b/g, "[ts]");
+}
+
 function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentReplaySessionRecord {
   if (!record.anonymized) {
     return record;
   }
-  const alias = record.request.anonymize?.aliasSymbol ?? "ASSET-A";
+  const anonymizeCfg = record.request.anonymize;
+  if (anonymizeCfg?.enabled && anonymizeCfg.timeOffsetMs === 0) {
+    throw new GatewayError(
+      "INVALID_ANONYMIZATION",
+      400,
+      "timeOffsetMs must be non-zero when anonymization is enabled",
+    );
+  }
+  const alias = anonymizeCfg?.aliasSymbol ?? "ASSET-A";
   const timeShift =
-    record.request.anonymize?.timeOffsetMs !== undefined
-      ? record.request.anonymize.timeOffsetMs
+    anonymizeCfg?.timeOffsetMs !== undefined
+      ? anonymizeCfg.timeOffsetMs
       : ANONYMIZED_EPOCH_MS - record.startTs;
+
+  const shiftTs = (ts: number): number => Math.max(0, ts + timeShift);
+  const realInstrumentId = record.instrumentId;
 
   const redactTraces = (traces: AgentReplaySessionRecord["activeRunTraces"]) =>
     traces.map((tr) => ({
-      ...tr,
+      traceId: tr.traceId,
+      runIndex: tr.runIndex,
+      wakeupIndex: tr.wakeupIndex,
       tsEvent: tr.displayTs,
+      displayTs: tr.displayTs,
+      triggerReason: scrubAnonymizedText(tr.triggerReason, realInstrumentId, alias),
+      anonymized: true,
+      marketPrice: tr.marketPrice,
+      decision: {
+        action: tr.decision.action,
+        ...(tr.decision.direction !== undefined ? { direction: tr.decision.direction } : {}),
+        ...(tr.decision.entryType !== undefined ? { entryType: tr.decision.entryType } : {}),
+        ...(tr.decision.entryExpiryBars !== undefined
+          ? { entryExpiryBars: tr.decision.entryExpiryBars }
+          : {}),
+        ...(tr.decision.entryPrice !== undefined ? { entryPrice: tr.decision.entryPrice } : {}),
+        ...(tr.decision.stopLossPrice !== undefined
+          ? { stopLossPrice: tr.decision.stopLossPrice }
+          : {}),
+        ...(tr.decision.takeProfitPrice !== undefined
+          ? { takeProfitPrice: tr.decision.takeProfitPrice }
+          : {}),
+        ...(tr.decision.takeProfitTargets !== undefined
+          ? { takeProfitTargets: tr.decision.takeProfitTargets.map((t) => ({ ...t })) }
+          : {}),
+        ...(tr.decision.trailingStop !== undefined
+          ? { trailingStop: { ...tr.decision.trailingStop } }
+          : {}),
+        ...(tr.decision.probeRatio !== undefined ? { probeRatio: tr.decision.probeRatio } : {}),
+        ...(tr.decision.rUnitPct !== undefined ? { rUnitPct: tr.decision.rUnitPct } : {}),
+        ...(tr.decision.reduceRatioPct !== undefined
+          ? { reduceRatioPct: tr.decision.reduceRatioPct }
+          : {}),
+        rationale: scrubAnonymizedText(tr.decision.rationale, realInstrumentId, alias),
+        ...(tr.decision.confidence !== undefined ? { confidence: tr.decision.confidence } : {}),
+        ...(tr.decision.thinkingLatencyMs !== undefined
+          ? { thinkingLatencyMs: tr.decision.thinkingLatencyMs }
+          : {}),
+        ...(tr.decision.actorId !== undefined ? { actorId: tr.decision.actorId } : {}),
+        ...(tr.decision.expectedWakeupIndex !== undefined
+          ? { expectedWakeupIndex: tr.decision.expectedWakeupIndex }
+          : {}),
+        ...(tr.decision.isFallback !== undefined ? { isFallback: tr.decision.isFallback } : {}),
+      },
+      effectiveLatencyMs: tr.effectiveLatencyMs,
+      executionOutcome: tr.executionOutcome,
       outcomeDetail: tr.executionOutcome,
+      ...(tr.roundId !== undefined ? { roundId: tr.roundId } : {}),
+      ...(tr.riskVerdictStatus !== undefined ? { riskVerdictStatus: tr.riskVerdictStatus } : {}),
+      equityAtDecision: tr.equityAtDecision,
     }));
 
-  const { baselineReport: _dropBaseline, monteCarlo, ...rest } = record;
-  const redactedMonteCarlo = monteCarlo
-    ? (() => {
-        const { baselineComparison: _dropCmp, ...mcRest } = monteCarlo;
-        return mcRest;
-      })()
+  const redactedPendingWakeup: AgentReplaySessionRecord["pendingWakeup"] = record.pendingWakeup
+    ? {
+        wakeupIndex: record.pendingWakeup.wakeupIndex,
+        runIndex: record.pendingWakeup.runIndex,
+        displaySymbol: alias,
+        timeframe: record.pendingWakeup.timeframe,
+        displayCutoffTs: record.pendingWakeup.displayCutoffTs,
+        anonymized: true,
+        priceNormalized: record.pendingWakeup.priceNormalized,
+        triggerReason: scrubAnonymizedText(
+          record.pendingWakeup.triggerReason,
+          realInstrumentId,
+          alias,
+        ),
+        currentPrice: record.pendingWakeup.currentPrice,
+        markPrice: record.pendingWakeup.markPrice,
+        atr14: record.pendingWakeup.atr14,
+        ...(record.pendingWakeup.fundingRate !== undefined
+          ? { fundingRate: record.pendingWakeup.fundingRate }
+          : {}),
+        equity: record.pendingWakeup.equity,
+        availableMargin: record.pendingWakeup.availableMargin,
+        activePosition: record.pendingWakeup.activePosition
+          ? {
+              roundId: record.pendingWakeup.activePosition.roundId,
+              direction: record.pendingWakeup.activePosition.direction,
+              qty: record.pendingWakeup.activePosition.qty,
+              entryAvgPrice: record.pendingWakeup.activePosition.entryAvgPrice,
+              stopLossPrice: record.pendingWakeup.activePosition.stopLossPrice,
+              ...(record.pendingWakeup.activePosition.takeProfitPrice !== undefined
+                ? { takeProfitPrice: record.pendingWakeup.activePosition.takeProfitPrice }
+                : {}),
+              unrealizedPnl: record.pendingWakeup.activePosition.unrealizedPnl,
+              openedDisplayTs: record.pendingWakeup.activePosition.openedDisplayTs,
+              ...(record.pendingWakeup.activePosition.initialRiskAmount !== undefined
+                ? { initialRiskAmount: record.pendingWakeup.activePosition.initialRiskAmount }
+                : {}),
+              ...(record.pendingWakeup.activePosition.unrealizedR !== undefined
+                ? { unrealizedR: record.pendingWakeup.activePosition.unrealizedR }
+                : {}),
+              ...(record.pendingWakeup.activePosition.mfePct !== undefined
+                ? { mfePct: record.pendingWakeup.activePosition.mfePct }
+                : {}),
+            }
+          : null,
+        recentBars: record.pendingWakeup.recentBars.map((b) => ({
+          displayTs: b.displayTs,
+          open: b.open,
+          high: b.high,
+          low: b.low,
+          close: b.close,
+          volume: b.volume,
+        })),
+        pluginSignals: record.pendingWakeup.pluginSignals.map((s) => ({
+          pluginId: s.pluginId,
+          direction: s.direction,
+          title: scrubAnonymizedText(s.title, realInstrumentId, alias),
+        })),
+        ...(record.pendingWakeup.marketRegime !== undefined
+          ? { marketRegime: { ...record.pendingWakeup.marketRegime } }
+          : {}),
+        ...(record.pendingWakeup.higherTfRegime !== undefined
+          ? { higherTfRegime: { ...record.pendingWakeup.higherTfRegime } }
+          : {}),
+        ...(record.pendingWakeup.higherTfBars !== undefined
+          ? {
+              higherTfBars: record.pendingWakeup.higherTfBars.map((b) => ({
+                displayTs: b.displayTs,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: b.volume,
+              })),
+            }
+          : {}),
+        ...(record.pendingWakeup.higherTfStructure !== undefined
+          ? { higherTfStructure: { ...record.pendingWakeup.higherTfStructure } }
+          : {}),
+        ...(record.pendingWakeup.keyLevels !== undefined
+          ? { keyLevels: record.pendingWakeup.keyLevels.map((lvl) => ({ ...lvl })) }
+          : {}),
+        ...(record.pendingWakeup.tlbReversalPrice !== undefined
+          ? { tlbReversalPrice: record.pendingWakeup.tlbReversalPrice }
+          : {}),
+        ...(record.pendingWakeup.auxiliarySignals !== undefined
+          ? { auxiliarySignals: record.pendingWakeup.auxiliarySignals.map((s) => ({ ...s })) }
+          : {}),
+        promptSummary: scrubAnonymizedText(
+          record.pendingWakeup.promptSummary,
+          realInstrumentId,
+          alias,
+        ),
+      }
+    : null;
+
+  const redactedMonteCarlo = record.monteCarlo
+    ? {
+        completedRuns: record.monteCarlo.completedRuns,
+        plannedRuns: record.monteCarlo.plannedRuns,
+        medianReturnPct: record.monteCarlo.medianReturnPct,
+        meanReturnPct: record.monteCarlo.meanReturnPct,
+        p10ReturnPct: record.monteCarlo.p10ReturnPct,
+        p90ReturnPct: record.monteCarlo.p90ReturnPct,
+        bestReturnPct: record.monteCarlo.bestReturnPct,
+        worstReturnPct: record.monteCarlo.worstReturnPct,
+        medianMaxDrawdownPct: record.monteCarlo.medianMaxDrawdownPct,
+        worstMaxDrawdownPct: record.monteCarlo.worstMaxDrawdownPct,
+        medianSharpe: record.monteCarlo.medianSharpe,
+        meanTradesPerRun: record.monteCarlo.meanTradesPerRun,
+        decisionAgreementRatePct: record.monteCarlo.decisionAgreementRatePct,
+        ...(record.monteCarlo.availabilityMode !== undefined
+          ? { availabilityMode: record.monteCarlo.availabilityMode }
+          : {}),
+        ...(record.monteCarlo.availabilityAssumption !== undefined
+          ? { availabilityAssumption: record.monteCarlo.availabilityAssumption }
+          : {}),
+      }
     : undefined;
 
-  return {
-    ...rest,
+  const redactedRequest: AgentReplaySessionRecord["request"] = {
     instrumentId: alias,
-    startTs: Math.max(0, record.startTs + timeShift),
-    endTs: Math.max(0, record.endTs + timeShift),
-    request: {
-      ...record.request,
-      instrumentId: alias,
-      startTs: Math.max(0, record.request.startTs + timeShift),
-      endTs: Math.max(0, record.request.endTs + timeShift),
+    timeframe: record.request.timeframe,
+    startTs: shiftTs(record.request.startTs),
+    endTs: shiftTs(record.request.endTs),
+    driverMode: record.request.driverMode,
+    strategy: record.request.strategy,
+    ...(record.request.initialCapital !== undefined
+      ? { initialCapital: record.request.initialCapital }
+      : {}),
+    ...(record.request.warmupBars !== undefined
+      ? { warmupBars: record.request.warmupBars }
+      : {}),
+    ...(record.request.triggerMode !== undefined
+      ? { triggerMode: record.request.triggerMode }
+      : {}),
+    ...(record.request.decisionStrideBars !== undefined
+      ? { decisionStrideBars: record.request.decisionStrideBars }
+      : {}),
+    ...(record.request.positionStrideBars !== undefined
+      ? { positionStrideBars: record.request.positionStrideBars }
+      : {}),
+    ...(record.request.maxWakeups !== undefined
+      ? { maxWakeups: record.request.maxWakeups }
+      : {}),
+    ...(record.request.thinkingLatencyMs !== undefined
+      ? { thinkingLatencyMs: record.request.thinkingLatencyMs }
+      : {}),
+    ...(record.request.orderLatencyMs !== undefined
+      ? { orderLatencyMs: record.request.orderLatencyMs }
+      : {}),
+    ...(record.request.availabilityMode !== undefined
+      ? { availabilityMode: record.request.availabilityMode }
+      : {}),
+    ...(record.request.makerFeeRate !== undefined
+      ? { makerFeeRate: record.request.makerFeeRate }
+      : {}),
+    ...(record.request.takerFeeRate !== undefined
+      ? { takerFeeRate: record.request.takerFeeRate }
+      : {}),
+    ...(record.request.liquidationFeeRate !== undefined
+      ? { liquidationFeeRate: record.request.liquidationFeeRate }
+      : {}),
+    ...(record.request.slippageModel !== undefined
+      ? { slippageModel: record.request.slippageModel }
+      : {}),
+    ...(record.request.runs !== undefined ? { runs: record.request.runs } : {}),
+    ...(record.request.temperature !== undefined
+      ? { temperature: record.request.temperature }
+      : {}),
+    ...(record.request.seed !== undefined ? { seed: record.request.seed } : {}),
+    ...(record.request.compareWithDeterministicBaseline !== undefined
+      ? { compareWithDeterministicBaseline: record.request.compareWithDeterministicBaseline }
+      : {}),
+    ...(record.request.promptPersona !== undefined
+      ? { promptPersona: scrubAnonymizedText(record.request.promptPersona, realInstrumentId, alias) }
+      : {}),
+  };
+
+  return {
+    sessionId: record.sessionId,
+    instrumentId: alias,
+    timeframe: record.timeframe,
+    startTs: shiftTs(record.startTs),
+    endTs: shiftTs(record.endTs),
+    driverMode: record.driverMode,
+    status: record.status,
+    progress: {
+      currentRunIndex: record.progress.currentRunIndex,
+      totalRuns: record.progress.totalRuns,
+      wakeupsProcessed: record.progress.wakeupsProcessed,
+      barsProcessed: record.progress.barsProcessed,
+      totalBars: record.progress.totalBars,
+      percent: record.progress.percent,
     },
+    createdTs: 0,
+    anonymized: true,
+    plannedRuns: record.plannedRuns,
+    completedRuns: record.completedRuns,
+    ...(record.medianReturnPct !== undefined ? { medianReturnPct: record.medianReturnPct } : {}),
+    ...(record.availabilityMode !== undefined ? { availabilityMode: record.availabilityMode } : {}),
+    ...(record.availabilityAssumption !== undefined
+      ? { availabilityAssumption: record.availabilityAssumption }
+      : {}),
+    ...(record.error !== undefined
+      ? { error: scrubAnonymizedText(record.error, realInstrumentId, alias) }
+      : {}),
+    request: redactedRequest,
+    pendingWakeup: redactedPendingWakeup,
     activeRunTraces: redactTraces(record.activeRunTraces),
     runs: record.runs.map((run) => ({
-      ...run,
+      runIndex: run.runIndex,
+      seed: run.seed,
+      wakeupCount: run.wakeupCount,
+      actionCounts: { ...run.actionCounts },
+      meanThinkingLatencyMs: run.meanThinkingLatencyMs,
       traces: redactTraces(run.traces),
       report: {
-        ...run.report,
+        runId: run.report.runId,
+        deterministicDigest: run.report.deterministicDigest,
         instrumentId: alias,
-        startTs: Math.max(0, run.report.startTs + timeShift),
-        endTs: Math.max(0, run.report.endTs + timeShift),
+        timeframe: run.report.timeframe,
+        startTs: shiftTs(run.report.startTs),
+        endTs: shiftTs(run.report.endTs),
+        initialCapital: run.report.initialCapital,
+        finalEquity: run.report.finalEquity,
+        waterfall: { ...run.report.waterfall },
+        metrics: { ...run.report.metrics },
         trades: [],
         equityCurve: run.report.equityCurve.map((pt) => ({
-          ...pt,
-          tsEvent: Math.max(0, pt.tsEvent + timeShift),
+          tsEvent: shiftTs(pt.tsEvent),
+          equity: pt.equity,
+          drawdown: pt.drawdown,
+          drawdownPct: pt.drawdownPct,
+          benchmarkEquity: pt.benchmarkEquity,
         })),
+        warnings: [],
+        ...(run.report.validation !== undefined ? { validation: run.report.validation } : {}),
+        ...(run.report.availabilityMode !== undefined
+          ? { availabilityMode: run.report.availabilityMode }
+          : {}),
+        ...(run.report.availabilityAssumption !== undefined
+          ? { availabilityAssumption: run.report.availabilityAssumption }
+          : {}),
       },
     })),
     ...(redactedMonteCarlo ? { monteCarlo: redactedMonteCarlo } : {}),

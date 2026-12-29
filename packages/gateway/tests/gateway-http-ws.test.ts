@@ -170,7 +170,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(parsed.mode).toBe("live");
     expect(parsed.tokens.HUMAN).toBe(descriptor.tokens.HUMAN);
     expect(parsed.tokens.EXTERNAL_AGENT).toBe(descriptor.tokens.EXTERNAL_AGENT);
-    expect(parsed.tokens.RESEARCH_SCRIPT).toBe(descriptor.tokens.RESEARCH_SCRIPT);
+    expect("RESEARCH_SCRIPT" in parsed.tokens).toBe(false);
+    expect("RESEARCH_SCRIPT" in descriptor.tokens).toBe(false);
 
     const healthRes = await fetch(`${descriptor.baseUrl}/health`);
     expect(healthRes.status).toBe(200);
@@ -301,11 +302,11 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       reviewBody.promotedOverlay.overlayId,
     );
 
-    // RESEARCH_SCRIPT can run scan, cannot submit draft or latch stop
+    // EXTERNAL_AGENT can run scan, cannot approve draft; retired RESEARCH_SCRIPT HTTP credential is not issued
     const scanRes = await fetch(`${descriptor.baseUrl}/api/research/scan`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
+        authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
@@ -317,15 +318,20 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(scanRes.status).toBe(200);
 
-    const scriptStopRes = await fetch(`${descriptor.baseUrl}/api/system/latching-stop`, {
+    const retiredTokenRes = await fetch(`${descriptor.baseUrl}/api/research/scan`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
+        authorization: "Bearer retired-research-script-token",
         "content-type": "application/json",
       },
-      body: JSON.stringify({ reason: "Nope" }),
+      body: JSON.stringify({
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "1m",
+        startTs: baseTs,
+        endTs: baseTs + 60_000,
+      }),
     });
-    expect(scriptStopRes.status).toBe(403);
+    expect(retiredTokenRes.status).toBe(401);
 
     // HUMAN alert CRUD + chart-state + audit check
     const alertPayload: AlertRule = {
@@ -658,16 +664,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(agentInspectDlRes.status).toBe(200);
     expect(((await agentInspectDlRes.json()) as { source?: string }).source).toBe("AI");
 
-    const scriptDlRes = await fetch(`${descriptor.baseUrl}/api/downloads`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ instrumentId: "OKX:BTC-USDT-PERP", rangePreset: "7d" }),
-    });
-    expect(scriptDlRes.status).toBe(403);
-
     const humanFocusRes = await fetch(`${descriptor.baseUrl}/api/streams/focus`, {
       method: "POST",
       headers: {
@@ -731,16 +727,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     ws.on("message", (raw) => {
       receivedEvents.push(JSON.parse(raw.toString("utf8")) as CoreEvent);
     });
-
-    const scriptPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ instrumentIds: ["OKX:BTC-USDT-PERP"] }),
-    });
-    expect(scriptPinRes.status).toBe(403);
 
     const agentPinRes = await fetch(`${descriptor.baseUrl}/api/streams/pinned`, {
       method: "POST",
@@ -855,16 +841,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       body: JSON.stringify({}),
     });
     expect(agentSyncRes.status).toBe(403);
-
-    const scriptSyncRes = await fetch(`${descriptor.baseUrl}/api/downloads/sync`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ instrumentId: "BTC-USDT-PERP" }),
-    });
-    expect(scriptSyncRes.status).toBe(403);
 
     const emptyBodySyncRes = await fetch(`${descriptor.baseUrl}/api/downloads/sync`, {
       method: "POST",
@@ -986,15 +962,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(agentClearRes.status).toBe(403);
 
-    const scriptDeleteRes = await fetch(
-      `${descriptor.baseUrl}/api/downloads/datasets/${encodeURIComponent("OKX:BTC-USDT-PERP")}`,
-      {
-        method: "DELETE",
-        headers: { authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}` },
-      },
-    );
-    expect(scriptDeleteRes.status).toBe(403);
-
     const humanClearRes = await fetch(`${descriptor.baseUrl}/api/viewing-cache/clear`, {
       method: "POST",
       headers: {
@@ -1025,14 +992,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
         (a) =>
           a.principal === "EXTERNAL_AGENT" &&
           a.resource === "viewing_cache:clear:all" &&
-          a.decision === "DENY",
-      ),
-    ).toBe(true);
-    expect(
-      audits.some(
-        (a) =>
-          a.principal === "RESEARCH_SCRIPT" &&
-          a.resource === "archived_dataset:delete:OKX:BTC-USDT-PERP" &&
           a.decision === "DENY",
       ),
     ).toBe(true);
@@ -1299,7 +1258,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(aiBriefRes.status).toBe(201);
 
-    // Cross-source attempts by EXTERNAL_AGENT & RESEARCH_SCRIPT rejected with 403
+    // Cross-source attempts by EXTERNAL_AGENT rejected with 403
     const agentDelHuman = await fetch(`${descriptor.baseUrl}/api/overlays/${encodeURIComponent("ov-http-human/slash")}`, {
       method: "DELETE",
       headers: { authorization: `Bearer ${descriptor.tokens.EXTERNAL_AGENT}` },
@@ -1315,12 +1274,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       body: JSON.stringify({ title: "Cross Source Hijack", snapshotId: snap.snapshotId }),
     });
     expect(agentPatchHuman.status).toBe(403);
-
-    const scriptDelAi = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-ai-direct`, {
-      method: "DELETE",
-      headers: { authorization: `Bearer ${descriptor.tokens.RESEARCH_SCRIPT}` },
-    });
-    expect(scriptDelAi.status).toBe(403);
 
     // SCRIPT overlay rejected with 403 and explicit reason
     const scriptDel = await fetch(`${descriptor.baseUrl}/api/overlays/ov-http-script`, {
@@ -1386,7 +1339,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       { decision: "DENY", limit: 50 },
     );
     expect(denyAudits.some((a) => a.principal === "EXTERNAL_AGENT" && a.action === "overlay.write")).toBe(true);
-    expect(denyAudits.some((a) => a.principal === "RESEARCH_SCRIPT" && a.action === "overlay.write")).toBe(true);
     expect(denyAudits.some((a) => a.resource === "overlay:ov-http-script")).toBe(true);
     expect(denyAudits.some((a) => a.resource === "overlay:ov-does-not-exist")).toBe(true);
   });
@@ -1881,7 +1833,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       saved: true,
       pluginId: "structure.http-user-level",
       origin: "HUMAN",
-      reload: { builtinCount: 20, userCount: 1 },
+      reload: { builtinCount: 21, userCount: 1 },
     });
 
     for (let i = 0; i < 30 && !receivedEvents.some((e) => e.type === "plugin.reloaded"); i += 1) {
@@ -1890,7 +1842,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     const reloadEvent = receivedEvents.find((e) => e.type === "plugin.reloaded");
     expect(reloadEvent).toBeDefined();
     if (reloadEvent && reloadEvent.type === "plugin.reloaded") {
-      expect(reloadEvent.builtinCount).toBe(20);
+      expect(reloadEvent.builtinCount).toBe(21);
       expect(reloadEvent.userCount).toBe(1);
       expect(reloadEvent.loaded).toContain("structure.http-user-level");
     }
@@ -1902,7 +1854,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(reloadRes.status).toBe(200);
     const reloadBody = (await reloadRes.json()) as { builtinCount: number; userCount: number };
-    expect(reloadBody).toMatchObject({ builtinCount: 20, userCount: 1 });
+    expect(reloadBody).toMatchObject({ builtinCount: 21, userCount: 1 });
 
     // 5. Built-in plugin cannot be deleted (403 BUILTIN_PLUGIN_PROTECTED)
     const delBuiltinRes = await fetch(`${descriptor.baseUrl}/api/plugins/user/structure.fvg`, {
@@ -1938,8 +1890,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       classic?: boolean;
     }>;
     expect(listAfterJson.some((p) => p.manifest.id === "structure.http-user-level")).toBe(false);
-    expect(listAfterJson.filter((p) => !p.classic)).toHaveLength(20);
-    expect(listAfterJson).toHaveLength(124);
+    expect(listAfterJson.filter((p) => !p.classic)).toHaveLength(21);
+    expect(listAfterJson).toHaveLength(125);
   });
 
   // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
@@ -2274,8 +2226,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(ctxJson.analysisMode).toBe("BACKTEST");
     expect(ctxJson.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
     expect(ctxJson.annotations.overlaysBySource.HUMAN).toHaveLength(1);
-    expect(ctxJson.plugins.activePlugins.filter((p) => !p.classic)).toHaveLength(20);
-    expect(ctxJson.plugins.activePlugins).toHaveLength(124);
+    expect(ctxJson.plugins.activePlugins.filter((p) => !p.classic)).toHaveLength(21);
+    expect(ctxJson.plugins.activePlugins).toHaveLength(125);
 
     // 5. Multi-instrument screener with derivative filter & gap reporting
     const screenerRes = await fetch(`${descriptor.baseUrl}/api/research/screener`, {
