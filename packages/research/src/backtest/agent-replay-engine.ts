@@ -82,18 +82,27 @@ import {
   applyDelayedFundingAdjustmentsToTrades,
   applyFundingSettlementWindow,
   buildEarliestAvailByEventTs,
+  closeProtectiveStopIntervalByOrderId,
+  closeProtectiveStopIntervals,
   collectBarMarkSamples,
   computeAtrDecimal,
+  findSettledExecBarAtTs,
   getBacktestAvailabilityAssumption,
+  getRoundStateAtTs,
   isLiquidationSampleInterceptedByStop,
-  isRoundAliveAtMarkSample,
   normalizeHistoricalBackfillDataset,
+  recordProtectiveStopInterval,
+  recordRoundStateSnapshot,
+  recordSettledExecBar,
   resolveEventClockDelayMs,
   resolveStrictDecisionCutoffTs,
   resolveStrictPitMaxDelayMs,
   type FundingBoundarySnapshot,
   type ObservableMarkSample,
   type PreloadedRawHistoricalDataset,
+  type ProtectiveStopInterval,
+  type RoundStateSnapshot,
+  type SettledExecBarSnapshot,
 } from "./backtest-engine.js";
 import { BacktestMatchingAdapter, type BacktestSimulatedFill } from "./honest-matching-adapter.js";
 import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
@@ -846,6 +855,9 @@ export class AgentReplayRunStepper {
   private readonly processedMarkIndices = new Set<number>();
   private readonly processedFundingIndices = new Set<number>();
   private readonly fundingBoundarySnapshots = new Map<number, FundingBoundarySnapshot>();
+  private readonly settledExecBars: SettledExecBarSnapshot[] = [];
+  private readonly roundStateTimelines = new Map<string, RoundStateSnapshot[]>();
+  private readonly stopIntervalsByRound = new Map<string, ProtectiveStopInterval[]>();
   private readonly warnings: ResearchCoverageWarning[] = [];
   private lateMarkWarningAdded = false;
   private lastVisiblePrimaryBar: BarRecord | undefined;
@@ -1225,11 +1237,17 @@ export class AgentReplayRunStepper {
     );
     const stopPurpose: ExecutionOrder["purpose"] =
       stopOnly && prevStop?.purpose === "TRAILING_STOP" ? "TRAILING_STOP" : "HARD_STOP";
-    this.matcher.cancelOrdersForRound(
+    const cancelledProtective = this.matcher.cancelOrdersForRound(
       round.roundId,
       stopOnly
         ? ["HARD_STOP", "TRAILING_STOP"]
         : ["HARD_STOP", "TRAILING_STOP", "TAKE_PROFIT"],
+    );
+    closeProtectiveStopIntervals(
+      this.stopIntervalsByRound,
+      round.roundId,
+      cancelledProtective,
+      eligibleTs,
     );
     for (const existing of activeOrders) {
       if (
@@ -1273,6 +1291,7 @@ export class AgentReplayRunStepper {
       eligibleTs,
       signalRefPrice: round.stopLossPrice,
     });
+    recordProtectiveStopInterval(this.stopIntervalsByRound, slOrder, eligibleTs);
 
     if (!stopOnly && round.takeProfitTargets.length > 0) {
       const totalQ = dec(round.currentQty);
@@ -1517,6 +1536,19 @@ export class AgentReplayRunStepper {
         subAccount: this.subAccount,
         pendingTransferId: fill.order.planId ? `pend-${fill.order.planId}` : undefined,
       });
+      recordRoundStateSnapshot(this.roundStateTimelines, res.round, fill.tsUtc);
+      if (
+        !this.matcher
+          .listOpenOrders(fill.order.roundId)
+          .some((o) => o.order.orderId === fill.order.orderId)
+      ) {
+        closeProtectiveStopIntervalByOrderId(
+          this.stopIntervalsByRound,
+          fill.order.roundId,
+          fill.order.orderId,
+          fill.tsUtc,
+        );
+      }
       this.turnoverNotional = this.turnoverNotional.plus(
         dec(effectiveFillQty).times(dec(fill.fillPrice)),
       );
@@ -1557,7 +1589,13 @@ export class AgentReplayRunStepper {
           this.totalGrossTheo = this.totalGrossTheo.plus(sliceGrossTheo);
         }
         if (res.round.status === "CLOSED" || res.round.status === "LIQUIDATED") {
-          this.matcher.cancelOrdersForRound(res.round.roundId);
+          const cancelledOnClose = this.matcher.cancelOrdersForRound(res.round.roundId);
+          closeProtectiveStopIntervals(
+            this.stopIntervalsByRound,
+            res.round.roundId,
+            cancelledOnClose,
+            fill.tsUtc,
+          );
           if (meta) {
             this.recordClosedRoundTrade(res.round, meta, execCloseTs);
           }
@@ -1577,6 +1615,15 @@ export class AgentReplayRunStepper {
     execCloseTs: number,
     execAvailCutoffTs: number = execCloseTs,
   ): void {
+    const currentExecBarSnapshot: SettledExecBarSnapshot = {
+      tsEvent: execBar.tsEvent,
+      closeTs: execCloseTs,
+      open: execBar.open,
+      high: execBar.high,
+      low: execBar.low,
+    };
+    recordSettledExecBar(this.settledExecBars, currentExecBarSnapshot);
+
     // H05: Only apply stop replacements already due at sub-bar open (eligibleTs === execBar.tsEvent)
     // so the new stop protects execBar immediately. Mid-bar due updates stay pending until after
     // matcher.processExecutionBar settles so the OLD resting stop remains active during execBar.
@@ -1657,34 +1704,42 @@ export class AgentReplayRunStepper {
         liquidationFeeRate: this.effLiqFeeRate,
       });
       let breachSampleTs: number | null = null;
-      for (const { sample, isLate } of candidateSamples) {
-        if (
-          isLate &&
-          !isRoundAliveAtMarkSample({
-            ledger: this.ledger,
-            round,
-            sampleEffectiveTs: sample.effectiveTs,
-          })
-        ) {
+      for (const { sample } of candidateSamples) {
+        const stateAtSample = getRoundStateAtTs(
+          this.roundStateTimelines,
+          round.roundId,
+          sample.effectiveTs,
+        );
+        if (!stateAtSample || dec(stateAtSample.qty).lte("0")) {
           continue;
         }
+        const liqPxAtSample = calculateIsolatedLiquidationPrice({
+          direction: round.direction,
+          entryPrice: stateAtSample.entryAvgPrice,
+          qty: stateAtSample.qty,
+          lockedMargin: stateAtSample.lockedMargin,
+          brackets: this.spec.leverageBrackets,
+          liquidationFeeRate: this.effLiqFeeRate,
+        });
         if (
           !shouldTriggerIsolatedLiquidation({
             direction: round.direction,
             markPrice: sample.value,
-            liquidationPrice: liqPx,
+            liquidationPrice: liqPxAtSample,
           })
         ) {
           continue;
         }
+        const barAtSample =
+          sample.effectiveTs >= execBar.tsEvent && sample.effectiveTs <= execCloseTs
+            ? currentExecBarSnapshot
+            : findSettledExecBarAtTs(this.settledExecBars, sample.effectiveTs);
         const isInterceptedByRestingStop = isLiquidationSampleInterceptedByStop({
-          ledger: this.ledger,
-          matcher: this.matcher,
-          round,
-          liquidationPrice: liqPx,
+          roundDirection: round.direction,
+          liquidationPrice: liqPxAtSample,
           sample,
-          execBar,
-          isLateSample: isLate,
+          barAtSample,
+          stopIntervals: this.stopIntervalsByRound.get(round.roundId) ?? [],
         });
         if (!isInterceptedByRestingStop) {
           breachSampleTs = sample.effectiveTs;
@@ -1693,7 +1748,13 @@ export class AgentReplayRunStepper {
       }
       if (breachSampleTs !== null) {
         const liqTs = Math.max(execBar.tsEvent, breachSampleTs);
-        this.matcher.cancelOrdersForRound(round.roundId);
+        const cancelledOnLiq = this.matcher.cancelOrdersForRound(round.roundId);
+        closeProtectiveStopIntervals(
+          this.stopIntervalsByRound,
+          round.roundId,
+          cancelledOnLiq,
+          liqTs,
+        );
         const exitSide = round.direction === "long" ? "SELL" : "BUY";
         const liqCid = this.nextCid("liq");
         const liqOrder: ExecutionOrder = {
@@ -1732,6 +1793,7 @@ export class AgentReplayRunStepper {
           tsUtc: liqTs,
           subAccount: this.subAccount,
         });
+        recordRoundStateSnapshot(this.roundStateTimelines, filled.round, liqTs);
         this.totalLiqPenalty = this.totalLiqPenalty.plus(dec(penalty));
         if (meta) {
           const dirSign = round.direction === "long" ? dec("1") : dec("-1");
@@ -1808,7 +1870,16 @@ export class AgentReplayRunStepper {
       });
       if (trailed) {
         this.ledger.saveRound(trailed, execCloseTs);
-        this.matcher.cancelOrdersForRound(trailed.roundId, ["HARD_STOP", "TRAILING_STOP"]);
+        const cancelledStops = this.matcher.cancelOrdersForRound(trailed.roundId, [
+          "HARD_STOP",
+          "TRAILING_STOP",
+        ]);
+        closeProtectiveStopIntervals(
+          this.stopIntervalsByRound,
+          trailed.roundId,
+          cancelledStops,
+          execCloseTs,
+        );
         const exitSide = trailed.direction === "long" ? "SELL" : "BUY";
         const trCid = this.nextCid("tsl");
         const trOrder: ExecutionOrder = {
@@ -1837,6 +1908,7 @@ export class AgentReplayRunStepper {
           eligibleTs: execCloseTs,
           signalRefPrice: trailed.stopLossPrice,
         });
+        recordProtectiveStopInterval(this.stopIntervalsByRound, trOrder, execCloseTs);
         if (execBar.timeframe !== "1m" && !enteredRoundIdsThisBar.has(trailed.roundId)) {
           const newTrailFill = this.matcher.evaluateNewlyArmedStopOnBar({
             roundId: trailed.roundId,
@@ -1862,7 +1934,13 @@ export class AgentReplayRunStepper {
         continue;
       }
       if (this.machine.isTimeStopTriggered(latestRound, execCloseTs)) {
-        this.matcher.cancelOrdersForRound(latestRound.roundId);
+        const cancelledOnTimeStop = this.matcher.cancelOrdersForRound(latestRound.roundId);
+        closeProtectiveStopIntervals(
+          this.stopIntervalsByRound,
+          latestRound.roundId,
+          cancelledOnTimeStop,
+          execCloseTs,
+        );
         const exitSide = latestRound.direction === "long" ? "SELL" : "BUY";
         const tsCid = this.nextCid("tstop");
         const tsOrder: ExecutionOrder = {
@@ -2408,7 +2486,13 @@ export class AgentReplayRunStepper {
       subAccountId: this.subAccount.subAccountId,
       activeOnly: true,
     })) {
-      this.matcher.cancelOrdersForRound(round.roundId);
+      const cancelledOnEod = this.matcher.cancelOrdersForRound(round.roundId);
+      closeProtectiveStopIntervals(
+        this.stopIntervalsByRound,
+        round.roundId,
+        cancelledOnEod,
+        finalEndTs,
+      );
       if (dec(round.currentQty).lte("0")) {
         for (const ord of this.ledger.listOrders({
           roundId: round.roundId,
@@ -3348,7 +3432,13 @@ export class AgentReplayRunStepper {
         });
         if (pendingRounds.length > 0) {
           for (const pr of pendingRounds) {
-            this.matcher.cancelOrdersForRound(pr.roundId);
+            const cancelledOnPending = this.matcher.cancelOrdersForRound(pr.roundId);
+            closeProtectiveStopIntervals(
+              this.stopIntervalsByRound,
+              pr.roundId,
+              cancelledOnPending,
+              barEndTs,
+            );
             for (const ord of this.ledger.listOrders({ roundId: pr.roundId, activeOnly: true })) {
               this.ledger.saveOrder({ ...ord, status: "CANCELLED", updatedTs: barEndTs });
               if (ord.planId) {

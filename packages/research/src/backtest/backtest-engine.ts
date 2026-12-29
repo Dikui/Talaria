@@ -60,7 +60,11 @@ import {
   evaluateIndicatorConditionsOnBar,
   resolveIndicatorConditionsPlan,
 } from "../indicator-condition.js";
-import { BacktestMatchingAdapter, type BacktestSimulatedFill } from "./honest-matching-adapter.js";
+import {
+  BacktestMatchingAdapter,
+  type BacktestPendingOrder,
+  type BacktestSimulatedFill,
+} from "./honest-matching-adapter.js";
 import { computeBacktestMetrics, computeSixDimWaterfall } from "./metrics-waterfall.js";
 import { PitBarTimeline, getEffectiveAvailableTs } from "./pit-timeline.js";
 
@@ -180,9 +184,100 @@ export interface BacktestEngineOptions {
   readonly ledgerRunsDir?: string;
 }
 
-export interface PreloadedRawHistoricalDataset {
+const PRELOADED_RAW_DATASET_SEAL: unique symbol = Symbol("PreloadedRawHistoricalDatasetSeal");
+
+interface PreloadedRawDatasetSealEntry {
   readonly dataset: HistoricalRangeDataset;
   readonly loadedWithSourceTsAvailable: boolean;
+  readonly loadedCutoffTs: number;
+}
+
+const preloadedRawDatasetSeals = new WeakMap<object, PreloadedRawDatasetSealEntry>();
+
+export interface PreloadedRawHistoricalDataset {
+  readonly [PRELOADED_RAW_DATASET_SEAL]: true;
+  readonly dataset: HistoricalRangeDataset;
+  readonly loadedWithSourceTsAvailable: boolean;
+  readonly loadedCutoffTs: number;
+}
+
+function mintPreloadedRawDataset(
+  dataset: HistoricalRangeDataset,
+  loadedWithSourceTsAvailable: boolean,
+  loadedCutoffTs: number,
+): PreloadedRawHistoricalDataset {
+  const sealed = Object.freeze({
+    [PRELOADED_RAW_DATASET_SEAL]: true as const,
+    dataset,
+    loadedWithSourceTsAvailable,
+    loadedCutoffTs,
+  });
+  preloadedRawDatasetSeals.set(sealed, {
+    dataset,
+    loadedWithSourceTsAvailable,
+    loadedCutoffTs,
+  });
+  return sealed;
+}
+
+function throwDatasetValidationError(
+  availabilityMode: BacktestAvailabilityMode,
+  message: string,
+): never {
+  if (availabilityMode === "strict_pit") {
+    throw new StrictPitUnverifiableError(message);
+  }
+  throw new RangeError(message);
+}
+
+function assertDatasetRowIdentity(
+  dataset: HistoricalRangeDataset,
+  request: BacktestRequest,
+  availabilityMode: BacktestAvailabilityMode,
+): void {
+  if (
+    dataset.instrument.instrumentId !== request.instrumentId ||
+    dataset.timeframe !== request.timeframe
+  ) {
+    throwDatasetValidationError(
+      availabilityMode,
+      `Dataset header identity mismatch: dataset=(${dataset.instrument.instrumentId}, ${dataset.timeframe}) does not match request=(${request.instrumentId}, ${request.timeframe})`,
+    );
+  }
+  const checkBars = (
+    label: string,
+    rows: readonly BarRecord[] | undefined,
+    expectedTf: Timeframe,
+  ) => {
+    if (!rows) return;
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      if (row.instrumentId !== request.instrumentId || row.timeframe !== expectedTf) {
+        throwDatasetValidationError(
+          availabilityMode,
+          `Dataset row identity mismatch in ${label}[${i}]: got (${row.instrumentId}, ${row.timeframe}), expected (${request.instrumentId}, ${expectedTf})`,
+        );
+      }
+    }
+  };
+  const checkDerivs = (label: string, rows: readonly DerivativeRecord[]) => {
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i]!;
+      if (row.instrumentId !== request.instrumentId) {
+        throwDatasetValidationError(
+          availabilityMode,
+          `Dataset row identity mismatch in ${label}[${i}]: got ${row.instrumentId}, expected ${request.instrumentId}`,
+        );
+      }
+    }
+  };
+  checkBars("bars", dataset.bars, request.timeframe);
+  checkBars("barRevisions", dataset.barRevisions, request.timeframe);
+  checkBars("executionBars1m", dataset.executionBars1m, "1m");
+  checkBars("executionBarRevisions1m", dataset.executionBarRevisions1m, "1m");
+  checkDerivs("fundingRates", dataset.fundingRates);
+  checkDerivs("markPrices", dataset.markPrices);
+  checkDerivs("indexPrices", dataset.indexPrices);
 }
 
 export interface BacktestRunOptions {
@@ -497,25 +592,50 @@ function validatePreloadedRawDataset(
   preloaded: PreloadedRawHistoricalDataset,
   request: BacktestRequest,
   availabilityMode: BacktestAvailabilityMode,
+  strictPitMaxDelayMs: number,
+  eventClockDelayMs: number,
 ): HistoricalRangeDataset {
+  const seal =
+    typeof preloaded === "object" && preloaded !== null
+      ? preloadedRawDatasetSeals.get(preloaded)
+      : undefined;
+  if (
+    !seal ||
+    preloaded[PRELOADED_RAW_DATASET_SEAL] !== true ||
+    seal.dataset !== preloaded.dataset ||
+    seal.loadedWithSourceTsAvailable !== preloaded.loadedWithSourceTsAvailable ||
+    seal.loadedCutoffTs !== preloaded.loadedCutoffTs
+  ) {
+    throwDatasetValidationError(
+      availabilityMode,
+      "Preloaded raw dataset validation failed: unsealed or tampered PreloadedRawHistoricalDataset instance",
+    );
+  }
   const expectedSourceTs = availabilityMode === "strict_pit";
-  const ds = preloaded.dataset;
+  const requiredCutoffTs =
+    availabilityMode === "strict_pit"
+      ? request.endTs + strictPitMaxDelayMs
+      : request.endTs + eventClockDelayMs;
+  const ds = seal.dataset;
+  const effectiveLoadedCutoffTs = Math.min(seal.loadedCutoffTs, ds.cutoffTs);
   const mismatch =
-    preloaded.loadedWithSourceTsAvailable !== expectedSourceTs
-      ? `loadedWithSourceTsAvailable=${preloaded.loadedWithSourceTsAvailable} does not match availabilityMode=${availabilityMode} (expected ${expectedSourceTs})`
+    seal.loadedWithSourceTsAvailable !== expectedSourceTs
+      ? `loadedWithSourceTsAvailable=${seal.loadedWithSourceTsAvailable} does not match availabilityMode=${availabilityMode} (expected ${expectedSourceTs})`
       : ds.instrument.instrumentId !== request.instrumentId ||
           ds.timeframe !== request.timeframe ||
           ds.startTs !== request.startTs ||
           ds.endTs !== request.endTs
         ? `dataset=(${ds.instrument.instrumentId}, ${ds.timeframe}, [${ds.startTs}, ${ds.endTs}]) does not match request=(${request.instrumentId}, ${request.timeframe}, [${request.startTs}, ${request.endTs}])`
-        : null;
+        : effectiveLoadedCutoffTs < requiredCutoffTs
+          ? `dataset cutoffTs=${effectiveLoadedCutoffTs} is below required cutoffTs=${requiredCutoffTs} for endTs=${request.endTs}`
+          : null;
   if (mismatch !== null) {
-    const msg = `Preloaded raw dataset validation failed: ${mismatch}`;
-    if (availabilityMode === "strict_pit") {
-      throw new StrictPitUnverifiableError(msg);
-    }
-    throw new RangeError(msg);
+    throwDatasetValidationError(
+      availabilityMode,
+      `Preloaded raw dataset validation failed: ${mismatch}`,
+    );
   }
+  assertDatasetRowIdentity(ds, request, availabilityMode);
   return ds;
 }
 
@@ -526,6 +646,7 @@ export function normalizeHistoricalBackfillDataset(
   const availabilityMode = resolveBacktestAvailabilityMode(request);
   const eventClockDelayMs = resolveEventClockDelayMs(request);
   const strictPitMaxDelayMs = resolveStrictPitMaxDelayMs(request);
+  assertDatasetRowIdentity(dataset, request, availabilityMode);
   const tf = request.timeframe;
   const inPrimaryRange = (b: BarRecord): boolean =>
     b.tsEvent >= request.startTs &&
@@ -537,6 +658,12 @@ export function normalizeHistoricalBackfillDataset(
     barCloseTs(eb.tsEvent, "1m") <= request.endTs;
 
   if (availabilityMode === "strict_pit") {
+    const strictCutoffCeiling = request.endTs + strictPitMaxDelayMs;
+    if (dataset.cutoffTs < strictCutoffCeiling) {
+      throw new StrictPitUnverifiableError(
+        `Dataset cutoffTs=${dataset.cutoffTs} is below required strict_pit cutoffTs=${strictCutoffCeiling} for endTs=${request.endTs}`,
+      );
+    }
     // Inspect RAW unfiltered revisions inside [startTs, endTs] BEFORE applying endTs + grace ceiling.
     const rawPrimaryBars = dataset.bars.filter(inPrimaryRange);
     const rawPrimaryRevisions =
@@ -555,8 +682,6 @@ export function normalizeHistoricalBackfillDataset(
       rawExecutionBars1m: rawExec1mBars,
       rawExecutionBarRevisions1m: rawExec1mRevisions,
     });
-
-    const strictCutoffCeiling = request.endTs + strictPitMaxDelayMs;
     const barRevisions =
       rawPrimaryRevisions !== undefined
         ? rawPrimaryRevisions.filter(
@@ -847,57 +972,189 @@ export function isRoundAliveAtMarkSample(params: {
   return qtyAtSample.gt("0");
 }
 
+export interface SettledExecBarSnapshot {
+  readonly tsEvent: number;
+  readonly closeTs: number;
+  readonly open: DecimalStr;
+  readonly high: DecimalStr;
+  readonly low: DecimalStr;
+}
+
+export interface RoundStateSnapshot {
+  readonly tsUtc: number;
+  readonly qty: DecimalStr;
+  readonly entryAvgPrice: DecimalStr;
+  readonly lockedMargin: DecimalStr;
+}
+
+export interface ProtectiveStopInterval {
+  readonly orderId: string;
+  readonly stopPrice: DecimalStr;
+  readonly eligibleTs: number;
+  endTs: number;
+}
+
+export function recordSettledExecBar(
+  bars: SettledExecBarSnapshot[],
+  snapshot: SettledExecBarSnapshot,
+): void {
+  const last = bars[bars.length - 1];
+  if (last && last.tsEvent === snapshot.tsEvent) {
+    bars[bars.length - 1] = snapshot;
+    return;
+  }
+  bars.push(snapshot);
+}
+
+export function findSettledExecBarAtTs(
+  bars: readonly SettledExecBarSnapshot[],
+  tsUtc: number,
+): SettledExecBarSnapshot | null {
+  let lo = 0;
+  let hi = bars.length - 1;
+  let candidateIdx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const bar = bars[mid]!;
+    if (bar.tsEvent <= tsUtc) {
+      candidateIdx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (candidateIdx < 0) return null;
+  const candidate = bars[candidateIdx]!;
+  return tsUtc <= candidate.closeTs ? candidate : null;
+}
+
+export function recordRoundStateSnapshot(
+  timelines: Map<string, RoundStateSnapshot[]>,
+  round: PositionRound,
+  tsUtc: number,
+): void {
+  let list = timelines.get(round.roundId);
+  if (!list) {
+    list = [];
+    timelines.set(round.roundId, list);
+  }
+  const snap: RoundStateSnapshot = {
+    tsUtc,
+    qty: round.currentQty,
+    entryAvgPrice: round.entryAvgPrice,
+    lockedMargin: round.lockedMargin,
+  };
+  let insertIdx = list.length;
+  while (insertIdx > 0 && list[insertIdx - 1]!.tsUtc > tsUtc) {
+    insertIdx -= 1;
+  }
+  if (insertIdx > 0 && list[insertIdx - 1]!.tsUtc === tsUtc) {
+    list[insertIdx - 1] = snap;
+  } else {
+    list.splice(insertIdx, 0, snap);
+  }
+}
+
+export function getRoundStateAtTs(
+  timelines: ReadonlyMap<string, readonly RoundStateSnapshot[]>,
+  roundId: string,
+  tsUtc: number,
+): RoundStateSnapshot | null {
+  const list = timelines.get(roundId);
+  if (!list || list.length === 0) return null;
+  let lo = 0;
+  let hi = list.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid]!.tsUtc <= tsUtc) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return idx >= 0 ? list[idx]! : null;
+}
+
+export function recordProtectiveStopInterval(
+  intervalsByRound: Map<string, ProtectiveStopInterval[]>,
+  order: ExecutionOrder,
+  eligibleTs: number,
+): void {
+  if (
+    (order.purpose !== "HARD_STOP" && order.purpose !== "TRAILING_STOP") ||
+    order.type !== "STOP_MARKET" ||
+    !order.stopPrice
+  ) {
+    return;
+  }
+  let list = intervalsByRound.get(order.roundId);
+  if (!list) {
+    list = [];
+    intervalsByRound.set(order.roundId, list);
+  }
+  list.push({
+    orderId: order.orderId,
+    stopPrice: order.stopPrice,
+    eligibleTs,
+    endTs: Infinity,
+  });
+}
+
+export function closeProtectiveStopIntervals(
+  intervalsByRound: Map<string, ProtectiveStopInterval[]>,
+  roundId: string,
+  cancelledOrders: readonly BacktestPendingOrder[],
+  endTs: number,
+): void {
+  if (cancelledOrders.length === 0) return;
+  const list = intervalsByRound.get(roundId);
+  if (!list || list.length === 0) return;
+  const cancelledIds = new Set(cancelledOrders.map((o) => o.order.orderId));
+  for (const interval of list) {
+    if (cancelledIds.has(interval.orderId) && interval.endTs === Infinity) {
+      interval.endTs = endTs;
+    }
+  }
+}
+
+export function closeProtectiveStopIntervalByOrderId(
+  intervalsByRound: Map<string, ProtectiveStopInterval[]>,
+  roundId: string,
+  orderId: string,
+  endTs: number,
+): void {
+  const list = intervalsByRound.get(roundId);
+  if (!list || list.length === 0) return;
+  for (const interval of list) {
+    if (interval.orderId === orderId && interval.endTs === Infinity) {
+      interval.endTs = endTs;
+    }
+  }
+}
+
 export function isLiquidationSampleInterceptedByStop(params: {
-  readonly ledger: TwoPhaseLedger;
-  readonly matcher: BacktestMatchingAdapter;
-  readonly round: PositionRound;
+  readonly roundDirection: TradeDirection;
   readonly liquidationPrice: DecimalStr;
   readonly sample: ObservableMarkSample;
-  readonly execBar: BarRecord;
-  readonly isLateSample: boolean;
+  readonly barAtSample: SettledExecBarSnapshot | null | undefined;
+  readonly stopIntervals: readonly ProtectiveStopInterval[];
 }): boolean {
-  const { ledger, matcher, round, liquidationPrice, sample, execBar, isLateSample } = params;
+  const { roundDirection, liquidationPrice, sample, barAtSample, stopIntervals } = params;
+  if (!barAtSample) return false;
   const liqDec = dec(liquidationPrice);
-  const openOrders = matcher.listOpenOrders(round.roundId);
-  const hasOpenIntercept = openOrders.some((item) => {
-    if (
-      (item.order.purpose !== "HARD_STOP" && item.order.purpose !== "TRAILING_STOP") ||
-      item.order.type !== "STOP_MARKET" ||
-      !item.order.stopPrice ||
-      sample.effectiveTs < item.eligibleTs
-    ) {
+  const barOpenDec = dec(barAtSample.open);
+  const barLowDec = dec(barAtSample.low);
+  const barHighDec = dec(barAtSample.high);
+  return stopIntervals.some((interval) => {
+    if (sample.effectiveTs < interval.eligibleTs || sample.effectiveTs >= interval.endTs) {
       return false;
     }
-    const stopPx = dec(item.order.stopPrice);
-    if (isLateSample) {
-      return round.direction === "long" ? stopPx.gt(liqDec) : stopPx.lt(liqDec);
-    }
-    return round.direction === "long"
-      ? stopPx.gt(liqDec) && dec(execBar.open).gt(liqDec) && dec(execBar.low).lte(stopPx)
-      : stopPx.lt(liqDec) && dec(execBar.open).lt(liqDec) && dec(execBar.high).gte(stopPx);
-  });
-  if (hasOpenIntercept) return true;
-  if (!isLateSample) return false;
-  const openOrderIds = new Set(openOrders.map((o) => o.order.orderId));
-  return ledger.listOrders({ roundId: round.roundId, limit: 1000 }).some((ord) => {
-    if (openOrderIds.has(ord.orderId)) {
-      return false;
-    }
-    if (
-      (ord.purpose !== "HARD_STOP" && ord.purpose !== "TRAILING_STOP") ||
-      ord.type !== "STOP_MARKET" ||
-      !ord.stopPrice ||
-      ord.createdTs > sample.effectiveTs
-    ) {
-      return false;
-    }
-    const wasAliveAtSample =
-      ord.status === "OPEN" ||
-      ord.status === "PARTIALLY_FILLED" ||
-      ((ord.status === "CANCELLED" || ord.status === "FILLED") && ord.updatedTs > sample.effectiveTs);
-    if (!wasAliveAtSample) return false;
-    const stopPx = dec(ord.stopPrice);
-    return round.direction === "long" ? stopPx.gt(liqDec) : stopPx.lt(liqDec);
+    const stopPx = dec(interval.stopPrice);
+    return roundDirection === "long"
+      ? stopPx.gt(liqDec) && barOpenDec.gt(liqDec) && barLowDec.lte(stopPx)
+      : stopPx.lt(liqDec) && barOpenDec.lt(liqDec) && barHighDec.gte(stopPx);
   });
 }
 
@@ -998,6 +1255,7 @@ export function applyFundingSettlementWindow(params: {
       continue;
     }
     const frAvailTs = getEffectiveAvailableTs(fr, availabilityMode);
+    const boundaryAvailCutoffTs = Math.min(fr.tsEvent, settleCutoffTs);
     if (frAvailTs > settleCutoffTs) {
       // Snapshot open positions and mark price at the funding boundary so delayed settlement
       // uses historical positions/mark from fr.tsEvent rather than later arrival time state.
@@ -1010,7 +1268,7 @@ export function applyFundingSettlementWindow(params: {
           ? resolveMarkPriceAtTs({
               markPrices,
               targetTs: fr.tsEvent,
-              settleCutoffTs,
+              settleCutoffTs: boundaryAvailCutoffTs,
               availabilityMode,
               fallbackPrice: fallbackMarkPrice,
             })
@@ -1046,7 +1304,7 @@ export function applyFundingSettlementWindow(params: {
         ? resolveMarkPriceAtTs({
             markPrices,
             targetTs: fr.tsEvent,
-            settleCutoffTs: Math.min(fr.tsEvent, settleCutoffTs),
+            settleCutoffTs: boundaryAvailCutoffTs,
             availabilityMode,
             fallbackPrice: fallbackMarkPrice,
           })
@@ -1127,10 +1385,12 @@ export class BacktestEngine {
     const availabilityMode = resolveBacktestAvailabilityMode(request);
     const dataset = await this.loadDataset(request);
     const hydrated = await this.hydrateBarRevisionsIfNeeded(request, dataset);
-    return {
-      dataset: hydrated,
-      loadedWithSourceTsAvailable: availabilityMode === "strict_pit",
-    };
+    assertDatasetRowIdentity(hydrated, request, availabilityMode);
+    return mintPreloadedRawDataset(
+      hydrated,
+      availabilityMode === "strict_pit",
+      hydrated.cutoffTs,
+    );
   }
 
   async loadHistoricalDataset(request: BacktestRequest): Promise<HistoricalRangeDataset> {
@@ -1256,11 +1516,12 @@ export class BacktestEngine {
 
   private async loadDataset(request: BacktestRequest): Promise<HistoricalRangeDataset> {
     const availabilityMode = resolveBacktestAvailabilityMode(request);
+    const eventClockDelayMs = resolveEventClockDelayMs(request);
     const strictPitMaxDelayMs = resolveStrictPitMaxDelayMs(request);
     const strictCutoffTs =
       availabilityMode === "strict_pit"
         ? request.endTs + strictPitMaxDelayMs
-        : request.endTs;
+        : request.endTs + eventClockDelayMs;
     if (this.dataFoundation.queryHistoricalRange) {
       return this.dataFoundation.queryHistoricalRange({
         instrumentId: request.instrumentId,
@@ -1848,6 +2109,9 @@ export class BacktestEngine {
       const processedMarkIndices = new Set<number>();
       const processedFundingIndices = new Set<number>();
       const fundingBoundarySnapshots = new Map<number, FundingBoundarySnapshot>();
+      const settledExecBars: SettledExecBarSnapshot[] = [];
+      const roundStateTimelines = new Map<string, RoundStateSnapshot[]>();
+      const stopIntervalsByRound = new Map<string, ProtectiveStopInterval[]>();
       let lateMarkWarningAdded = false;
       let latestMarkPrice = allBars[0]!.close;
       let latestMarkPriceTs = -Infinity;
@@ -1943,6 +2207,15 @@ export class BacktestEngine {
         execCloseTs: number,
         execAvailCutoffTs: number = execCloseTs,
       ) => {
+        const currentExecBarSnapshot: SettledExecBarSnapshot = {
+          tsEvent: execBar.tsEvent,
+          closeTs: execCloseTs,
+          open: execBar.open,
+          high: execBar.high,
+          low: execBar.low,
+        };
+        recordSettledExecBar(settledExecBars, currentExecBarSnapshot);
+
         // Apply funding at bar open BEFORE consuming later sub-bar mark samples or execBar.close.
         applyFundingWindow(
           execBar.tsEvent,
@@ -2017,34 +2290,42 @@ export class BacktestEngine {
             liquidationFeeRate: effLiqFeeRate,
           });
           let breachSampleTs: number | null = null;
-          for (const { sample, isLate } of candidateSamples) {
-            if (
-              isLate &&
-              !isRoundAliveAtMarkSample({
-                ledger,
-                round,
-                sampleEffectiveTs: sample.effectiveTs,
-              })
-            ) {
+          for (const { sample } of candidateSamples) {
+            const stateAtSample = getRoundStateAtTs(
+              roundStateTimelines,
+              round.roundId,
+              sample.effectiveTs,
+            );
+            if (!stateAtSample || dec(stateAtSample.qty).lte("0")) {
               continue;
             }
+            const liqPxAtSample = calculateIsolatedLiquidationPrice({
+              direction: round.direction,
+              entryPrice: stateAtSample.entryAvgPrice,
+              qty: stateAtSample.qty,
+              lockedMargin: stateAtSample.lockedMargin,
+              brackets: spec.leverageBrackets,
+              liquidationFeeRate: effLiqFeeRate,
+            });
             if (
               !shouldTriggerIsolatedLiquidation({
                 direction: round.direction,
                 markPrice: sample.value,
-                liquidationPrice: liqPx,
+                liquidationPrice: liqPxAtSample,
               })
             ) {
               continue;
             }
+            const barAtSample =
+              sample.effectiveTs >= execBar.tsEvent && sample.effectiveTs <= execCloseTs
+                ? currentExecBarSnapshot
+                : findSettledExecBarAtTs(settledExecBars, sample.effectiveTs);
             const isInterceptedByRestingStop = isLiquidationSampleInterceptedByStop({
-              ledger,
-              matcher,
-              round,
-              liquidationPrice: liqPx,
+              roundDirection: round.direction,
+              liquidationPrice: liqPxAtSample,
               sample,
-              execBar,
-              isLateSample: isLate,
+              barAtSample,
+              stopIntervals: stopIntervalsByRound.get(round.roundId) ?? [],
             });
             if (!isInterceptedByRestingStop) {
               breachSampleTs = sample.effectiveTs;
@@ -2053,7 +2334,13 @@ export class BacktestEngine {
           }
           if (breachSampleTs !== null) {
             const liqTs = Math.max(execBar.tsEvent, breachSampleTs);
-            matcher.cancelOrdersForRound(round.roundId);
+            const cancelledOnLiq = matcher.cancelOrdersForRound(round.roundId);
+            closeProtectiveStopIntervals(
+              stopIntervalsByRound,
+              round.roundId,
+              cancelledOnLiq,
+              liqTs,
+            );
             const exitSide = round.direction === "long" ? "SELL" : "BUY";
             const liqCid = nextCid("liq");
             const liqOrder: ExecutionOrder = {
@@ -2092,6 +2379,7 @@ export class BacktestEngine {
               tsUtc: liqTs,
               subAccount,
             });
+            recordRoundStateSnapshot(roundStateTimelines, filled.round, liqTs);
             totalLiqPenalty = totalLiqPenalty.plus(dec(penalty));
             if (meta) {
               const dirSign = round.direction === "long" ? dec("1") : dec("-1");
@@ -2176,6 +2464,19 @@ export class BacktestEngine {
               subAccount,
               pendingTransferId: fill.order.planId ? `pend-${fill.order.planId}` : undefined,
             });
+            recordRoundStateSnapshot(roundStateTimelines, res.round, fill.tsUtc);
+            if (
+              !matcher
+                .listOpenOrders(fill.order.roundId)
+                .some((o) => o.order.orderId === fill.order.orderId)
+            ) {
+              closeProtectiveStopIntervalByOrderId(
+                stopIntervalsByRound,
+                fill.order.roundId,
+                fill.order.orderId,
+                fill.tsUtc,
+              );
+            }
             turnoverNotional = turnoverNotional.plus(
               dec(effectiveFillQty).times(dec(fill.fillPrice)),
             );
@@ -2202,7 +2503,16 @@ export class BacktestEngine {
               // Activate protective HARD_STOP & TAKE_PROFIT orders immediately
               const slEligibleTs = execBar.timeframe === "1m" ? execCloseTs : fill.tsUtc;
               const tpEligibleTs = execBar.timeframe === "1m" ? execCloseTs : execCloseTs + 1;
-              matcher.cancelOrdersForRound(res.round.roundId, ["HARD_STOP", "TAKE_PROFIT"]);
+              const cancelledProtective = matcher.cancelOrdersForRound(res.round.roundId, [
+                "HARD_STOP",
+                "TAKE_PROFIT",
+              ]);
+              closeProtectiveStopIntervals(
+                stopIntervalsByRound,
+                res.round.roundId,
+                cancelledProtective,
+                slEligibleTs,
+              );
               const exitSide = res.round.direction === "long" ? "SELL" : "BUY";
               const slCid = nextCid("sl");
               const slOrder: ExecutionOrder = {
@@ -2231,6 +2541,7 @@ export class BacktestEngine {
                 eligibleTs: slEligibleTs,
                 signalRefPrice: res.round.stopLossPrice,
               });
+              recordProtectiveStopInterval(stopIntervalsByRound, slOrder, slEligibleTs);
 
               if (res.round.takeProfitTargets.length > 0) {
                 const totalQ = dec(res.round.currentQty);
@@ -2290,7 +2601,13 @@ export class BacktestEngine {
                 totalGrossTheo = totalGrossTheo.plus(sliceGrossTheo);
               }
               if (res.round.status === "CLOSED" || res.round.status === "LIQUIDATED") {
-                matcher.cancelOrdersForRound(res.round.roundId);
+                const cancelledOnClose = matcher.cancelOrdersForRound(res.round.roundId);
+                closeProtectiveStopIntervals(
+                  stopIntervalsByRound,
+                  res.round.roundId,
+                  cancelledOnClose,
+                  fill.tsUtc,
+                );
                 if (meta) {
                   recordClosedRoundTrade(res.round, meta, execCloseTs);
                 }
@@ -2330,7 +2647,16 @@ export class BacktestEngine {
           });
           if (trailed) {
             ledger.saveRound(trailed, execCloseTs);
-            matcher.cancelOrdersForRound(trailed.roundId, ["HARD_STOP", "TRAILING_STOP"]);
+            const cancelledStops = matcher.cancelOrdersForRound(trailed.roundId, [
+              "HARD_STOP",
+              "TRAILING_STOP",
+            ]);
+            closeProtectiveStopIntervals(
+              stopIntervalsByRound,
+              trailed.roundId,
+              cancelledStops,
+              execCloseTs,
+            );
             const exitSide = trailed.direction === "long" ? "SELL" : "BUY";
             const trCid = nextCid("tsl");
             const trOrder: ExecutionOrder = {
@@ -2359,6 +2685,7 @@ export class BacktestEngine {
               eligibleTs: execCloseTs,
               signalRefPrice: trailed.stopLossPrice,
             });
+            recordProtectiveStopInterval(stopIntervalsByRound, trOrder, execCloseTs);
             if (execBar.timeframe !== "1m" && !enteredRoundIdsThisBar.has(trailed.roundId)) {
               const newTrailFill = matcher.evaluateNewlyArmedStopOnBar({
                 roundId: trailed.roundId,
@@ -2384,7 +2711,13 @@ export class BacktestEngine {
             continue;
           }
           if (machine.isTimeStopTriggered(latestRound, execCloseTs)) {
-            matcher.cancelOrdersForRound(latestRound.roundId);
+            const cancelledOnTimeStop = matcher.cancelOrdersForRound(latestRound.roundId);
+            closeProtectiveStopIntervals(
+              stopIntervalsByRound,
+              latestRound.roundId,
+              cancelledOnTimeStop,
+              execCloseTs,
+            );
             const exitSide = latestRound.direction === "long" ? "SELL" : "BUY";
             const tsCid = nextCid("tstop");
             const tsOrder: ExecutionOrder = {
@@ -2845,7 +3178,13 @@ export class BacktestEngine {
       }
       const finalEndTs = barCloseTs(finalBar.tsEvent, request.timeframe);
       for (const round of ledger.listRounds({ subAccountId, activeOnly: true })) {
-        matcher.cancelOrdersForRound(round.roundId);
+        const cancelledOnEod = matcher.cancelOrdersForRound(round.roundId);
+        closeProtectiveStopIntervals(
+          stopIntervalsByRound,
+          round.roundId,
+          cancelledOnEod,
+          finalEndTs,
+        );
         if (dec(round.currentQty).lte("0")) {
           for (const ord of ledger.listOrders({ roundId: round.roundId, activeOnly: true })) {
             ledger.saveOrder({ ...ord, status: "CANCELLED", updatedTs: finalEndTs });
@@ -3050,9 +3389,16 @@ export class BacktestEngine {
   async run(requestInput: BacktestRequest, options: BacktestRunOptions = {}): Promise<BacktestReport> {
     const request = BacktestRequestSchema.parse(requestInput);
     const availabilityMode = resolveBacktestAvailabilityMode(request);
+    const eventClockDelayMs = resolveEventClockDelayMs(request);
     const strictPitMaxDelayMs = resolveStrictPitMaxDelayMs(request);
     const hydratedDataset = options.preloadedRawDataset
-      ? validatePreloadedRawDataset(options.preloadedRawDataset, request, availabilityMode)
+      ? validatePreloadedRawDataset(
+          options.preloadedRawDataset,
+          request,
+          availabilityMode,
+          strictPitMaxDelayMs,
+          eventClockDelayMs,
+        )
       : await this.hydrateBarRevisionsIfNeeded(request, await this.loadDataset(request));
     const dataset = normalizeHistoricalBackfillDataset(hydratedDataset, request);
     const preflight = await this.runPreFlightAudits(

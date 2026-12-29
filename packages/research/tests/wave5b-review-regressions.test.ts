@@ -756,14 +756,12 @@ describe("Wave 5B review regressions", () => {
         signalGenerator: ({ barIndex }) => (barIndex === 0 ? { direction: "long" } : null),
       },
     );
+    const slicedPreloaded = await btWithV2.loadRawHistoricalDataset({ ...req, endTs: 180_000 });
     const slicedWithV2 = await btWithV2.run(
       { ...req, endTs: 180_000 },
       {
         skipValidationSuite: true,
-        preloadedRawDataset: {
-          dataset: subDataset,
-          loadedWithSourceTsAvailable: true,
-        },
+        preloadedRawDataset: slicedPreloaded,
         signalGenerator: ({ barIndex }) => (barIndex === 0 ? { direction: "long" } : null),
       },
     );
@@ -862,7 +860,8 @@ describe("Wave 5B review regressions", () => {
     expect(repNotLiq.trades).toHaveLength(1);
     expect(repNotLiq.trades[0]!.exitReason).toBe("END_OF_BACKTEST");
 
-    // Same late mark at 185_000 (after bar 2 stop eligibleTs=180_000) arriving at 245_000 with stop=88 > liq ~81.4 -> NOT liquidated!
+    // Late mark at 185_000 (after bar 2 stop eligibleTs=180_000) arriving at 245_000 with stop=88 > liq ~81.4:
+    // bar [180_000, 240_000] has low=99 (> 88), so stop did NOT trigger -> LIQUIDATED identically to timely mark!
     const lateMarkWithStop: DerivativeRecord[] = [
       {
         instrumentId: inst.instrumentId,
@@ -881,7 +880,49 @@ describe("Wave 5B review regressions", () => {
       }),
       registry: new PluginRegistry({ includeClassic: false }),
     });
-    const repProtected = await btStopped.run(
+    const repNotIntercepted = await btStopped.run(
+      {
+        instrumentId: inst.instrumentId,
+        timeframe: "1m",
+        startTs: 0,
+        endTs: 300_000,
+        availabilityMode: "strict_pit",
+        orderLatencyMs: 0,
+        strategy: {
+          entryType: "MARKET",
+          sizingMode: "fixed_qty",
+          fixedQty: assertDecimalStr("1"),
+          leverage: 5,
+          fixedStopLossPct: assertDecimalStr("12"), // SL=88 > liq ~81.4
+        },
+      },
+      {
+        skipValidationSuite: true,
+        signalGenerator: ({ barIndex }) => (barIndex === 0 ? { direction: "long" } : null),
+      },
+    );
+    expect(repNotIntercepted.trades).toHaveLength(1);
+    expect(repNotIntercepted.trades[0]!.exitReason).toBe("LIQUIDATION");
+
+    // When bar [180_000, 240_000] actually trades down to low=87 (<= SL=88) with open=100 (> liq ~81.4),
+    // the resting stop triggers and intercepts liquidation even for the late mark at 185_000.
+    const barsWithStopFill = bars1m.map((b) =>
+      b.tsEvent === 180_000
+        ? makeBar("1m", 180_000, "100", "101", "87", "95", {
+            tsAvailable: 240_250,
+            sourceTsAvailable: 240_250,
+          })
+        : b,
+    );
+    const btStopTriggered = new BacktestEngine({
+      dataFoundation: makeDf({
+        instrument: inst,
+        barsByTf: { "1m": barsWithStopFill },
+        markPrices: lateMarkWithStop,
+      }),
+      registry: new PluginRegistry({ includeClassic: false }),
+    });
+    const repProtected = await btStopTriggered.run(
       {
         instrumentId: inst.instrumentId,
         timeframe: "1m",
@@ -1158,8 +1199,8 @@ describe("Wave 5B review regressions", () => {
       ),
     ).rejects.toThrow(StrictPitUnverifiableError);
 
-    // Empty bars must NOT bypass assertStrictPitCoverage in strict_pit.
-    const emptyRaw: PreloadedRawHistoricalDataset = {
+    // Empty / unsealed raw dataset must NOT bypass sealing or assertStrictPitCoverage in strict_pit.
+    const emptyRaw = {
       dataset: {
         ...strictRaw.dataset,
         bars: [],
@@ -1168,7 +1209,8 @@ describe("Wave 5B review regressions", () => {
         executionBarRevisions1m: [],
       },
       loadedWithSourceTsAvailable: true,
-    };
+      loadedCutoffTs: strictRaw.loadedCutoffTs,
+    } as unknown as PreloadedRawHistoricalDataset;
     await expect(
       bt.run(req, {
         skipValidationSuite: true,
