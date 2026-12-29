@@ -168,9 +168,81 @@ export interface CreateMcpServerOptions {
 
 const ANONYMIZED_EPOCH_MS = 946_684_800_000;
 const ANONYMIZED_ZERO_SHIFT_FALLBACK_MS = -31_536_000_000;
+const ANONYMIZED_QUOTE_SUFFIXES = [
+  "FDUSD",
+  "USDT",
+  "USDC",
+  "USDE",
+  "BUSD",
+  "USD",
+  "EUR",
+] as const;
 
-function scrubAnonymizedText(text: string, realInstrumentId: string, alias: string): string {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractInstrumentBaseQuote(
+  realInstrumentId: string,
+): { readonly base: string; readonly quote: string } | null {
+  const colonIdx = realInstrumentId.indexOf(":");
+  const symbol = colonIdx > 0 ? realInstrumentId.slice(colonIdx + 1) : realInstrumentId;
+  const parts = symbol.split(/[-_/]/).filter((p) => p.length > 0);
+  if (parts.length >= 2) {
+    const first = parts[0]!;
+    const second = parts[1]!;
+    if (!/^(?:PERP|SWAP)$/i.test(second)) {
+      return { base: first, quote: second };
+    }
+    const upperFirst = first.toUpperCase();
+    for (const suffix of ANONYMIZED_QUOTE_SUFFIXES) {
+      if (upperFirst.endsWith(suffix) && upperFirst.length - suffix.length >= 2) {
+        return {
+          base: first.slice(0, first.length - suffix.length),
+          quote: first.slice(first.length - suffix.length),
+        };
+      }
+    }
+    return null;
+  }
+  if (parts.length === 1) {
+    const raw = parts[0]!.replace(/(?:PERP|SWAP)$/i, "");
+    const upper = raw.toUpperCase();
+    for (const suffix of ANONYMIZED_QUOTE_SUFFIXES) {
+      if (upper.endsWith(suffix) && upper.length - suffix.length >= 2) {
+        return {
+          base: raw.slice(0, raw.length - suffix.length),
+          quote: raw.slice(raw.length - suffix.length),
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function scrubAnonymizedText(
+  text: string,
+  realInstrumentId: string,
+  alias: string,
+  promptPersona?: string,
+): string {
   let scrubbed = text;
+  if (promptPersona) {
+    const trimmedPersona = promptPersona.trim();
+    if (trimmedPersona.length >= 6) {
+      scrubbed = scrubbed.split(trimmedPersona).join("[REDACTED]");
+    }
+  }
+  if (/(?:^|\|)\s*Persona=/i.test(scrubbed)) {
+    const segments = scrubbed
+      .split(/\s*\|\s*/)
+      .filter((segment) => !/^Persona=/i.test(segment.trim()));
+    scrubbed = segments.length > 0 ? segments.join(" | ").trim() : "[REDACTED]";
+    if (scrubbed.length === 0) {
+      scrubbed = "[REDACTED]";
+    }
+  }
+  scrubbed = scrubbed.replace(/\bPersona=[^|]*/gi, "[REDACTED]");
   if (realInstrumentId.length > 0 && realInstrumentId !== alias) {
     scrubbed = scrubbed.split(realInstrumentId).join(alias);
     const colonIdx = realInstrumentId.indexOf(":");
@@ -184,31 +256,247 @@ function scrubAnonymizedText(text: string, realInstrumentId: string, alias: stri
         scrubbed = scrubbed.split(`${venue}:`).join("");
       }
     }
-    const parts = symbol.split(/[-_/]/).filter((p) => p.length > 0);
-    if (parts.length >= 2) {
-      const base = parts[0]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const quote = parts[1]!.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const pair = extractInstrumentBaseQuote(realInstrumentId);
+    if (pair) {
+      const base = escapeRegExp(pair.base);
+      const quote = escapeRegExp(pair.quote);
       scrubbed = scrubbed.replace(
         new RegExp(`\\b${base}[-_/]?${quote}(?:[-_/]?(?:PERP|SWAP))?\\b`, "gi"),
         alias,
       );
+      if (alias.length > 0) {
+        scrubbed = scrubbed.replace(
+          new RegExp(`${escapeRegExp(alias)}/${quote}(?:[-_/]?(?:PERP|SWAP))?`, "gi"),
+          alias,
+        );
+      }
     }
     const baseAsset = extractInstrumentBaseAsset(realInstrumentId);
     if (baseAsset.length >= 2) {
-      const escapedBase = baseAsset.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const escapedBase = escapeRegExp(baseAsset);
       scrubbed = scrubbed.replace(new RegExp(`\\b${escapedBase}\\b`, "gi"), alias);
     }
   }
-  // Redact explicit venue-prefixed symbol tokens, ISO date/datetime strings, and epoch timestamps inside free-form text.
+  // Redact explicit venue-prefixed symbol tokens, generic quote pairs, ISO/slash dates, and epoch timestamps.
   scrubbed = scrubbed.replace(
     /\b(?:BINANCE|OKX|BYBIT|COINBASE|BITGET|GATE|DERIBIT|KRAKEN):[A-Z0-9._-]+/gi,
     alias,
   );
   scrubbed = scrubbed.replace(
+    /\b[A-Z0-9]{2,12}\/(?:FDUSD|USDT|USDC|USDE|BUSD|USD|EUR)(?:[-_/]?(?:PERP|SWAP))?\b/gi,
+    alias,
+  );
+  if (alias.length > 0) {
+    scrubbed = scrubbed.replace(
+      new RegExp(`${escapeRegExp(alias)}/(?:FDUSD|USDT|USDC|USDE|BUSD|USD|EUR)(?:[-_/]?(?:PERP|SWAP))?`, "gi"),
+      alias,
+    );
+  }
+  scrubbed = scrubbed.replace(
     /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?\b/g,
     "[REDACTED_DATE]",
   );
+  scrubbed = scrubbed.replace(
+    /\b\d{4}\/\d{2}\/\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z?)?\b/g,
+    "[REDACTED_DATE]",
+  );
   return scrubbed.replace(/\b\d{10,13}\b/g, "[ts]");
+}
+
+function redactAnonymizedWakeupPacket(
+  wakeup: NonNullable<AgentReplaySessionRecord["pendingWakeup"]>,
+  realInstrumentId: string,
+  alias: string,
+  promptPersona?: string,
+): NonNullable<AgentReplaySessionRecord["pendingWakeup"]> {
+  const triggerReason = scrubAnonymizedText(
+    wakeup.triggerReason,
+    realInstrumentId,
+    alias,
+    promptPersona,
+  );
+  const activePosition: NonNullable<AgentReplaySessionRecord["pendingWakeup"]>["activePosition"] =
+    wakeup.activePosition
+      ? {
+          roundId: wakeup.activePosition.roundId,
+          direction: wakeup.activePosition.direction,
+          qty: wakeup.activePosition.qty,
+          entryAvgPrice: wakeup.activePosition.entryAvgPrice,
+          stopLossPrice: wakeup.activePosition.stopLossPrice,
+          ...(wakeup.activePosition.takeProfitPrice !== undefined
+            ? { takeProfitPrice: wakeup.activePosition.takeProfitPrice }
+            : {}),
+          unrealizedPnl: wakeup.activePosition.unrealizedPnl,
+          openedDisplayTs: wakeup.activePosition.openedDisplayTs,
+          ...(wakeup.activePosition.initialRiskAmount !== undefined
+            ? { initialRiskAmount: wakeup.activePosition.initialRiskAmount }
+            : {}),
+          ...(wakeup.activePosition.unrealizedR !== undefined
+            ? { unrealizedR: wakeup.activePosition.unrealizedR }
+            : {}),
+          ...(wakeup.activePosition.mfePct !== undefined
+            ? { mfePct: wakeup.activePosition.mfePct }
+            : {}),
+        }
+      : null;
+
+  const marketRegime = wakeup.marketRegime
+    ? {
+        timeframe: wakeup.marketRegime.timeframe,
+        regimeCode: wakeup.marketRegime.regimeCode,
+        regimeLabel: wakeup.marketRegime.regimeLabel,
+        bftr: wakeup.marketRegime.bftr,
+        cleanScore: wakeup.marketRegime.cleanScore,
+        volRatio: wakeup.marketRegime.volRatio,
+      }
+    : undefined;
+
+  const higherTfRegime = wakeup.higherTfRegime
+    ? {
+        timeframe: wakeup.higherTfRegime.timeframe,
+        regimeCode: wakeup.higherTfRegime.regimeCode,
+        regimeLabel: wakeup.higherTfRegime.regimeLabel,
+        bftr: wakeup.higherTfRegime.bftr,
+        cleanScore: wakeup.higherTfRegime.cleanScore,
+        volRatio: wakeup.higherTfRegime.volRatio,
+      }
+    : undefined;
+
+  const higherTfStructure = wakeup.higherTfStructure
+    ? {
+        timeframe: wakeup.higherTfStructure.timeframe,
+        trendBias: wakeup.higherTfStructure.trendBias,
+        ...(wakeup.higherTfStructure.lastBreakKind !== undefined
+          ? { lastBreakKind: wakeup.higherTfStructure.lastBreakKind }
+          : {}),
+        ...(wakeup.higherTfStructure.lastBreakDirection !== undefined
+          ? { lastBreakDirection: wakeup.higherTfStructure.lastBreakDirection }
+          : {}),
+        ...(wakeup.higherTfStructure.lastBreakLevel !== undefined
+          ? { lastBreakLevel: wakeup.higherTfStructure.lastBreakLevel }
+          : {}),
+        ...(wakeup.higherTfStructure.recentSwingHigh !== undefined
+          ? { recentSwingHigh: wakeup.higherTfStructure.recentSwingHigh }
+          : {}),
+        ...(wakeup.higherTfStructure.recentSwingLow !== undefined
+          ? { recentSwingLow: wakeup.higherTfStructure.recentSwingLow }
+          : {}),
+        ...(wakeup.higherTfStructure.ema20SlopePct !== undefined
+          ? { ema20SlopePct: wakeup.higherTfStructure.ema20SlopePct }
+          : {}),
+      }
+    : undefined;
+
+  const keyLevels =
+    wakeup.keyLevels !== undefined
+      ? wakeup.keyLevels.map((lvl) => ({
+          timeframe: lvl.timeframe,
+          source: lvl.source,
+          role: lvl.role,
+          price: lvl.price,
+          distancePct: lvl.distancePct,
+          ...(lvl.touchCount !== undefined ? { touchCount: lvl.touchCount } : {}),
+          ...(lvl.barsAgo !== undefined ? { barsAgo: lvl.barsAgo } : {}),
+        }))
+      : undefined;
+
+  const posDesc = activePosition
+    ? `OPEN ${activePosition.direction.toUpperCase()} qty=${activePosition.qty} entry=${activePosition.entryAvgPrice} sl=${activePosition.stopLossPrice} upnl=${activePosition.unrealizedPnl}`
+    : "FLAT (no open position)";
+
+  const summaryParts = [
+    `Symbol=${alias} TF=${wakeup.timeframe}`,
+    `Cutoff=${new Date(wakeup.displayCutoffTs).toISOString()}`,
+    `Price=${wakeup.currentPrice} ATR14=${wakeup.atr14}`,
+    `Equity=${wakeup.equity} Avail=${wakeup.availableMargin}`,
+    `Trigger=${triggerReason} | Position=${posDesc}`,
+  ];
+  if (marketRegime) {
+    summaryParts.push(
+      `Regime(${marketRegime.timeframe})=${marketRegime.regimeCode}:${marketRegime.regimeLabel} bftr=${marketRegime.bftr} clean=${marketRegime.cleanScore}`,
+    );
+  }
+  if (higherTfRegime) {
+    summaryParts.push(
+      `HTF(${higherTfRegime.timeframe})=${higherTfRegime.regimeCode}:${higherTfRegime.regimeLabel} bftr=${higherTfRegime.bftr}`,
+    );
+  }
+  if (higherTfStructure) {
+    summaryParts.push(
+      `HTF_Bias(${higherTfStructure.timeframe})=${higherTfStructure.trendBias}`,
+    );
+  }
+  if (keyLevels && keyLevels.length > 0) {
+    const levelDesc = keyLevels
+      .slice(0, 4)
+      .map((lv) => {
+        const signedPct =
+          lv.distancePct.startsWith("-") || lv.distancePct.startsWith("+")
+            ? lv.distancePct
+            : `+${lv.distancePct}`;
+        return `${lv.timeframe}:${lv.role}@${lv.price}(${signedPct}%)`;
+      })
+      .join(",");
+    summaryParts.push(`Levels=[${levelDesc}]`);
+  }
+
+  return {
+    wakeupIndex: wakeup.wakeupIndex,
+    runIndex: wakeup.runIndex,
+    displaySymbol: alias,
+    timeframe: wakeup.timeframe,
+    displayCutoffTs: wakeup.displayCutoffTs,
+    anonymized: true,
+    priceNormalized: wakeup.priceNormalized,
+    triggerReason,
+    currentPrice: wakeup.currentPrice,
+    markPrice: wakeup.markPrice,
+    atr14: wakeup.atr14,
+    ...(wakeup.fundingRate !== undefined ? { fundingRate: wakeup.fundingRate } : {}),
+    equity: wakeup.equity,
+    availableMargin: wakeup.availableMargin,
+    activePosition,
+    recentBars: wakeup.recentBars.map((b) => ({
+      displayTs: b.displayTs,
+      open: b.open,
+      high: b.high,
+      low: b.low,
+      close: b.close,
+      volume: b.volume,
+    })),
+    pluginSignals: wakeup.pluginSignals.map((s) => ({
+      pluginId: s.pluginId,
+      direction: s.direction,
+      title: scrubAnonymizedText(s.title, realInstrumentId, alias, promptPersona),
+    })),
+    ...(marketRegime !== undefined ? { marketRegime } : {}),
+    ...(higherTfRegime !== undefined ? { higherTfRegime } : {}),
+    ...(wakeup.higherTfBars !== undefined
+      ? {
+          higherTfBars: wakeup.higherTfBars.map((b) => ({
+            displayTs: b.displayTs,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+            volume: b.volume,
+          })),
+        }
+      : {}),
+    ...(higherTfStructure !== undefined ? { higherTfStructure } : {}),
+    ...(keyLevels !== undefined ? { keyLevels } : {}),
+    ...(wakeup.tlbReversalPrice !== undefined ? { tlbReversalPrice: wakeup.tlbReversalPrice } : {}),
+    ...(wakeup.auxiliarySignals !== undefined
+      ? {
+          auxiliarySignals: wakeup.auxiliarySignals.map((s) => ({
+            pluginId: s.pluginId,
+            signalName: s.signalName,
+            direction: s.direction,
+          })),
+        }
+      : {}),
+    promptSummary: summaryParts.join(" | "),
+  };
 }
 
 function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentReplaySessionRecord {
@@ -225,6 +513,7 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
   }
   const rawAlias = anonymizeCfg?.aliasSymbol ?? "ASSET-A";
   const realInstrumentId = record.instrumentId;
+  const promptPersona = record.request.promptPersona;
   const alias = isLeakyAnonymizedAlias(rawAlias, realInstrumentId) ? "ASSET-A" : rawAlias;
   const derivedTimeShift = ANONYMIZED_EPOCH_MS - record.startTs;
   const effectiveTimeShiftMs =
@@ -250,7 +539,7 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
       wakeupIndex: tr.wakeupIndex,
       tsEvent: tr.displayTs,
       displayTs: tr.displayTs,
-      triggerReason: scrubAnonymizedText(tr.triggerReason, realInstrumentId, alias),
+      triggerReason: scrubAnonymizedText(tr.triggerReason, realInstrumentId, alias, promptPersona),
       anonymized: true,
       marketPrice: tr.marketPrice,
       decision: {
@@ -284,7 +573,7 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
         ...(tr.decision.reduceRatioPct !== undefined
           ? { reduceRatioPct: tr.decision.reduceRatioPct }
           : {}),
-        rationale: scrubAnonymizedText(tr.decision.rationale, realInstrumentId, alias),
+        rationale: scrubAnonymizedText(tr.decision.rationale, realInstrumentId, alias, promptPersona),
         ...(tr.decision.confidence !== undefined ? { confidence: tr.decision.confidence } : {}),
         ...(tr.decision.thinkingLatencyMs !== undefined
           ? { thinkingLatencyMs: tr.decision.thinkingLatencyMs }
@@ -304,99 +593,7 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
     }));
 
   const redactedPendingWakeup: AgentReplaySessionRecord["pendingWakeup"] = record.pendingWakeup
-    ? {
-        wakeupIndex: record.pendingWakeup.wakeupIndex,
-        runIndex: record.pendingWakeup.runIndex,
-        displaySymbol: alias,
-        timeframe: record.pendingWakeup.timeframe,
-        displayCutoffTs: record.pendingWakeup.displayCutoffTs,
-        anonymized: true,
-        priceNormalized: record.pendingWakeup.priceNormalized,
-        triggerReason: scrubAnonymizedText(
-          record.pendingWakeup.triggerReason,
-          realInstrumentId,
-          alias,
-        ),
-        currentPrice: record.pendingWakeup.currentPrice,
-        markPrice: record.pendingWakeup.markPrice,
-        atr14: record.pendingWakeup.atr14,
-        ...(record.pendingWakeup.fundingRate !== undefined
-          ? { fundingRate: record.pendingWakeup.fundingRate }
-          : {}),
-        equity: record.pendingWakeup.equity,
-        availableMargin: record.pendingWakeup.availableMargin,
-        activePosition: record.pendingWakeup.activePosition
-          ? {
-              roundId: record.pendingWakeup.activePosition.roundId,
-              direction: record.pendingWakeup.activePosition.direction,
-              qty: record.pendingWakeup.activePosition.qty,
-              entryAvgPrice: record.pendingWakeup.activePosition.entryAvgPrice,
-              stopLossPrice: record.pendingWakeup.activePosition.stopLossPrice,
-              ...(record.pendingWakeup.activePosition.takeProfitPrice !== undefined
-                ? { takeProfitPrice: record.pendingWakeup.activePosition.takeProfitPrice }
-                : {}),
-              unrealizedPnl: record.pendingWakeup.activePosition.unrealizedPnl,
-              openedDisplayTs: record.pendingWakeup.activePosition.openedDisplayTs,
-              ...(record.pendingWakeup.activePosition.initialRiskAmount !== undefined
-                ? { initialRiskAmount: record.pendingWakeup.activePosition.initialRiskAmount }
-                : {}),
-              ...(record.pendingWakeup.activePosition.unrealizedR !== undefined
-                ? { unrealizedR: record.pendingWakeup.activePosition.unrealizedR }
-                : {}),
-              ...(record.pendingWakeup.activePosition.mfePct !== undefined
-                ? { mfePct: record.pendingWakeup.activePosition.mfePct }
-                : {}),
-            }
-          : null,
-        recentBars: record.pendingWakeup.recentBars.map((b) => ({
-          displayTs: b.displayTs,
-          open: b.open,
-          high: b.high,
-          low: b.low,
-          close: b.close,
-          volume: b.volume,
-        })),
-        pluginSignals: record.pendingWakeup.pluginSignals.map((s) => ({
-          pluginId: s.pluginId,
-          direction: s.direction,
-          title: scrubAnonymizedText(s.title, realInstrumentId, alias),
-        })),
-        ...(record.pendingWakeup.marketRegime !== undefined
-          ? { marketRegime: { ...record.pendingWakeup.marketRegime } }
-          : {}),
-        ...(record.pendingWakeup.higherTfRegime !== undefined
-          ? { higherTfRegime: { ...record.pendingWakeup.higherTfRegime } }
-          : {}),
-        ...(record.pendingWakeup.higherTfBars !== undefined
-          ? {
-              higherTfBars: record.pendingWakeup.higherTfBars.map((b) => ({
-                displayTs: b.displayTs,
-                open: b.open,
-                high: b.high,
-                low: b.low,
-                close: b.close,
-                volume: b.volume,
-              })),
-            }
-          : {}),
-        ...(record.pendingWakeup.higherTfStructure !== undefined
-          ? { higherTfStructure: { ...record.pendingWakeup.higherTfStructure } }
-          : {}),
-        ...(record.pendingWakeup.keyLevels !== undefined
-          ? { keyLevels: record.pendingWakeup.keyLevels.map((lvl) => ({ ...lvl })) }
-          : {}),
-        ...(record.pendingWakeup.tlbReversalPrice !== undefined
-          ? { tlbReversalPrice: record.pendingWakeup.tlbReversalPrice }
-          : {}),
-        ...(record.pendingWakeup.auxiliarySignals !== undefined
-          ? { auxiliarySignals: record.pendingWakeup.auxiliarySignals.map((s) => ({ ...s })) }
-          : {}),
-        promptSummary: scrubAnonymizedText(
-          record.pendingWakeup.promptSummary,
-          realInstrumentId,
-          alias,
-        ),
-      }
+    ? redactAnonymizedWakeupPacket(record.pendingWakeup, realInstrumentId, alias, promptPersona)
     : null;
 
   const redactedMonteCarlo = record.monteCarlo
@@ -574,7 +771,7 @@ function redactAnonymizedReplayRecord(record: AgentReplaySessionRecord): AgentRe
       ? { availabilityAssumption: record.availabilityAssumption }
       : {}),
     ...(record.error !== undefined
-      ? { error: scrubAnonymizedText(record.error, realInstrumentId, alias) }
+      ? { error: scrubAnonymizedText(record.error, realInstrumentId, alias, promptPersona) }
       : {}),
     request: redactedRequest,
     pendingWakeup: redactedPendingWakeup,
@@ -2204,7 +2401,10 @@ export function createMcpServer(
         promptPersona: z.string().max(1000).optional(),
       },
     },
-    async (args) => runTool(() => gateway.createAgentReplaySession(ctxFor(), args)),
+    async (args) =>
+      runTool(async () =>
+        redactAnonymizedReplayRecord(await gateway.createAgentReplaySession(ctxFor(), args)),
+      ),
   );
 
   server.registerTool(
@@ -2227,7 +2427,10 @@ export function createMcpServer(
         sessionId: z.string().min(1),
       },
     },
-    async (args) => runTool(() => gateway.getAgentReplaySession(ctxFor(), args.sessionId)),
+    async (args) =>
+      runTool(async () =>
+        redactAnonymizedReplayRecord(await gateway.getAgentReplaySession(ctxFor(), args.sessionId)),
+      ),
   );
 
   server.registerTool(
@@ -2258,8 +2461,10 @@ export function createMcpServer(
     },
     async (args) => {
       const { sessionId, ...decision } = args;
-      return runTool(() =>
-        gateway.submitAgentReplayDecision(ctxFor(args.actorId), sessionId, decision),
+      return runTool(async () =>
+        redactAnonymizedReplayRecord(
+          await gateway.submitAgentReplayDecision(ctxFor(args.actorId), sessionId, decision),
+        ),
       );
     },
   );
@@ -2272,7 +2477,12 @@ export function createMcpServer(
         sessionId: z.string().min(1),
       },
     },
-    async (args) => runTool(() => gateway.cancelAgentReplaySession(ctxFor(), args.sessionId)),
+    async (args) =>
+      runTool(async () =>
+        redactAnonymizedReplayRecord(
+          await gateway.cancelAgentReplaySession(ctxFor(), args.sessionId),
+        ),
+      ),
   );
 
   server.registerTool(
