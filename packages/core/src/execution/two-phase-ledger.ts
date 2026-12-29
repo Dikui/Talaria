@@ -57,6 +57,8 @@ export interface PostPendingInput {
   readonly rebateAmount?: DecimalStr;
   readonly orderId?: string;
   readonly tsUtc: number;
+  /** When true, keep any unfilled reserve slice in `ASSET_PENDING_RESERVE` (status stays `'pending'`). */
+  readonly keepRemainderPending?: boolean;
 }
 
 export interface SettlePositionCloseInput {
@@ -775,6 +777,9 @@ export class TwoPhaseLedger {
         return existing;
       }
       const reserved = dec(existing.amount);
+      const alreadyPosted = existing.postedAmount ? dec(existing.postedAmount) : dec("0");
+      const remainingPendingRaw = reserved.minus(alreadyPosted);
+      const remainingPending = remainingPendingRaw.gt("0") ? remainingPendingRaw : dec("0");
       const lockMargin = dec(input.lockMarginAmount);
       const fee = dec(input.feeAmount);
       const rebate = dec(input.rebateAmount ?? ZERO_DEC);
@@ -782,17 +787,37 @@ export class TwoPhaseLedger {
         throw new RangeError("lockMarginAmount, feeAmount, and rebateAmount must be non-negative");
       }
       const netUsed = lockMargin.plus(fee).minus(rebate);
-      const refundToAvailable = reserved.minus(netUsed);
+      const pendingRelease = input.keepRemainderPending
+        ? netUsed.gte("0")
+          ? netUsed.gt(remainingPending)
+            ? remainingPending
+            : netUsed
+          : dec("0")
+        : remainingPending;
+      const availableDelta = pendingRelease.minus(netUsed);
+      const remainingAfter = remainingPending.minus(pendingRelease);
+      const keepPending = input.keepRemainderPending === true && remainingAfter.gt("0");
+      const nextStatus: LedgerTransfer["status"] = keepPending ? "pending" : "posted";
+      const nextPostedAmount = keepPending
+        ? alreadyPosted.plus(pendingRelease)
+        : alreadyPosted.plus(netUsed);
       const seq = this.bumpSeq();
       const postResult = this.db
         .prepare(
           `
           UPDATE ledger_transfers
-          SET status = 'posted', posted_amount = ?, order_id = COALESCE(?, order_id), resolved_ts = ?, seq = ?
+          SET status = ?, posted_amount = ?, order_id = COALESCE(?, order_id), resolved_ts = ?, seq = ?
           WHERE transfer_id = ? AND status = 'pending'
         `,
         )
-        .run(fmtDec(netUsed), input.orderId ?? null, input.tsUtc, seq, input.transferId);
+        .run(
+          nextStatus,
+          fmtDec(nextPostedAmount),
+          input.orderId ?? null,
+          keepPending ? null : input.tsUtc,
+          seq,
+          input.transferId,
+        );
       if (postResult.changes !== 1) {
         return this.getTransfer(input.transferId)!;
       }
@@ -803,7 +828,7 @@ export class TwoPhaseLedger {
           venue: existing.venue,
           asset: existing.asset,
           accountCode: "ASSET_PENDING_RESERVE",
-          amount: fmtDec(reserved.negated()),
+          amount: fmtDec(pendingRelease.negated()),
           tsUtc: input.tsUtc,
         },
         {
@@ -835,7 +860,7 @@ export class TwoPhaseLedger {
           venue: existing.venue,
           asset: existing.asset,
           accountCode: "ASSET_AVAILABLE",
-          amount: fmtDec(refundToAvailable),
+          amount: fmtDec(availableDelta),
           tsUtc: input.tsUtc,
         },
       ]);
@@ -853,16 +878,18 @@ export class TwoPhaseLedger {
         return existing;
       }
       const seq = this.bumpSeq();
-      const reserved = dec(existing.amount);
+      const alreadyPosted = existing.postedAmount ? dec(existing.postedAmount) : dec("0");
+      const remainingRaw = dec(existing.amount).minus(alreadyPosted);
+      const remaining = remainingRaw.gt("0") ? remainingRaw : dec("0");
       const upd = this.db
         .prepare(
           `
           UPDATE ledger_transfers
-          SET status = ?, posted_amount = '0', resolved_ts = ?, seq = ?
+          SET status = ?, posted_amount = ?, resolved_ts = ?, seq = ?
           WHERE transfer_id = ? AND status = 'pending'
         `,
         )
-        .run(mode, tsUtc, seq, transferId);
+        .run(mode, fmtDec(alreadyPosted), tsUtc, seq, transferId);
       if (upd.changes !== 1) {
         return this.getTransfer(transferId)!;
       }
@@ -872,7 +899,7 @@ export class TwoPhaseLedger {
           venue: existing.venue,
           asset: existing.asset,
           accountCode: "ASSET_PENDING_RESERVE",
-          amount: fmtDec(reserved.negated()),
+          amount: fmtDec(remaining.negated()),
           tsUtc,
         },
         {
@@ -880,7 +907,7 @@ export class TwoPhaseLedger {
           venue: existing.venue,
           asset: existing.asset,
           accountCode: "ASSET_AVAILABLE",
-          amount: fmtDec(reserved),
+          amount: fmtDec(remaining),
           tsUtc,
         },
       ]);

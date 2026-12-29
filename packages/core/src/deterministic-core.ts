@@ -17,6 +17,7 @@ import {
   resolveAlertTriggerOnce,
   resolveWatchlistAlertStatus,
   subDec,
+  type AggregatedSignalCluster,
   type AlertCondition,
   type AlertRule,
   type AlertRuleStatus,
@@ -24,6 +25,7 @@ import {
   type BarRecord,
   type ChartOverlay,
   type ChartOverlayGeometry,
+  type ClimateSummaryProjection,
   type CoreEventStream,
   type CoreIndicatorPoint,
   type DataFoundationPort,
@@ -38,6 +40,7 @@ import {
   type HealthReporter,
   type Instrument,
   type MarketBriefing,
+  type MarketDataSeriesProjection,
   type MarketTickEvent,
   type MarketTickerSnapshot,
   type ObservationWatchlist,
@@ -72,6 +75,14 @@ import {
   type TalariaPlugin,
 } from "@talaria/plugin-sdk";
 import { resolveVerifiedInstrumentsFromVenues } from "./catalog-discovery.js";
+import {
+  CLIMATE_HUD_TIMEFRAMES,
+  computeAggregatedSignals,
+  computeClimateSummary,
+  computeMarketDataSeries,
+  resolvePairedCounterpartInstrument,
+  type ClimateTimeframeInput,
+} from "./chart-analytics.js";
 import {
   isClassicPlugin,
   type ClassicAdaptedPlugin,
@@ -132,6 +143,7 @@ export interface DeterministicCoreExecutionOptions {
   readonly ledgerDbPath?: string;
   readonly defaultSubAccount?: SubAccountConfig;
   readonly paperAdapter?: PaperExecutionAdapter;
+  readonly allowLiveTrading?: boolean;
 }
 
 export interface DeterministicCoreOptions {
@@ -197,6 +209,8 @@ export interface ChartStateOptions {
   readonly localOnly?: boolean;
   readonly pluginIds?: readonly string[];
   readonly instances?: readonly PluginInstanceDescriptor[];
+  /** When false, skips extra local 1d/4h/1h + paired spot queries for HUD climate summary (defaults to true on standalone read calls, false on persistOverlays ticks). */
+  readonly includeClimate?: boolean;
 }
 
 export interface EmittedPluginSignal {
@@ -220,6 +234,9 @@ export interface ChartStateProjection {
   >;
   readonly overlays: readonly ChartOverlay[];
   readonly signals: readonly EmittedPluginSignal[];
+  readonly climateSummary?: ClimateSummaryProjection;
+  readonly aggregatedSignals?: readonly AggregatedSignalCluster[];
+  readonly marketDataSeries?: MarketDataSeriesProjection;
 }
 
 function stableJsonForSort(value: unknown): string {
@@ -548,6 +565,7 @@ export class DeterministicCore implements DeterministicCorePort {
         healthReader: this.healthReader,
         defaultSubAccount: options.execution?.defaultSubAccount,
         paperAdapter: options.execution?.paperAdapter,
+        allowLiveTrading: options.execution?.allowLiveTrading,
       });
       this.executionSeam = this.executionEngine;
       this.lastActiveRoundInstrumentKey = [...this.executionEngine.listActiveRoundInstruments()]
@@ -562,6 +580,7 @@ export class DeterministicCore implements DeterministicCorePort {
           this.lastActiveRoundInstrumentKey = nextKey;
           queueMicrotask(() => {
             if (!this.isClosed) {
+              void this.promoteActiveRoundInstruments().catch(() => {});
               void this.refreshManagedStreams().catch(() => {});
             }
           });
@@ -765,10 +784,8 @@ export class DeterministicCore implements DeterministicCorePort {
         await this.dataFoundation.promoteToArchivedDataset?.(instrumentId, "pinned_collector");
       }
     }
-    if (
-      pinned.length > 0 ||
-      (this.executionEngine?.listActiveRoundInstruments().length ?? 0) > 0
-    ) {
+    const activeRoundInstruments = await this.promoteActiveRoundInstruments();
+    if (pinned.length > 0 || activeRoundInstruments.length > 0) {
       await this.refreshManagedStreams();
     }
     this.scannerConfig = this.store.getScannerConfig();
@@ -2173,7 +2190,19 @@ export class DeterministicCore implements DeterministicCorePort {
         cutoffTs,
         limitBars,
         extraTimeframesSet,
+        true,
+        true,
+        true,
       );
+      for (const extraTf of extraTimeframesSet) {
+        const persisted = baseView.extraTimeframeBars?.[extraTf];
+        const resolved = view.extraTimeframeBars?.[extraTf];
+        if (persisted === undefined && (!resolved || resolved.length === 0)) {
+          pluginWarnings.push(
+            `Incomplete reproducibility: multi-timeframe snapshot '${snapshot.snapshotId}' lacks persisted '${extraTf}' bars and no local bars were available at cutoffTs=${cutoffTs}.`,
+          );
+        }
+      }
       const ctx = createPluginReadonlyContext(view);
 
       const seriesByPlugin: Record<string, readonly CoreIndicatorPoint[]> = {};
@@ -2243,11 +2272,27 @@ export class DeterministicCore implements DeterministicCorePort {
         }
       }
 
+      const aggregatedSignals = computeAggregatedSignals(signals);
+      const marketDataSeries = computeMarketDataSeries({
+        bars: view.bars,
+        derivatives: view.derivatives,
+        timeframe,
+        contractType: baseView.instrument.contractType,
+      });
+      const climateSummary = this.computeReplayClimateSummary(
+        view,
+        seriesByPlugin["indicator.market-regime"],
+      );
+      const hasExtraBars =
+        view.extraTimeframeBars !== undefined &&
+        Object.keys(view.extraTimeframeBars).length > 0;
+
       return {
         snapshot,
         parameterSource,
         bars: baseView.bars,
         derivatives: baseView.derivatives,
+        ...(hasExtraBars ? { extraTimeframeBars: view.extraTimeframeBars } : {}),
         seriesByPlugin,
         seriesMetaByPlugin,
         instances,
@@ -2255,6 +2300,9 @@ export class DeterministicCore implements DeterministicCorePort {
         seriesMetaByInstance,
         overlays,
         signals,
+        climateSummary,
+        aggregatedSignals,
+        marketDataSeries,
         ...(pluginWarnings.length > 0 ? { pluginWarnings } : {}),
       };
     });
@@ -2341,6 +2389,175 @@ export class DeterministicCore implements DeterministicCorePort {
     });
   }
 
+  private async promoteActiveRoundInstruments(): Promise<readonly string[]> {
+    const activeRoundInstruments = this.executionEngine?.listActiveRoundInstruments() ?? [];
+    for (const instrumentId of activeRoundInstruments) {
+      if (
+        this.dataFoundation.instruments.get(instrumentId) &&
+        !this.dataFoundation.isArchivedInstrument?.(instrumentId)
+      ) {
+        await this.dataFoundation.promoteToArchivedDataset?.(instrumentId, "position_round");
+      }
+    }
+    return activeRoundInstruments;
+  }
+
+  private computeReplayClimateSummary(
+    view: PointInTimeView,
+    activeTfRegimePoints: readonly CoreIndicatorPoint[] | undefined,
+  ): ClimateSummaryProjection {
+    const activeInstrument = view.instrument;
+    const paired = resolvePairedCounterpartInstrument(
+      activeInstrument,
+      this.dataFoundation.instruments.list(),
+    );
+    const regimePlugin = this.registry.get("indicator.market-regime");
+    const timeframes: ClimateTimeframeInput[] = CLIMATE_HUD_TIMEFRAMES.map((tf) => {
+      const activeBars =
+        tf === view.timeframe
+          ? view.bars
+          : (view.extraTimeframeBars?.[tf] ?? []);
+      let regimePoints = tf === view.timeframe ? activeTfRegimePoints : undefined;
+      if (regimePoints === undefined && regimePlugin && activeBars.length > 0) {
+        try {
+          const tfCtx = createPluginReadonlyContext({
+            instrument: activeInstrument,
+            timeframe: tf,
+            cutoffTs: view.cutoffTs,
+            bars: activeBars,
+            derivatives: [],
+          });
+          regimePoints = buildCoreSeriesPoints(regimePlugin.compute(tfCtx, {}));
+        } catch {
+          regimePoints = undefined;
+        }
+      }
+      return {
+        timeframe: tf,
+        activeBars,
+        ...(regimePoints !== undefined ? { regimePoints } : {}),
+      };
+    });
+    return computeClimateSummary({
+      instrumentId: activeInstrument.instrumentId,
+      cutoffTs: view.cutoffTs,
+      ...(paired.pairedSpotInstrumentId !== undefined
+        ? { pairedSpotInstrumentId: paired.pairedSpotInstrumentId }
+        : {}),
+      timeframes,
+    });
+  }
+
+  private async computeLiveSunkenAnalytics(params: {
+    readonly view: PointInTimeView;
+    readonly limitBars: number;
+    readonly activeTfRegimePoints: readonly CoreIndicatorPoint[] | undefined;
+    readonly includeClimate: boolean;
+  }): Promise<{
+    readonly climateSummary?: ClimateSummaryProjection;
+    readonly marketDataSeries: MarketDataSeriesProjection;
+  }> {
+    const { view, limitBars, activeTfRegimePoints, includeClimate } = params;
+    const activeInstrument = view.instrument;
+    const paired = resolvePairedCounterpartInstrument(
+      activeInstrument,
+      this.dataFoundation.instruments.list(),
+    );
+    const queryLocalBarsSafe = async (
+      targetInstrumentId: string,
+      tf: Timeframe,
+      barsLimit: number,
+    ): Promise<readonly BarRecord[]> => {
+      try {
+        const res = await this.dataFoundation.queryPit({
+          instrumentId: targetInstrumentId,
+          timeframe: tf,
+          cutoffTs: view.cutoffTs,
+          limitBars: barsLimit,
+          includeDerivatives: false,
+          strictCutoff: true,
+          localOnly: true,
+        });
+        return res.bars;
+      } catch {
+        return [];
+      }
+    };
+
+    const peerBarsForActiveTf =
+      includeClimate && paired.peer
+        ? await queryLocalBarsSafe(paired.peer.instrumentId, view.timeframe, limitBars)
+        : [];
+    const spotBarsForMarketData = paired.activeIsSpot ? view.bars : peerBarsForActiveTf;
+
+    const marketDataSeries = computeMarketDataSeries({
+      bars: view.bars,
+      spotBars: spotBarsForMarketData,
+      ...(paired.pairedSpotInstrumentId !== undefined
+        ? { pairedSpotInstrumentId: paired.pairedSpotInstrumentId }
+        : {}),
+      derivatives: view.derivatives,
+      timeframe: view.timeframe,
+      contractType: activeInstrument.contractType,
+    });
+
+    if (!includeClimate) {
+      return { marketDataSeries };
+    }
+
+    const regimePlugin = this.registry.get("indicator.market-regime");
+    const timeframes: ClimateTimeframeInput[] = await Promise.all(
+      CLIMATE_HUD_TIMEFRAMES.map(async (tf) => {
+        const activeBars =
+          tf === view.timeframe
+            ? view.bars
+            : (view.extraTimeframeBars?.[tf] ??
+              (await queryLocalBarsSafe(activeInstrument.instrumentId, tf, 120)));
+        const peerBars = paired.peer
+          ? tf === view.timeframe
+            ? peerBarsForActiveTf
+            : await queryLocalBarsSafe(paired.peer.instrumentId, tf, 120)
+          : [];
+        const spotBars = paired.activeIsSpot ? activeBars : peerBars;
+        const perpBars = paired.activeIsSpot ? peerBars : activeBars;
+
+        let regimePoints = tf === view.timeframe ? activeTfRegimePoints : undefined;
+        if (regimePoints === undefined && regimePlugin && activeBars.length > 0) {
+          try {
+            const tfCtx = createPluginReadonlyContext({
+              instrument: activeInstrument,
+              timeframe: tf,
+              cutoffTs: view.cutoffTs,
+              bars: activeBars,
+              derivatives: [],
+            });
+            regimePoints = buildCoreSeriesPoints(regimePlugin.compute(tfCtx, {}));
+          } catch {
+            regimePoints = undefined;
+          }
+        }
+        return {
+          timeframe: tf,
+          activeBars,
+          spotBars,
+          perpBars,
+          ...(regimePoints !== undefined ? { regimePoints } : {}),
+        };
+      }),
+    );
+
+    const climateSummary = computeClimateSummary({
+      instrumentId: activeInstrument.instrumentId,
+      cutoffTs: view.cutoffTs,
+      ...(paired.pairedSpotInstrumentId !== undefined
+        ? { pairedSpotInstrumentId: paired.pairedSpotInstrumentId }
+        : {}),
+      timeframes,
+    });
+
+    return { climateSummary, marketDataSeries };
+  }
+
   private async attachExtraTimeframeBars(
     baseView: PointInTimeView,
     instrumentId: string,
@@ -2349,6 +2566,7 @@ export class DeterministicCore implements DeterministicCorePort {
     extraTimeframesSet: ReadonlySet<Timeframe>,
     strictCutoff?: boolean,
     localOnly?: boolean,
+    bestEffort = false,
   ): Promise<PointInTimeView> {
     if (extraTimeframesSet.size === 0) {
       return baseView;
@@ -2360,16 +2578,22 @@ export class DeterministicCore implements DeterministicCorePort {
       if (extraTimeframeBars[extraTf] !== undefined) {
         continue;
       }
-      const extraView = await this.dataFoundation.queryPit({
-        instrumentId,
-        timeframe: extraTf,
-        cutoffTs,
-        limitBars,
-        includeDerivatives: false,
-        ...(strictCutoff ? { strictCutoff: true } : {}),
-        ...(localOnly ? { localOnly: true } : {}),
-      });
-      extraTimeframeBars[extraTf] = extraView.bars;
+      try {
+        const extraView = await this.dataFoundation.queryPit({
+          instrumentId,
+          timeframe: extraTf,
+          cutoffTs,
+          limitBars,
+          includeDerivatives: false,
+          ...(strictCutoff ? { strictCutoff: true } : {}),
+          ...(localOnly ? { localOnly: true } : {}),
+        });
+        extraTimeframeBars[extraTf] = extraView.bars;
+      } catch (error) {
+        if (!bestEffort) {
+          throw error;
+        }
+      }
     }
     return {
       ...baseView,
@@ -2417,6 +2641,24 @@ export class DeterministicCore implements DeterministicCorePort {
     cutoffTs: number,
     options: ChartStateOptions = {},
   ): Promise<ChartStateProjection> {
+    const { projection } = await this.computeChartStateWithView(
+      instrumentId,
+      timeframe,
+      cutoffTs,
+      options,
+    );
+    return projection;
+  }
+
+  private async computeChartStateWithView(
+    instrumentId: string,
+    timeframe: Timeframe,
+    cutoffTs: number,
+    options: ChartStateOptions = {},
+  ): Promise<{
+    readonly projection: ChartStateProjection;
+    readonly evaluatedView: PointInTimeView | null;
+  }> {
     if (!this.dataFoundation.instruments.get(instrumentId)) {
       throw new Error(`Unknown instrumentId: ${instrumentId}`);
     }
@@ -2604,16 +2846,20 @@ export class DeterministicCore implements DeterministicCorePort {
 
     if (enabledPlugins.length === 0) {
       return {
-        instrumentId,
-        timeframe,
-        cutoffTs,
-        seriesByPlugin: {},
-        seriesMetaByPlugin: {},
-        instances: [],
-        seriesByInstance: {},
-        seriesMetaByInstance: {},
-        overlays: [],
-        signals: [],
+        projection: {
+          instrumentId,
+          timeframe,
+          cutoffTs,
+          seriesByPlugin: {},
+          seriesMetaByPlugin: {},
+          instances: [],
+          seriesByInstance: {},
+          seriesMetaByInstance: {},
+          overlays: [],
+          signals: [],
+          aggregatedSignals: [],
+        },
+        evaluatedView: null,
       };
     }
 
@@ -2650,16 +2896,20 @@ export class DeterministicCore implements DeterministicCorePort {
 
     if (computablePlugins.length === 0) {
       return {
-        instrumentId,
-        timeframe,
-        cutoffTs,
-        seriesByPlugin: {},
-        seriesMetaByPlugin: {},
-        instances: [],
-        seriesByInstance: {},
-        seriesMetaByInstance: {},
-        overlays: [],
-        signals: [],
+        projection: {
+          instrumentId,
+          timeframe,
+          cutoffTs,
+          seriesByPlugin: {},
+          seriesMetaByPlugin: {},
+          instances: [],
+          seriesByInstance: {},
+          seriesMetaByInstance: {},
+          overlays: [],
+          signals: [],
+          aggregatedSignals: [],
+        },
+        evaluatedView: null,
       };
     }
 
@@ -2820,17 +3070,43 @@ export class DeterministicCore implements DeterministicCorePort {
       }
     }
 
+    const aggregatedSignals = computeAggregatedSignals(allSignals);
+    const shouldComputeRichAnalytics =
+      options.pluginIds === undefined && options.instances === undefined;
+    const includeClimate =
+      options.includeClimate ?? (!options.persistOverlays && shouldComputeRichAnalytics);
+    const richAnalytics = shouldComputeRichAnalytics
+      ? await this.computeLiveSunkenAnalytics({
+          view,
+          limitBars,
+          activeTfRegimePoints: seriesByPlugin["indicator.market-regime"],
+          includeClimate,
+        })
+      : null;
+
     return {
-      instrumentId,
-      timeframe,
-      cutoffTs,
-      seriesByPlugin,
-      seriesMetaByPlugin,
-      instances,
-      seriesByInstance,
-      seriesMetaByInstance,
-      overlays: allOverlays,
-      signals: allSignals,
+      projection: {
+        instrumentId,
+        timeframe,
+        cutoffTs,
+        seriesByPlugin,
+        seriesMetaByPlugin,
+        instances,
+        seriesByInstance,
+        seriesMetaByInstance,
+        overlays: allOverlays,
+        signals: allSignals,
+        aggregatedSignals,
+        ...(richAnalytics
+          ? {
+              ...(richAnalytics.climateSummary
+                ? { climateSummary: richAnalytics.climateSummary }
+                : {}),
+              marketDataSeries: richAnalytics.marketDataSeries,
+            }
+          : {}),
+      },
+      evaluatedView: view,
     };
   }
 
@@ -2971,11 +3247,12 @@ export class DeterministicCore implements DeterministicCorePort {
     });
 
     let projection: ChartStateProjection | null = null;
+    let evaluatedView: PointInTimeView | null = null;
     if (
       tick.isBarClosed &&
       (!localOnlyEval || this.shouldComputeChartStateForStream(tick))
     ) {
-      projection = await this.computeChartStateInternal(
+      const computed = await this.computeChartStateWithView(
         tick.instrumentId,
         tick.timeframe,
         tick.tsAvailable,
@@ -2985,10 +3262,12 @@ export class DeterministicCore implements DeterministicCorePort {
           ...(localOnlyEval ? { localOnly: true } : {}),
         },
       );
+      projection = computed.projection;
+      evaluatedView = computed.evaluatedView;
     }
 
-    const triggered = await this.evaluateAlertsForTick(tick, projection);
-    await this.evaluateWatchlistAlertsForTick(tick, projection, localOnlyEval);
+    const triggered = await this.evaluateAlertsForTick(tick, projection, evaluatedView);
+    await this.evaluateWatchlistAlertsForTick(tick, projection, evaluatedView);
     const isFreshOrEqual = prevCloseTs === undefined || tick.tsEvent >= prevCloseTs;
     if (this.executionEngine && isFreshOrEqual) {
       const currentFinest = this.executionTickTimeframeByInstrument.get(tick.instrumentId);
@@ -3029,6 +3308,7 @@ export class DeterministicCore implements DeterministicCorePort {
   private async evaluateAlertsForTick(
     tick: MarketTickEvent,
     projection: ChartStateProjection | null,
+    mainEvaluatedView: PointInTimeView | null,
   ): Promise<readonly AlertTriggerEvent[]> {
     const rules = this.store
       .listAlertRules(tick.instrumentId)
@@ -3123,9 +3403,9 @@ export class DeterministicCore implements DeterministicCorePort {
           .filter((pid) => pid.length > 0 && !computedPluginIds.has(pid)),
       ),
     ];
-    const extraSignalProjection =
+    const extraSignalResult =
       missingSignalPluginIds.length > 0
-        ? await this.computeChartStateInternal(
+        ? await this.computeChartStateWithView(
             tick.instrumentId,
             tick.timeframe,
             tick.tsAvailable,
@@ -3136,6 +3416,9 @@ export class DeterministicCore implements DeterministicCorePort {
             },
           )
         : null;
+    const extraSignalProjection = extraSignalResult?.projection ?? null;
+    const extraEvaluatedView = extraSignalResult?.evaluatedView ?? null;
+    const extraSignalPluginIdSet = new Set(missingSignalPluginIds);
     const combinedSignals: readonly EmittedPluginSignal[] = extraSignalProjection
       ? [...(projection?.signals ?? []), ...extraSignalProjection.signals]
       : (projection?.signals ?? []);
@@ -3221,60 +3504,82 @@ export class DeterministicCore implements DeterministicCorePort {
           ...extraSignalEntries,
         ]);
       }
+      const freezeView =
+        indicatorMatch?.evaluatedView ??
+        (match.pluginId !== undefined && extraSignalPluginIdSet.has(match.pluginId)
+          ? extraEvaluatedView
+          : mainEvaluatedView);
       const snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
         {
           instrumentId: tick.instrumentId,
           timeframe: tick.timeframe,
           cutoffTs: tick.tsAvailable,
-          limitBars: this.defaultLimitBars,
-          includeDerivatives: true,
+          limitBars:
+            freezeView && freezeView.bars.length > 0
+              ? freezeView.bars.length
+              : this.defaultLimitBars,
+          includeDerivatives:
+            freezeView !== null
+              ? freezeView.derivatives.length > 0 ||
+                this.conditionRequiresDerivatives(rule.condition, tick.timeframe)
+              : true,
+          ...(freezeView ? { strictCutoff: true } : {}),
         },
         "ALERT_TRIGGER",
-        { pluginContext },
+        {
+          pluginContext,
+          ...(freezeView ? { evaluatedView: freezeView } : {}),
+          ...(freezeView?.extraTimeframeBars
+            ? { extraTimeframeBars: freezeView.extraTimeframeBars }
+            : {}),
+        },
       );
 
-      const triggerEvent = this.store.recordAlertTrigger({
-        triggerId: `trig-${randomUUID()}`,
+      if (this.isClosed || this.healthReader.getInstrumentHealth(tick.instrumentId).pauseAlerts) {
+        continue;
+      }
+      const deactivateOnTrigger = resolveAlertTriggerOnce(rule);
+      const commitTs = this.now();
+      const commitResult = this.store.commitAlertTriggerIfActive({
         alertId: rule.alertId,
-        instrumentId: tick.instrumentId,
-        timeframe: tick.timeframe,
-        snapshotId: snapshot.snapshotId,
-        triggerPrice: match.triggerPrice ?? assertDecimalStr(tick.bar.close),
-        tsTriggered: tick.tsAvailable,
-        message: match.message,
-        triggerBar: tick.bar,
-        ...(prevClose !== undefined ? { prevClose } : {}),
-        ...(match.overlayId ? { overlayId: match.overlayId } : {}),
-        ...(match.pluginId ? { pluginId: match.pluginId } : {}),
+        expectedUpdatedTs: rule.updatedTs,
+        trigger: {
+          triggerId: `trig-${randomUUID()}`,
+          alertId: rule.alertId,
+          instrumentId: tick.instrumentId,
+          timeframe: tick.timeframe,
+          snapshotId: snapshot.snapshotId,
+          triggerPrice: match.triggerPrice ?? assertDecimalStr(tick.bar.close),
+          tsTriggered: tick.tsAvailable,
+          message: match.message,
+          triggerBar: tick.bar,
+          ...(prevClose !== undefined ? { prevClose } : {}),
+          ...(match.overlayId ? { overlayId: match.overlayId } : {}),
+          ...(match.pluginId ? { pluginId: match.pluginId } : {}),
+        },
+        deactivateOnTrigger,
+        deactivatedTs: commitTs,
       });
+      if (!commitResult.committed || !commitResult.trigger) {
+        continue;
+      }
 
+      const triggerEvent = commitResult.trigger;
       this.lastTriggerTsByAlert.set(rule.alertId, tick.tsAvailable);
       triggered.push(triggerEvent);
 
-      if (resolveAlertTriggerOnce(rule)) {
-        const latestRule = this.store.getAlertRule(rule.alertId);
-        if (
-          latestRule &&
-          latestRule.updatedTs === rule.updatedTs &&
-          resolveAlertStatus(latestRule) === "active"
-        ) {
-          const deactivated = this.store.setAlertRuleStatus(
-            rule.alertId,
-            "deactivated",
-            this.now(),
-          );
-          this.eventStreamImpl.emit({
-            type: "alert.updated",
-            tsUtc: this.now(),
-            alert: deactivated,
-          });
-          shouldRefreshStreams = true;
-        }
+      if (commitResult.deactivatedRule) {
+        this.eventStreamImpl.emit({
+          type: "alert.updated",
+          tsUtc: commitTs,
+          alert: commitResult.deactivatedRule,
+        });
+        shouldRefreshStreams = true;
       }
 
       this.eventStreamImpl.emit({
         type: "alert.triggered",
-        tsUtc: this.now(),
+        tsUtc: commitTs,
         trigger: triggerEvent,
       });
     }
@@ -3289,7 +3594,7 @@ export class DeterministicCore implements DeterministicCorePort {
   private async evaluateWatchlistAlertsForTick(
     tick: MarketTickEvent,
     projection: ChartStateProjection | null,
-    _isSynthesized = false,
+    mainEvaluatedView: PointInTimeView | null,
   ): Promise<void> {
     const rules =
       this.activeWatchlistAlertsByStreamKey.get(`${tick.timeframe}|${tick.instrumentId}`) ?? [];
@@ -3351,9 +3656,9 @@ export class DeterministicCore implements DeterministicCorePort {
           .filter((pid) => pid.length > 0 && !computedPluginIds.has(pid)),
       ),
     ];
-    const extraSignalProjection =
+    const extraSignalResult =
       missingSignalPluginIds.length > 0
-        ? await this.computeChartStateInternal(
+        ? await this.computeChartStateWithView(
             tick.instrumentId,
             tick.timeframe,
             tick.tsAvailable,
@@ -3365,6 +3670,9 @@ export class DeterministicCore implements DeterministicCorePort {
             },
           )
         : null;
+    const extraSignalProjection = extraSignalResult?.projection ?? null;
+    const extraEvaluatedView = extraSignalResult?.evaluatedView ?? null;
+    const extraSignalPluginIdSet = new Set(missingSignalPluginIds);
     const combinedSignals: readonly EmittedPluginSignal[] = extraSignalProjection
       ? [...(projection?.signals ?? []), ...extraSignalProjection.signals]
       : (projection?.signals ?? []);
@@ -3451,6 +3759,11 @@ export class DeterministicCore implements DeterministicCorePort {
         ]);
       }
 
+      const freezeView =
+        indicatorMatch?.evaluatedView ??
+        (match.pluginId !== undefined && extraSignalPluginIdSet.has(match.pluginId)
+          ? extraEvaluatedView
+          : mainEvaluatedView);
       let snapshot: EvidenceSnapshot;
       try {
         snapshot = await this.dataFoundation.freezeEvidenceSnapshot(
@@ -3458,12 +3771,26 @@ export class DeterministicCore implements DeterministicCorePort {
             instrumentId: tick.instrumentId,
             timeframe: tick.timeframe,
             cutoffTs: tick.tsAvailable,
-            limitBars: Math.min(this.defaultLimitBars, 300),
-            includeDerivatives: this.conditionRequiresDerivatives(rule.condition, tick.timeframe),
+            limitBars:
+              freezeView && freezeView.bars.length > 0
+                ? freezeView.bars.length
+                : Math.min(this.defaultLimitBars, 300),
+            includeDerivatives:
+              freezeView !== null
+                ? freezeView.derivatives.length > 0 ||
+                  this.conditionRequiresDerivatives(rule.condition, tick.timeframe)
+                : this.conditionRequiresDerivatives(rule.condition, tick.timeframe),
+            ...(freezeView ? { strictCutoff: true } : {}),
             localOnly: true,
           },
           "ALERT_TRIGGER",
-          { pluginContext },
+          {
+            pluginContext,
+            ...(freezeView ? { evaluatedView: freezeView } : {}),
+            ...(freezeView?.extraTimeframeBars
+              ? { extraTimeframeBars: freezeView.extraTimeframeBars }
+              : {}),
+          },
         );
       } catch {
         this.watchlistAlertAggregator.cancelReservation(reservation);

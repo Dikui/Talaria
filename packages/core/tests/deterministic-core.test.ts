@@ -1759,10 +1759,19 @@ describe("DeterministicCore", () => {
     });
 
     await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
-    expect(recordedCalls).toHaveLength(1);
-    expect(recordedCalls[0]).toMatchObject({
+    const primaryCalls = recordedCalls.filter((c) => !c.localOnly);
+    expect(primaryCalls).toHaveLength(1);
+    expect(primaryCalls[0]).toMatchObject({
       includeDerivatives: false,
     });
+    const passiveClimateCalls = recordedCalls.filter((c) => c.localOnly);
+    for (const call of passiveClimateCalls) {
+      expect(call).toMatchObject({
+        localOnly: true,
+        strictCutoff: true,
+        includeDerivatives: false,
+      });
+    }
 
     core.close();
   });
@@ -2170,7 +2179,7 @@ describe("DeterministicCore", () => {
 
     const enabledState = await core.computeChartState(b0.instrumentId, b0.timeframe, b0.tsAvailable);
     expect(enabledState.overlays).toHaveLength(1);
-    expect(recordedCalls).toHaveLength(1);
+    expect(recordedCalls.filter((c) => !c.localOnly)).toHaveLength(1);
     expect(core.collectPluginContext()).toEqual([
       {
         pluginId: "structure.unconfigured-default",

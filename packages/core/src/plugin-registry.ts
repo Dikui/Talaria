@@ -10,8 +10,6 @@ import {
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  PLUGIN_SIGNAL_DIRECTIONS,
-  TIMEFRAMES,
   assertDecimalStr,
   cmpDec,
   type PluginOrigin,
@@ -29,6 +27,9 @@ import {
 import {
   loadPluginFromTypeScriptSource,
   runStaticPurityChecks,
+  validateDataRequirements,
+  validateSeriesSchema,
+  validateSignalsSchema,
 } from "./plugin-validator.js";
 
 export const USER_PLUGIN_META_FILE = ".talaria-plugin-meta.json" as const;
@@ -74,50 +75,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isValidSignalsSchema(candidate: unknown): boolean {
-  if (!isPlainObject(candidate)) {
-    return false;
-  }
-  for (const [signalName, spec] of Object.entries(candidate)) {
-    if (signalName.trim().length === 0 || !isPlainObject(spec)) {
-      return false;
-    }
-    if (typeof spec.label !== "string" || spec.label.trim().length === 0) {
-      return false;
-    }
-    if (
-      typeof spec.direction !== "string" ||
-      !(PLUGIN_SIGNAL_DIRECTIONS as readonly string[]).includes(spec.direction)
-    ) {
-      return false;
-    }
-    if (
-      spec.description !== undefined &&
-      (typeof spec.description !== "string" || spec.description.trim().length === 0)
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isValidDataRequirements(candidate: unknown): boolean {
-  if (!isPlainObject(candidate)) {
-    return false;
-  }
-  if (candidate.extraTimeframes !== undefined) {
-    if (!Array.isArray(candidate.extraTimeframes)) {
-      return false;
-    }
-    for (const tf of candidate.extraTimeframes) {
-      if (typeof tf !== "string" || !(TIMEFRAMES as readonly string[]).includes(tf)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 function isTalariaPlugin(candidate: unknown): candidate is TalariaPlugin<Record<string, unknown>, PluginComputedResult> {
   if (!isPlainObject(candidate)) {
     return false;
@@ -152,10 +109,13 @@ function isTalariaPlugin(candidate: unknown): candidate is TalariaPlugin<Record<
   ) {
     return false;
   }
-  if (manifest.signalsSchema !== undefined && !isValidSignalsSchema(manifest.signalsSchema)) {
+  if (validateSeriesSchema(manifest.seriesSchema).length > 0) {
     return false;
   }
-  if (manifest.dataRequirements !== undefined && !isValidDataRequirements(manifest.dataRequirements)) {
+  if (validateSignalsSchema(manifest.signalsSchema).length > 0) {
+    return false;
+  }
+  if (validateDataRequirements(manifest.dataRequirements).length > 0) {
     return false;
   }
   return true;

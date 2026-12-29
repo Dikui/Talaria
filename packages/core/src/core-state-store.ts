@@ -1780,6 +1780,52 @@ export class CoreStateStore {
     return parsed;
   }
 
+  /**
+   * Atomically re-checks rule active status and version (`updatedTs`), records the trigger event,
+   * and deactivates `triggerOnce` rules inside a single SQLite transaction.
+   */
+  commitAlertTriggerIfActive(params: {
+    readonly alertId: string;
+    readonly expectedUpdatedTs: number;
+    readonly trigger: AlertTriggerEvent;
+    readonly deactivateOnTrigger: boolean;
+    readonly deactivatedTs: number;
+  }): {
+    readonly committed: boolean;
+    readonly trigger?: AlertTriggerEvent;
+    readonly deactivatedRule?: AlertRule;
+  } {
+    return this.runInTransaction(() => {
+      const latestRule = this.getAlertRule(params.alertId);
+      if (
+        !latestRule ||
+        latestRule.updatedTs !== params.expectedUpdatedTs ||
+        resolveAlertStatus(latestRule) !== "active" ||
+        !latestRule.enabled
+      ) {
+        return { committed: false };
+      }
+      const committedTrigger = this.recordAlertTrigger(params.trigger);
+      if (!params.deactivateOnTrigger) {
+        return { committed: true, trigger: committedTrigger };
+      }
+      const existingSource = resolveAlertSource(latestRule);
+      const deactivated = AlertRuleSchema.parse({
+        ...latestRule,
+        source: existingSource,
+        status: "deactivated",
+        enabled: false,
+        updatedTs: params.deactivatedTs,
+      });
+      this.writeAlertRuleRow(deactivated, existingSource, "deactivated");
+      return {
+        committed: true,
+        trigger: committedTrigger,
+        deactivatedRule: deactivated,
+      };
+    });
+  }
+
   getLatestTriggerTsByAlert(): Map<string, number> {
     const rows = this.db
       .prepare(

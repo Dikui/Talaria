@@ -466,6 +466,7 @@ describe("Phase 2C: Encrypted Vault, Binance/OKX Protocol Adapters, Outbox & Fai
       eventStream: stream,
       instrumentCatalog: makeCatalog([inst]),
       initialMode: "ANALYSIS_ONLY",
+      allowLiveTrading: true,
       now: () => 1_700_000_020_000,
       healthReader: NOOP_HEALTH_READER,
       defaultSubAccount: createDefaultSubAccountConfig("live-bn-eng", 1_700_000_000_000, {

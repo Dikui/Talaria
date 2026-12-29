@@ -243,6 +243,7 @@ describe("ExecutionEngine + PaperExecutionAdapter lifecycle & restart safety", (
       ledgerDbPath: dbPath,
       instrumentCatalog: makeCatalog(),
       initialMode: "ACTIVE",
+      allowLiveTrading: true,
       now: () => clock,
       healthReader: NOOP_HEALTH_READER,
       defaultSubAccount: createDefaultSubAccountConfig("paper-draft", clock),

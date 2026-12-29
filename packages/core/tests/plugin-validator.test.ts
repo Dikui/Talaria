@@ -45,7 +45,7 @@ export const plugin: TalariaPlugin<{ multiplier?: DecimalStr }> = {
 `;
 
 describe("validateUserPluginSource", () => {
-  it("passes all 20 built-in plugins through all 3 validation gates", async () => {
+  it("passes all 21 built-in plugins through all 3 validation gates", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const pluginsRoot = path.resolve(here, "../../../plugins");
     const entryFiles: string[] = [];
@@ -61,7 +61,7 @@ describe("validateUserPluginSource", () => {
       }
     }
 
-    expect(entryFiles).toHaveLength(20);
+    expect(entryFiles).toHaveLength(21);
     for (const file of entryFiles) {
       const source = readFileSync(file, "utf8");
       const report = await validateUserPluginSource(source);
@@ -206,6 +206,35 @@ export const plugin = {
     expect(report.gates.sampleRun).toBe("fail");
     expect(report.gates.pitLookahead).toBe("skipped");
     expect(report.diagnostics[0]?.code).toBe("EXECUTION_TIMEOUT");
+  });
+
+  it("Gate 2: rejects emitted signals when manifest.signalsSchema is undefined", async () => {
+    const source = `
+      import { assertDecimalStr } from "@talaria/types";
+      export const plugin = {
+        manifest: {
+          id: "signal.missing-schema",
+          version: "0.1.0",
+          kind: "signal",
+          displayName: "Missing Signal Schema",
+          paramsSchema: {},
+        },
+        compute(ctx) {
+          const bar = ctx.bars[ctx.bars.length - 1];
+          return {
+            signals: bar ? [{
+              signalName: "undeclared_sig",
+              tsEvent: bar.tsEvent,
+              price: assertDecimalStr(bar.close),
+              direction: "bullish",
+            }] : [],
+          };
+        },
+      };
+    `;
+    const report = await validateUserPluginSource(source);
+    expect(report.valid).toBe(false);
+    expect(report.diagnostics.some((d) => d.code === "UNDECLARED_SIGNAL_NAME")).toBe(true);
   });
 
   it("Gate 3: rejects future-bar repainting and stateful lookahead leaks", async () => {

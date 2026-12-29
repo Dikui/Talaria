@@ -46,6 +46,8 @@ export interface TalariaDaemonOptions {
   readonly port?: number;
   readonly demoFixtures?: boolean;
   readonly live?: boolean;
+  /** When false (default), execution engine rejects live sub-accounts and downgrades live-capable ACTIVE mode. */
+  readonly allowLiveTrading?: boolean;
   readonly fixturePayload?: FixtureFeedPayload;
   readonly fixtureFilePath?: string;
   readonly marketFeed?: MarketFeed;
@@ -303,6 +305,7 @@ export async function startTalariaDaemon(
     enableMarketScanner: true,
     execution: {
       enabled: true,
+      allowLiveTrading: options.allowLiveTrading === true,
       ledgerDbPath: path.join(dataDir, "execution_ledger.sqlite"),
     },
     now,

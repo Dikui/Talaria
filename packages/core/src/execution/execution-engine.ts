@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   AUTONOMOUS_INTERVENTION_KINDS,
   ApprovedExecutionPlanSchema,
@@ -19,6 +19,7 @@ import {
   type ExecutionSeam,
   type HealthReader,
   type HealthReporter,
+  type IndependentMarketQuote,
   type Instrument,
   type InstrumentCatalog,
   type LedgerTransfer,
@@ -85,13 +86,27 @@ export interface ExecutionEngineOptions {
   readonly paperAdapter?: PaperExecutionAdapter;
   readonly liveAdapters?: ReadonlyMap<string, ExecutionVenuePort>;
   readonly reentrancyEnqueue?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /**
+   * When false (default), live sub-accounts cannot be created/activated and any persisted
+   * live-capable ACTIVE mode is downgraded to ANALYSIS_ONLY on startup.
+   */
+  readonly allowLiveTrading?: boolean;
 }
 
 const HUMAN_ACTOR_PATTERN = /^human(?:[:_-]|$)/i;
 
-function makeClientOrderId(prefix: string): string {
-  const raw = `${prefix}${randomUUID().replaceAll("-", "")}`;
-  return raw.slice(0, 28);
+export function makeClientOrderId(
+  prefix: string,
+  roundId: string,
+  purpose: string,
+  legSeq: number,
+): string {
+  const cleanPrefix = prefix.replace(/[^a-zA-Z0-9]/g, "").toLowerCase().slice(0, 6) || "tal";
+  const digest = createHash("sha256")
+    .update(`${cleanPrefix}:${roundId}:${purpose}:${legSeq}`)
+    .digest("hex")
+    .slice(0, Math.max(8, 28 - cleanPrefix.length));
+  return `${cleanPrefix}${digest}`;
 }
 
 function isFundingSettlementRecord(record: DerivativeRecord): boolean {
@@ -119,8 +134,13 @@ export class ExecutionEngine implements ExecutionSeam {
   ) => void;
   private readonly healthReporter: HealthReporter;
   private readonly healthReader: HealthReader;
-  private readonly latestPriceByInstrument = new Map<string, DecimalStr>();
-  private readonly latestMarkByInstrument = new Map<string, DecimalStr>();
+  private readonly allowLiveTrading: boolean;
+  /** Cold-start fallback prices (entryAvgPrice / plan entryPrice) used solely for valuation. */
+  private readonly valuationFallbackByInstrument = new Map<string, DecimalStr>();
+  /** Independent live quotes populated strictly by market bar closes/ticks. */
+  private readonly latestBarQuoteByInstrument = new Map<string, IndependentMarketQuote>();
+  /** Independent live quotes populated strictly by mark_price derivative events. */
+  private readonly latestMarkQuoteByInstrument = new Map<string, IndependentMarketQuote>();
   private readonly latestPredictedFundingByInstrument = new Map<
     string,
     { readonly value: DecimalStr; readonly nextFundingTs: number }
@@ -132,6 +152,7 @@ export class ExecutionEngine implements ExecutionSeam {
   private readonly scriptDailyCount = new Map<string, number>();
   private queueTail: Promise<void> = Promise.resolve();
   private currentMode: SystemTradingMode;
+  private modeEpoch = 0;
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
   private reconcileHandler?: (subAccountId: string, trigger: ReconciliationReport["trigger"]) => Promise<ReconciliationReport>;
 
@@ -146,6 +167,7 @@ export class ExecutionEngine implements ExecutionSeam {
     this.onModeChange = options.onModeChange;
     this.healthReporter = options.healthReporter ?? NOOP_HEALTH_REPORTER;
     this.healthReader = options.healthReader ?? NOOP_HEALTH_READER;
+    this.allowLiveTrading = options.allowLiveTrading === true;
     this.paperAdapter = options.paperAdapter ?? new PaperExecutionAdapter("paper");
     this.outbox = new ExecutionOutbox(this.ledger, this.now);
     this.reconciliationEngine = new ReconciliationEngine({
@@ -164,6 +186,12 @@ export class ExecutionEngine implements ExecutionSeam {
       }
     }
 
+    if (options.defaultSubAccount?.mode === "live" && !this.allowLiveTrading) {
+      throw new Error(
+        `LIVE_TRADING_DISABLED: defaultSubAccount '${options.defaultSubAccount.subAccountId}' cannot use mode 'live' when allowLiveTrading is false`,
+      );
+    }
+
     const defaultSub =
       options.defaultSubAccount ??
       createDefaultSubAccountConfig("paper-default", this.now(), {
@@ -172,6 +200,27 @@ export class ExecutionEngine implements ExecutionSeam {
       });
     this.ledger.ensureSubAccount(defaultSub);
     this.hydratePaperAdapterFromLedger();
+
+    if (!this.allowLiveTrading && this.currentMode === "ACTIVE") {
+      const activeLiveSubs = this.ledger
+        .listSubAccounts()
+        .filter((sub) => sub.active && sub.mode === "live");
+      if (activeLiveSubs.length > 0 || this.liveAdapters.size > 0) {
+        const reason =
+          activeLiveSubs.length > 0
+            ? `Downgraded ACTIVE to ANALYSIS_ONLY on startup: allowLiveTrading is false while live sub-account(s) [${activeLiveSubs.map((s) => s.subAccountId).join(", ")}] are active`
+            : "Downgraded ACTIVE to ANALYSIS_ONLY on startup: allowLiveTrading is false while live venue adapter(s) are registered";
+        this.transitionMode("ANALYSIS_ONLY", "system-startup", reason);
+        this.healthReporter.reportAnomaly({
+          code: "LIVE_TRADING_DISABLED_DOWNGRADE",
+          category: "gateway",
+          severity: "warn",
+          sourceLayer: "core",
+          message: reason,
+          ts: this.now(),
+        });
+      }
+    }
   }
 
   get mode(): SystemTradingMode {
@@ -219,7 +268,7 @@ export class ExecutionEngine implements ExecutionSeam {
     this.reconcileTimer = setInterval(() => {
       void this.sweepExpiredPendingReserves(this.now()).catch(() => {});
       for (const sub of this.ledger.listSubAccounts()) {
-        if (sub.active && sub.mode === "live") {
+        if (this.allowLiveTrading && sub.active && sub.mode === "live") {
           void this.reconcileWithVenue(sub.subAccountId, "periodic").catch(() => {});
         }
       }
@@ -301,9 +350,9 @@ export class ExecutionEngine implements ExecutionSeam {
       }
       if (
         dec(round.entryAvgPrice).gt("0") &&
-        !this.latestPriceByInstrument.has(round.instrumentId)
+        !this.valuationFallbackByInstrument.has(round.instrumentId)
       ) {
-        this.latestPriceByInstrument.set(round.instrumentId, round.entryAvgPrice);
+        this.valuationFallbackByInstrument.set(round.instrumentId, round.entryAvgPrice);
         this.paperAdapter.updateMarketPrice(round.instrumentId, round.entryAvgPrice);
       }
     }
@@ -325,6 +374,7 @@ export class ExecutionEngine implements ExecutionSeam {
       actorId,
     });
     this.currentMode = nextMode;
+    this.modeEpoch += 1;
     this.eventStream.emit({
       type: "system.mode_changed",
       tsUtc,
@@ -357,9 +407,15 @@ export class ExecutionEngine implements ExecutionSeam {
     if (this.currentMode === "LATCHED_STOP" && nextMode !== "LATCHED_STOP") {
       throw new Error("LATCHED_STOP_ACTIVE: call releaseLatchingStop before leaving LATCHED_STOP");
     }
+    const startEpoch = this.modeEpoch;
     if (nextMode === "ACTIVE") {
       for (const sub of this.ledger.listSubAccounts()) {
         if (sub.active && sub.mode === "live") {
+          if (!this.allowLiveTrading) {
+            throw new Error(
+              `LIVE_TRADING_DISABLED: cannot enter ACTIVE while live sub-account '${sub.subAccountId}' is active (allowLiveTrading=false)`,
+            );
+          }
           const report = await this.reconcileWithVenue(sub.subAccountId, "startup");
           if (report.status === "FAILED_CLOSED" || report.status === "DISCREPANCY_LATCHED") {
             throw new Error(
@@ -367,6 +423,16 @@ export class ExecutionEngine implements ExecutionSeam {
             );
           }
         }
+      }
+      if (this.currentMode === "LATCHED_STOP") {
+        throw new Error(
+          "LATCHED_STOP_ACTIVE: trading mode latched during startup reconciliation",
+        );
+      }
+      if (this.modeEpoch !== startEpoch) {
+        throw new Error(
+          `MODE_TRANSITION_RACE: trading mode changed during startup reconciliation (epoch ${startEpoch} -> ${this.modeEpoch}, current=${this.currentMode})`,
+        );
       }
     }
     return this.transitionMode(nextMode, actorId, reason);
@@ -429,6 +495,53 @@ export class ExecutionEngine implements ExecutionSeam {
     return { status: "IGNORED_ANALYSIS_ONLY" };
   }
 
+  private resolveValuationPrice(instrumentId: string, fallback: DecimalStr): DecimalStr {
+    return (
+      this.latestMarkQuoteByInstrument.get(instrumentId)?.price ??
+      this.latestBarQuoteByInstrument.get(instrumentId)?.price ??
+      this.valuationFallbackByInstrument.get(instrumentId) ??
+      fallback
+    );
+  }
+
+  private nextLegSeq(roundId: string, purpose: ExecutionOrder["purpose"]): number {
+    return this.ledger.listOrders({ roundId }).filter((o) => o.purpose === purpose).length;
+  }
+
+  private assertNoAmbiguousOutbox(
+    subAccountId: string,
+    roundId: string,
+    purpose: ExecutionOrder["purpose"],
+  ): void {
+    const ambiguous = this.ledger
+      .listOutboxRecords({ subAccountId, statuses: ["DISPATCHED", "UNKNOWN"] })
+      .find((rec) => rec.roundId === roundId && rec.purpose === purpose);
+    if (ambiguous) {
+      throw new Error(
+        `VENUE_ORDER_UNKNOWN: refusing blind resend for ${purpose} on round ${roundId} while outbox ${ambiguous.clientOrderId} is ${ambiguous.status}; reconcile first`,
+      );
+    }
+  }
+
+  private reportLiveUnknownOrder(
+    subAccount: SubAccountConfig,
+    instrumentId: string,
+    clientOrderId: string,
+    purpose: string,
+    tsUtc: number,
+  ): void {
+    this.healthReporter.reportAnomaly({
+      code: "LIVE_ORDER_UNKNOWN",
+      category: "network",
+      severity: "error",
+      sourceLayer: "core",
+      venue: subAccount.venue,
+      instrumentId,
+      message: `${purpose} order ${clientOrderId} returned ambiguous UNKNOWN state; pending reconciliation`,
+      ts: tsUtc,
+    });
+  }
+
   private computeActiveRoundsUnrealizedAndNotional(activeRounds: readonly PositionRound[]): {
     readonly unrealized: ReturnType<typeof dec>;
     readonly notional: ReturnType<typeof dec>;
@@ -438,10 +551,7 @@ export class ExecutionEngine implements ExecutionSeam {
     for (const r of activeRounds) {
       const q = dec(r.currentQty);
       if (q.gt("0")) {
-        const px =
-          this.latestMarkByInstrument.get(r.instrumentId) ??
-          this.latestPriceByInstrument.get(r.instrumentId) ??
-          r.entryAvgPrice;
+        const px = this.resolveValuationPrice(r.instrumentId, r.entryAvgPrice);
         unrealized = unrealized.plus(
           dec(
             calculateUnrealizedPnl({
@@ -521,10 +631,19 @@ export class ExecutionEngine implements ExecutionSeam {
           steps: [],
         };
       }
+      if (!this.allowLiveTrading && subAccount.mode === "live") {
+        return {
+          status: "DENY",
+          code: "LIVE_TRADING_DISABLED",
+          reason: `Live trading is disabled (allowLiveTrading=false) for sub-account '${subAccount.subAccountId}'`,
+          steps: [],
+        };
+      }
       const instrument = this.resolveInstrument(parsedPlan.instrumentId);
       const marketPrice =
         candidate.marketPrice ??
-        this.latestPriceByInstrument.get(parsedPlan.instrumentId) ??
+        this.getLatestIndependentQuote(parsedPlan.instrumentId)?.price ??
+        this.valuationFallbackByInstrument.get(parsedPlan.instrumentId) ??
         parsedPlan.entryPrice;
       if (!marketPrice) {
         return {
@@ -536,10 +655,13 @@ export class ExecutionEngine implements ExecutionSeam {
       }
       const markPrice =
         candidate.markPrice ??
-        this.latestMarkByInstrument.get(parsedPlan.instrumentId) ??
+        this.latestMarkQuoteByInstrument.get(parsedPlan.instrumentId)?.price ??
         marketPrice;
-      if (!this.latestPriceByInstrument.has(parsedPlan.instrumentId)) {
-        this.latestPriceByInstrument.set(parsedPlan.instrumentId, marketPrice);
+      if (
+        !this.getLatestIndependentQuote(parsedPlan.instrumentId) &&
+        !this.valuationFallbackByInstrument.has(parsedPlan.instrumentId)
+      ) {
+        this.valuationFallbackByInstrument.set(parsedPlan.instrumentId, marketPrice);
         this.paperAdapter.updateMarketPrice(parsedPlan.instrumentId, marketPrice);
       }
       const nowTs = this.now();
@@ -581,9 +703,12 @@ export class ExecutionEngine implements ExecutionSeam {
         principal === "EXTERNAL_AGENT"
           ? this.ledger.countEntryOrdersSince(subAccount.subAccountId, hourAgoTs)
           : undefined;
-      const markPricesByInstrument = new Map<string, DecimalStr>(this.latestPriceByInstrument);
-      for (const [instId, mPx] of this.latestMarkByInstrument) {
-        markPricesByInstrument.set(instId, mPx);
+      const markPricesByInstrument = new Map<string, DecimalStr>(this.valuationFallbackByInstrument);
+      for (const [instId, quote] of this.latestBarQuoteByInstrument) {
+        markPricesByInstrument.set(instId, quote.price);
+      }
+      for (const [instId, quote] of this.latestMarkQuoteByInstrument) {
+        markPricesByInstrument.set(instId, quote.price);
       }
       markPricesByInstrument.set(parsedPlan.instrumentId, markPrice);
 
@@ -833,6 +958,11 @@ export class ExecutionEngine implements ExecutionSeam {
             throw new Error(`Unknown subAccountId: ${plan.subAccountId}`);
           }
           subAccount = foundSubAccount;
+          if (!this.allowLiveTrading && subAccount.mode === "live") {
+            throw new Error(
+              `LIVE_TRADING_DISABLED: live execution is disabled (allowLiveTrading=false) for sub-account '${subAccount.subAccountId}'`,
+            );
+          }
           instrument = this.resolveInstrument(plan.instrumentId);
           const adapter = this.getVenueAdapter(subAccount);
 
@@ -840,7 +970,16 @@ export class ExecutionEngine implements ExecutionSeam {
             throw new Error(`EXECUTION_BLOCKED_MODE: system mode is ${this.currentMode}`);
           }
 
-          const clientOrderId = makeClientOrderId("tal");
+          const entryPurpose: ExecutionOrder["purpose"] = plan.isAddOn ? "ADD_ON" : "ENTRY";
+          if (adapter.isLive) {
+            this.assertNoAmbiguousOutbox(subAccount.subAccountId, plan.roundId, entryPurpose);
+          }
+          const clientOrderId = makeClientOrderId(
+            "tal",
+            plan.roundId,
+            entryPurpose,
+            this.nextLegSeq(plan.roundId, entryPurpose),
+          );
           const preExistingRound = plan.isAddOn ? this.ledger.getRound(plan.roundId) : null;
           if (preExistingRound && !this.hasConfirmedProtection(preExistingRound)) {
             throw new Error("ADD_ON_STOP_UNCONFIRMED: current position protection is unconfirmed");
@@ -1103,30 +1242,92 @@ export class ExecutionEngine implements ExecutionSeam {
     tsUtc: number,
   ): Promise<void> {
     const adapter = this.getVenueAdapter(subAccount);
+    if (adapter.isLive) {
+      this.assertNoAmbiguousOutbox(subAccount.subAccountId, round.roundId, "HARD_STOP");
+    }
     const activeOrders = this.ledger.listOrders({ roundId: round.roundId, activeOnly: true });
     const existingStop = activeOrders.find((o) => o.purpose === "HARD_STOP");
     const stopSide = round.direction === "long" ? "SELL" : "BUY";
-    const newClientOrderId = makeClientOrderId("sl");
+    const newClientOrderId = makeClientOrderId(
+      "sl",
+      round.roundId,
+      "HARD_STOP",
+      this.nextLegSeq(round.roundId, "HARD_STOP"),
+    );
 
-    const ack = await adapter.replaceStopOrder({
+    const stopOrderReq: VenueSubmitOrderRequest = {
       subAccountId: subAccount.subAccountId,
       roundId: round.roundId,
       instrument,
-      ...(existingStop ? { oldClientOrderId: existingStop.clientOrderId, oldAlgoOrderId: existingStop.algoOrderId } : {}),
-      newClientOrderId,
+      clientOrderId: newClientOrderId,
       side: stopSide,
+      type: "STOP_MARKET",
+      purpose: "HARD_STOP",
       qty: round.currentQty,
       stopPrice: round.stopLossPrice,
+      reduceOnly: true,
+      postOnly: false,
       marginMode: round.marginMode,
       leverage: round.leverage,
       tsUtc,
-    });
+    };
 
-    if (existingStop) {
-      this.ledger.saveOrder({
-        ...existingStop,
-        status: "CANCELLED",
-        updatedTs: tsUtc,
+    let ack: VenueOrderAck;
+    let isAmbiguous = false;
+    if (adapter.isLive) {
+      const dispatch = await this.outbox.dispatchWithUnknownProtection(stopOrderReq, () =>
+        adapter.replaceStopOrder({
+          subAccountId: subAccount.subAccountId,
+          roundId: round.roundId,
+          instrument,
+          ...(existingStop
+            ? {
+                oldClientOrderId: existingStop.clientOrderId,
+                oldAlgoOrderId: existingStop.algoOrderId,
+              }
+            : {}),
+          newClientOrderId,
+          side: stopSide,
+          qty: round.currentQty,
+          stopPrice: round.stopLossPrice,
+          marginMode: round.marginMode,
+          leverage: round.leverage,
+          tsUtc,
+        }),
+      );
+      if (dispatch.ambiguous || !dispatch.ack) {
+        isAmbiguous = dispatch.ambiguous;
+        ack = {
+          clientOrderId: newClientOrderId,
+          status: dispatch.ambiguous ? "UNKNOWN" : "REJECTED",
+          filledQty: ZERO_DEC,
+          fee: ZERO_DEC,
+          feeAsset: instrument.quoteAsset,
+          isMaker: false,
+          ...(dispatch.record.lastError ? { rejectReason: dispatch.record.lastError } : {}),
+          tsUtc: this.now(),
+        };
+      } else {
+        ack = dispatch.ack;
+      }
+    } else {
+      ack = await adapter.replaceStopOrder({
+        subAccountId: subAccount.subAccountId,
+        roundId: round.roundId,
+        instrument,
+        ...(existingStop
+          ? {
+              oldClientOrderId: existingStop.clientOrderId,
+              oldAlgoOrderId: existingStop.algoOrderId,
+            }
+          : {}),
+        newClientOrderId,
+        side: stopSide,
+        qty: round.currentQty,
+        stopPrice: round.stopLossPrice,
+        marginMode: round.marginMode,
+        leverage: round.leverage,
+        tsUtc,
       });
     }
 
@@ -1153,24 +1354,54 @@ export class ExecutionEngine implements ExecutionSeam {
       updatedTs: tsUtc,
     };
     this.ledger.saveOrder(stopOrder);
-    const updatedRound: PositionRound = {
-      ...round,
-      venueStopOrderId: ack.algoOrderId ?? ack.exchangeOrderId ?? newClientOrderId,
-    };
-    this.ledger.saveRound(updatedRound, tsUtc);
     this.eventStream.emit({ type: "execution.order_updated", tsUtc, order: stopOrder });
-    this.eventStream.emit({ type: "execution.round_updated", tsUtc, round: updatedRound });
+
+    const replacementFailed =
+      isAmbiguous ||
+      ack.status === "REJECTED" ||
+      ack.status === "CANCELLED" ||
+      ack.status === "EXPIRED" ||
+      ack.status === "UNKNOWN";
+    if (isAmbiguous) {
+      this.reportLiveUnknownOrder(
+        subAccount,
+        round.instrumentId,
+        newClientOrderId,
+        "HARD_STOP",
+        ack.tsUtc,
+      );
+    }
+    if (!replacementFailed) {
+      if (existingStop) {
+        this.ledger.saveOrder({
+          ...existingStop,
+          status: "CANCELLED",
+          updatedTs: tsUtc,
+        });
+      }
+      const updatedRound: PositionRound = {
+        ...round,
+        venueStopOrderId: ack.algoOrderId ?? ack.exchangeOrderId ?? newClientOrderId,
+      };
+      this.ledger.saveRound(updatedRound, tsUtc);
+      this.eventStream.emit({ type: "execution.round_updated", tsUtc, round: updatedRound });
+    }
 
     // Place take-profit orders only if none have ever been placed on this round yet
     const allRoundOrders = this.ledger.listOrders({ roundId: round.roundId });
     const anyTpPlaced = allRoundOrders.some((o) => o.purpose === "TAKE_PROFIT");
     if (!anyTpPlaced && round.takeProfitTargets.length > 0) {
+      if (adapter.isLive) {
+        this.assertNoAmbiguousOutbox(subAccount.subAccountId, round.roundId, "TAKE_PROFIT");
+      }
       const totalQty = dec(round.currentQty);
+      let tpLegSeq = this.nextLegSeq(round.roundId, "TAKE_PROFIT");
       for (const target of round.takeProfitTargets) {
         const tpQty = totalQty.times(dec(target.ratioPct).dividedBy(dec("100")));
         if (tpQty.lte("0")) continue;
-        const tpCid = makeClientOrderId("tp");
-        const tpAck = await adapter.submitOrder({
+        const tpCid = makeClientOrderId("tp", round.roundId, "TAKE_PROFIT", tpLegSeq);
+        tpLegSeq += 1;
+        const tpReq: VenueSubmitOrderRequest = {
           subAccountId: round.subAccountId,
           roundId: round.roundId,
           instrument,
@@ -1185,7 +1416,37 @@ export class ExecutionEngine implements ExecutionSeam {
           marginMode: round.marginMode,
           leverage: round.leverage,
           tsUtc,
-        });
+        };
+        let tpAck: VenueOrderAck;
+        if (adapter.isLive) {
+          const dispatch = await this.outbox.dispatchWithUnknownProtection(tpReq, (req) =>
+            adapter.submitOrder(req),
+          );
+          if (dispatch.ambiguous || !dispatch.ack) {
+            if (dispatch.ambiguous) {
+              this.reportLiveUnknownOrder(
+                subAccount,
+                round.instrumentId,
+                tpCid,
+                "TAKE_PROFIT",
+                this.now(),
+              );
+            }
+            tpAck = {
+              clientOrderId: tpCid,
+              status: dispatch.ambiguous ? "UNKNOWN" : "REJECTED",
+              filledQty: ZERO_DEC,
+              fee: ZERO_DEC,
+              feeAsset: instrument.quoteAsset,
+              isMaker: false,
+              tsUtc: this.now(),
+            };
+          } else {
+            tpAck = dispatch.ack;
+          }
+        } else {
+          tpAck = await adapter.submitOrder(tpReq);
+        }
         const tpOrder: ExecutionOrder = {
           orderId: `ord-${randomUUID()}`,
           clientOrderId: tpCid,
@@ -1229,6 +1490,9 @@ export class ExecutionEngine implements ExecutionSeam {
     }
 
     const adapter = this.getVenueAdapter(subAccount);
+    if (adapter.isLive) {
+      this.assertNoAmbiguousOutbox(subAccount.subAccountId, round.roundId, "TAKE_PROFIT");
+    }
     for (const old of activeTpOrders) {
       await adapter.cancelOrder({
         instrument,
@@ -1245,6 +1509,7 @@ export class ExecutionEngine implements ExecutionSeam {
     const scaleRatio = dec(round.currentQty).dividedBy(preQty);
     let remainingBudget = dec(round.currentQty);
     const stopSide = round.direction === "long" ? "SELL" : "BUY";
+    let tpLegSeq = this.nextLegSeq(round.roundId, "TAKE_PROFIT");
 
     for (const old of activeTpOrders) {
       if (remainingBudget.lte("0")) break;
@@ -1255,8 +1520,9 @@ export class ExecutionEngine implements ExecutionSeam {
       if (scaledQty.lte("0")) continue;
       remainingBudget = remainingBudget.minus(scaledQty);
 
-      const tpCid = makeClientOrderId("tp");
-      const tpAck = await adapter.submitOrder({
+      const tpCid = makeClientOrderId("tp", round.roundId, "TAKE_PROFIT", tpLegSeq);
+      tpLegSeq += 1;
+      const tpReq: VenueSubmitOrderRequest = {
         subAccountId: round.subAccountId,
         roundId: round.roundId,
         instrument,
@@ -1271,7 +1537,37 @@ export class ExecutionEngine implements ExecutionSeam {
         marginMode: round.marginMode,
         leverage: round.leverage,
         tsUtc,
-      });
+      };
+      let tpAck: VenueOrderAck;
+      if (adapter.isLive) {
+        const dispatch = await this.outbox.dispatchWithUnknownProtection(tpReq, (req) =>
+          adapter.submitOrder(req),
+        );
+        if (dispatch.ambiguous || !dispatch.ack) {
+          if (dispatch.ambiguous) {
+            this.reportLiveUnknownOrder(
+              subAccount,
+              round.instrumentId,
+              tpCid,
+              "TAKE_PROFIT",
+              this.now(),
+            );
+          }
+          tpAck = {
+            clientOrderId: tpCid,
+            status: dispatch.ambiguous ? "UNKNOWN" : "REJECTED",
+            filledQty: ZERO_DEC,
+            fee: ZERO_DEC,
+            feeAsset: instrument.quoteAsset,
+            isMaker: false,
+            tsUtc: this.now(),
+          };
+        } else {
+          tpAck = dispatch.ack;
+        }
+      } else {
+        tpAck = await adapter.submitOrder(tpReq);
+      }
       const tpOrder: ExecutionOrder = {
         orderId: `ord-${randomUUID()}`,
         clientOrderId: tpCid,
@@ -1431,10 +1727,7 @@ export class ExecutionEngine implements ExecutionSeam {
         }
       }
       const instrument = this.resolveInstrument(round.instrumentId);
-      const markPrice =
-        this.latestMarkByInstrument.get(round.instrumentId) ??
-        this.latestPriceByInstrument.get(round.instrumentId) ??
-        round.entryAvgPrice;
+      const markPrice = this.resolveValuationPrice(round.instrumentId, round.entryAvgPrice);
       const equity = this.ledger.getAccountWalletTotal(
         subAccount.subAccountId,
         subAccount.venue,
@@ -1504,17 +1797,29 @@ export class ExecutionEngine implements ExecutionSeam {
 
         if (result.exitOrderSpec) {
           const adapter = this.getVenueAdapter(subAccount);
+          if (adapter.isLive) {
+            this.assertNoAmbiguousOutbox(
+              subAccount.subAccountId,
+              updatedRound.roundId,
+              result.exitOrderSpec.purpose,
+            );
+          }
           if (
             subAccount.mode === "paper" &&
-            !this.latestMarkByInstrument.has(round.instrumentId) &&
-            !this.latestPriceByInstrument.has(round.instrumentId) &&
+            !this.getLatestIndependentQuote(round.instrumentId) &&
+            !this.valuationFallbackByInstrument.has(round.instrumentId) &&
             dec(markPrice).gt("0")
           ) {
-            this.latestPriceByInstrument.set(round.instrumentId, markPrice);
+            this.valuationFallbackByInstrument.set(round.instrumentId, markPrice);
             this.paperAdapter.updateMarketPrice(round.instrumentId, markPrice);
           }
           const exitSide = updatedRound.direction === "long" ? "SELL" : "BUY";
-          const exitCid = makeClientOrderId("int");
+          const exitCid = makeClientOrderId(
+            "int",
+            updatedRound.roundId,
+            result.exitOrderSpec.purpose,
+            this.nextLegSeq(updatedRound.roundId, result.exitOrderSpec.purpose),
+          );
           const exitOrder: ExecutionOrder = {
             orderId: `ord-${randomUUID()}`,
             clientOrderId: exitCid,
@@ -1535,7 +1840,7 @@ export class ExecutionEngine implements ExecutionSeam {
             updatedTs: intervention.tsUtc,
           };
           this.ledger.saveOrder(exitOrder);
-          const ack = await adapter.submitOrder({
+          const exitReq: VenueSubmitOrderRequest = {
             subAccountId: subAccount.subAccountId,
             roundId: updatedRound.roundId,
             instrument,
@@ -1549,7 +1854,68 @@ export class ExecutionEngine implements ExecutionSeam {
             marginMode: updatedRound.marginMode,
             leverage: updatedRound.leverage,
             tsUtc: intervention.tsUtc,
-          });
+          };
+          let ack: VenueOrderAck;
+          if (adapter.isLive) {
+            const dispatch = await this.outbox.dispatchWithUnknownProtection(exitReq, (req) =>
+              adapter.submitOrder(req),
+            );
+            if (dispatch.ambiguous || !dispatch.ack) {
+              const nextExitOrder: ExecutionOrder = {
+                ...exitOrder,
+                status: dispatch.ambiguous ? "UNKNOWN" : "REJECTED",
+                updatedTs: this.now(),
+              };
+              this.ledger.saveOrder(nextExitOrder);
+              this.eventStream.emit({
+                type: "execution.order_updated",
+                tsUtc: nextExitOrder.updatedTs,
+                order: nextExitOrder,
+              });
+              if (dispatch.ambiguous) {
+                this.reportLiveUnknownOrder(
+                  subAccount,
+                  updatedRound.instrumentId,
+                  exitCid,
+                  result.exitOrderSpec.purpose,
+                  nextExitOrder.updatedTs,
+                );
+              }
+              return {
+                ...result.receipt,
+                status: "REJECTED",
+                message: dispatch.ambiguous
+                  ? `Intervention exit order ${exitCid} returned ambiguous UNKNOWN state; reconcile first`
+                  : `Intervention exit order ${exitCid} rejected: ${dispatch.record.lastError ?? "rejected"}`,
+                order: nextExitOrder,
+                ledgerSeq: this.ledger.getCurrentSeq(),
+              };
+            }
+            ack = dispatch.ack;
+          } else {
+            ack = await adapter.submitOrder(exitReq);
+          }
+          if (ack.status === "REJECTED" || ack.status === "CANCELLED" || ack.status === "EXPIRED") {
+            const rejectedExit: ExecutionOrder = {
+              ...exitOrder,
+              ...(ack.exchangeOrderId ? { exchangeOrderId: ack.exchangeOrderId } : {}),
+              status: ack.status,
+              updatedTs: ack.tsUtc,
+            };
+            this.ledger.saveOrder(rejectedExit);
+            this.eventStream.emit({
+              type: "execution.order_updated",
+              tsUtc: ack.tsUtc,
+              order: rejectedExit,
+            });
+            return {
+              ...result.receipt,
+              status: "REJECTED",
+              message: `Intervention exit order ${exitCid} ${ack.status}: ${ack.rejectReason ?? "not filled"}`,
+              order: rejectedExit,
+              ledgerSeq: this.ledger.getCurrentSeq(),
+            };
+          }
           if (dec(ack.filledQty).gt("0") && ack.avgFillPrice) {
             const fillRes = await this.handleFillInternal({
               roundId: updatedRound.roundId,
@@ -1580,9 +1946,14 @@ export class ExecutionEngine implements ExecutionSeam {
 
   async processMarketBar(bar: BarRecord, tsUtc = this.now()): Promise<void> {
     await this.enqueue(async () => {
-      this.latestPriceByInstrument.set(bar.instrumentId, bar.close);
-      if (!this.latestMarkByInstrument.has(bar.instrumentId)) {
-        this.latestMarkByInstrument.set(bar.instrumentId, bar.close);
+      const prevBarQuote = this.latestBarQuoteByInstrument.get(bar.instrumentId);
+      if (!prevBarQuote || bar.tsAvailable >= prevBarQuote.tsAvailable) {
+        this.latestBarQuoteByInstrument.set(bar.instrumentId, {
+          instrumentId: bar.instrumentId,
+          price: bar.close,
+          source: "bar_close",
+          tsAvailable: bar.tsAvailable,
+        });
       }
       await this.sweepExpiredPendingReservesInternal(bar.tsEvent);
       const paperFills = this.paperAdapter.onMarketBar(bar, tsUtc);
@@ -1630,7 +2001,19 @@ export class ExecutionEngine implements ExecutionSeam {
       });
       for (const round of activeRounds) {
         const subAccount = this.ledger.getSubAccount(round.subAccountId);
-        if (!subAccount || subAccount.mode !== "paper") continue;
+        if (
+          !subAccount ||
+          subAccount.mode === "backtest" ||
+          (subAccount.mode === "live" && !this.allowLiveTrading)
+        ) {
+          continue;
+        }
+        let adapter: ExecutionVenuePort;
+        try {
+          adapter = this.getVenueAdapter(subAccount);
+        } catch {
+          continue;
+        }
 
         const trailed = this.roundMachine.evaluateTrailingStopUpdate({
           round,
@@ -1645,8 +2028,20 @@ export class ExecutionEngine implements ExecutionSeam {
 
         if (this.roundMachine.isTimeStopTriggered(trailed ?? round, tsUtc)) {
           const targetRound = trailed ?? round;
+          if (adapter.isLive) {
+            this.assertNoAmbiguousOutbox(
+              subAccount.subAccountId,
+              targetRound.roundId,
+              "TIME_STOP",
+            );
+          }
           const exitSide = targetRound.direction === "long" ? "SELL" : "BUY";
-          const cid = makeClientOrderId("ts");
+          const cid = makeClientOrderId(
+            "ts",
+            targetRound.roundId,
+            "TIME_STOP",
+            this.nextLegSeq(targetRound.roundId, "TIME_STOP"),
+          );
           const timeOrder: ExecutionOrder = {
             orderId: `ord-${randomUUID()}`,
             clientOrderId: cid,
@@ -1667,7 +2062,7 @@ export class ExecutionEngine implements ExecutionSeam {
             updatedTs: tsUtc,
           };
           this.ledger.saveOrder(timeOrder);
-          const ack = await this.paperAdapter.submitOrder({
+          const timeReq: VenueSubmitOrderRequest = {
             subAccountId: subAccount.subAccountId,
             roundId: targetRound.roundId,
             instrument: inst,
@@ -1681,7 +2076,39 @@ export class ExecutionEngine implements ExecutionSeam {
             marginMode: targetRound.marginMode,
             leverage: targetRound.leverage,
             tsUtc,
-          });
+          };
+          let ack: VenueOrderAck;
+          if (adapter.isLive) {
+            const dispatch = await this.outbox.dispatchWithUnknownProtection(timeReq, (req) =>
+              adapter.submitOrder(req),
+            );
+            if (dispatch.ambiguous || !dispatch.ack) {
+              const nextOrder: ExecutionOrder = {
+                ...timeOrder,
+                status: dispatch.ambiguous ? "UNKNOWN" : "REJECTED",
+                updatedTs: this.now(),
+              };
+              this.ledger.saveOrder(nextOrder);
+              this.eventStream.emit({
+                type: "execution.order_updated",
+                tsUtc: nextOrder.updatedTs,
+                order: nextOrder,
+              });
+              if (dispatch.ambiguous) {
+                this.reportLiveUnknownOrder(
+                  subAccount,
+                  targetRound.instrumentId,
+                  cid,
+                  "TIME_STOP",
+                  nextOrder.updatedTs,
+                );
+              }
+              continue;
+            }
+            ack = dispatch.ack;
+          } else {
+            ack = await adapter.submitOrder(timeReq);
+          }
           if (dec(ack.filledQty).gt("0") && ack.avgFillPrice) {
             await this.handleFillInternal({
               roundId: targetRound.roundId,
@@ -1726,10 +2153,7 @@ export class ExecutionEngine implements ExecutionSeam {
       if (this.ledger.getTransfer(transferId)) {
         continue;
       }
-      const mark =
-        this.latestMarkByInstrument.get(instrumentId) ??
-        this.latestPriceByInstrument.get(instrumentId) ??
-        round.entryAvgPrice;
+      const mark = this.resolveValuationPrice(instrumentId, round.entryAvgPrice);
       const notional = dec(round.currentQty).times(dec(mark));
       const rawPayment = notional.times(dec(rateValue));
       const signedCashflow =
@@ -1763,7 +2187,15 @@ export class ExecutionEngine implements ExecutionSeam {
     }
     await this.enqueue(async () => {
       if (record.kind === "mark_price") {
-        this.latestMarkByInstrument.set(record.instrumentId, record.value);
+        const prevMark = this.latestMarkQuoteByInstrument.get(record.instrumentId);
+        if (!prevMark || record.tsAvailable >= prevMark.tsAvailable) {
+          this.latestMarkQuoteByInstrument.set(record.instrumentId, {
+            instrumentId: record.instrumentId,
+            price: record.value,
+            source: "mark_price",
+            tsAvailable: record.tsAvailable,
+          });
+        }
         this.paperAdapter.updateMarkPrice(record);
 
         const inst = this.instrumentCatalog?.get(record.instrumentId);
@@ -1792,7 +2224,12 @@ export class ExecutionEngine implements ExecutionSeam {
             })
           ) {
             const exitSide = round.direction === "long" ? "SELL" : "BUY";
-            const cid = makeClientOrderId("liq");
+            const cid = makeClientOrderId(
+              "liq",
+              round.roundId,
+              "LIQUIDATION",
+              this.nextLegSeq(round.roundId, "LIQUIDATION"),
+            );
             const liqOrder: ExecutionOrder = {
               orderId: `ord-${randomUUID()}`,
               clientOrderId: cid,
@@ -1945,11 +2382,17 @@ export class ExecutionEngine implements ExecutionSeam {
     return report;
   }
 
+  getLatestIndependentQuote(instrumentId: string): IndependentMarketQuote | undefined {
+    const mark = this.latestMarkQuoteByInstrument.get(instrumentId);
+    const bar = this.latestBarQuoteByInstrument.get(instrumentId);
+    if (mark && bar) {
+      return mark.tsAvailable >= bar.tsAvailable ? mark : bar;
+    }
+    return mark ?? bar;
+  }
+
   getLatestMarketPrice(instrumentId: string): DecimalStr | undefined {
-    return (
-      this.latestPriceByInstrument.get(instrumentId) ??
-      this.latestMarkByInstrument.get(instrumentId)
-    );
+    return this.getLatestIndependentQuote(instrumentId)?.price;
   }
 
   async getLedgerSeq(): Promise<number> {
@@ -1962,6 +2405,13 @@ export class ExecutionEngine implements ExecutionSeam {
 
   async upsertSubAccount(config: SubAccountConfig): Promise<SubAccountConfig> {
     const existing = this.ledger.getSubAccount(config.subAccountId);
+    if (!this.allowLiveTrading && config.mode === "live") {
+      if (!existing || config.active || existing.mode !== "live") {
+        throw new Error(
+          `LIVE_TRADING_DISABLED: creating or activating live sub-account '${config.subAccountId}' is disabled when allowLiveTrading is false`,
+        );
+      }
+    }
     return existing ? this.ledger.upsertSubAccount(config) : this.ledger.ensureSubAccount(config);
   }
 
@@ -1986,8 +2436,14 @@ export class ExecutionEngine implements ExecutionSeam {
       activeOnly: true,
     });
     const { unrealized, notional } = this.computeActiveRoundsUnrealizedAndNotional(activeRounds);
+    const equity = dec(snap.balances.ASSET_AVAILABLE)
+      .plus(dec(snap.balances.ASSET_PENDING_RESERVE))
+      .plus(dec(snap.balances.ASSET_MARGIN_LOCKED))
+      .plus(unrealized);
     let openRiskR = dec("0");
-    const oneR = dec(config.initialBalance).times(dec(config.defaultRUnitPct).dividedBy(dec("100")));
+    const oneR = equity.gt("0")
+      ? equity.times(dec(config.defaultRUnitPct).dividedBy(dec("100")))
+      : dec("0");
     for (const r of activeRounds) {
       const q = dec(r.currentQty);
       if (q.gt("0")) {
@@ -2001,10 +2457,6 @@ export class ExecutionEngine implements ExecutionSeam {
         }
       }
     }
-    const equity = dec(snap.balances.ASSET_AVAILABLE)
-      .plus(dec(snap.balances.ASSET_PENDING_RESERVE))
-      .plus(dec(snap.balances.ASSET_MARGIN_LOCKED))
-      .plus(unrealized);
     const stats = this.ledger.getSubAccountRiskStats(subAccountId, nowTs);
     const peak = dec(stats.peakEquity).gt(equity) ? dec(stats.peakEquity) : equity;
     const drawdownPct = peak.gt("0")

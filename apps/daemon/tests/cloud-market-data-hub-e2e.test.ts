@@ -646,6 +646,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     const bar1InitialAvail = bar1Ts + ONE_MIN_MS;
     const bar1RevisionAvail = bar1Ts + 3 * ONE_MIN_MS;
     const clockTs = BASE_15M_TS + 10 * ONE_MIN_MS;
+    let localNowTs = bar1InitialAvail;
 
     const hub1 = await hubMod.startMarketHubServer({
       port: 0,
@@ -661,7 +662,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     const stack = await createLocalStack({
       hubUrl: hub1.baseUrl,
       authToken: TOKEN,
-      now: () => clockTs,
+      now: () => localNowTs,
       onResumeReset: (ev) => resets.push(ev),
     });
 
@@ -695,6 +696,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     });
 
     // Wipe Hub DB by closing hub1 and starting hub2 with a fresh empty dataDir on the same port.
+    localNowTs = clockTs;
     const oldBootId = hub1.hubBootId;
     await hub1.close();
 
@@ -848,6 +850,8 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     const binance = new MockUpstreamFeed([BINANCE_BTC]);
     const okx = new MockUpstreamFeed([OKX_BTC]);
     const nowTs = BASE_15M_TS + 20 * ONE_MIN_MS;
+    const first5mCutoff = barCloseTs(BASE_15M_TS, "5m");
+    let localNowTs = first5mCutoff;
 
     const hub = await hubMod.startMarketHubServer({
       port: 0,
@@ -861,7 +865,7 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     const stack = await createLocalStack({
       hubUrl: hub.baseUrl,
       authToken: TOKEN,
-      now: () => nowTs,
+      now: () => localNowTs,
     });
     await stack.dataFoundation.promoteToArchivedDataset(BINANCE_ID, "pinned_collector");
     await stack.core.setFocusedStreams([
@@ -906,6 +910,12 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
       isClosed: true,
     };
     binance.barQueue(BINANCE_ID, "5m").push(makeTick(bar5m0));
+    await waitForCondition(async () => {
+      const snap5m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "5m", first5mCutoff);
+      return snap5m.bars.length === 1;
+    });
+
+    localNowTs = barCloseTs(BASE_15M_TS, "15m");
     binance.barQueue(BINANCE_ID, "15m").push(makeTick(bar15m0));
 
     await waitForCondition(async () => {
@@ -936,7 +946,6 @@ describe("Cloud Market Data Hub E2E resilience and consolidation", () => {
     });
 
     // Point-in-Time Snapshot invariance: cutoff right after first 5m bar excludes later 15m close.
-    const first5mCutoff = barCloseTs(BASE_15M_TS, "5m");
     const pit5m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "5m", first5mCutoff);
     const pit15m = await queryPitBars(stack.dataFoundation, BINANCE_ID, "15m", first5mCutoff);
     expect(pit5m.bars).toHaveLength(1);

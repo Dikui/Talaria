@@ -1155,6 +1155,7 @@ describe("Execution defects regression suite (01, 02, 03, 04, 05, 06, 10)", () =
       ledgerDbPath: makeTempDb(),
       instrumentCatalog: makeCatalog(),
       initialMode: "ACTIVE",
+      allowLiveTrading: true,
       now: () => clock,
       healthReader: NOOP_HEALTH_READER,
     });

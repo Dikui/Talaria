@@ -794,6 +794,141 @@ function validateParamSchema(
   }
 }
 
+export function validateSeriesSchema(seriesSchema: unknown): PluginValidationDiagnostic[] {
+  const diagnostics: PluginValidationDiagnostic[] = [];
+  if (seriesSchema === undefined) {
+    return diagnostics;
+  }
+  if (!isPlainObject(seriesSchema)) {
+    diagnostics.push({
+      gate: "schema_and_purity",
+      code: "INVALID_SERIES_SCHEMA",
+      message: "manifest.seriesSchema must be an object",
+    });
+    return diagnostics;
+  }
+  for (const [seriesKey, rawMeta] of Object.entries(seriesSchema)) {
+    if (seriesKey.trim().length === 0 || !isPlainObject(rawMeta)) {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_SERIES_SCHEMA",
+        message: `manifest.seriesSchema.${seriesKey} must be an object`,
+      });
+      continue;
+    }
+    if (typeof rawMeta.label !== "string" || rawMeta.label.trim().length === 0) {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_SERIES_SCHEMA",
+        message: `manifest.seriesSchema.${seriesKey}.label must be a non-empty string`,
+      });
+    }
+    if (rawMeta.pane !== "price" && rawMeta.pane !== "subpane") {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_SERIES_SCHEMA",
+        message: `manifest.seriesSchema.${seriesKey}.pane must be 'price' or 'subpane'`,
+      });
+    }
+    if (
+      rawMeta.style !== undefined &&
+      rawMeta.style !== "line" &&
+      rawMeta.style !== "histogram"
+    ) {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_SERIES_SCHEMA",
+        message: `manifest.seriesSchema.${seriesKey}.style must be 'line' or 'histogram'`,
+      });
+    }
+  }
+  return diagnostics;
+}
+
+export function validateSignalsSchema(signalsSchema: unknown): PluginValidationDiagnostic[] {
+  const diagnostics: PluginValidationDiagnostic[] = [];
+  if (signalsSchema === undefined) {
+    return diagnostics;
+  }
+  if (!isPlainObject(signalsSchema)) {
+    diagnostics.push({
+      gate: "schema_and_purity",
+      code: "INVALID_SIGNALS_SCHEMA",
+      message: "manifest.signalsSchema must be an object",
+    });
+    return diagnostics;
+  }
+  for (const [sigName, rawSpec] of Object.entries(signalsSchema)) {
+    if (!sigName.trim() || !isPlainObject(rawSpec)) {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_SIGNALS_SCHEMA",
+        message: `manifest.signalsSchema.${sigName} must be an object`,
+      });
+      continue;
+    }
+    if (typeof rawSpec.label !== "string" || rawSpec.label.trim().length === 0) {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_SIGNALS_SCHEMA",
+        message: `manifest.signalsSchema.${sigName}.label must be a non-empty string`,
+      });
+    }
+    if (
+      typeof rawSpec.direction !== "string" ||
+      !(PLUGIN_SIGNAL_DIRECTIONS as readonly string[]).includes(rawSpec.direction)
+    ) {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_SIGNALS_SCHEMA",
+        message: `manifest.signalsSchema.${sigName}.direction must be one of [${PLUGIN_SIGNAL_DIRECTIONS.join(", ")}]`,
+      });
+    }
+    if (
+      rawSpec.description !== undefined &&
+      (typeof rawSpec.description !== "string" || rawSpec.description.trim().length === 0)
+    ) {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_SIGNALS_SCHEMA",
+        message: `manifest.signalsSchema.${sigName}.description must be a non-empty string`,
+      });
+    }
+  }
+  return diagnostics;
+}
+
+export function validateDataRequirements(
+  dataRequirements: unknown,
+): PluginValidationDiagnostic[] {
+  const diagnostics: PluginValidationDiagnostic[] = [];
+  if (dataRequirements === undefined) {
+    return diagnostics;
+  }
+  if (!isPlainObject(dataRequirements)) {
+    diagnostics.push({
+      gate: "schema_and_purity",
+      code: "INVALID_DATA_REQUIREMENTS",
+      message: "manifest.dataRequirements must be an object",
+    });
+    return diagnostics;
+  }
+  if (dataRequirements.extraTimeframes !== undefined) {
+    const tfs = dataRequirements.extraTimeframes;
+    if (
+      !Array.isArray(tfs) ||
+      !tfs.every((tf) => typeof tf === "string" && (TIMEFRAMES as readonly string[]).includes(tf))
+    ) {
+      diagnostics.push({
+        gate: "schema_and_purity",
+        code: "INVALID_DATA_REQUIREMENTS",
+        message: "manifest.dataRequirements.extraTimeframes must contain valid Timeframe values",
+      });
+    }
+  }
+  return diagnostics;
+}
+
 function validateManifestSchema(
   plugin: TalariaPlugin<Record<string, unknown>, PluginComputedResult>,
   builtinPluginIds?: ReadonlySet<string>,
@@ -872,108 +1007,9 @@ function validateManifestSchema(
     validateParamSchema(manifest.paramsSchema, diagnostics);
   }
 
-  if (manifest.seriesSchema !== undefined) {
-    if (!isPlainObject(manifest.seriesSchema)) {
-      diagnostics.push({
-        gate: "schema_and_purity",
-        code: "INVALID_SERIES_SCHEMA",
-        message: "manifest.seriesSchema must be an object",
-      });
-    } else {
-      for (const [seriesKey, rawMeta] of Object.entries(manifest.seriesSchema)) {
-        if (!isPlainObject(rawMeta)) {
-          diagnostics.push({
-            gate: "schema_and_purity",
-            code: "INVALID_SERIES_SCHEMA",
-            message: `manifest.seriesSchema.${seriesKey} must be an object`,
-          });
-          continue;
-        }
-        if (typeof rawMeta.label !== "string" || rawMeta.label.trim().length === 0) {
-          diagnostics.push({
-            gate: "schema_and_purity",
-            code: "INVALID_SERIES_SCHEMA",
-            message: `manifest.seriesSchema.${seriesKey}.label must be a non-empty string`,
-          });
-        }
-        if (rawMeta.pane !== "price" && rawMeta.pane !== "subpane") {
-          diagnostics.push({
-            gate: "schema_and_purity",
-            code: "INVALID_SERIES_SCHEMA",
-            message: `manifest.seriesSchema.${seriesKey}.pane must be 'price' or 'subpane'`,
-          });
-        }
-        if (
-          rawMeta.style !== undefined &&
-          rawMeta.style !== "line" &&
-          rawMeta.style !== "histogram"
-        ) {
-          diagnostics.push({
-            gate: "schema_and_purity",
-            code: "INVALID_SERIES_SCHEMA",
-            message: `manifest.seriesSchema.${seriesKey}.style must be 'line' or 'histogram'`,
-          });
-        }
-      }
-    }
-  }
-
-  if (manifest.signalsSchema !== undefined) {
-    if (!isPlainObject(manifest.signalsSchema)) {
-      diagnostics.push({
-        gate: "schema_and_purity",
-        code: "INVALID_SIGNALS_SCHEMA",
-        message: "manifest.signalsSchema must be an object",
-      });
-    } else {
-      for (const [sigName, rawSpec] of Object.entries(manifest.signalsSchema)) {
-        if (!sigName.trim() || !isPlainObject(rawSpec)) {
-          diagnostics.push({
-            gate: "schema_and_purity",
-            code: "INVALID_SIGNALS_SCHEMA",
-            message: `manifest.signalsSchema.${sigName} must be an object`,
-          });
-          continue;
-        }
-        if (typeof rawSpec.label !== "string" || rawSpec.label.trim().length === 0) {
-          diagnostics.push({
-            gate: "schema_and_purity",
-            code: "INVALID_SIGNALS_SCHEMA",
-            message: `manifest.signalsSchema.${sigName}.label must be a non-empty string`,
-          });
-        }
-        if (
-          typeof rawSpec.direction !== "string" ||
-          !(PLUGIN_SIGNAL_DIRECTIONS as readonly string[]).includes(rawSpec.direction)
-        ) {
-          diagnostics.push({
-            gate: "schema_and_purity",
-            code: "INVALID_SIGNALS_SCHEMA",
-            message: `manifest.signalsSchema.${sigName}.direction must be one of [${PLUGIN_SIGNAL_DIRECTIONS.join(", ")}]`,
-          });
-        }
-      }
-    }
-  }
-
-  if (manifest.dataRequirements !== undefined) {
-    if (!isPlainObject(manifest.dataRequirements)) {
-      diagnostics.push({
-        gate: "schema_and_purity",
-        code: "INVALID_DATA_REQUIREMENTS",
-        message: "manifest.dataRequirements must be an object",
-      });
-    } else if (manifest.dataRequirements.extraTimeframes !== undefined) {
-      const tfs = manifest.dataRequirements.extraTimeframes;
-      if (!Array.isArray(tfs) || !tfs.every((tf) => typeof tf === "string" && (TIMEFRAMES as readonly string[]).includes(tf))) {
-        diagnostics.push({
-          gate: "schema_and_purity",
-          code: "INVALID_DATA_REQUIREMENTS",
-          message: "manifest.dataRequirements.extraTimeframes must contain valid Timeframe values",
-        });
-      }
-    }
-  }
+  diagnostics.push(...validateSeriesSchema(manifest.seriesSchema));
+  diagnostics.push(...validateSignalsSchema(manifest.signalsSchema));
+  diagnostics.push(...validateDataRequirements(manifest.dataRequirements));
 
   if (diagnostics.length > 0) {
     return { diagnostics };
@@ -1368,11 +1404,13 @@ function validateComputedResultShape(
           });
           break;
         }
-        if (declaredSignals && !(sig.signalName in declaredSignals)) {
+        if (!declaredSignals || !(sig.signalName in declaredSignals)) {
           diagnostics.push({
             gate: "sample_run",
             code: "UNDECLARED_SIGNAL_NAME",
-            message: `Signal '${sig.signalName}' is not declared in manifest.signalsSchema`,
+            message: !declaredSignals
+              ? `Plugin emits signal '${sig.signalName}' but manifest.signalsSchema is not declared`
+              : `Signal '${sig.signalName}' is not declared in manifest.signalsSchema`,
           });
           break;
         }

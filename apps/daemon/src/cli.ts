@@ -104,7 +104,7 @@ function printUsage(): void {
       "  --user-plugins-dir <path>  Override isolated user plugins directory (default: <data-dir>/user-plugins)",
       "  --port <number>        Loopback HTTP/WS/MCP port (default: 47821 or TALARIA_GATEWAY_PORT; pass 0 for ephemeral)",
       "  --demo-fixtures        Run offline with deterministic sample bars & derivatives",
-      "  --live                 Start Binance USDT-M live feed stream",
+      "  --live                 Start multi-venue/Market Hub live market data stream (execution remains paper-only)",
       "  -h, --help             Show help",
       "",
     ].join("\n"),

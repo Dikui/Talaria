@@ -73,9 +73,9 @@ export class ExecutionOutbox {
     submitFn: (req: VenueSubmitOrderRequest) => Promise<VenueOrderAck>,
   ): Promise<OutboxDispatchResult> {
     const prepared = this.prepareAndPersistOrder(request);
-    if (prepared.status === "UNKNOWN") {
+    if (prepared.status === "UNKNOWN" || prepared.status === "DISPATCHED") {
       throw new VenueAmbiguousError(
-        `Refusing blind retry for UNKNOWN clientOrderId=${prepared.clientOrderId}; reconcile first`,
+        `Refusing blind retry for ${prepared.status} clientOrderId=${prepared.clientOrderId}; reconcile first`,
       );
     }
     if (prepared.status === "CONFIRMED") {

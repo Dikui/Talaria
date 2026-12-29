@@ -33,6 +33,7 @@ export interface IndicatorRuleEvaluationMatch {
   readonly message: string;
   readonly pluginId?: string;
   readonly triggeredEntries: readonly SnapshotPluginContextEntry[];
+  readonly evaluatedView?: PointInTimeView;
 }
 
 export type AttachExtraTimeframeBarsFn = (
@@ -322,6 +323,7 @@ export async function evaluateIndicatorAlertRules(input: {
       message: `Indicator condition triggered: ${describeOperand(cond.lhs)} ${cond.op} ${describeOperand(cond.rhs)} (lhs=${lhsVals.curr}, rhs=${rhsVals.curr})`,
       ...(primaryPluginId !== undefined ? { pluginId: primaryPluginId } : {}),
       triggeredEntries,
+      evaluatedView: view,
     });
   }
 

@@ -252,6 +252,7 @@ export class PositionRoundMachine {
 
         if (input.pendingTransferId) {
           const pendingTransfer = this.ledger.getTransfer(input.pendingTransferId);
+          const keepRemainderPending = updatedOrder.status === "PARTIALLY_FILLED";
           if (pendingTransfer && pendingTransfer.status === "pending") {
             const feePositive = feeDec.gt("0") ? fmtDec(feeDec) : ZERO_DEC;
             const rebateAmt = feeDec.lt("0") ? fmtDec(feeDec.abs()) : ZERO_DEC;
@@ -262,9 +263,10 @@ export class PositionRoundMachine {
               rebateAmount: rebateAmt,
               orderId: updatedOrder.orderId,
               tsUtc: input.tsUtc,
+              keepRemainderPending,
             });
           } else {
-            // Subsequent partial fill after initial pending posted: settle margin & fee directly from available
+            // Subsequent fill when no pending reserve remains: settle margin & fee directly from available
             const extraReserve = sliceMargin.plus(feeDec.gt("0") ? feeDec : dec("0"));
             if (extraReserve.gt("0")) {
               const pend = this.ledger.createPendingReserve({
