@@ -595,11 +595,13 @@ describe("Watchlist Alerts Gateway, WakeupHub, NotificationHub, and MCP", () => 
     feed.streamBars = async function* (inst, tf, signal) {
       const queue: Array<{ ts: number; close: string }> = [];
       let wake: (() => void) | null = null;
-      pushBar = (ts, close) => {
-        queue.push({ ts, close });
-        wake?.();
-        wake = null;
-      };
+      if (tf === "1m") {
+        pushBar = (ts, close) => {
+          queue.push({ ts, close });
+          wake?.();
+          wake = null;
+        };
+      }
       const onAbort = () => {
         wake?.();
         wake = null;

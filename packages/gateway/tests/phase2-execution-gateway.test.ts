@@ -64,8 +64,8 @@ afterEach(async () => {
   }
 });
 
-function makeBar(tsEvent: number, price: string, tf: "1m" | "15m" = "1m"): BarRecord {
-  const step = tf === "1m" ? 60_000 : 900_000;
+function makeBar(tsEvent: number, price: string, tf: "1m" | "15m" | "30m" = "1m"): BarRecord {
+  const step = tf === "1m" ? 60_000 : tf === "15m" ? 900_000 : 1_800_000;
   return {
     instrumentId: "BTC-USDT-PERP",
     timeframe: tf,
@@ -2195,7 +2195,14 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
     expect(gapDenyAudits.some((a) => a.action === "paper_agent.execute")).toBe(true);
 
     // Part 3: LIVE mode unsynced tail gap with 15s close-arrival grace window
-    const liveEnv = await setupPhase2Gateway({ barCount: 30, feedMode: "LIVE" });
+    let liveClockRef = () => Date.now();
+    const liveHealthHub = createTestHealthHub(() => liveClockRef());
+    const liveEnv = await setupPhase2Gateway({
+      barCount: 30,
+      feedMode: "LIVE",
+      healthReader: liveHealthHub,
+    });
+    liveClockRef = liveEnv.getClock;
     const { client: liveClient, humanAuth: liveHumanAuth } = await setupAutoAndMcp(liveEnv);
     const lastLiveBarTs = liveEnv.baseTs + 29 * 60_000;
 
@@ -2252,6 +2259,335 @@ describe("Phase 2B Execution & Backtest Gateway + MCP Integration", () => {
       },
     });
     expect(liveRecoveredSizing.isError).toBeFalsy();
+
+    // Part 4: Non-key timeframe (30m) BACKFILLING check/feed and tail gaps must NOT block
+    // entries on BTC or ETH key snapshots, while a 30m snapshot itself remains guarded;
+    // single-instrument stream faults isolate to that instrument; missing key TF coverage blocks.
+    const btcInst = liveEnv.df.instruments.get("BTC-USDT-PERP")!;
+    liveEnv.df.registerInstrument({
+      ...btcInst,
+      instrumentId: "ETH-USDT-PERP",
+      symbol: "ETH/USDT:USDT",
+      baseAsset: "ETH",
+    });
+    await liveEnv.df.ingestBar({
+      ...makeBar(lastLiveBarTs + 60_000, "3000", "1m"),
+      instrumentId: "ETH-USDT-PERP",
+    });
+
+    const live30mBarTs = liveEnv.baseTs - 120 * 60_000;
+    await liveEnv.df.ingestBar(makeBar(live30mBarTs, "50000", "30m"));
+    liveHealthHub.recordComponentCheck({
+      componentId: "stream:BTC-USDT-PERP:30m",
+      sourceLayer: "data-foundation",
+      status: "warn",
+      checkedTs: liveEnv.getClock(),
+      venue: btcInst.venue,
+      instrumentId: "BTC-USDT-PERP",
+      streamKey: "BTC-USDT-PERP:30m",
+      message: "Backfilling 30m viewing stream",
+      details: { kind: "bars", mode: "BACKFILLING", timeframe: "30m" },
+    });
+    expect(liveHealthHub.getSummary().status).toBe("degraded");
+    const nonKeyFeedSpy = vi.spyOn(liveEnv.df, "getFeedStatuses").mockReturnValue([
+      {
+        streamKey: "BTC-USDT-PERP:30m",
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "30m",
+        kind: "bars",
+        mode: "BACKFILLING",
+        reconnectAttempt: 0,
+        gapCount: 1,
+        updatedTs: liveEnv.getClock(),
+      },
+    ]);
+    const nonKeySizing = await liveClient.callTool({
+      name: "preview_position_sizing",
+      arguments: {
+        subAccountId: "paper-agent-lab",
+        instrumentId: "BTC-USDT-PERP",
+        direction: "long",
+        entryPrice: "50000",
+        stopLossPrice: "49000",
+        takeProfitPrice: "53000",
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+      },
+    });
+    expect(nonKeySizing.isError).toBeFalsy();
+
+    const ethUnblockedByBtc30m = await liveClient.callTool({
+      name: "preview_position_sizing",
+      arguments: {
+        subAccountId: "paper-agent-lab",
+        instrumentId: "ETH-USDT-PERP",
+        direction: "long",
+        entryPrice: "3000",
+        stopLossPrice: "2900",
+        takeProfitPrice: "3300",
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+      },
+    });
+    expect(ethUnblockedByBtc30m.isError).toBeFalsy();
+
+    const nonKeyDraft = await liveClient.callTool({
+      name: "submit_trade_plan_draft",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: liveEnv.snapshot.snapshotId,
+        title: "Allowed Draft Despite 30m Tail Gap",
+        rationale: "Non-key 30m gap should not block 1m snapshot draft",
+        evidenceRefs: [`${liveEnv.snapshot.snapshotId}#close`],
+        payload: {
+          subAccountId: "paper-default",
+          instrumentId: "BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: "50000",
+          stopLossPrice: "49000",
+          takeProfitTargets: [{ price: "53000", ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: liveEnv.getClock() + 600_000,
+        },
+      },
+    });
+    expect(nonKeyDraft.isError).toBeFalsy();
+
+    const nonKeyExec = await liveClient.callTool({
+      name: "execute_paper_trade_plan",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: liveEnv.snapshot.snapshotId,
+        title: "Allowed Exec Despite 30m Tail Gap",
+        rationale: "Non-key 30m gap should not block 1m snapshot execute",
+        evidenceRefs: [`${liveEnv.snapshot.snapshotId}#close`],
+        payload: {
+          subAccountId: "paper-agent-lab",
+          instrumentId: "BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: "50000",
+          stopLossPrice: "49000",
+          takeProfitTargets: [{ price: "53000", ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: liveEnv.getClock() + 600_000,
+        },
+      },
+    });
+    expect(nonKeyExec.isError).toBeFalsy();
+
+    const snap30m = await liveEnv.df.freezeEvidenceSnapshot(
+      {
+        instrumentId: "BTC-USDT-PERP",
+        timeframe: "30m",
+        cutoffTs: liveEnv.getClock(),
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "AGENT_PROPOSAL",
+    );
+    const blocked30mExec = await liveClient.callTool({
+      name: "execute_paper_trade_plan",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: snap30m.snapshotId,
+        title: "Blocked 30m Snapshot Exec",
+        rationale: "Snapshot on 30m must still fail when 30m is degraded/gapped",
+        evidenceRefs: [`${snap30m.snapshotId}#close`],
+        payload: {
+          subAccountId: "paper-agent-lab",
+          instrumentId: "BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: "50000",
+          stopLossPrice: "49000",
+          takeProfitTargets: [{ price: "53000", ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: liveEnv.getClock() + 600_000,
+        },
+      },
+    });
+    expect(blocked30mExec.isError).toBe(true);
+    expect(parseMcpText(blocked30mExec as never)).toMatchObject({
+      code: "DATA_GAP_UNREPAIRED",
+      statusCode: 503,
+    });
+    nonKeyFeedSpy.mockRestore();
+
+    // Single-instrument ETH fault blocks ETH only; BTC remains allowed
+    liveHealthHub.reportAnomaly({
+      code: "STREAM_STALE",
+      category: "data_freshness",
+      severity: "error",
+      sourceLayer: "data-foundation",
+      venue: btcInst.venue,
+      instrumentId: "ETH-USDT-PERP",
+      streamKey: "ETH-USDT-PERP:1m",
+      message: "ETH 1m stream stale",
+    });
+    liveHealthHub.recordComponentCheck({
+      componentId: "stream:ETH-USDT-PERP:1m",
+      sourceLayer: "data-foundation",
+      status: "fail",
+      checkedTs: liveEnv.getClock(),
+      venue: btcInst.venue,
+      instrumentId: "ETH-USDT-PERP",
+      streamKey: "ETH-USDT-PERP:1m",
+      message: "ETH 1m stream stale",
+      details: { kind: "bars", mode: "STALE", timeframe: "1m" },
+    });
+    const ethBlockedSizing = await liveClient.callTool({
+      name: "preview_position_sizing",
+      arguments: {
+        subAccountId: "paper-agent-lab",
+        instrumentId: "ETH-USDT-PERP",
+        direction: "long",
+        entryPrice: "3000",
+        stopLossPrice: "2900",
+        takeProfitPrice: "3300",
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+      },
+    });
+    expect(ethBlockedSizing.isError).toBe(true);
+    expect(parseMcpText(ethBlockedSizing as never)).toMatchObject({
+      code: "INSTRUMENT_HEALTH_UNSAFE",
+      statusCode: 503,
+    });
+    const btcStillAllowedSizing = await liveClient.callTool({
+      name: "preview_position_sizing",
+      arguments: {
+        subAccountId: "paper-agent-lab",
+        instrumentId: "BTC-USDT-PERP",
+        direction: "long",
+        entryPrice: "50000",
+        stopLossPrice: "49000",
+        takeProfitPrice: "53000",
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+      },
+    });
+    expect(btcStillAllowedSizing.isError).toBeFalsy();
+
+    liveHealthHub.resolveAnomaly({
+      code: "STREAM_STALE",
+      venue: btcInst.venue,
+      instrumentId: "ETH-USDT-PERP",
+      streamKey: "ETH-USDT-PERP:1m",
+      reason: "recovered",
+    });
+    liveHealthHub.recordComponentCheck({
+      componentId: "stream:ETH-USDT-PERP:1m",
+      sourceLayer: "data-foundation",
+      status: "pass",
+      checkedTs: liveEnv.getClock(),
+      venue: btcInst.venue,
+      instrumentId: "ETH-USDT-PERP",
+      streamKey: "ETH-USDT-PERP:1m",
+      details: { kind: "bars", mode: "LIVE", timeframe: "1m" },
+    });
+
+    // Unpinned ETH snapshot on 15m with 0 bars must be denied with DATA_GAP_UNREPAIRED
+    const ethEmpty15mSnap = await liveEnv.df.freezeEvidenceSnapshot(
+      {
+        instrumentId: "ETH-USDT-PERP",
+        timeframe: "15m",
+        cutoffTs: liveEnv.getClock(),
+        limitBars: 10,
+        includeDerivatives: false,
+      },
+      "AGENT_PROPOSAL",
+    );
+    const ethEmpty15mDraft = await liveClient.callTool({
+      name: "submit_trade_plan_draft",
+      arguments: {
+        instrumentId: "ETH-USDT-PERP",
+        snapshotId: ethEmpty15mSnap.snapshotId,
+        title: "Blocked Empty 15m Snapshot",
+        rationale: "0-bar 15m snapshot must be denied",
+        evidenceRefs: [`${ethEmpty15mSnap.snapshotId}#close`],
+        payload: {
+          subAccountId: "paper-default",
+          instrumentId: "ETH-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: "3000",
+          stopLossPrice: "2900",
+          takeProfitTargets: [{ price: "3300", ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: liveEnv.getClock() + 600_000,
+        },
+      },
+    });
+    expect(ethEmpty15mDraft.isError).toBe(true);
+    expect(parseMcpText(ethEmpty15mDraft as never)).toMatchObject({
+      code: "DATA_GAP_UNREPAIRED",
+      statusCode: 503,
+    });
+
+    // Pinned BTC missing archived 15m/1h/4h/1d bars must be denied even on sizing & 1m snapshot
+    await liveEnv.core.setPinnedCollectors(["BTC-USDT-PERP"]);
+    const pinnedMissingTfSizing = await liveClient.callTool({
+      name: "preview_position_sizing",
+      arguments: {
+        subAccountId: "paper-agent-lab",
+        instrumentId: "BTC-USDT-PERP",
+        direction: "long",
+        entryPrice: "50000",
+        stopLossPrice: "49000",
+        takeProfitPrice: "53000",
+        sizingMode: "r_unit",
+        rUnitPct: "1",
+      },
+    });
+    expect(pinnedMissingTfSizing.isError).toBe(true);
+    expect(parseMcpText(pinnedMissingTfSizing as never)).toMatchObject({
+      code: "DATA_GAP_UNREPAIRED",
+      statusCode: 503,
+    });
+    const pinnedMissingTfDraft = await liveClient.callTool({
+      name: "submit_trade_plan_draft",
+      arguments: {
+        instrumentId: "BTC-USDT-PERP",
+        snapshotId: liveEnv.snapshot.snapshotId,
+        title: "Blocked Draft Missing Key TF",
+        rationale: "Pinned BTC missing 15m/1h/4h/1d bars must be denied",
+        evidenceRefs: [`${liveEnv.snapshot.snapshotId}#close`],
+        payload: {
+          subAccountId: "paper-default",
+          instrumentId: "BTC-USDT-PERP",
+          direction: "long",
+          entryType: "MARKET",
+          entryPrice: "50000",
+          stopLossPrice: "49000",
+          takeProfitTargets: [{ price: "53000", ratioPct: "100" }],
+          sizingMode: "r_unit",
+          rUnitPct: "1",
+          leverage: 5,
+          marginMode: "isolated",
+          validUntilTs: liveEnv.getClock() + 600_000,
+        },
+      },
+    });
+    expect(pinnedMissingTfDraft.isError).toBe(true);
+    expect(parseMcpText(pinnedMissingTfDraft as never)).toMatchObject({
+      code: "DATA_GAP_UNREPAIRED",
+      statusCode: 503,
+    });
+    await liveEnv.core.setPinnedCollectors([]);
 
     const liveAudits = (await (
       await fetch(`${liveEnv.descriptor.baseUrl}/api/audit?principal=EXTERNAL_AGENT&decision=DENY&limit=50`, {

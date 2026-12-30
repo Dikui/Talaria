@@ -141,6 +141,7 @@ const TIMEFRAME_DURATION_MS: Record<Timeframe, number> = {
 };
 
 export { MAX_PINNED_COLLECTORS };
+export const PINNED_COLLECTOR_TIMEFRAMES: readonly Timeframe[] = ["1m", "15m", "1h", "4h", "1d"];
 
 export interface DeterministicCoreExecutionOptions {
   readonly enabled?: boolean;
@@ -2082,10 +2083,12 @@ export class DeterministicCore implements DeterministicCorePort {
     for (const instrumentId of this.store.listPinnedCollectors()) {
       const inst = this.dataFoundation.instruments.get(instrumentId);
       if (inst && inst.contractType === "perpetual") {
-        desiredBars.set(`${instrumentId}:1m`, {
-          instrumentId,
-          timeframe: "1m",
-        });
+        for (const timeframe of PINNED_COLLECTOR_TIMEFRAMES) {
+          desiredBars.set(`${instrumentId}:${timeframe}`, {
+            instrumentId,
+            timeframe,
+          });
+        }
       }
     }
     if (this.executionEngine) {
@@ -2148,27 +2151,24 @@ export class DeterministicCore implements DeterministicCorePort {
       }
     }
 
-    for (const [instId, currentFinest] of this.executionTickTimeframeByInstrument.entries()) {
-      if (this.managedBarStreams.has(`${instId}:${currentFinest}`)) {
-        continue;
+    const finestManagedByInstrument = new Map<string, Timeframe>();
+    for (const streamKey of this.managedBarStreams.keys()) {
+      const lastColon = streamKey.lastIndexOf(":");
+      if (lastColon <= 0) continue;
+      const instId = streamKey.slice(0, lastColon);
+      const tf = streamKey.slice(lastColon + 1) as Timeframe;
+      if (!(tf in TIMEFRAME_DURATION_MS)) continue;
+      const prevFinest = finestManagedByInstrument.get(instId);
+      if (
+        prevFinest === undefined ||
+        TIMEFRAME_DURATION_MS[tf] < TIMEFRAME_DURATION_MS[prevFinest]
+      ) {
+        finestManagedByInstrument.set(instId, tf);
       }
-      let nextFinest: Timeframe | undefined;
-      const prefix = `${instId}:`;
-      for (const streamKey of this.managedBarStreams.keys()) {
-        if (!streamKey.startsWith(prefix)) continue;
-        const tf = streamKey.slice(prefix.length) as Timeframe;
-        if (
-          nextFinest === undefined ||
-          TIMEFRAME_DURATION_MS[tf] < TIMEFRAME_DURATION_MS[nextFinest]
-        ) {
-          nextFinest = tf;
-        }
-      }
-      if (nextFinest !== undefined) {
-        this.executionTickTimeframeByInstrument.set(instId, nextFinest);
-      } else {
-        this.executionTickTimeframeByInstrument.delete(instId);
-      }
+    }
+    this.executionTickTimeframeByInstrument.clear();
+    for (const [instId, tf] of finestManagedByInstrument.entries()) {
+      this.executionTickTimeframeByInstrument.set(instId, tf);
     }
 
     const nonWatchlistDerivInstruments = new Set<string>();
@@ -3812,10 +3812,13 @@ export class DeterministicCore implements DeterministicCorePort {
     ) {
       return true;
     }
+    if (
+      PINNED_COLLECTOR_TIMEFRAMES.includes(timeframe) &&
+      this.store.listPinnedCollectors().includes(instrumentId)
+    ) {
+      return true;
+    }
     if (timeframe === "1m") {
-      if (this.store.listPinnedCollectors().includes(instrumentId)) {
-        return true;
-      }
       if (this.executionEngine?.listActiveRoundInstruments().includes(instrumentId)) {
         return true;
       }

@@ -908,6 +908,193 @@ describe("7-Step Deterministic Risk Guard", () => {
     expect(blockedByAnomaly.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
   });
 
+  it("isolates per-instrument stream faults and exempts non-key BACKFILLING checks", () => {
+    const btc = { ...makeInstrument(), instrumentId: "BINANCE:BTC-USDT-PERP" };
+    const eth = { ...makeInstrument(), instrumentId: "BINANCE:ETH-USDT-PERP", symbol: "ETH/USDT:USDT", baseAsset: "ETH" };
+    const nowTs = 1_700_000_000_000;
+
+    let checks: SystemHealthSummary["checks"] = [
+      {
+        componentId: "stream:BINANCE:BTC-USDT-PERP:30m",
+        sourceLayer: "data-foundation",
+        status: "warn",
+        checkedTs: nowTs,
+        venue: "binance",
+        instrumentId: btc.instrumentId,
+        streamKey: "BINANCE:BTC-USDT-PERP:30m",
+        message: "Backfilling 30m history",
+        details: { kind: "bars", mode: "BACKFILLING", timeframe: "30m" },
+      },
+    ];
+    let activeAnomalies: ReturnType<HealthReader["listAnomalies"]> = [];
+
+    const healthReader: HealthReader = {
+      ...NOOP_HEALTH_READER,
+      listAnomalies: () => activeAnomalies,
+      getSummary: () => ({
+        ...NOOP_HEALTH_READER.getSummary(),
+        status: checks.some((c) => c.status === "fail")
+          ? "unhealthy"
+          : checks.some((c) => c.status === "warn")
+            ? "degraded"
+            : "healthy",
+        checks,
+        summaryNotice: activeAnomalies[0]?.message ?? null,
+      }),
+      getInstrumentHealth: (instrumentId) => {
+        const matching = activeAnomalies.filter(
+          (a) => a.instrumentId === instrumentId || !a.instrumentId,
+        );
+        if (matching.length === 0) {
+          return {
+            ...NOOP_HEALTH_READER.getInstrumentHealth(instrumentId),
+            instrumentId,
+          };
+        }
+        const severe = matching.some((a) => a.severity === "error" || a.severity === "critical");
+        return {
+          instrumentId,
+          status: severe ? "unhealthy" : "degraded",
+          pauseAlerts: severe,
+          degradedNotice: matching[0]!.message,
+          activeAnomalyCount: matching.length,
+          activeAnomalies: matching,
+        };
+      },
+    };
+
+    // 1. BTC 30m BACKFILLING allows BTC & ETH for default key timeframes, blocks BTC when 30m is included
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).allowed,
+    ).toBe(true);
+    expect(
+      evaluateHealthGate({
+        instrumentId: eth.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).allowed,
+    ).toBe(true);
+    const btc30mBlocked = evaluateHealthGate({
+      instrumentId: btc.instrumentId,
+      healthReader,
+      blockOnDegradedHealth: true,
+      keyTimeframes: new Set(["1m", "15m", "30m", "1h", "4h", "1d"]),
+    });
+    expect(btc30mBlocked.allowed).toBe(false);
+    expect(btc30mBlocked.code).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+    expect(btc30mBlocked.backfillingOnly).toBe(true);
+
+    // 2. ETH 1m STREAM_STALE blocks ETH only; BTC remains allowed
+    checks = [
+      {
+        componentId: "stream:BINANCE:ETH-USDT-PERP:1m",
+        sourceLayer: "data-foundation",
+        status: "fail",
+        checkedTs: nowTs,
+        venue: "binance",
+        instrumentId: eth.instrumentId,
+        streamKey: "BINANCE:ETH-USDT-PERP:1m",
+        message: "ETH 1m stream stale",
+        details: { kind: "bars", mode: "STALE", timeframe: "1m" },
+      },
+    ];
+    activeAnomalies = [
+      {
+        anomalyId: "anom-eth-stale",
+        fingerprint: "STREAM_STALE|binance|BINANCE:ETH-USDT-PERP|BINANCE:ETH-USDT-PERP:1m|",
+        code: "STREAM_STALE",
+        category: "data_freshness",
+        severity: "error",
+        status: "active",
+        sourceLayer: "data-foundation",
+        venue: "binance",
+        instrumentId: eth.instrumentId,
+        streamKey: "BINANCE:ETH-USDT-PERP:1m",
+        message: "ETH 1m stream stale",
+        occurrenceCount: 1,
+        firstSeenTs: nowTs,
+        lastSeenTs: nowTs,
+      },
+    ];
+    expect(
+      evaluateHealthGate({
+        instrumentId: eth.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).code,
+    ).toBe("INSTRUMENT_HEALTH_UNSAFE");
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).allowed,
+    ).toBe(true);
+
+    // 3. Global hub check without instrumentId blocks both BTC and ETH
+    activeAnomalies = [];
+    checks = [
+      {
+        componentId: "feed:hub:connection",
+        sourceLayer: "data-foundation",
+        status: "fail",
+        checkedTs: nowTs,
+        message: "Hub WebSocket disconnected",
+      },
+    ];
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).code,
+    ).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+    expect(
+      evaluateHealthGate({
+        instrumentId: eth.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).code,
+    ).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+
+    // 4. Venue-wide anomaly without instrumentId blocks both BTC and ETH
+    checks = [];
+    activeAnomalies = [
+      {
+        anomalyId: "anom-binance-rl",
+        fingerprint: "RATE_LIMIT_APPROACHING|binance|||",
+        code: "RATE_LIMIT_APPROACHING",
+        category: "rate_limit",
+        severity: "warn",
+        status: "active",
+        sourceLayer: "data-foundation",
+        venue: "binance",
+        message: "Binance REST weight at 90%",
+        occurrenceCount: 1,
+        firstSeenTs: nowTs,
+        lastSeenTs: nowTs,
+      },
+    ];
+    expect(
+      evaluateHealthGate({
+        instrumentId: btc.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).code,
+    ).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+    expect(
+      evaluateHealthGate({
+        instrumentId: eth.instrumentId,
+        healthReader,
+        blockOnDegradedHealth: true,
+      }).code,
+    ).toBe("HEALTH_DEGRADED_ENTRY_BLOCKED");
+  });
+
   it("allows partial take-profit below minNetRR when trailing stop is enabled on the remainder and net R:R is positive", () => {
     const ledger = new TwoPhaseLedger();
     const inst = makeInstrument();

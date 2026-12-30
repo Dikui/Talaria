@@ -890,7 +890,7 @@ const DEGRADED_FEED_MODES = new Set<FeedConnectionMode>([
 
 interface EntryDataGapIssue {
   readonly timeframe: Timeframe;
-  readonly kind: "internal_gap" | "unsynced_tail_gap" | "pending_sync";
+  readonly kind: "internal_gap" | "unsynced_tail_gap" | "pending_sync" | "empty_coverage";
   readonly gapCount?: number;
   readonly missingTailBars?: number;
   readonly latestBarTs?: number;
@@ -1272,17 +1272,27 @@ export class PermissionGateway {
     instrumentId: string,
     snapshot?: EvidenceSnapshot | null,
   ): Promise<ExternalAgentEntryHealthVerdict> {
+    const keyTimeframes = new Set<Timeframe>(EXECUTION_KEY_TIMEFRAMES);
+    if (snapshot?.timeframe) {
+      keyTimeframes.add(snapshot.timeframe);
+    }
+
     const healthVerdict = evaluateHealthGate({
       instrumentId,
       healthReader: this.healthReader,
       blockOnDegradedHealth: true,
+      keyTimeframes,
     });
 
     const instrumentFeeds = (this.dataFoundation.getFeedStatuses?.() ?? []).filter(
       (f) => f.instrumentId === instrumentId,
     );
     const degradedFeeds = instrumentFeeds
-      .filter((f) => DEGRADED_FEED_MODES.has(f.mode))
+      .filter(
+        (f) =>
+          DEGRADED_FEED_MODES.has(f.mode) &&
+          (f.kind !== "bars" || f.timeframe === undefined || keyTimeframes.has(f.timeframe)),
+      )
       .map((f) => ({
         streamKey: f.streamKey,
         mode: f.mode,
@@ -1292,16 +1302,6 @@ export class PermissionGateway {
     const isLiveDataContext =
       this.dataFoundation.getFeedMode?.() === "LIVE" ||
       instrumentFeeds.some((f) => f.mode === "LIVE");
-
-    const keyTimeframes = new Set<Timeframe>(EXECUTION_KEY_TIMEFRAMES);
-    if (snapshot?.timeframe) {
-      keyTimeframes.add(snapshot.timeframe);
-    }
-    for (const f of instrumentFeeds) {
-      if (f.kind === "bars" && f.timeframe) {
-        keyTimeframes.add(f.timeframe);
-      }
-    }
 
     const nowTs = this.now();
     const dataGaps: EntryDataGapIssue[] = [];
@@ -1320,6 +1320,13 @@ export class PermissionGateway {
             continue;
           }
           checkedTfs.add(tfSummary.timeframe);
+          if (tfSummary.barCount === 0) {
+            dataGaps.push({
+              timeframe: tfSummary.timeframe,
+              kind: "empty_coverage",
+            });
+            continue;
+          }
           if (tfSummary.gapWindows.length > 0) {
             dataGaps.push({
               timeframe: tfSummary.timeframe,
@@ -1391,13 +1398,14 @@ export class PermissionGateway {
 
       if (this.dataFoundation.getLocalTimeframeCoverage) {
         const extraTfsToCheck: Timeframe[] = [];
-        if (!dataset) {
-          for (const tf of keyTimeframes) {
+        for (const tf of keyTimeframes) {
+          if (!checkedTfs.has(tf)) {
             extraTfsToCheck.push(tf);
           }
-        } else if (snapshot?.timeframe && !checkedTfs.has(snapshot.timeframe)) {
-          extraTfsToCheck.push(snapshot.timeframe);
         }
+        const pinnedIds =
+          extraTfsToCheck.length > 0 ? await this.core.listPinnedCollectors() : [];
+        const isPinnedInstrument = pinnedIds.includes(instrumentId);
 
         for (const tf of extraTfsToCheck) {
           const cov = await this.dataFoundation.getLocalTimeframeCoverage(instrumentId, tf);
@@ -1409,7 +1417,20 @@ export class PermissionGateway {
               ...(cov.latestBarTs !== null ? { latestBarTs: cov.latestBarTs } : {}),
             });
           }
-          if (isLiveDataContext && cov.barCount > 0 && cov.latestBarTs !== null) {
+          if (cov.barCount === 0) {
+            const requiresNonEmpty =
+              tf === snapshot?.timeframe ||
+              (isLiveDataContext &&
+                (isPinnedInstrument ||
+                  tf === "1m" ||
+                  instrumentFeeds.some((f) => f.kind === "bars" && f.timeframe === tf)));
+            if (requiresNonEmpty) {
+              dataGaps.push({
+                timeframe: cov.timeframe,
+                kind: "empty_coverage",
+              });
+            }
+          } else if (isLiveDataContext && cov.latestBarTs !== null) {
             const missing = computeUnsyncedTailBars(
               cov.latestBarTs,
               cov.timeframe,
@@ -1439,7 +1460,7 @@ export class PermissionGateway {
       dataGaps,
     };
 
-    if (!healthVerdict.allowed) {
+    if (!healthVerdict.allowed && !healthVerdict.backfillingOnly) {
       return {
         ...baseInfo,
         allowed: false,
@@ -1468,6 +1489,9 @@ export class PermissionGateway {
           if (g.kind === "unsynced_tail_gap") {
             return `${g.timeframe}:unsynced_tail(${g.missingTailBars ?? 1} bar(s))`;
           }
+          if (g.kind === "empty_coverage") {
+            return `${g.timeframe}:empty_coverage(0 bars)`;
+          }
           return `${g.timeframe}:pending_sync`;
         })
         .join(", ");
@@ -1476,6 +1500,15 @@ export class PermissionGateway {
         allowed: false,
         code: "DATA_GAP_UNREPAIRED",
         reason: `Instrument ${instrumentId} has unrepaired data gap(s) [${gapDesc}]; EXTERNAL_AGENT new entries are blocked until gaps are repaired via enqueue_download_job`,
+      };
+    }
+
+    if (!healthVerdict.allowed) {
+      return {
+        ...baseInfo,
+        allowed: false,
+        code: "DATA_GAP_UNREPAIRED",
+        reason: `${healthVerdict.reason}; EXTERNAL_AGENT new entries are blocked until backfill completes (stand aside, trigger enqueue_download_job, or use risk-reducing interventions only)`,
       };
     }
 

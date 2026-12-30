@@ -352,9 +352,17 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
       await new Promise((r) => setTimeout(r, 30));
 
       expect(core1.getManagedStreamKeys()).toEqual([
+        "OKX:BTC-USDT-PERP:15m",
+        "OKX:BTC-USDT-PERP:1d",
+        "OKX:BTC-USDT-PERP:1h",
         "OKX:BTC-USDT-PERP:1m",
+        "OKX:BTC-USDT-PERP:4h",
         "OKX:BTC-USDT-SPOT:1m",
+        "OKX:ETH-USDT-PERP:15m",
+        "OKX:ETH-USDT-PERP:1d",
+        "OKX:ETH-USDT-PERP:1h",
         "OKX:ETH-USDT-PERP:1m",
+        "OKX:ETH-USDT-PERP:4h",
       ]);
       expect(Array.from(stub.activeDerivStreams).sort()).toEqual([
         "OKX:BTC-USDT-PERP",
@@ -396,8 +404,16 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
         "OKX:ETH-USDT-PERP",
       ]);
       expect(core2.getManagedStreamKeys()).toEqual([
+        "OKX:BTC-USDT-PERP:15m",
+        "OKX:BTC-USDT-PERP:1d",
+        "OKX:BTC-USDT-PERP:1h",
         "OKX:BTC-USDT-PERP:1m",
+        "OKX:BTC-USDT-PERP:4h",
+        "OKX:ETH-USDT-PERP:15m",
+        "OKX:ETH-USDT-PERP:1d",
+        "OKX:ETH-USDT-PERP:1h",
         "OKX:ETH-USDT-PERP:1m",
+        "OKX:ETH-USDT-PERP:4h",
       ]);
       expect(Array.from(stub.activeDerivStreams).sort()).toEqual([
         "OKX:BTC-USDT-PERP",
@@ -882,6 +898,68 @@ describe("DeterministicCore StreamCoordinator & Events (Ticket 04)", () => {
       await core.processMarketTick(makeTick("15m", t0 + 900_000));
       expect(processSpy).toHaveBeenCalledTimes(2);
       expect(processSpy.mock.calls[1]?.[0].timeframe).toBe("15m");
+
+      core.close();
+    } finally {
+      stub.cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("pre-initializes executionTickTimeframeByInstrument to 1m for pinned collectors so reverse-order startup ticks never hit execution", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "talaria-startup-order-"));
+    const dbPath = path.join(dir, "core_state.sqlite");
+    const t0 = 1_760_000_000_000;
+    const stub = createStubDataFoundation(t0);
+
+    try {
+      const core = new DeterministicCore({
+        dataFoundation: stub.port,
+        dbPath,
+        includeClassicIndicators: false,
+        now: () => t0,
+      });
+      await core.initialize();
+      await core.setPinnedCollectors(["OKX:BTC-USDT-PERP"]);
+
+      const execEngine = (
+        core as unknown as {
+          executionEngine: { processMarketBar: (bar: BarRecord, ts: number) => Promise<void> };
+        }
+      ).executionEngine;
+      const processSpy = vi.spyOn(execEngine, "processMarketBar");
+
+      const makeStartupTick = (timeframe: Timeframe, high: string, low: string, tsEvent: number): MarketTickEvent => ({
+        instrumentId: "OKX:BTC-USDT-PERP",
+        timeframe,
+        tsEvent,
+        tsAvailable: tsEvent + 1_000,
+        isBarClosed: false,
+        bar: {
+          instrumentId: "OKX:BTC-USDT-PERP",
+          timeframe,
+          tsEvent,
+          tsAvailable: tsEvent + 1_000,
+          open: assertDecimalStr("90000"),
+          high: assertDecimalStr(high),
+          low: assertDecimalStr(low),
+          close: assertDecimalStr("90050"),
+          volume: assertDecimalStr("50"),
+          isClosed: false,
+        },
+      });
+
+      // Higher timeframes arrive before the first 1m tick
+      await core.processMarketTick(makeStartupTick("1d", "99000", "81000", t0));
+      await core.processMarketTick(makeStartupTick("4h", "95000", "85000", t0));
+      await core.processMarketTick(makeStartupTick("1h", "93000", "87000", t0));
+      await core.processMarketTick(makeStartupTick("15m", "91000", "89000", t0));
+      expect(processSpy).toHaveBeenCalledTimes(0);
+
+      // First 1m tick passes through
+      await core.processMarketTick(makeStartupTick("1m", "90100", "89950", t0));
+      expect(processSpy).toHaveBeenCalledTimes(1);
+      expect(processSpy.mock.calls[0]?.[0].timeframe).toBe("1m");
 
       core.close();
     } finally {

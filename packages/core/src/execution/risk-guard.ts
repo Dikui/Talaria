@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   assertDecimalStr,
   type ApprovedExecutionPlan,
+  type ComponentHealthCheck,
   type DecimalStr,
   type HealthReader,
   type Instrument,
@@ -14,6 +15,7 @@ import {
   type SubAccountConfig,
   type SystemHealthSummary,
   type SystemTradingMode,
+  type Timeframe,
   type TradePlanPayload,
 } from "@talaria/types";
 import {
@@ -49,6 +51,8 @@ export interface EvaluateRiskInput {
   readonly healthReader: HealthReader;
   /** When true, rejects `degraded` instrument/system health (default true for EXTERNAL_AGENT, false for HUMAN). */
   readonly blockOnDegradedHealth?: boolean;
+  /** Execution key timeframes exempt from non-key viewing BACKFILLING warnings. */
+  readonly keyTimeframes?: ReadonlySet<Timeframe>;
   readonly allowResize?: boolean;
   readonly dailyScriptTradesCount?: number;
   readonly dailyAutonomousTradesCount?: number;
@@ -64,14 +68,118 @@ export interface EvaluateHealthGateInput {
   readonly instrumentId: string;
   readonly healthReader: HealthReader;
   readonly blockOnDegradedHealth?: boolean;
+  readonly keyTimeframes?: ReadonlySet<Timeframe>;
 }
 
 export interface HealthGateVerdict {
   readonly allowed: boolean;
   readonly code?: "INSTRUMENT_HEALTH_UNSAFE" | "HEALTH_DEGRADED_ENTRY_BLOCKED";
+  readonly backfillingOnly?: boolean;
   readonly reason: string;
   readonly instrumentHealth: InstrumentHealthStatus;
   readonly systemHealth: SystemHealthSummary;
+}
+
+const DEFAULT_HEALTH_KEY_TIMEFRAMES: ReadonlySet<Timeframe> = new Set<Timeframe>([
+  "1m",
+  "15m",
+  "1h",
+  "4h",
+  "1d",
+]);
+
+const KNOWN_TIMEFRAMES: ReadonlySet<string> = new Set<string>([
+  "1m",
+  "3m",
+  "5m",
+  "15m",
+  "30m",
+  "1h",
+  "2h",
+  "4h",
+  "6h",
+  "8h",
+  "12h",
+  "1d",
+  "3d",
+  "1w",
+  "1M",
+]);
+
+function resolveCheckInstrumentAndTimeframe(check: ComponentHealthCheck): {
+  readonly instrumentId?: string;
+  readonly timeframe?: Timeframe;
+  readonly isBarStream: boolean;
+} {
+  let instrumentId =
+    typeof check.instrumentId === "string" && check.instrumentId.trim().length > 0
+      ? check.instrumentId.trim()
+      : undefined;
+  const detailTf = check.details?.timeframe;
+  let timeframe: Timeframe | undefined =
+    typeof detailTf === "string" && KNOWN_TIMEFRAMES.has(detailTf)
+      ? (detailTf as Timeframe)
+      : undefined;
+  let isBarStream = check.details?.kind === "bars";
+
+  const candidates = [check.streamKey, check.componentId];
+  for (const raw of candidates) {
+    if (typeof raw !== "string" || raw.trim().length === 0) continue;
+    const stripped = raw.startsWith("stream:") ? raw.slice("stream:".length) : raw;
+    if (stripped.startsWith("deriv:")) {
+      const derivInst = stripped.slice("deriv:".length).trim();
+      if (instrumentId === undefined && derivInst.length > 0) {
+        instrumentId = derivInst;
+      }
+      continue;
+    }
+    if (raw === check.componentId && !raw.startsWith("stream:")) {
+      continue;
+    }
+    const lastColon = stripped.lastIndexOf(":");
+    if (lastColon > 0) {
+      const prefix = stripped.slice(0, lastColon).trim();
+      const maybeTf = stripped.slice(lastColon + 1).trim();
+      if (KNOWN_TIMEFRAMES.has(maybeTf) && prefix.length > 0) {
+        if (instrumentId === undefined) instrumentId = prefix;
+        if (timeframe === undefined) timeframe = maybeTf as Timeframe;
+        isBarStream = true;
+      }
+    }
+  }
+
+  return {
+    ...(instrumentId !== undefined ? { instrumentId } : {}),
+    ...(timeframe !== undefined ? { timeframe } : {}),
+    isBarStream,
+  };
+}
+
+function isBlockingComponentCheck(
+  check: ComponentHealthCheck,
+  targetInstrumentId: string,
+  keyTimeframes: ReadonlySet<Timeframe>,
+): boolean {
+  const isActionable =
+    check.status === "fail" || (check.status === "warn" && check.details?.advisory !== true);
+  if (!isActionable) {
+    return false;
+  }
+  const { instrumentId: checkInstId, timeframe: checkTf, isBarStream } =
+    resolveCheckInstrumentAndTimeframe(check);
+  if (checkInstId !== undefined && checkInstId !== targetInstrumentId) {
+    return false;
+  }
+  if (
+    checkInstId === targetInstrumentId &&
+    isBarStream &&
+    checkTf !== undefined &&
+    !keyTimeframes.has(checkTf) &&
+    check.details?.mode === "BACKFILLING"
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -122,34 +230,48 @@ export function evaluateHealthGate(input: EvaluateHealthGateInput): HealthGateVe
       };
     }
 
-    const sysNotice = systemHealth.summaryNotice?.trim() || null;
-    const unhealthyCheck = systemHealth.checks.find(
-      (c) => c.status === "fail" || (c.status === "warn" && c.details?.advisory !== true),
-    );
+    const effectiveKeyTimeframes = input.keyTimeframes ?? DEFAULT_HEALTH_KEY_TIMEFRAMES;
     const activeSysAnomalies = input.healthReader.listAnomalies({ status: "active" });
-    const hasBlockingSysAnomaly =
-      activeSysAnomalies.length > 0
-        ? activeSysAnomalies.some(
-            (a) =>
-              a.severity === "error" ||
-              a.severity === "critical" ||
-              a.metadata?.advisory !== true,
-          )
-        : systemHealth.counts.activeTotal > 0;
+    const blockingChecks = systemHealth.checks.filter((c) =>
+      isBlockingComponentCheck(c, input.instrumentId, effectiveKeyTimeframes),
+    );
+    const blockingCheck = blockingChecks[0];
+    const blockingSysAnomaly = activeSysAnomalies.find(
+      (a) =>
+        (a.severity === "error" ||
+          a.severity === "critical" ||
+          a.metadata?.advisory !== true) &&
+        (!a.instrumentId || a.instrumentId === input.instrumentId),
+    );
+    const hasConcreteHealthItems =
+      systemHealth.checks.length > 0 || activeSysAnomalies.length > 0;
+    const sysNotice = systemHealth.summaryNotice?.trim() || null;
+    const blockedBySummaryFallback =
+      !hasConcreteHealthItems &&
+      (systemHealth.status !== "healthy" ||
+        systemHealth.counts.activeTotal > 0 ||
+        sysNotice !== null);
+
     if (
-      systemHealth.status !== "healthy" ||
-      hasBlockingSysAnomaly ||
-      sysNotice !== null ||
-      unhealthyCheck !== undefined
+      blockingSysAnomaly !== undefined ||
+      blockingCheck !== undefined ||
+      blockedBySummaryFallback
     ) {
+      const backfillingOnly =
+        blockingSysAnomaly === undefined &&
+        !blockedBySummaryFallback &&
+        blockingChecks.length > 0 &&
+        blockingChecks.every((c) => c.details?.mode === "BACKFILLING");
       const detail =
-        sysNotice ??
-        (unhealthyCheck
-          ? `component ${unhealthyCheck.componentId} (${unhealthyCheck.status})${unhealthyCheck.message ? `: ${unhealthyCheck.message}` : ""}`
-          : `${systemHealth.counts.activeTotal} active system anomaly(s)`);
+        blockingSysAnomaly !== undefined
+          ? `[${blockingSysAnomaly.severity.toUpperCase()}] ${blockingSysAnomaly.code}: ${blockingSysAnomaly.message}`
+          : blockingCheck !== undefined
+            ? `component ${blockingCheck.componentId} (${blockingCheck.status})${blockingCheck.message ? `: ${blockingCheck.message}` : ""}`
+            : (sysNotice ?? `${systemHealth.counts.activeTotal} active system anomaly(s)`);
       return {
         allowed: false,
         code: "HEALTH_DEGRADED_ENTRY_BLOCKED",
+        ...(backfillingOnly ? { backfillingOnly: true } : {}),
         reason: `System health is ${systemHealth.status}: ${detail}`,
         instrumentHealth,
         systemHealth,
@@ -924,6 +1046,7 @@ export function evaluateRiskPipeline(input: EvaluateRiskInput): RiskVerdict {
     instrumentId: instrument.instrumentId,
     healthReader,
     blockOnDegradedHealth: blockOnDegraded,
+    ...(input.keyTimeframes ? { keyTimeframes: input.keyTimeframes } : {}),
   });
   if (!healthGate.allowed) {
     return deny(
