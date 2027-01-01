@@ -808,11 +808,10 @@ export class RingBufferStore {
 
   getStats(): HubBufferStats {
     this.assertOpen();
-    const row = this.db
-      .prepare("SELECT MIN(seq) AS min_seq, COUNT(*) AS cnt FROM hub_events")
-      .get() as { readonly min_seq: number | null; readonly cnt: number } | undefined;
-    const count = row?.cnt ?? 0;
-    const minSeq = row?.min_seq ?? this.headSeqValue;
+    // append commits consecutive sequences and prune deletes only a prefix.
+    // Derive the retained range without scanning the replay index on the HTTP thread.
+    const count = this.headSeqValue - this.evictedThroughSeqValue;
+    const minSeq = count === 0 ? this.headSeqValue : this.evictedThroughSeqValue + 1;
     return {
       hubBootId: this.hubBootIdValue,
       minSeq,

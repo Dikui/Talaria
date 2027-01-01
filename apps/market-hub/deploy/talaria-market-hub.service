@@ -16,7 +16,7 @@ KillSignal=SIGTERM
 TimeoutStopSec=15
 
 # Resource and sandboxing limits tailored for a small dedicated IPv4 VPS
-MemoryMax=256M
+MemoryMax=448M
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

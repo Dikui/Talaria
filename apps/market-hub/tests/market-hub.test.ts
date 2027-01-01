@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket, WebSocketServer } from "ws";
 import {
@@ -444,6 +445,51 @@ async function connectWs(
 }
 
 describe("MarketHubServer", () => {
+  it("reports the entire retained sequence range without querying hub_events on health checks", async () => {
+    const hub = await startMarketHubServer({
+      port: 0,
+      authToken: TOKEN,
+      dataDir: makeTempDir(),
+      venueFeeds: { binance: new FakeVenueFeed("binance", [BINANCE_BTC]) },
+      maxMemoryEvents: 100,
+      retentionMs: 1_000,
+      now: () => 1_000,
+    });
+    cleanups.push(() => hub.close());
+    const append = (ts: number) => hub.store.append({
+      channel: formatBarChannel(BINANCE_ID, "1m"),
+      venue: "binance",
+      kind: "bar",
+      tsEvent: ts,
+      tsAvailable: ts,
+      payload: makeTick(BINANCE_ID, "1m", ts, "95000", true, ts),
+    });
+    const check = async (minSeq: number, headSeq: number, bufferedEvents: number) => {
+      // The health endpoint previously scanned the full 48-hour SQLite index per request.
+      const prepare = vi.spyOn(DatabaseSync.prototype, "prepare");
+      try {
+        const response = await fetch(`${hub.baseUrl}/api/v1/health`, {
+          headers: { Authorization: `Bearer ${TOKEN}` },
+        });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ minSeq, headSeq, bufferedEvents });
+        expect(prepare.mock.calls.filter(([sql]) => /\bhub_events\b/i.test(sql))).toEqual([]);
+      } finally {
+        prepare.mockRestore();
+      }
+    };
+
+    await check(0, 0, 0);
+    for (let ts = 1; ts <= 103; ts++) append(ts);
+    await check(1, 103, 103);
+    hub.store.prune(1_003);
+    await check(3, 103, 101);
+    hub.store.prune(1_104);
+    await check(103, 103, 0);
+    append(1_105);
+    await check(104, 104, 1);
+  });
+
   it("rejects missing or invalid Bearer tokens with 401 on HTTP endpoints and WSS upgrade", async () => {
     const dir = makeTempDir();
     const binanceFeed = new FakeVenueFeed("binance", [BINANCE_BTC]);
@@ -731,6 +777,7 @@ describe("MarketHubServer", () => {
     });
     cleanups.push(() => hub2.close());
     expect(hub2.hubBootId).toBe(initialBootId);
+    expect(hub2.store.getStats()).toMatchObject({ minSeq: 1, headSeq: 2, bufferedEvents: 2 });
     const seq3 = hub2.store.append({
       channel: ch,
       venue: "binance",

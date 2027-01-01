@@ -4,7 +4,7 @@
 
 ## 1. VPS 选型（东京 / 新加坡独享 IPv4）
 
-- 推荐区域：AWS Lightsail 东京（`ap-northeast-1`）或新加坡（`ap-southeast-1`），`$5–$12/月` 基础实例（1 vCPU / 512 MB–1 GB RAM 足以维持 `<150 MB` 常驻内存）。
+- 推荐区域为 AWS Lightsail 东京（`ap-northeast-1`）或新加坡（`ap-southeast-1`）。使用下方 systemd 配置时建议至少 1 GiB 内存，给操作系统和监控服务留出余量。
 - **严禁选择 IPv6-only 套餐**：`fapi.binance.com` 无 AAAA 记录，纯 IPv6 出口无法连接 Binance 合约 API。
 - 先按小时开机完成下面的 HTTP `451` 预检，**确认通过后再绑定静态 IPv4**。
 
@@ -48,9 +48,38 @@ pnpm --filter @talaria/market-hub... build
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin talaria || true
 sudo chown -R talaria:talaria /var/lib/talaria-hub /etc/talaria-hub
 sudo cp apps/market-hub/deploy/talaria-market-hub.service /etc/systemd/system/
+sudo cp apps/market-hub/deploy/talaria-market-hub-memory.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now talaria-market-hub
+sudo systemctl enable --now talaria-market-hub-memory
 sudo systemctl status talaria-market-hub
+```
+
+#### 内存上限与告警
+
+Hub 的内存上限为 448 MiB。已有实例可能通过 systemd 覆盖模板。用以下命令在线调整并持久化上限，无需重启 Hub。
+
+```bash
+sudo systemctl set-property talaria-market-hub.service MemoryMax=448M
+systemctl show talaria-market-hub.service -p MemoryMax -p EffectiveMemoryMax -p MemoryCurrent
+```
+
+独立监控服务每 15 秒读取一次 Linux cgroup v2 和 `/proc`，适用于默认的 `system.slice/talaria-market-hub.service` 单进程部署。采样需要内核提供 `memory.peak` 和 PSI 压力指标。Hub 主线程阻塞时，监控服务仍可采样。
+
+每条记录包含 Hub 进程 RSS、服务占用及峰值、匿名内存、文件缓存、内核和套接字内存、主机可用内存、内存与 I/O 等待比例及 OOM 计数。`nonCacheMiB` 从服务总占用中扣除文件缓存，保留共享内存。该估算值用于告警，内核仍按服务总占用执行上限。
+
+| 日志级别 | 条件 |
+|---|---|
+| `warning` | `nonCacheMiB` 达到上限的 80%，或过去 10 秒的内存等待比例达到 10% |
+| `critical` | `nonCacheMiB` 达到上限的 90%，或检测到新增 OOM 杀进程事件 |
+| `unavailable` | 无法采样，按 warning 优先级记录，下次自动重试 |
+
+告警写入 VPS 的 systemd 日志。若 Hub 在两次采样之间被杀并重建 cgroup，计数可能已重置。排查时同时查看 Hub 服务日志。
+
+```bash
+sudo journalctl -u talaria-market-hub-memory -n 10 -o cat
+sudo journalctl -u talaria-market-hub-memory -p warning --since '24 hours ago'
+sudo journalctl -u talaria-market-hub --since '24 hours ago' -g 'oom|OOM|kill'
 ```
 
 ### 方式 B：Docker

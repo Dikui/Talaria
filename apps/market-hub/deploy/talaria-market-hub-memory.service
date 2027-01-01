@@ -1,0 +1,24 @@
+[Unit]
+Description=Talaria Market Hub memory monitor
+After=talaria-market-hub.service
+
+[Service]
+Type=simple
+User=talaria
+Group=talaria
+Environment=PATH=/opt/talaria/node/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env node /opt/talaria/apps/market-hub/dist/memory-monitor.js
+Restart=on-failure
+RestartSec=5
+MemoryMax=64M
+StandardOutput=journal
+SyslogLevelPrefix=yes
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectControlGroups=true
+PrivateNetwork=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
