@@ -314,7 +314,7 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
     };
 
     const hit1 = evaluateSignalEmissionReaction({
-      pluginId: "signal.structure-touch",
+      pluginId: "signal.custom-reaction",
       pluginKind: "signal",
       signal: sig1,
       activationBar: bar(1, "102", "103", "99.5", "100"),
@@ -322,7 +322,7 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
       touchTolerancePct: assertDecimalStr("0"),
     });
     const hit2 = evaluateSignalEmissionReaction({
-      pluginId: "signal.structure-touch",
+      pluginId: "signal.custom-reaction",
       pluginKind: "signal",
       signal: sig2,
       activationBar: bar(2, "198", "200.5", "197", "200"),
@@ -352,7 +352,7 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
     expect(summary.medianMaePct).toBe("2");
   });
 
-  it("scans multiple built-in plugins (fvg, swing-key-level, structure-touch) and produces byPlugin breakdown", async () => {
+  it("scans multiple built-in plugins (fvg, swing-key-level, bos-choch) and produces byPlugin breakdown", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const pluginsDir = path.resolve(here, "../../../plugins");
     const registry = new PluginRegistry({ pluginsDir });
@@ -379,10 +379,10 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
       timeframe: "15m",
       startTs: bars[0]!.tsEvent,
       endTs: bars[7]!.tsEvent,
-      pluginIds: ["structure.fvg", "structure.swing-key-level", "signal.structure-touch"],
+      pluginIds: ["structure.fvg", "structure.swing-key-level", "structure.bos-choch"],
       pluginParams: {
         "structure.swing-key-level": { confirmBars: 1, maxLevels: 10 },
-        "signal.structure-touch": { confirmBars: 1, tolerancePct: "0", minGapPct: "0" },
+        "structure.bos-choch": { confirmBars: 1 },
       },
       horizonBars: 4,
       warmupBars: 20,
@@ -390,13 +390,12 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
     });
 
     expect(Object.keys(report.byPlugin).sort()).toEqual([
-      "signal.structure-touch",
+      "structure.bos-choch",
       "structure.fvg",
       "structure.swing-key-level",
     ]);
     expect(report.byPlugin["structure.fvg"]!.summary.touches).toBeGreaterThanOrEqual(1);
     expect(report.byPlugin["structure.fvg"]!.summary.bounces).toBeGreaterThanOrEqual(1);
-    expect(report.byPlugin["signal.structure-touch"]!.summary.totalEvents).toBeGreaterThanOrEqual(1);
     expect(report.summary.totalEvents).toBe(report.hits.length);
   });
 
@@ -571,25 +570,77 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
   });
 
   // Provenance: Ticket 04 (Part 3), spec.md §4 | Scale: small | Kind: spec
-  it("scans retained signal plugins (bos-pullback, structure-touch) with real hits and MFE/MAE", async () => {
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    const pluginsDir = path.resolve(here, "../../../plugins");
-    const registry = new PluginRegistry({ pluginsDir });
-    await registry.reload();
-
+  it("scans custom kind:'signal' plugins with real hits and MFE/MAE", async () => {
     const bars: BarRecord[] = [
       bar(0, "100", "102", "99", "100"),
-      bar(1, "100", "110", "99", "105"), // swing high at 110 (confirmed at bar 2)
+      bar(1, "100", "110", "99", "105"),
       bar(2, "105", "106", "101", "102"),
       bar(3, "102", "103", "98", "99"),
       bar(4, "99", "100", "95", "96"),
-      bar(5, "96", "114", "95", "112"), // structure_break_up > 110
-      bar(6, "112", "113", "110.1", "112"), // bos_pullback_bullish retesting 110 (±0.5%)
+      bar(5, "96", "114", "95", "112"),
+      bar(6, "112", "113", "110.1", "112"),
       bar(7, "112", "118", "111", "117"),
       bar(8, "117", "122", "116", "121"),
       bar(9, "121", "126", "120", "125"),
       bar(10, "125", "128", "124", "127"),
     ];
+    const registry = new PluginRegistry({ includeClassic: false });
+    registry.registerPlugin({
+      manifest: {
+        id: "signal.custom-breakout",
+        version: "1.0.0",
+        kind: "signal",
+        displayName: "Custom Breakout Signal",
+        paramsSchema: {},
+      },
+      compute: (ctx) => {
+        const last = ctx.bars[ctx.bars.length - 1];
+        if (!last || ctx.bars.length !== 6) return { signals: [] };
+        return {
+          signals: [
+            {
+              tsEvent: last.tsEvent,
+              signalName: "custom_break_up",
+              direction: "bullish",
+              price: last.close,
+              metadata: {
+                structureKey: "level:110",
+                eventKind: "break",
+                levelPrice: assertDecimalStr("110"),
+              },
+            },
+          ],
+        };
+      },
+    });
+    registry.registerPlugin({
+      manifest: {
+        id: "signal.custom-retest",
+        version: "1.0.0",
+        kind: "signal",
+        displayName: "Custom Retest Signal",
+        paramsSchema: {},
+      },
+      compute: (ctx) => {
+        const last = ctx.bars[ctx.bars.length - 1];
+        if (!last || ctx.bars.length !== 7) return { signals: [] };
+        return {
+          signals: [
+            {
+              tsEvent: last.tsEvent,
+              signalName: "custom_retest_bullish",
+              direction: "bullish",
+              price: last.close,
+              metadata: {
+                structureKey: "level:110",
+                eventKind: "touch",
+                levelPrice: assertDecimalStr("110"),
+              },
+            },
+          ],
+        };
+      },
+    });
 
     const scanner = createResearchScanner({
       dataFoundation: createInMemoryPort(bars),
@@ -600,11 +651,7 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
       timeframe: "15m",
       startTs: bars[0]!.tsEvent,
       endTs: bars[7]!.tsEvent,
-      pluginIds: ["signal.bos-pullback", "signal.structure-touch"],
-      pluginParams: {
-        "signal.bos-pullback": { confirmBars: 1, maxPullbackBars: 4, tolerancePct: "0.5" },
-        "signal.structure-touch": { confirmBars: 1, tolerancePct: "0.5", minGapPct: "0" },
-      },
+      pluginIds: ["signal.custom-retest", "signal.custom-breakout"],
       horizonBars: 3,
       warmupBars: 20,
       touchTolerancePct: assertDecimalStr("0"),
@@ -612,11 +659,11 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
     await scanner.close();
 
     expect(Object.keys(report.byPlugin).sort()).toEqual([
-      "signal.bos-pullback",
-      "signal.structure-touch",
+      "signal.custom-breakout",
+      "signal.custom-retest",
     ]);
 
-    for (const pluginId of ["signal.bos-pullback", "signal.structure-touch"] as const) {
+    for (const pluginId of ["signal.custom-retest", "signal.custom-breakout"] as const) {
       const stats = report.byPlugin[pluginId]!.summary;
       expect(stats.totalEvents).toBeGreaterThanOrEqual(1);
       expect(stats.touches).toBeGreaterThanOrEqual(1);
@@ -624,10 +671,7 @@ describe("Forward Structure & Signal Reaction Evaluator", () => {
       expect(Number(stats.meanMfePct)).toBeGreaterThan(0);
       expect(Number(stats.meanMaePct)).toBeGreaterThanOrEqual(0);
     }
-    expect(report.byPlugin["signal.bos-pullback"]!.summary.bounces).toBeGreaterThanOrEqual(1);
-    expect(report.byPlugin["signal.structure-touch"]!.summary.breaks).toBeGreaterThanOrEqual(1);
-
-    expect(report.hits.some((h) => h.pluginId === "signal.bos-pullback" && h.title === "bos_pullback_bullish")).toBe(true);
-    expect(report.hits.some((h) => h.pluginId === "signal.structure-touch" && h.title === "structure_break_up")).toBe(true);
+    expect(report.hits.some((h) => h.pluginId === "signal.custom-retest" && h.title === "custom_retest_bullish")).toBe(true);
+    expect(report.hits.some((h) => h.pluginId === "signal.custom-breakout" && h.title === "custom_break_up")).toBe(true);
   });
 });

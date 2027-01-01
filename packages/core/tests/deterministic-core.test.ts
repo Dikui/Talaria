@@ -257,7 +257,7 @@ describe("DeterministicCore", () => {
       updatedTs: 1_700_000_000_000,
     });
     await core.setPluginConfig({
-      pluginId: "signal.structure-touch",
+      pluginId: "structure.bos-choch",
       enabled: false,
       params: {},
       updatedTs: 1_700_000_000_000,
@@ -317,9 +317,9 @@ describe("DeterministicCore", () => {
     core.eventStream.subscribe((e) => events.push(e));
 
     await core.setPluginConfig({
-      pluginId: "signal.structure-touch",
+      pluginId: "structure.bos-choch",
       enabled: true,
-      params: { confirmBars: 1, tolerancePct: "0", minGapPct: "0" },
+      params: { confirmBars: 1 },
       updatedTs: 1_700_000_000_000,
     });
     await core.setPluginConfig({
@@ -385,8 +385,8 @@ describe("DeterministicCore", () => {
       name: "Signal break up",
       condition: {
         kind: "plugin_signal",
-        pluginId: "signal.structure-touch",
-        signalName: "structure_break_up",
+        pluginId: "structure.bos-choch",
+        signalName: "bos_bullish",
       },
       enabled: true,
       cooldownMs: 60_000,

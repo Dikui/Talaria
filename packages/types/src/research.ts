@@ -735,6 +735,11 @@ export const AgentReplayWakeupPacketSchema = z.object({
     }),
   ),
   marketRegime: AgentReplayRegimeContextSchema.optional(),
+  /** GAP means only the uninterrupted suffix after a missing native interval is visible. */
+  higherTfWarning: z.object({
+    timeframe: TimeframeSchema,
+    reason: z.enum(["UNAVAILABLE", "STALE", "GAP"]),
+  }).optional(),
   higherTfRegime: AgentReplayRegimeContextSchema.optional(),
   higherTfBars: z.array(AgentReplayWakeupBarSchema).optional(),
   higherTfStructure: AgentReplayHigherTfStructureSchema.optional(),

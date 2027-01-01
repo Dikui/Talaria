@@ -812,6 +812,11 @@ export function computeCausalHigherTfStructure(params: {
   };
 }
 
+interface VisibleHtfHistory {
+  readonly bars: readonly BarRecord[];
+  readonly warning?: AgentReplayWakeupPacket["higherTfWarning"];
+}
+
 export type StepAdvanceOutcome =
   | { readonly done: false; readonly wakeup: AgentReplayWakeupPacket }
   | { readonly done: true; readonly result: AgentReplayRunResult };
@@ -909,11 +914,7 @@ export class AgentReplayRunStepper {
   private readonly earliestPrimaryAvailByEventTs: ReadonlyMap<number, number>;
   private readonly baseRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
   private readonly htfTf: Timeframe | null;
-  private readonly htfBars: readonly BarRecord[];
-  private readonly htfBarRevisions: readonly BarRecord[];
   private readonly htfPitTimeline: PitBarTimeline | null;
-  private readonly hasDelayedHtfRevisions: boolean;
-  private readonly htfRegimeByTs: ReadonlyMap<number, AgentReplayRegimeContext>;
 
   constructor(params: {
     readonly sessionId: string;
@@ -1035,24 +1036,16 @@ export class AgentReplayRunStepper {
     this.baseThinkingLatencyMs = params.request.thinkingLatencyMs ?? 5000;
     this.orderLatencyMs = params.request.orderLatencyMs ?? 1000;
     this.htfTf = resolveHigherTimeframe(this.request.timeframe);
-    this.htfBars =
-      this.htfTf !== null
-        ? (params.htfBars ?? []).filter((b) => b.timeframe === this.htfTf)
-        : [];
-    this.htfBarRevisions =
-      this.htfTf !== null
-        ? (params.htfBarRevisions ?? []).filter((b) => b.timeframe === this.htfTf)
-        : [];
+    const isNativeHtf = (b: BarRecord) =>
+      b.isClosed && b.instrumentId === this.request.instrumentId && b.timeframe === this.htfTf;
     this.htfPitTimeline =
-      this.htfTf !== null && (this.htfBars.length > 0 || this.htfBarRevisions.length > 0)
-        ? new PitBarTimeline(this.htfBars, this.htfBarRevisions, {
-            availabilityMode: this.availabilityMode,
-          })
+      this.htfTf !== null
+        ? new PitBarTimeline(
+            (params.htfBars ?? []).filter(isNativeHtf),
+            params.htfBarRevisions?.filter(isNativeHtf),
+            { availabilityMode: this.availabilityMode },
+          )
         : null;
-    this.hasDelayedHtfRevisions =
-      this.htfTf !== null && this.htfPitTimeline !== null
-        ? this.htfPitTimeline.hasDelayedRevisions(this.htfTf)
-        : false;
 
     if (!this.hasDelayedBarRevisions && this.availabilityMode !== "strict_pit") {
       this.baseRegimeByTs = computeCausalRegimeMap(
@@ -1065,22 +1058,6 @@ export class AgentReplayRunStepper {
     } else {
       this.baseRegimeByTs = new Map<number, AgentReplayRegimeContext>();
     }
-    if (
-      this.htfTf !== null &&
-      this.htfBars.length > 0 &&
-      !this.hasDelayedHtfRevisions &&
-      this.availabilityMode !== "strict_pit"
-    ) {
-      this.htfRegimeByTs = computeCausalRegimeMap(
-        this.registry,
-        this.htfBars,
-        this.dataset.instrument,
-        this.htfTf,
-        this.availabilityMode,
-      );
-    } else {
-      this.htfRegimeByTs = new Map<number, AgentReplayRegimeContext>();
-    }
   }
 
   private resolveVisibleBarsAt(barIndex: number, barEndTs: number): readonly BarRecord[] {
@@ -1088,11 +1065,11 @@ export class AgentReplayRunStepper {
     if (this.hasDelayedBarRevisions || this.availabilityMode === "strict_pit") {
       return this.pitTimeline
         .getVisibleBarsUpTo(barEndTs, curBar.tsEvent)
-        .filter((b) => getEffectiveAvailableTs(b, this.availabilityMode) <= barEndTs);
+        .filter((b) => b.isClosed && getEffectiveAvailableTs(b, this.availabilityMode) <= barEndTs);
     }
     return this.dataset.bars
       .slice(0, barIndex + 1)
-      .filter((b) => getEffectiveAvailableTs(b, this.availabilityMode) <= barEndTs);
+      .filter((b) => b.isClosed && getEffectiveAvailableTs(b, this.availabilityMode) <= barEndTs);
   }
 
   private ensureFirstCloseLocked(barClose: DecimalStr): void {
@@ -2065,19 +2042,27 @@ export class AgentReplayRunStepper {
     return active.find((r) => dec(r.currentQty).gt("0")) ?? null;
   }
 
-  private resolveVisibleHtfBars(
+  private resolveVisibleHtfHistory(
     barEndTs: number,
     availCutoffTs: number = barEndTs,
-  ): readonly BarRecord[] {
-    if (this.htfTf === null || !this.htfPitTimeline) return [];
-    return this.htfPitTimeline
-      .getVisibleBarsUpTo(availCutoffTs)
-      .filter(
-        (hb) =>
-          hb.isClosed &&
-          barCloseTs(hb.tsEvent, this.htfTf!) <= barEndTs &&
-          getEffectiveAvailableTs(hb, this.availabilityMode) <= availCutoffTs,
-      );
+  ): VisibleHtfHistory {
+    const timeframe = this.htfTf;
+    if (timeframe === null || !this.htfPitTimeline) return { bars: [] };
+    // Availability and the last allowed event are different clocks. A delayed
+    // primary decision cannot expose an HTF bar closing after the primary one.
+    const step = timeframeToMs(timeframe);
+    const visible = this.htfPitTimeline.getVisibleBarsUpTo(availCutoffTs, barEndTs - step);
+    const latest = visible.at(-1);
+    if (!latest) return { bars: [], warning: { timeframe, reason: "UNAVAILABLE" } };
+    if (this.dataset.instrument.contractType === "equity") return { bars: visible };
+    const stale = barCloseTs(latest.tsEvent, timeframe) + step <= barEndTs;
+    // On continuous markets a gap cannot count as one EMA, pivot or slope step.
+    for (let i = visible.length - 1; i > 0; i--) {
+      if (visible[i]!.tsEvent !== visible[i - 1]!.tsEvent + step) {
+        return { bars: visible.slice(i), warning: { timeframe, reason: stale ? "STALE" : "GAP" } };
+      }
+    }
+    return stale ? { bars: visible, warning: { timeframe, reason: "STALE" } } : { bars: visible };
   }
 
   private collectAuxiliaryContext(
@@ -2110,12 +2095,21 @@ export class AgentReplayRunStepper {
         },
         { useSourceTsAvailable: this.availabilityMode === "strict_pit" },
       );
-      for (const pluginId of [
-        "indicator.three-line-break",
-        "structure.nison-zones",
-        "signal.liquidity-sweep",
-        "signal.pa-pullback",
-      ] as const) {
+      const primarySignalIds = new Set<string>([
+        ...(this.request.strategy.pluginId ? [this.request.strategy.pluginId] : []),
+        ...(this.request.strategy.extraSignalPlugins ?? []).map((p) => p.pluginId),
+      ]);
+      const auxPluginIds = Array.from(
+        new Set([
+          "indicator.three-line-break",
+          "structure.nison-zones",
+          ...this.registry
+            .list()
+            .filter((d) => d.manifest.kind === "signal" && !primarySignalIds.has(d.manifest.id))
+            .map((d) => d.manifest.id),
+        ]),
+      );
+      for (const pluginId of auxPluginIds) {
         const plugin = this.registry.get(pluginId);
         if (!plugin) continue;
         try {
@@ -2160,7 +2154,7 @@ export class AgentReplayRunStepper {
       readonly direction: TradeDirection;
       readonly title: string;
     }[];
-    readonly precomputedHtfBars?: readonly BarRecord[];
+    readonly precomputedHtf?: VisibleHtfHistory;
     readonly precomputedKeyLevels?: readonly AgentReplayKeyLevel[];
     readonly precomputedAuxiliary?: {
       readonly tlbReversalPrice?: DecimalStr;
@@ -2256,8 +2250,8 @@ export class AgentReplayRunStepper {
 
     let marketRegime: AgentReplayRegimeContext | undefined;
     let higherTfRegime: AgentReplayRegimeContext | undefined;
-    const htfBarsForLevels =
-      params.precomputedHtfBars ?? this.resolveVisibleHtfBars(barEndTs, availCutoffTs);
+    const { bars: htfBarsForLevels, warning: higherTfWarning } =
+      params.precomputedHtf ?? this.resolveVisibleHtfHistory(barEndTs, availCutoffTs);
     if (!this.hasDelayedBarRevisions && this.availabilityMode !== "strict_pit") {
       marketRegime = this.baseRegimeByTs.get(curBar.tsEvent);
     } else {
@@ -2270,24 +2264,16 @@ export class AgentReplayRunStepper {
       );
       marketRegime = causalBaseRegime.get(curBar.tsEvent);
     }
-    if (this.htfTf !== null && htfBarsForLevels.length > 0) {
-      const latestClosedHtf = htfBarsForLevels[htfBarsForLevels.length - 1]!;
-      if (
-        !this.hasDelayedHtfRevisions &&
-        this.availabilityMode !== "strict_pit" &&
-        this.htfRegimeByTs.size > 0
-      ) {
-        higherTfRegime = this.htfRegimeByTs.get(latestClosedHtf.tsEvent);
-      } else {
-        const causalHtfRegime = computeCausalRegimeMap(
-          this.registry,
-          htfBarsForLevels,
-          this.dataset.instrument,
-          this.htfTf,
-          this.availabilityMode,
-        );
-        higherTfRegime = causalHtfRegime.get(latestClosedHtf.tsEvent);
-      }
+    const latestClosedHtf = htfBarsForLevels.at(-1);
+    if (this.htfTf !== null && latestClosedHtf) {
+      // Filling an older gap can change the regime at the same latest event.
+      higherTfRegime = computeCausalRegimeMap(
+        this.registry,
+        htfBarsForLevels,
+        this.dataset.instrument,
+        this.htfTf,
+        this.availabilityMode,
+      ).get(latestClosedHtf.tsEvent);
     }
 
     const higherTfBars: AgentReplayWakeupBar[] | undefined =
@@ -2341,6 +2327,9 @@ export class AgentReplayRunStepper {
       regimeSummaryParts.push(
         `Regime(${marketRegime.timeframe})=${marketRegime.regimeCode}:${marketRegime.regimeLabel} bftr=${marketRegime.bftr} clean=${marketRegime.cleanScore}`,
       );
+    }
+    if (higherTfWarning) {
+      regimeSummaryParts.push(`HTF(${higherTfWarning.timeframe})=${higherTfWarning.reason}`);
     }
     if (higherTfRegime) {
       regimeSummaryParts.push(
@@ -2400,6 +2389,7 @@ export class AgentReplayRunStepper {
       recentBars,
       pluginSignals: [...pluginSignals],
       ...(marketRegime ? { marketRegime } : {}),
+      ...(higherTfWarning ? { higherTfWarning } : {}),
       ...(higherTfRegime ? { higherTfRegime } : {}),
       ...(higherTfBars ? { higherTfBars } : {}),
       ...(higherTfStructure ? { higherTfStructure } : {}),
@@ -2833,7 +2823,7 @@ export class AgentReplayRunStepper {
             ? `POSITION_CHECKPOINT (stride=${this.triggerMode === "signal_and_position" || this.triggerMode === "key_level_and_signal" ? this.positionStrideBars : this.decisionStrideBars})`
             : `BAR_CLOSE (stride=${this.decisionStrideBars})`;
 
-        let precomputedHtfBars: readonly BarRecord[] | undefined;
+        let precomputedHtf: VisibleHtfHistory | undefined;
         let precomputedKeyLevels: readonly AgentReplayKeyLevel[] | undefined;
         let precomputedAuxiliary:
           | {
@@ -2849,12 +2839,12 @@ export class AgentReplayRunStepper {
         if (!shouldWake && this.triggerMode === "key_level_and_signal") {
           const visibleBarIndex = visibleBarsForBar.length - 1;
           const curBar = visibleBarsForBar[visibleBarIndex]!;
-          precomputedHtfBars = this.resolveVisibleHtfBars(barEndTs, decisionCutoffTs);
+          precomputedHtf = this.resolveVisibleHtfHistory(barEndTs, decisionCutoffTs);
           const keyLevelPack = extractCausalKeyLevelsWithRaw({
             baseBars: visibleBarsForBar,
             barIndex: visibleBarIndex,
             baseTf: this.request.timeframe,
-            htfBars: precomputedHtfBars,
+            htfBars: precomputedHtf.bars,
             htfTf: this.htfTf,
             barEndTs,
             availCutoffTs: decisionCutoffTs,
@@ -2927,9 +2917,8 @@ export class AgentReplayRunStepper {
           } else {
             const paSignal = precomputedAuxiliary.auxiliarySignals.find(
               (sig) =>
-                sig.pluginId === "signal.liquidity-sweep" ||
                 sig.pluginId === "structure.nison-zones" ||
-                sig.pluginId === "signal.pa-pullback",
+                this.registry.get(sig.pluginId)?.manifest.kind === "signal",
             );
             if (paSignal) {
               shouldWake = true;
@@ -3000,7 +2989,7 @@ export class AgentReplayRunStepper {
             visibleBars: visibleBarsForBar,
             triggerReason,
             pluginSignals,
-            ...(precomputedHtfBars !== undefined ? { precomputedHtfBars } : {}),
+            ...(precomputedHtf !== undefined ? { precomputedHtf } : {}),
             ...(precomputedKeyLevels !== undefined ? { precomputedKeyLevels } : {}),
             ...(precomputedAuxiliary !== undefined ? { precomputedAuxiliary } : {}),
           });

@@ -17,13 +17,13 @@ import {
   AgentReplayConflictError,
   AgentReplayManager,
   BacktestEngine,
-  aggregateSyntheticBars,
   generateRandomWalkBars,
 } from "../src/index.js";
 import {
   computeCausalHigherTfStructure,
   extractCausalKeyLevels,
 } from "../src/backtest/agent-replay-engine.js";
+import { nativeBars } from "./native-replay-fixtures.js";
 
 const tempDirs: string[] = [];
 
@@ -140,42 +140,6 @@ function makeFakeDf(params: {
   };
 }
 
-/** Test-fixture helper constructing native 4h bars for tests that verify HTF context loading. */
-function makeNative4hFixtureBars(bars1h: readonly BarRecord[]): BarRecord[] {
-  const htfMs = 4 * 3_600_000;
-  const buckets = new Map<number, BarRecord[]>();
-  for (const b of bars1h) {
-    const bucketTs = Math.floor(b.tsEvent / htfMs) * htfMs;
-    const list = buckets.get(bucketTs);
-    if (list) list.push(b);
-    else buckets.set(bucketTs, [b]);
-  }
-  const out: BarRecord[] = [];
-  for (const [bucketTs, list] of Array.from(buckets.entries()).sort(([a], [b]) => a - b)) {
-    if (list.length !== 4) continue;
-    const ordered = list.slice().sort((a, b) => a.tsEvent - b.tsEvent);
-    let high = ordered[0]!.high;
-    let low = ordered[0]!.low;
-    for (const item of ordered) {
-      if (Number(item.high) > Number(high)) high = item.high;
-      if (Number(item.low) < Number(low)) low = item.low;
-    }
-    out.push({
-      instrumentId: ordered[0]!.instrumentId,
-      timeframe: "4h",
-      tsEvent: bucketTs,
-      tsAvailable: bucketTs + htfMs,
-      open: ordered[0]!.open,
-      high,
-      low,
-      close: ordered[ordered.length - 1]!.close,
-      volume: ordered[0]!.volume,
-      isClosed: true,
-    });
-  }
-  return out;
-}
-
 function makeCustom1mBar(tsEvent: number, open: string, high: string, low: string, close: string): BarRecord {
   return {
     instrumentId: "BINANCE:BTC-USDT-PERP",
@@ -213,20 +177,11 @@ async function waitForTerminalSession(
 
 describe("Agent Historical Replay Engine", () => {
   it("runs built_in_stochastic multi-run Monte Carlo with A/B baseline and strict zero waterfall residual", async () => {
-    const instrument = { ...makeInstrument(), instrumentId: "SYNTHETIC:BTC-USDT-PERP" };
-    const startTs = 1_700_000_000_000;
-    const bars1m = generateTestBars({
-      seed: 101,
-      barCount: 300,
-      instrumentId: instrument.instrumentId,
-      timeframe: "1m",
-      startTs,
-      initialPrice: 50_000,
-      volatilityPerBar: 0.004,
-      priceDecimals: 1,
-    });
-    const bars15m = aggregateSyntheticBars(bars1m, "15m");
-    const df = makeFakeDf({ instrument, barsPrimary: bars15m, bars1m });
+    const instrument = makeInstrument();
+    const bars1m = nativeBars("2023-01", "1m");
+    const bars15m = nativeBars("2023-01", "15m");
+    const startTs = bars15m[0]!.tsEvent;
+    const df = makeFakeDf({ instrument, barsPrimary: bars15m, bars1m, barsHtf: nativeBars("2023-01", "1h") });
     const registry = new PluginRegistry({ includeClassic: false });
     const backtestEngine = new BacktestEngine({ dataFoundation: df, registry });
     const manager = new AgentReplayManager({ backtestEngine });
@@ -236,7 +191,7 @@ describe("Agent Historical Replay Engine", () => {
         instrumentId: instrument.instrumentId,
         timeframe: "15m",
         startTs,
-        endTs: bars15m[bars15m.length - 1]!.tsEvent,
+        endTs: bars15m.at(-1)!.tsAvailable,
         warmupBars: 3,
         driverMode: "built_in_stochastic",
         triggerMode: "bar_close",
@@ -654,57 +609,30 @@ describe("Agent Historical Replay Engine", () => {
 
   it("populates strictly causal marketRegime, higherTfRegime, and keyLevels with zero look-ahead and anonymization safety", async () => {
     const instrument = makeInstrument();
-    const startTs = 1_700_006_400_000; // exact UTC hour & 4h boundary
-    const bars1h = generateTestBars({
-      seed: 404,
-      barCount: 220,
-      instrumentId: instrument.instrumentId,
-      timeframe: "1h",
-      startTs,
-      initialPrice: 50_000,
-      volatilityPerBar: 0.006,
-      priceDecimals: 1,
-    });
+    const bars1h = nativeBars("2023-01", "1h");
+    const higher = nativeBars("2023-01", "4h");
+    const startTs = bars1h[0]!.tsEvent;
     const pluginsDir = path.resolve(import.meta.dirname, "../../../plugins");
     const registry = new PluginRegistry({ pluginsDir, includeClassic: false });
     await registry.reload();
     expect(registry.get("indicator.market-regime")).toBeDefined();
 
-    // 1. Full dataset wakeup at barIndex = 140 (with native 4h HTF bars)
-    const bars4hFull = makeNative4hFixtureBars(bars1h);
-    const dfFull = makeFakeDf({ instrument, barsPrimary: bars1h, bars1m: [], barsHtf: bars4hFull });
+    // 1. Full dataset wakeup at barIndex = 164
+    const dfFull = makeFakeDf({ instrument, barsHtf: higher, barsPrimary: bars1h, bars1m: [] });
     const managerFull = new AgentReplayManager({
       backtestEngine: new BacktestEngine({ dataFoundation: dfFull, registry }),
     });
-    // 2. Prefix-truncated dataset ending right after signal barIndex=140 (bar 141 is entry arrival slot)
-    const truncatedBars = bars1h.slice(0, 142);
-    const dfTrunc = makeFakeDf({
-      instrument,
-      barsPrimary: truncatedBars,
-      bars1m: [],
-      barsHtf: makeNative4hFixtureBars(truncatedBars),
-    });
+    // 2. Prefix-truncated dataset ending right after signal barIndex=164 (bar 165 is entry arrival slot)
+    const truncatedBars = bars1h.slice(0, 166);
+    const dfTrunc = makeFakeDf({ instrument, barsHtf: higher, barsPrimary: truncatedBars, bars1m: [] });
     const managerTrunc = new AgentReplayManager({
       backtestEngine: new BacktestEngine({ dataFoundation: dfTrunc, registry }),
     });
-    // 3. Future-mutated dataset (bars 141..219 multiplied by 3x)
-    const mutatedBars = bars1h.map((b, idx) =>
-      idx <= 140
-        ? b
-        : {
-            ...b,
-            open: assertDecimalStr(String(Number(b.open) * 3)),
-            high: assertDecimalStr(String(Number(b.high) * 3)),
-            low: assertDecimalStr(String(Number(b.low) * 3)),
-            close: assertDecimalStr(String(Number(b.close) * 3)),
-          },
-    );
-    const dfMut = makeFakeDf({
-      instrument,
-      barsPrimary: mutatedBars,
-      bars1m: [],
-      barsHtf: makeNative4hFixtureBars(mutatedBars),
-    });
+    // 3. Delay every future record without altering any exchange price.
+    const delayed = (b: BarRecord) => b.tsEvent < bars1h[164]!.tsAvailable
+      ? b : { ...b, tsAvailable: b.tsAvailable + 500 };
+    const mutatedBars = bars1h.map(delayed);
+    const dfMut = makeFakeDf({ instrument, barsHtf: higher.map(delayed), barsPrimary: mutatedBars, bars1m: [] });
     const managerMut = new AgentReplayManager({
       backtestEngine: new BacktestEngine({ dataFoundation: dfMut, registry }),
     });
@@ -714,7 +642,8 @@ describe("Agent Historical Replay Engine", () => {
         instrumentId: instrument.instrumentId,
         timeframe: "1h" as const,
         startTs,
-        warmupBars: 140,
+        availabilityMode: "strict_pit" as const,
+        warmupBars: 164,
         driverMode: "external_mcp" as const,
         triggerMode: "bar_close" as const,
         decisionStrideBars: 1,
@@ -752,7 +681,9 @@ describe("Agent Historical Replay Engine", () => {
       expect(wFull.higherTfRegime).toBeDefined();
       expect(wFull.higherTfRegime!.timeframe).toBe("4h");
       expect(wFull.recentBars.length).toBe(48);
-      expect(wFull.higherTfBars?.length).toBeGreaterThan(0);
+      expect(wFull.higherTfBars?.map((b) => Number(b.close))).toEqual(
+        higher.filter((b) => b.tsAvailable <= wFull.displayCutoffTs).slice(-20).map((b) => Number(b.close)),
+      );
       expect(wFull.higherTfBars!.length).toBeLessThanOrEqual(20);
       expect(wFull.higherTfStructure).toBeDefined();
       expect(wFull.higherTfStructure!.timeframe).toBe("4h");
@@ -768,7 +699,7 @@ describe("Agent Historical Replay Engine", () => {
       expect(wFull.promptSummary).toContain("HTF_Bias(4h)=");
       expect(wFull.promptSummary).toContain("Levels=[");
 
-      // Zero Look-Ahead: barIndex=140 wakeup is bit-identical across full, truncated, and future-mutated series
+      // Zero Look-Ahead: barIndex=164 wakeup is bit-identical across full, truncated, and future-delayed series
       expect(wFull.displayCutoffTs).toBe(wTrunc.displayCutoffTs);
       expect(wFull.displayCutoffTs).toBe(wMut.displayCutoffTs);
       expect(wFull.marketRegime).toEqual(wTrunc.marketRegime);
@@ -790,7 +721,7 @@ describe("Agent Historical Replay Engine", () => {
         anonymize: {
           enabled: true,
           aliasSymbol: "ASSET-X",
-          normalizePriceBase: assertDecimalStr("100"),
+          normalizePriceBase: assertDecimalStr("97"),
         },
       });
       const wAnon = sessAnon.pendingWakeup!;
@@ -798,6 +729,12 @@ describe("Agent Historical Replay Engine", () => {
       expect(serialized).toContain("ASSET-X");
       expect(serialized).not.toContain("BTC");
       expect(serialized).not.toContain("BINANCE");
+      expect(wAnon.displayCutoffTs).toBe(Date.UTC(2000, 0, 1) + wFull.displayCutoffTs - startTs);
+      for (const key of ["recentBars", "higherTfBars"] as const) {
+        expect(wAnon[key]!.map((b) => b.displayTs)).toEqual(
+          wFull[key]!.map((b) => Date.UTC(2000, 0, 1) + b.displayTs - startTs),
+        );
+      }
       expect(serialized).not.toContain("2023");
       expect(serialized).not.toContain("2024");
       expect(wAnon.keyLevels?.length).toBeGreaterThan(0);
@@ -1606,62 +1543,266 @@ describe("Agent Historical Replay Engine", () => {
     }
   });
 
+  it("omits unavailable native daily context and never infers it from complete 4h bars", async () => {
+    const instrument = makeInstrument();
+    const bars = nativeBars("2023-01", "4h");
+    const days = nativeBars("2023-01", "1d");
+    const higher = [
+      nativeBars("2023-01", "1d", "ETH")[0]!,
+      { ...days[1]!, isClosed: false },
+      bars[0]!,
+      { ...days[2]!, tsAvailable: days[2]!.tsAvailable + 1 },
+      { ...days[3]!, tsAvailable: days[2]!.tsAvailable },
+    ];
+    const df = makeFakeDf({ instrument, barsPrimary: bars, barsHtf: higher, bars1m: [] });
+    const manager = new AgentReplayManager({ backtestEngine: new BacktestEngine({ dataFoundation: df }) });
+    try {
+      const session = await manager.createSession({
+        instrumentId: instrument.instrumentId, timeframe: "4h",
+        startTs: bars[0]!.tsEvent, endTs: bars.at(-1)!.tsAvailable, warmupBars: 17,
+        availabilityMode: "strict_pit", driverMode: "external_mcp", triggerMode: "bar_close", decisionStrideBars: 1,
+        compareWithDeterministicBaseline: false, strategy: { entryType: "MARKET" },
+      });
+      const w = session.pendingWakeup!;
+      expect(w.displayCutoffTs).toBe(days[2]!.tsAvailable);
+      expect(w.higherTfBars).toBeUndefined();
+      expect(w.higherTfStructure).toBeUndefined();
+      expect(w.higherTfRegime).toBeUndefined();
+      expect(w.keyLevels?.some((l) => l.timeframe === "1d")).toBeFalsy();
+      expect(w.higherTfWarning).toEqual({ timeframe: "1d", reason: "UNAVAILABLE" });
+      expect(w.promptSummary).toContain("HTF(1d)=UNAVAILABLE");
+      const next = manager.submitDecision(session.sessionId, { action: "HOLD", rationale: "next" });
+      expect(next.pendingWakeup?.higherTfWarning).toBeUndefined();
+      expect(next.pendingWakeup?.higherTfBars?.map((b) => Number(b.close))).toEqual([Number(days[2]!.close)]);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("resumes daily context after a gap only when the delayed native event is available", async () => {
+    const instrument = makeInstrument();
+    const bars = nativeBars("2023-01", "4h");
+    const days = nativeBars("2023-01", "1d");
+    const cutoff = days[11]!.tsAvailable;
+    const higher = days.map((b, i) => i === 9 ? { ...b, sourceTsAvailable: cutoff + 1, tsAvailable: cutoff + 5 * 3_600_000 } : b);
+    const df = makeFakeDf({ instrument, barsPrimary: bars, barsHtf: higher, bars1m: [] });
+    const manager = new AgentReplayManager({ backtestEngine: new BacktestEngine({ dataFoundation: df }) });
+    try {
+      const session = await manager.createSession({
+        instrumentId: instrument.instrumentId, timeframe: "4h",
+        startTs: bars[0]!.tsEvent, endTs: bars.at(-1)!.tsAvailable, warmupBars: 71,
+        availabilityMode: "strict_pit", driverMode: "external_mcp", triggerMode: "bar_close", decisionStrideBars: 1,
+        compareWithDeterministicBaseline: false, strategy: { entryType: "MARKET" },
+      });
+      expect(session.pendingWakeup?.higherTfBars).toHaveLength(2);
+      expect(session.pendingWakeup?.higherTfStructure?.ema20SlopePct).toBeUndefined();
+      expect(session.pendingWakeup?.higherTfWarning).toEqual({ timeframe: "1d", reason: "GAP" });
+      const next = manager.submitDecision(session.sessionId, { action: "HOLD", rationale: "next" });
+      expect(next.pendingWakeup?.higherTfBars).toHaveLength(12);
+      expect(next.pendingWakeup?.higherTfWarning).toBeUndefined();
+      expect(next.pendingWakeup?.higherTfStructure?.ema20SlopePct).toBeDefined();
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("switches native daily revisions at availability even when primary bars have no revisions", async () => {
+    const instrument = makeInstrument();
+    const bars = nativeBars("2023-01", "4h");
+    const days = nativeBars("2023-01", "1d");
+    const cutoff = days[11]!.tsAvailable;
+    // Only metadata changes. The plugin observes which revision is available at each decision.
+    const revisions = [
+      ...days, { ...days[9]!, revision: 2, tsAvailable: cutoff + 1 },
+      { ...days[9]!, revision: 3, tsAvailable: cutoff + 1 },
+    ];
+    const observed: number[] = [];
+    const registry = new PluginRegistry({ includeClassic: false });
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.market-regime", version: "1.0.0", kind: "indicator",
+        displayName: "Native revision check", paramsSchema: {},
+      },
+      compute(ctx) {
+        if (ctx.timeframe === "1d") {
+          expect(ctx.bars).toHaveLength(12);
+          observed.push(ctx.bars[9]!.revision ?? 1);
+        }
+        return {};
+      },
+    });
+    const df = makeFakeDf({ instrument, barsPrimary: bars, barsHtf: days, bars1m: [] });
+    const manager = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({
+        registry,
+        dataFoundation: {
+          ...df,
+          async queryHistoricalRange(opts) {
+            const data = await df.queryHistoricalRange!(opts);
+            if (opts.timeframe !== "1d") return data;
+            expect(opts).toMatchObject({
+              instrumentId: instrument.instrumentId, includeExecutionBars1m: false,
+              includeDerivatives: false, includeAllBarRevisions: true, localOnly: true,
+            });
+            return { ...data, barRevisions: revisions };
+          },
+        },
+      }),
+    });
+    try {
+      const session = await manager.createSession({
+        instrumentId: instrument.instrumentId, timeframe: "4h",
+        startTs: bars[0]!.tsEvent, endTs: bars.at(-1)!.tsAvailable, warmupBars: 71,
+        driverMode: "external_mcp", triggerMode: "bar_close", decisionStrideBars: 1,
+        compareWithDeterministicBaseline: false, strategy: { entryType: "MARKET" },
+      });
+      expect(observed).toEqual([1]);
+      manager.submitDecision(session.sessionId, { action: "HOLD", rationale: "next" });
+      expect(observed).toEqual([1, 3]);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("loads native daily revisions between closes through a PIT-only data port", async () => {
+    const instrument = makeInstrument();
+    const bars = nativeBars("2023-01", "4h");
+    const days = nativeBars("2023-01", "1d");
+    const cutoff = days[9]!.tsAvailable;
+    const first = { ...days[9]!, tsAvailable: cutoff + 1, revision: 1 };
+    const latest = { ...days[9]!, tsAvailable: cutoff + 16 * 3_600_000, revision: 2 };
+    const df = makeFakeDf({ instrument, barsPrimary: bars, bars1m: [], barsHtf: days });
+    const data = await new BacktestEngine({
+      dataFoundation: {
+        ...df,
+        queryHistoricalRange: undefined,
+        async queryPit(opts) {
+          const view = await df.queryPit({ ...opts, limitBars: 1_000 });
+          if (opts.timeframe !== "1d") return view;
+          const visible = view.bars.flatMap((b) =>
+            b.tsEvent !== first.tsEvent ? [b] :
+              opts.cutoffTs >= latest.tsAvailable ? [latest] :
+                opts.cutoffTs >= first.tsAvailable ? [first] : [],
+          );
+          return { ...view, bars: visible.filter((b) => b.tsEvent <= (opts.maxEventTs ?? Infinity)).slice(-opts.limitBars) };
+        },
+      },
+    }).loadHigherTfDataset({
+      instrumentId: instrument.instrumentId, timeframe: "4h", startTs: bars[0]!.tsEvent,
+      endTs: bars.at(-1)!.tsAvailable, strategy: { entryType: "MARKET" },
+    }, "1d");
+    expect(data.barRevisions.filter((b) => b.tsEvent === first.tsEvent)).toEqual([first, latest]);
+  });
+
+  it("keeps the native HTF event delay and recorded availability clocks independent", async () => {
+    const instrument = makeInstrument();
+    const bars = nativeBars("2023-01", "4h");
+    const day = nativeBars("2023-01", "1d")[0]!;
+    const arrival = { ...day, tsAvailable: day.tsAvailable + 45_000 };
+    const df = makeFakeDf({
+      instrument, barsPrimary: bars, bars1m: [], barsHtf: [arrival],
+    });
+    const engine = new BacktestEngine({ dataFoundation: df });
+    const request = {
+      instrumentId: instrument.instrumentId,
+      timeframe: "4h" as const,
+      startTs: bars[0]!.tsEvent,
+      endTs: day.tsAvailable,
+      strategy: { entryType: "MARKET" as const },
+    };
+    const strict = await engine.loadHigherTfDataset({ ...request, availabilityMode: "strict_pit" }, "1d");
+    const clock = await engine.loadHigherTfDataset({
+      ...request, availabilityMode: "event_clock", eventClockDelayMs: 500,
+    }, "1d");
+    expect(strict.bars).toEqual([arrival]);
+    expect(clock.bars).toEqual([{ ...day, tsAvailable: day.tsAvailable + 500 }]);
+    expect(arrival.tsAvailable).toBe(day.tsAvailable + 45_000);
+  });
+
+  it("uses only the continuous native HTF history for the regime even in event_clock", async () => {
+    const instrument = makeInstrument();
+    const bars = nativeBars("2023-01", "4h");
+    const days = nativeBars("2023-01", "1d");
+    const observed: number[][] = [];
+    const registry = new PluginRegistry({ includeClassic: false });
+    registry.registerPlugin({
+      manifest: {
+        id: "indicator.market-regime", version: "1.0.0", kind: "indicator",
+        displayName: "Native gap check", paramsSchema: {},
+      },
+      compute(ctx) {
+        if (ctx.timeframe === "1d") observed.push(ctx.bars.map((b) => b.tsEvent));
+        return {};
+      },
+    });
+    const df = makeFakeDf({
+      instrument, barsPrimary: bars, bars1m: [], barsHtf: days.filter((_, i) => i !== 9),
+    });
+    const manager = new AgentReplayManager({
+      backtestEngine: new BacktestEngine({ dataFoundation: df, registry }),
+    });
+    try {
+      const session = await manager.createSession({
+        instrumentId: instrument.instrumentId, timeframe: "4h",
+        startTs: bars[0]!.tsEvent, endTs: bars.at(-1)!.tsAvailable, warmupBars: 71,
+        availabilityMode: "event_clock", driverMode: "external_mcp", triggerMode: "bar_close",
+        compareWithDeterministicBaseline: false, strategy: { entryType: "MARKET" },
+      });
+      expect(session.pendingWakeup?.higherTfBars).toHaveLength(2);
+      expect(observed).toEqual([days.slice(10, 12).map((b) => b.tsEvent)]);
+    } finally {
+      await manager.dispose();
+    }
+  });
+
+  it("flags stale native daily history without projecting it into a missing day", async () => {
+    const instrument = makeInstrument();
+    const bars = nativeBars("2023-01", "4h");
+    const days = nativeBars("2023-01", "1d");
+    const df = makeFakeDf({
+      instrument, barsPrimary: bars, bars1m: [], barsHtf: days.slice(0, 11),
+    });
+    const manager = new AgentReplayManager({ backtestEngine: new BacktestEngine({ dataFoundation: df }) });
+    try {
+      const session = await manager.createSession({
+        instrumentId: instrument.instrumentId, timeframe: "4h",
+        startTs: bars[60]!.tsEvent, endTs: bars.at(-1)!.tsAvailable, warmupBars: 11,
+        driverMode: "external_mcp", triggerMode: "bar_close",
+        compareWithDeterministicBaseline: false, strategy: { entryType: "MARKET" },
+      });
+      const wake = session.pendingWakeup!;
+      expect(wake.displayCutoffTs).toBe(days[11]!.tsAvailable);
+      expect(wake.higherTfBars?.at(-1)?.displayTs).toBe(days[10]!.tsAvailable);
+      expect(wake.higherTfBars).toHaveLength(11);
+      expect(wake.higherTfWarning).toEqual({ timeframe: "1d", reason: "STALE" });
+      expect(wake.promptSummary).toContain("HTF(1d)=STALE");
+    } finally {
+      await manager.dispose();
+    }
+  });
+
   it("reports directional higherTfStructure trendBias accurately for bearish and bullish trends", async () => {
     const instrument = makeInstrument();
-    const startTs = 1_700_006_400_000;
-    const makeDirectionalBars = (slope: number): BarRecord[] => {
-      const out: BarRecord[] = [];
-      for (let i = 0; i < 160; i += 1) {
-        const px = 50_000 + slope * i * 100;
-        const tsEvent = startTs + i * 3_600_000;
-        out.push({
-          instrumentId: instrument.instrumentId,
-          timeframe: "1h",
-          tsEvent,
-          tsAvailable: tsEvent + 3_600_000,
-          open: assertDecimalStr(String(px)),
-          high: assertDecimalStr(String(px + 120)),
-          low: assertDecimalStr(String(px - 120)),
-          close: assertDecimalStr(String(px + slope * 50)),
-          volume: assertDecimalStr("100"),
-          isClosed: true,
-        });
-      }
-      return out;
-    };
-
     const registry = new PluginRegistry({ includeClassic: false });
-    const downBars = makeDirectionalBars(-1);
-    const upBars = makeDirectionalBars(1);
+    const downBars = nativeBars("2022-06", "4h");
+    const upBars = nativeBars("2023-01", "4h");
     const downMgr = new AgentReplayManager({
       backtestEngine: new BacktestEngine({
-        dataFoundation: makeFakeDf({
-          instrument,
-          barsPrimary: downBars,
-          bars1m: [],
-          barsHtf: makeNative4hFixtureBars(downBars),
-        }),
+        dataFoundation: makeFakeDf({ instrument, barsPrimary: downBars, barsHtf: nativeBars("2022-06", "1d"), bars1m: [] }),
         registry,
       }),
     });
     const upMgr = new AgentReplayManager({
       backtestEngine: new BacktestEngine({
-        dataFoundation: makeFakeDf({
-          instrument,
-          barsPrimary: upBars,
-          bars1m: [],
-          barsHtf: makeNative4hFixtureBars(upBars),
-        }),
+        dataFoundation: makeFakeDf({ instrument, barsPrimary: upBars, barsHtf: nativeBars("2023-01", "1d"), bars1m: [] }),
         registry,
       }),
     });
     try {
       const reqBase = {
         instrumentId: instrument.instrumentId,
-        timeframe: "1h" as const,
-        startTs,
-        endTs: startTs + 159 * 3_600_000,
-        warmupBars: 140,
+        timeframe: "4h" as const,
+        warmupBars: 101,
         driverMode: "external_mcp" as const,
         triggerMode: "bar_close" as const,
         decisionStrideBars: 1,
@@ -1673,8 +1814,12 @@ describe("Agent Historical Replay Engine", () => {
           takeProfitRR: assertDecimalStr("2"),
         },
       };
-      const downSess = await downMgr.createSession(reqBase);
-      const upSess = await upMgr.createSession(reqBase);
+      const downSess = await downMgr.createSession({
+        ...reqBase, startTs: downBars[0]!.tsEvent, endTs: downBars.at(-1)!.tsAvailable,
+      });
+      const upSess = await upMgr.createSession({
+        ...reqBase, startTs: upBars[0]!.tsEvent, endTs: upBars.at(-1)!.tsAvailable,
+      });
       expect(downSess.pendingWakeup!.higherTfStructure?.trendBias).toBe("bearish");
       expect(upSess.pendingWakeup!.higherTfStructure?.trendBias).toBe("bullish");
     } finally {
@@ -1785,7 +1930,7 @@ describe("Agent Historical Replay Engine", () => {
     const registry = new PluginRegistry({ includeClassic: false });
     registry.registerPlugin({
       manifest: {
-        id: "signal.liquidity-sweep",
+        id: "signal.custom-sweep",
         version: "1.0.0",
         kind: "signal",
         displayName: "Liquidity Sweep Test",
@@ -1839,7 +1984,7 @@ describe("Agent Historical Replay Engine", () => {
         },
       });
       expect(cur.pendingWakeup!.triggerReason).toBe(
-        "PA_SIGNAL:BULLISH (signal.liquidity-sweep:sweep_choch_bullish)",
+        "PA_SIGNAL:BULLISH (signal.custom-sweep:sweep_choch_bullish)",
       );
       cur = manager.submitDecision(cur.sessionId, {
         action: "HOLD",

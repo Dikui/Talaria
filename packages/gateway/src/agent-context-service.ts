@@ -71,9 +71,6 @@ const DEFAULT_SCREENER_LIMIT = 20;
 const MAX_SCREENER_CANDIDATES = 100;
 const LIVE_TAIL_SETTLEMENT_GRACE_MS = 3_000;
 const END_BAR_ONLY_SIGNAL_PLUGIN_IDS = new Set<string>([
-  "signal.pa-pullback",
-  "signal.bos-pullback",
-  "signal.structure-touch",
   "structure.bos-choch",
   "structure.auto-fibonacci",
   "structure.auto-trendlines",
@@ -224,7 +221,6 @@ export interface AggregatedContextResult {
   readonly plugins: {
     readonly climateSummary?: ChartStateProjection["climateSummary"];
     readonly marketDataSeries?: ChartStateProjection["marketDataSeries"];
-    readonly aggregatedSignals?: ChartStateProjection["aggregatedSignals"];
     readonly source: "SNAPSHOT_REPLAY" | "CORE_COMPUTE" | "SKIPPED";
     readonly parameterSource?: SnapshotReplayParameterSource;
     readonly activePlugins: readonly PluginDescriptor[];
@@ -1097,9 +1093,9 @@ export async function getAggregatedContextForGateway(
 
   let snapshotMeta: AggregatedContextResult["snapshot"] = null;
   const analytics = (
-    state: Pick<ChartStateProjection, "climateSummary" | "marketDataSeries" | "aggregatedSignals">,
+    state: Pick<ChartStateProjection, "climateSummary" | "marketDataSeries">,
   ) => {
-    const { climateSummary, marketDataSeries, aggregatedSignals } = state;
+    const { climateSummary, marketDataSeries } = state;
     return {
       ...(climateSummary && climateSummary.cutoffTs <= effectiveEndTs
         ? {
@@ -1120,9 +1116,6 @@ export async function getAggregatedContextForGateway(
                 .slice(-limitBars),
             },
           }
-        : {}),
-      ...(aggregatedSignals
-        ? { aggregatedSignals: aggregatedSignals.filter((s) => s.tsEvent <= effectiveEndTs) }
         : {}),
     };
   };

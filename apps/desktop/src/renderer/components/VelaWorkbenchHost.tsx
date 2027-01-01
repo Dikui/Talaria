@@ -144,7 +144,7 @@ import {
   type WakeupFeedback,
 } from "./WakeupComposer.js";
 import { WatchlistPanel } from "./WatchlistPanel.js";
-import { ChevronDown, Sparkles } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 
 export type HostLocale = "zh-CN" | "en";
 export type HostTheme = "dark" | "light";
@@ -480,16 +480,6 @@ export const VelaWorkbenchHost = forwardRef<VelaWorkbenchHostHandle, VelaWorkben
   const activeBacktestReplay = workbenchCtx?.activeBacktestReplay ?? null;
 
   const [activeCellId, setActiveCellId] = useState<string>("c1");
-  const [cleanSignalMode, setCleanSignalMode] = useState<boolean>(false);
-  const handleToggleCleanSignalMode = useCallback(() => {
-    setCleanSignalMode((prev) => {
-      const next = !prev;
-      (
-        bridgeRef.current as { setCleanSignalMode?: (clean: boolean) => void } | null
-      )?.setCleanSignalMode?.(next);
-      return next;
-    });
-  }, []);
   const [cellTopologyVersion, setCellTopologyVersion] = useState(0);
   const [enabledSubpanesByCell, setEnabledSubpanesByCell] = useState<
     Readonly<Record<string, readonly MarketDataSubpaneKey[]>>
@@ -2321,13 +2311,6 @@ export const VelaWorkbenchHost = forwardRef<VelaWorkbenchHostHandle, VelaWorkben
   }, [effectiveSnapshotId, effectiveTriggerMeta]);
 
   useEffect(() => {
-    if (!cleanSignalMode) return;
-    (
-      bridgeRef.current as { setCleanSignalMode?: (clean: boolean) => void } | null
-    )?.setCleanSignalMode?.(true);
-  }, [bridgeVersion, cleanSignalMode]);
-
-  useEffect(() => {
     const bridge = bridgeRef.current;
     if (!bridge) return;
     bridge.setActiveExecutionRounds(workbenchCtx?.executionRounds ?? []);
@@ -3657,28 +3640,6 @@ export const VelaWorkbenchHost = forwardRef<VelaWorkbenchHostHandle, VelaWorkben
             />
           );
         })()}
-
-        {mountedMode === "vela" && (
-          <button
-            type="button"
-            className={`clean-signal-mode-btn${cleanSignalMode ? " is-active" : ""}`}
-            data-testid="clean-signal-mode-toggle"
-            aria-pressed={cleanSignalMode}
-            title={
-              isZh
-                ? cleanSignalMode
-                  ? "当前净屏模式：隐藏 Tier-1 淡灰微点信号（点击恢复全量）"
-                  : "开启净屏模式：隐藏 Tier-1 淡灰微点信号"
-                : cleanSignalMode
-                  ? "Clean Signal Mode on: hiding Tier-1 micro dots (click to show all)"
-                  : "Enable Clean Signal Mode: hide Tier-1 micro dots"
-            }
-            onClick={handleToggleCleanSignalMode}
-          >
-            <Sparkles size={11} aria-hidden="true" />
-            <span>{isZh ? (cleanSignalMode ? "净屏" : "全量") : cleanSignalMode ? "Clean" : "All"}</span>
-          </button>
-        )}
 
         {trajectoryPrefs.masterVisible && trajectoryPrefs.subLayers.modeBands && (
           <AgentTrajectoryModeBandLabels bands={projectedModeBands} locale={locale} />

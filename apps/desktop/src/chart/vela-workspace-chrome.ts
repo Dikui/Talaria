@@ -170,64 +170,7 @@ export interface TalariaMethodBundle {
   readonly corePluginIds: readonly string[];
 }
 
-export const TALARIA_METHOD_BUNDLES: readonly TalariaMethodBundle[] = [
-  {
-    id: "pa-swing",
-    titleZh: "裸 K / PA 波段",
-    titleEn: "Price Action Swing (PA)",
-    descriptionZh: "K 线重叠度 + ATR + 波段关键位 + BOS/CHoCH + 二次测试箱体 + 扫损回收",
-    descriptionEn: "Bar Overlap + ATR + Swing Key Levels + BOS/CHoCH + Trading Range + Liquidity Sweep",
-    nativeStudies: [
-      { type: "bar-overlap-efficiency" },
-      { type: "average-true-range" },
-    ],
-    corePluginIds: [
-      "structure.swing-key-level",
-      "structure.bos-choch",
-      "structure.trading-range",
-      "signal.liquidity-sweep",
-    ],
-  },
-  {
-    id: "nison-candlesticks",
-    titleZh: "Nison 蜡烛图与新价图",
-    titleEn: "Nison Candlesticks & New-Price",
-    descriptionZh: "差异指数 + 三线突破 + Renko + Kagi + 长实体区间 + 蜡烛形态 + 酒田计数",
-    descriptionEn: "Disparity Index + TLB + Renko + Kagi + Nison Zones + Candlestick Patterns + Record Sessions",
-    nativeStudies: [{ type: "disparity-index" }],
-    corePluginIds: [
-      "indicator.three-line-break",
-      "indicator.renko-state",
-      "indicator.kagi-state",
-      "structure.nison-zones",
-      "signal.candlestick-patterns",
-      "signal.record-sessions",
-    ],
-  },
-  {
-    id: "adaptive-level-commander",
-    titleZh: "多周期状态自适应总控 (AI)",
-    titleEn: "Adaptive Regime Commander (AI)",
-    descriptionZh: "市场状态+BFTR 传感器 + 多周期关键位 (1D/4H/1H) + 气候加权切换与分段跟踪止盈",
-    descriptionEn: "Market Regime & BFTR + Multi-TF Levels (1D/4H/1H) + Climate-Weighted Allocation & Trailing Exits",
-    nativeStudies: [
-      { type: "bar-overlap-efficiency" },
-      { type: "choppiness-index" },
-      { type: "average-true-range" },
-      { type: "disparity-index" },
-    ],
-    corePluginIds: [
-      "indicator.market-regime",
-      "structure.swing-key-level",
-      "structure.bos-choch",
-      "structure.nison-zones",
-      "structure.trading-range",
-      "indicator.three-line-break",
-      "indicator.renko-state",
-      "indicator.kagi-state",
-    ],
-  },
-];
+export const TALARIA_METHOD_BUNDLES: readonly TalariaMethodBundle[] = [];
 
 export interface TalariaChromeCallbacks {
   readonly onOpenDownloads?: () => void;
@@ -2130,8 +2073,9 @@ function createIndicatorsDialogController(
       tabsBar.appendChild(btn);
     }
 
-    presetsWrap.hidden = isSearching;
-    if (!isSearching) {
+    const showMethodBundles = !isSearching && TALARIA_METHOD_BUNDLES.length > 0;
+    presetsWrap.hidden = !showMethodBundles;
+    if (showMethodBundles) {
       presetsWrap.replaceChildren();
       const presetsHeader = doc.createElement("div");
       presetsHeader.className = "talaria-indicators-presets-header";

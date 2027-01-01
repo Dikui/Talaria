@@ -23,21 +23,16 @@ import {
 import { matchesOverlayView } from "../src/chart/overlay-lifecycle.js";
 import { getOverlayDrawingStyle, isEditableDrawingOverlay } from "../src/chart/overlay-drawing-codec.js";
 import {
-  AGGREGATED_SIGNALS_NATIVE_TYPE,
   ICE_COMPRESSION_COLOR,
   OVERHEAT_ALERT_COLOR,
-  RESONANCE_GOLD_COLOR,
-  RESONANCE_GOLD_TEXT_COLOR,
   SNAPSHOT_REPLAY_NATIVE_TYPE,
   SOURCE_COLORS,
   VelaCoreProjectionController,
-  WHIPSAW_ALERT_COLOR,
   capDormantBoxOverlays,
   corePluginToNativeType,
   isExemptChartIndicatorNativeType,
   isSyntheticGapSlotOhlcv,
   marketSubpaneToNativeType,
-  projectAggregatedSignalsToPrimitives,
   projectCorePluginOutput,
   projectMarketSubpaneOutput,
   projectOverlaysForBarReplayCursor,
@@ -398,8 +393,6 @@ describe("vela-ui-projections-upgrade", () => {
     expect(getOverlayDrawingStyle("HUMAN").lineColor).toBe("#c87a3b");
     expect(getOverlayDrawingStyle("SCRIPT").lineColor).toBe("#06b6d4");
     expect(getOverlayDrawingStyle("AI").lineColor).toBe("#a855f7");
-    expect(RESONANCE_GOLD_COLOR).toBe("#fde047");
-    expect(RESONANCE_GOLD_TEXT_COLOR).toBe("#111318");
     expect(OVERHEAT_ALERT_COLOR).toBe("#ff2e63");
     expect(ICE_COMPRESSION_COLOR).toBe("#2dd4bf");
 
@@ -441,7 +434,6 @@ describe("vela-ui-projections-upgrade", () => {
   it("handles dormant default visibility, truncation, localized suffix, 5-box cap, and po3 exemption", () => {
     expect(isExemptChartIndicatorNativeType("po3")).toBe(true);
     expect(isExemptChartIndicatorNativeType("vpvr")).toBe(true);
-    expect(isExemptChartIndicatorNativeType(AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(true);
 
     const scriptDormant = makeZoneOverlay("s-d", { source: "SCRIPT", status: "dormant" });
     const humanDormant = makeZoneOverlay("h-d", { source: "HUMAN", status: "dormant" });
@@ -501,143 +493,19 @@ describe("vela-ui-projections-upgrade", () => {
     controller.destroy();
   });
 
-  it("aggregates cross-plugin signals into 3 tiers, emits once per chart, and toggles cleanSignalMode", async () => {
+  it("projects per-plugin signals directly onto the plugin handle without resonance aggregation", async () => {
     const bars = makeOhlcv(5);
     const signals = [
-      // Bar 0: Tier-3 resonance (2 distinct families: liquidity + price-action)
       {
-        pluginId: "signal.liquidity-sweep",
-        signal: { signalName: "liquidity_sweep_bullish", tsEvent: bars[0]!.time, direction: "bullish", price: "49950" },
+        pluginId: "signal.custom-alpha",
+        signal: { signalName: "alpha_bullish", tsEvent: bars[0]!.time, direction: "bullish", price: "49950" },
       },
-      {
-        pluginId: "signal.pa-pullback",
-        signal: { signalName: "pa_h2_bullish", tsEvent: bars[0]!.time, direction: "bullish", price: "49950" },
-      },
-      // Bar 1: Tier-2 overheat alert
       {
         pluginId: "indicator.market-regime",
         signal: { signalName: "funding_overheat_bearish", tsEvent: bars[1]!.time, direction: "bearish", price: "50250" },
       },
-      // Bar 2: Tier-1 ordinary single-factor signal
-      {
-        pluginId: "signal.candlestick-patterns",
-        signal: { signalName: "small_doji_neutral", tsEvent: bars[2]!.time, direction: "neutral", price: "50300" },
-      },
     ];
 
-    const aggregatedSignals = [
-      {
-        id: `agg-sig:${bars[0]!.time}:bullish`,
-        tsEvent: bars[0]!.time,
-        direction: "bullish" as const,
-        tier: 3 as const,
-        signalCount: 2,
-        familyCount: 2,
-        families: ["liquidity", "price-action"],
-        anchorPrice: assertDecimalStr("49900"),
-        hasCoreSignal: true,
-        items: [
-          {
-            pluginId: "signal.liquidity-sweep",
-            signalName: "bullish_sweep",
-            direction: "bullish" as const,
-            family: "liquidity",
-            price: assertDecimalStr("49900"),
-          },
-          {
-            pluginId: "signal.pa-pullback",
-            signalName: "pa_h2_bullish",
-            direction: "bullish" as const,
-            family: "price-action",
-            price: assertDecimalStr("49950"),
-          },
-        ],
-      },
-      {
-        id: `agg-sig:${bars[1]!.time}:bearish`,
-        tsEvent: bars[1]!.time,
-        direction: "bearish" as const,
-        tier: 2 as const,
-        signalCount: 1,
-        familyCount: 1,
-        families: ["regime"],
-        anchorPrice: assertDecimalStr("50250"),
-        alertCategory: "overheat" as const,
-        items: [
-          {
-            pluginId: "indicator.market-regime",
-            signalName: "funding_overheat_bearish",
-            direction: "bearish" as const,
-            family: "regime",
-            price: assertDecimalStr("50250"),
-          },
-        ],
-      },
-      {
-        id: `agg-sig:${bars[2]!.time}:neutral`,
-        tsEvent: bars[2]!.time,
-        direction: "neutral" as const,
-        tier: 1 as const,
-        signalCount: 1,
-        familyCount: 1,
-        families: ["nison"],
-        anchorPrice: assertDecimalStr("50300"),
-        items: [
-          {
-            pluginId: "signal.candlestick-patterns",
-            signalName: "small_doji_neutral",
-            direction: "neutral" as const,
-            family: "nison",
-            price: assertDecimalStr("50300"),
-          },
-        ],
-      },
-    ];
-
-    const fullAgg = projectAggregatedSignalsToPrimitives({
-      aggregatedSignals,
-      bars,
-      cleanSignalMode: false,
-      locale: "zh-CN",
-    });
-    expect(fullAgg.countByTier).toEqual({ tier1: 1, tier2: 1, tier3: 1 });
-    expect(fullAgg.labels).toHaveLength(3);
-    expect(fullAgg.backgrounds).toHaveLength(2);
-
-    const tier3 = fullAgg.labels.find((l) => l.id === `agg-sig:${bars[0]!.time}:bullish`)!;
-    expect(tier3.text).toMatch(/^★A\+ /);
-    expect(tier3.text).toContain("Sweep");
-    expect(tier3.text).toContain("H2");
-    expect(tier3.color).toBe("#fde047");
-    expect(tier3.textColor).toBe("#111318");
-    expect(tier3.bold).toBe(true);
-    expect(tier3.tooltip).toContain("\n");
-    expect(fullAgg.backgrounds.find((b) => b.id === `agg-sig-bg:${bars[0]!.time}:bullish`)?.color).toBe(
-      "rgba(253, 224, 71, 0.09)",
-    );
-
-    const tier2 = fullAgg.labels.find((l) => l.id === `agg-sig:${bars[1]!.time}:bearish`)!;
-    expect(tier2.color).toBe("#ff2e63");
-    expect(tier2.tooltip).toContain("\n");
-    expect(fullAgg.backgrounds.find((b) => b.id === `agg-sig-bg:${bars[1]!.time}:bearish`)?.color).toBe(
-      "rgba(255, 46, 99, 0.09)",
-    );
-
-    const tier1 = fullAgg.labels.find((l) => l.id === `agg-sig:${bars[2]!.time}:neutral`)!;
-    expect(tier1.style).toBe("circle");
-    expect(tier1.size).toBe("tiny");
-    expect(tier1.color).toBe("rgba(148, 163, 184, 0.48)");
-
-    const cleanAgg = projectAggregatedSignalsToPrimitives({
-      aggregatedSignals,
-      bars,
-      cleanSignalMode: true,
-      locale: "zh-CN",
-    });
-    expect(cleanAgg.labels).toHaveLength(2);
-    expect(cleanAgg.labels.some((l) => l.id === `agg-sig:${bars[2]!.time}:neutral`)).toBe(false);
-
-    // Controller + Bridge contract: default false, emitted once via singleton handle
     const chartHarness = createHeadlessChart("BINANCE:BTC-USDT-PERP", "60", bars);
     await chartHarness.chart.ready();
     const cell = {
@@ -667,8 +535,6 @@ describe("vela-ui-projections-upgrade", () => {
       autoSubscribeGatewayEvents: false,
       autoRegisterDrawingAction: false,
     });
-    expect(bridge.getCleanSignalMode()).toBe(false);
-    expect(bridge.projectionController.getCleanSignalMode()).toBe(false);
 
     const chartState: ChartStateResponse = {
       instrumentId: "BINANCE:BTC-USDT-PERP",
@@ -678,34 +544,19 @@ describe("vela-ui-projections-upgrade", () => {
       seriesMetaByPlugin: {},
       overlays: [],
       signals,
-      aggregatedSignals,
       activePlugins: [
-        makePluginDescriptor("signal.liquidity-sweep", true),
-        makePluginDescriptor("signal.pa-pullback", true),
+        makePluginDescriptor("signal.custom-alpha", true),
         makePluginDescriptor("indicator.market-regime", true),
-        makePluginDescriptor("signal.candlestick-patterns", true),
       ],
     };
     bridge.projectionController.syncChartState("cell-1", chartState);
     await new Promise((r) => setTimeout(r, 0));
 
-    const aggHandles = chartHarness.chart
+    const alphaHandle = chartHarness.chart
       .indicators()
-      .filter((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
-    expect(aggHandles).toHaveLength(1);
-    const pluginHandles = chartHarness.chart
-      .indicators()
-      .filter((h) => h.nativeType?.startsWith("talaria.core.") && h.nativeType !== AGGREGATED_SIGNALS_NATIVE_TYPE);
-    for (const h of pluginHandles) {
-      const model = chartHarness.getLatestModel(h.id);
-      expect(model?.series.some((s) => s.kind === "markers") ?? false).toBe(false);
-      expect(model?.labels ?? []).toHaveLength(0);
-    }
-    expect(chartHarness.getLatestModel(aggHandles[0]!.id)?.labels).toHaveLength(3);
-
-    bridge.setCleanSignalMode(true);
-    expect(bridge.getCleanSignalMode()).toBe(true);
-    expect(chartHarness.getLatestModel(aggHandles[0]!.id)?.labels).toHaveLength(2);
+      .find((h) => h.nativeType === corePluginToNativeType("signal.custom-alpha"))!;
+    expect(alphaHandle).toBeDefined();
+    expect(chartHarness.getLatestModel(alphaHandle.id)?.series.some((s) => s.kind === "markers")).toBe(true);
 
     bridge.detach();
     chartHarness.dispose();
@@ -1670,54 +1521,37 @@ describe("vela-ui-projections-upgrade", () => {
     expect(restoredOut.boxes!.find((b) => b.id === "dormant-future-end")!.right).toBe(bars[4]!.time);
 
     // Signals filtered to closed bars <= cursorTs
-    const sigAgg = projectAggregatedSignalsToPrimitives({
-      aggregatedSignals: [
+    const sigOut = projectCorePluginOutput({
+      pluginId: "signal.custom-sample",
+      bars,
+      seriesByPlugin: {},
+      signals: [
         {
-          id: `agg-sig:${bars[1]!.time}:bullish`,
-          tsEvent: bars[1]!.time,
-          direction: "bullish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["price-action"],
-          anchorPrice: assertDecimalStr("100"),
-          hasCoreSignal: true,
-          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h1_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+          pluginId: "signal.custom-sample",
+          signal: { signalName: "sample_h1_bullish", tsEvent: bars[1]!.time, direction: "bullish", price: assertDecimalStr("100") },
         },
         {
-          id: `agg-sig:${bars[2]!.time}:bullish`,
-          tsEvent: bars[2]!.time,
-          direction: "bullish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["price-action"],
-          anchorPrice: assertDecimalStr("100"),
-          hasCoreSignal: true,
-          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h2_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+          pluginId: "signal.custom-sample",
+          signal: { signalName: "sample_h2_bullish", tsEvent: bars[2]!.time, direction: "bullish", price: assertDecimalStr("100") },
         },
         {
-          id: `agg-sig:${bars[3]!.time}:bullish`,
-          tsEvent: bars[3]!.time,
-          direction: "bullish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["price-action"],
-          anchorPrice: assertDecimalStr("100"),
-          hasCoreSignal: true,
-          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h2_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+          pluginId: "signal.custom-sample",
+          signal: { signalName: "sample_h2_bullish", tsEvent: bars[3]!.time, direction: "bullish", price: assertDecimalStr("100") },
         },
       ],
-      bars,
       barReplayCursorTs: cursorTs,
-      hasBarRecords: true,
-      closedBarTimes: new Set([bars[0]!.time, bars[1]!.time]),
+      marketBars: [
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h", tsEvent: bars[0]!.time, tsAvailable: bars[0]!.time + STEP_MS, open: assertDecimalStr("100"), high: assertDecimalStr("101"), low: assertDecimalStr("99"), close: assertDecimalStr("100"), volume: assertDecimalStr("1"), isClosed: true },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h", tsEvent: bars[1]!.time, tsAvailable: bars[1]!.time + STEP_MS, open: assertDecimalStr("100"), high: assertDecimalStr("101"), low: assertDecimalStr("99"), close: assertDecimalStr("100"), volume: assertDecimalStr("1"), isClosed: true },
+        { instrumentId: "BINANCE:BTC-USDT-PERP", timeframe: "1h", tsEvent: bars[2]!.time, tsAvailable: bars[2]!.time + STEP_MS, open: assertDecimalStr("100"), high: assertDecimalStr("101"), low: assertDecimalStr("99"), close: assertDecimalStr("100"), volume: assertDecimalStr("1"), isClosed: false },
+      ],
+      timeframe: "1h",
     });
-    expect(sigAgg.labels.map((l) => l.x)).toEqual([bars[1]!.time]);
+    const sigMarkers = sigOut.series?.find((s) => s.kind === "markers");
+    expect(sigMarkers && sigMarkers.kind === "markers" ? sigMarkers.markers.map((m) => m.time) : []).toEqual([bars[1]!.time]);
   });
 
-  it("M8 & M9: unifies SCRIPT dormant cap across live/snapshot split and splits overheat/whipsaw/compression alert semantics", () => {
+  it("M8: unifies SCRIPT dormant cap across live/snapshot split", () => {
     const scriptDormant = makeZoneOverlay("s-dormant", { source: "SCRIPT", status: "dormant" });
     const scriptActive = makeZoneOverlay("s-active", { source: "SCRIPT", status: "active" });
     expect(isEditableDrawingOverlay(scriptDormant)).toBe(false);
@@ -1735,59 +1569,6 @@ describe("vela-ui-projections-upgrade", () => {
     const capped = capDormantBoxOverlays(manyDormant, 5);
     expect(capped).toHaveLength(5);
     expect(capped.map((o) => o.overlayId)).toEqual(["cap-3", "cap-4", "cap-5", "cap-6", "cap-7"]);
-
-    const bars = makeOhlcv(4);
-    const agg = projectAggregatedSignalsToPrimitives({
-      aggregatedSignals: [
-        {
-          id: `agg-sig:${bars[0]!.time}:bearish`,
-          tsEvent: bars[0]!.time,
-          direction: "bearish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["regime"],
-          anchorPrice: assertDecimalStr("100"),
-          alertCategory: "overheat",
-          items: [{ pluginId: "indicator.market-regime", signalName: "funding_overheat_bearish", direction: "bearish", family: "regime", price: assertDecimalStr("100") }],
-        },
-        {
-          id: `agg-sig:${bars[1]!.time}:neutral`,
-          tsEvent: bars[1]!.time,
-          direction: "neutral",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["regime"],
-          anchorPrice: assertDecimalStr("100"),
-          alertCategory: "whipsaw",
-          items: [{ pluginId: "indicator.market-regime", signalName: "whipsaw_chop_neutral", direction: "neutral", family: "regime", price: assertDecimalStr("100") }],
-        },
-        {
-          id: `agg-sig:${bars[2]!.time}:bullish`,
-          tsEvent: bars[2]!.time,
-          direction: "bullish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["regime"],
-          anchorPrice: assertDecimalStr("100"),
-          alertCategory: "compression",
-          items: [{ pluginId: "indicator.market-regime", signalName: "volatility_compression_bullish", direction: "bullish", family: "regime", price: assertDecimalStr("100") }],
-        },
-      ],
-      bars,
-      locale: "zh-CN",
-    });
-    const overheat = agg.labels.find((l) => l.x === bars[0]!.time)!;
-    const whipsaw = agg.labels.find((l) => l.x === bars[1]!.time)!;
-    const compress = agg.labels.find((l) => l.x === bars[2]!.time)!;
-    expect(overheat.color).toBe(OVERHEAT_ALERT_COLOR);
-    expect(overheat.tooltip).toContain("过热预警");
-    expect(whipsaw.color).toBe(WHIPSAW_ALERT_COLOR);
-    expect(whipsaw.tooltip).toContain("洗盘警示");
-    expect(compress.color).toBe(ICE_COMPRESSION_COLOR);
-    expect(compress.tooltip).toContain("压缩/超卖提示");
   });
 
   it("R3 #5a: accumulates paired CVD across union timeline when perp skips an intermediate bar", () => {
@@ -1851,83 +1632,52 @@ describe("vela-ui-projections-upgrade", () => {
     const bars5 = makeOhlcv(5);
     const [b0, b1, b2, b3, b4] = bars5 as [OHLCV, OHLCV, OHLCV, OHLCV, OHLCV];
 
-    // #1: projectAggregatedSignalsToPrimitives drops tsEvent > cursorTs even when hasBarRecords is false,
-    // and enforces tsAvailable <= expectedBarCloseTs(cursorTs, timeframe) when hasBarRecords is true.
-    const aggNoRecords = projectAggregatedSignalsToPrimitives({
-      aggregatedSignals: [
+    // #1: projectCorePluginOutput drops tsEvent > cursorTs even without marketBars,
+    // and enforces tsAvailable <= expectedBarCloseTs(cursorTs, timeframe) when marketBars are provided.
+    const sigNoRecords = projectCorePluginOutput({
+      pluginId: "signal.custom-sample",
+      bars: bars5,
+      seriesByPlugin: {},
+      signals: [
         {
-          id: `agg-sig:${b0.time}:bullish`,
-          tsEvent: b0.time,
-          direction: "bullish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["price-action"],
-          anchorPrice: assertDecimalStr("100"),
-          hasCoreSignal: true,
-          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h1_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+          pluginId: "signal.custom-sample",
+          signal: { signalName: "sample_h1_bullish", tsEvent: b0.time, direction: "bullish", price: assertDecimalStr("100") },
         },
         {
-          id: `agg-sig:${b1.time}:bullish`,
-          tsEvent: b1.time,
-          direction: "bullish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["price-action"],
-          anchorPrice: assertDecimalStr("100"),
-          hasCoreSignal: true,
-          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h2_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+          pluginId: "signal.custom-sample",
+          signal: { signalName: "sample_h2_bullish", tsEvent: b1.time, direction: "bullish", price: assertDecimalStr("100") },
         },
       ],
-      bars: bars5,
       barReplayCursorTs: b0.time,
-      hasBarRecords: false,
     });
-    expect(aggNoRecords.labels.map((l) => l.x)).toEqual([b0.time]);
+    const noRecMarkers = sigNoRecords.series?.find((s) => s.kind === "markers");
+    expect(noRecMarkers && noRecMarkers.kind === "markers" ? noRecMarkers.markers.map((m) => m.time) : []).toEqual([b0.time]);
 
     const lateBarRecords: BarRecord[] = makeBars("BINANCE:BTC-USDT-PERP", [60, 70, 80]).map((b, i) => ({
       ...b,
       isClosed: true,
-      // For cursorTs = b1.time, pitCutoffTs = b1.time + STEP_MS = b0.time + 2*STEP_MS.
-      // Give b0 a late revision arriving strictly after pitCutoffTs.
       tsAvailable: i === 0 ? b.tsEvent + 3 * STEP_MS : b.tsEvent + STEP_MS,
     }));
-    const aggLateAvail = projectAggregatedSignalsToPrimitives({
-      aggregatedSignals: [
+    const sigLateAvail = projectCorePluginOutput({
+      pluginId: "signal.custom-sample",
+      bars: bars5,
+      seriesByPlugin: {},
+      signals: [
         {
-          id: `agg-sig:${b0.time}:bullish`,
-          tsEvent: b0.time,
-          direction: "bullish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["price-action"],
-          anchorPrice: assertDecimalStr("100"),
-          hasCoreSignal: true,
-          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h1_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+          pluginId: "signal.custom-sample",
+          signal: { signalName: "sample_h1_bullish", tsEvent: b0.time, direction: "bullish", price: assertDecimalStr("100") },
         },
         {
-          id: `agg-sig:${b1.time}:bullish`,
-          tsEvent: b1.time,
-          direction: "bullish",
-          tier: 2,
-          signalCount: 1,
-          familyCount: 1,
-          families: ["price-action"],
-          anchorPrice: assertDecimalStr("100"),
-          hasCoreSignal: true,
-          items: [{ pluginId: "signal.pa-pullback", signalName: "pa_h2_bullish", direction: "bullish", family: "price-action", price: assertDecimalStr("100") }],
+          pluginId: "signal.custom-sample",
+          signal: { signalName: "sample_h2_bullish", tsEvent: b1.time, direction: "bullish", price: assertDecimalStr("100") },
         },
       ],
-      bars: bars5,
       barReplayCursorTs: b1.time,
-      hasBarRecords: true,
       timeframe: "1h",
-      barRecords: lateBarRecords,
-      closedBarTimes: new Set([b0.time, b1.time]),
+      marketBars: lateBarRecords,
     });
-    expect(aggLateAvail.labels.map((l) => l.x)).toEqual([b1.time]);
+    const lateMarkers = sigLateAvail.series?.find((s) => s.kind === "markers");
+    expect(lateMarkers && lateMarkers.kind === "markers" ? lateMarkers.markers.map((m) => m.time) : []).toEqual([b1.time]);
 
     // #1: projectMarketSubpaneOutput hides T1 CVD on tick 1/10 (cursorTs = T0 < T1) for Core marketDataSeries and prealigned.
     const rawCvdBars: BarRecord[] = [
@@ -2029,14 +1779,6 @@ describe("vela-ui-projections-upgrade", () => {
             instrumentId,
             timeframe,
             cutoffTs: cutoffTs ?? Date.now(),
-            aggregatedSignals: [{
-              id: String(cutoffTs), tsEvent: b0.time, direction: "bullish" as const,
-              tier: 2 as const, signalCount: 2, familyCount: 1, families: ["test"],
-              anchorPrice: assertDecimalStr("100"), items: ["a", "b"].map(signalName => ({
-                pluginId: "test", signalName, direction: "bullish" as const, family: "test",
-                price: assertDecimalStr("100"),
-              })),
-            }],
             seriesByPlugin: {},
             seriesMetaByPlugin: {},
             overlays: [],
@@ -2093,15 +1835,10 @@ describe("vela-ui-projections-upgrade", () => {
       : undefined;
     expect(b1Point?.value ?? null).toBeNull();
 
-    // canvas-ai-collaboration 01: suppress stale actions until the strict response arrives.
-    const clusters = () => bridge.getCellOverlaySnapshot("c-replay")?.clusters;
-    expect(clusters()?.[0]?.id).toBe(String(b0.time + STEP_MS));
     // replay:step advances to b1 and triggers cutoff query at b1 close
     replayState.cursorTime = b1.time;
     emitChart("replay:step", { cursorTime: b1.time, remaining: 1 });
-    expect(clusters()).toEqual([]);
     await new Promise((r) => setTimeout(r, 10));
-    expect(clusters()?.[0]?.id).toBe(String(b1.time + STEP_MS));
     expect(chartStateCalls).toEqual([
       { cutoffTs: b0.time + STEP_MS },
       { cutoffTs: b1.time + STEP_MS },
@@ -3320,9 +3057,6 @@ describe("vela-ui-projections-upgrade", () => {
       expect(c.cutoffTs).toBeLessThanOrEqual(T0 + 3 * H);
       expect(c.cutoffTs).not.toBe(T0 + 4 * H);
     }
-    const sigHandle1 = h1.chart.indicators().find((i) => i.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
-    expect(sigHandle1 ? (h1.getLatestModel(sigHandle1.id)?.labels ?? []) : []).toHaveLength(0);
-
     // Stepping 1h replay uses native bars only (no tick volume splitting)
     cell1.timeframe = "60";
     await h1.chart.setMarket({ timeframe: "60" });
@@ -3380,9 +3114,6 @@ describe("vela-ui-projections-upgrade", () => {
 
     expect(h2.chart.bars()).toHaveLength(0);
     expect(computeCalls2.filter((c) => c.tf === "2h")).toHaveLength(0);
-    const sigHandle2 = h2.chart.indicators().find((i) => i.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
-    expect(sigHandle2 ? (h2.getLatestModel(sigHandle2.id)?.labels ?? []) : []).toHaveLength(0);
-
     bridge2.detach();
     h2.dispose();
   });
@@ -4050,9 +3781,6 @@ describe("vela-ui-projections-upgrade", () => {
     expect(chart.bars()).toEqual([]);
     expect(subscribeTfs).toEqual(["60"]);
     expect(computeCalls.filter((c) => c.tf === "2h")).toHaveLength(0);
-    const sigHandle = chart.indicators().find((i) => i.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
-    expect(sigHandle ? (mountedModels.get(sigHandle.id)?.labels ?? []) : []).toHaveLength(0);
-
     bridge.detach();
     chart.destroy();
     host.remove();

@@ -415,41 +415,6 @@ export function CanvasCollaboration({
             </div>
           )}
           {ctx.triggerWakeup && buttons}
-          {ctx.triggerWakeup &&
-            data.clusters?.map((s) => {
-              if (
-                s.signalCount < 2 ||
-                !last ||
-                s.tsEvent > last.time ||
-                (end !== null && expectedBarCloseTs(s.tsEvent, tf) > end)
-              )
-                return null;
-              const bar = visibleByTime.get(s.tsEvent);
-              if (!bar) return null;
-              const up = s.direction === "bullish";
-              const py = m.priceToY(up ? bar.low : bar.high);
-              if (py === null || py < m.pricePaneTop || py > m.pricePaneTop + m.pricePaneHeight) return null;
-              const signalNames = s.items.map((i) => i.signalName);
-              const summary = t.resonance + " · " + signalNames.join(" / ");
-              return (
-                <button
-                  className="ai-cluster"
-                  key={s.id}
-                  title={summary}
-                  aria-label={summary}
-                  style={{
-                    left: Math.min(m.width - 38, x(s.tsEvent) + 10),
-                    top: Math.max(
-                      m.pricePaneTop,
-                      Math.min(m.pricePaneTop + m.pricePaneHeight - 22, py + (up ? 12 : -32)),
-                    ),
-                  }}
-                  onClick={() => void wake({ kind: "resonance", anchorTs: s.tsEvent, signalNames, summary })}
-                >
-                  ⚡ AI
-                </button>
-              );
-            })}
           {!replay &&
             focus?.source === "HUMAN" &&
             focus.instrumentId === instrumentId &&

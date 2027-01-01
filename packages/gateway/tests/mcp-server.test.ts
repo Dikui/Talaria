@@ -643,7 +643,7 @@ describe("Talaria MCP Server", () => {
     expect(saved.saved).toBe(true);
     expect(saved.pluginId).toBe("indicator.mcp-ai-hl2");
     expect(saved.origin).toBe("AI");
-    expect(saved.reload.builtinCount).toBe(21);
+    expect(saved.reload.builtinCount).toBe(15);
     expect(saved.reload.userCount).toBe(1);
 
     // list_plugins reflects BUILTIN and AI user plugin
@@ -1064,7 +1064,6 @@ export const plugin = {
     });
     const analytics = ctxPayload.plugins;
     expect(analytics.marketDataSeries?.points.every(p => p.tsEvent <= backtestCutoff)).toBe(true);
-    expect(analytics.aggregatedSignals?.every(s => s.tsEvent <= backtestCutoff)).toBe(true);
     expect(analytics.climateSummary?.cutoffTs).toBeLessThanOrEqual(backtestCutoff);
     expect(ctxPayload.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
     expect(ctxPayload.bars.some((b) => b.tsEvent === baseTs + 180_000)).toBe(false);
@@ -1781,7 +1780,7 @@ export const plugin = {
     };
     expect(livePayload.bars).toHaveLength(1);
     expect(livePayload.plugins).toMatchObject({
-      climateSummary: expect.any(Object), aggregatedSignals: expect.any(Array),
+      climateSummary: expect.any(Object),
       marketDataSeries: { points: expect.any(Array) },
     });
     const liveSeries = livePayload.plugins.seriesByPlugin["indicator.market-regime"];

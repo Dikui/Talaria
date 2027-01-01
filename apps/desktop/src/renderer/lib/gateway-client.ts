@@ -1,6 +1,5 @@
 import { assertDecimalStr } from "@talaria/types";
 import type {
-  AggregatedSignalCluster,
   AgentReplayDecisionInput,
   AgentReplayRequest,
   AgentReplaySessionRecord,
@@ -337,7 +336,6 @@ export interface ChartStateResponse {
     readonly signal: unknown;
   }>;
   readonly climateSummary?: ClimateSummaryProjection;
-  readonly aggregatedSignals?: readonly AggregatedSignalCluster[];
   readonly marketDataSeries?: MarketDataSeriesProjection;
   readonly activePlugins: readonly PluginDescriptor[];
 }

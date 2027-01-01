@@ -199,34 +199,6 @@ export interface ClimateSummaryProjection {
   readonly rows: readonly ClimateTimeframeSummary[];
 }
 
-export type SignalTier = 1 | 2 | 3;
-
-export type AggregatedSignalAlertCategory = "overheat" | "whipsaw" | "compression";
-
-export interface AggregatedSignalItem {
-  readonly pluginId: string;
-  readonly instanceId?: string;
-  readonly signalName: string;
-  readonly direction: PluginSignalDirection;
-  readonly family: string;
-  readonly price: DecimalStr;
-  readonly metadata?: Readonly<Record<string, string | boolean | DecimalStr>>;
-}
-
-export interface AggregatedSignalCluster {
-  readonly id: string;
-  readonly tsEvent: number;
-  readonly direction: PluginSignalDirection;
-  readonly tier: SignalTier;
-  readonly signalCount: number;
-  readonly familyCount: number;
-  readonly families: readonly string[];
-  readonly anchorPrice: DecimalStr;
-  readonly items: readonly AggregatedSignalItem[];
-  readonly alertCategory?: AggregatedSignalAlertCategory;
-  readonly hasCoreSignal?: boolean;
-}
-
 export type MarketDataCvdMode = "paired" | "single" | "unavailable";
 
 export interface MarketDataSeriesPoint {
@@ -266,7 +238,6 @@ export interface SnapshotReplayPayload {
   readonly overlays: readonly ChartOverlay[];
   readonly signals: readonly SnapshotReplaySignal[];
   readonly climateSummary?: ClimateSummaryProjection;
-  readonly aggregatedSignals?: readonly AggregatedSignalCluster[];
   readonly marketDataSeries?: MarketDataSeriesProjection;
   readonly pluginWarnings?: readonly string[];
 }

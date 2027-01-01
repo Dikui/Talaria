@@ -61,7 +61,6 @@ import {
   VenueDataCapabilitySchema,
   ViewingCacheStatsSchema,
   type CoreEvent,
-  type AggregatedSignalCluster,
   type ClimateSummaryProjection,
   type DataFoundationPort,
   type DeterministicCorePort,
@@ -668,10 +667,10 @@ describe("@talaria/types domain contracts and schemas", () => {
     ).toThrow();
 
     const manifest = PluginManifestSchema.parse({
-      id: "signal.structure-touch",
+      id: "signal.custom-breakout",
       version: "0.1.0",
       kind: "signal",
-      displayName: "Structure Touch & Break",
+      displayName: "Custom Breakout",
       paramsSchema: {},
       signalsSchema: {
         structure_break_up: spec,
@@ -1154,34 +1153,6 @@ describe("@talaria/types domain contracts and schemas", () => {
         },
       ],
     };
-    const aggregatedSignals: readonly AggregatedSignalCluster[] = [
-      {
-        id: "agg-sig:1700014400000:bullish",
-        tsEvent: 1_700_014_400_000,
-        direction: "bullish",
-        tier: 3,
-        signalCount: 2,
-        familyCount: 2,
-        families: ["structure", "momentum"],
-        anchorPrice: assertDecimalStr("50200"),
-        items: [
-          {
-            pluginId: "structure.bos-choch",
-            signalName: "bos_bullish",
-            direction: "bullish",
-            family: "structure",
-            price: assertDecimalStr("50200"),
-          },
-          {
-            pluginId: "classic.rsi",
-            signalName: "rsi_cross_50",
-            direction: "bullish",
-            family: "momentum",
-            price: assertDecimalStr("50200"),
-          },
-        ],
-      },
-    ];
     const marketDataSeries: MarketDataSeriesProjection = {
       pairedSpotInstrumentId: "okx:BTC/USDT",
       cvdMode: "paired",
@@ -1217,11 +1188,9 @@ describe("@talaria/types domain contracts and schemas", () => {
       overlays: [],
       signals: [],
       climateSummary,
-      aggregatedSignals,
       marketDataSeries,
     };
     expect(replayPayload.climateSummary?.rows[0]?.climate).toBe("bullish");
-    expect(replayPayload.aggregatedSignals?.[0]?.tier).toBe(3);
     expect(replayPayload.marketDataSeries?.points[0]?.cvdUsd).toBe("12345.67");
   });
 

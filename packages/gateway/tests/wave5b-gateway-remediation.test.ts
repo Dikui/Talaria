@@ -379,8 +379,8 @@ describe("Wave 5B gateway remediation", () => {
       endTs: baseTs + 20 * 60_000,
       driverMode: "external_mcp",
       strategy: {
-        pluginId: "signal.pa-pullback",
-        signalName: "pa_h2",
+        pluginId: "structure.bos-choch",
+        signalName: "bos_bullish",
         pluginParams: { secret: "BINANCE:BTC-USDT-PERP" },
         extraSignalPlugins: [{ pluginId: "signal.bos", signalName: "bos_long" }],
         directionFilter: "long",
@@ -673,17 +673,17 @@ describe("Wave 5B gateway remediation", () => {
       ...origList(),
       {
         manifest: {
-          id: "signal.pa-pullback",
-          name: "Stub PA Pullback",
+          id: "structure.bos-choch",
+          name: "Stub BOS CHoCH",
           version: "0.2.0",
-          category: "signal",
+          category: "structure",
           description: "M12 strict lookback stub",
         },
       } as never,
     ]);
 
     const spy = vi.spyOn(core, "computeChartState").mockImplementation(async (instrumentId, timeframe, cutoffTs, opts) => {
-      if (opts?.includeClimate === false && opts.pluginIds?.includes("signal.pa-pullback")) {
+      if (opts?.includeClimate === false && opts.pluginIds?.includes("structure.bos-choch")) {
         if (cutoffTs === widenedBar.tsEvent + 60_000) {
           // Simulate widened read exceeding outer hardCutoffTs
           return {
@@ -694,16 +694,15 @@ describe("Wave 5B gateway remediation", () => {
             overlays: [],
             signals: [
               {
-                pluginId: "signal.pa-pullback",
+                pluginId: "structure.bos-choch",
                 signal: {
-                  signalName: "pa_h2_bullish",
+                  signalName: "bos_bullish",
                   tsEvent: widenedBar.tsEvent,
                   direction: "bullish",
                   price: widenedBar.close,
                 },
               },
             ],
-            aggregatedSignals: [],
           };
         }
         return {
@@ -714,16 +713,15 @@ describe("Wave 5B gateway remediation", () => {
           overlays: [],
           signals: [
             {
-              pluginId: "signal.pa-pullback",
+              pluginId: "structure.bos-choch",
               signal: {
-                signalName: "pa_h2_bullish",
+                signalName: "bos_bullish",
                 tsEvent: validBar.tsEvent,
                 direction: "bullish",
                 price: validBar.close,
               },
             },
           ],
-          aggregatedSignals: [],
         };
       }
       return {
@@ -733,7 +731,6 @@ describe("Wave 5B gateway remediation", () => {
         seriesByPlugin: {},
         overlays: [],
         signals: [],
-        aggregatedSignals: [],
       };
     });
 
@@ -744,8 +741,8 @@ describe("Wave 5B gateway remediation", () => {
       cutoffTs: hardCutoffTs,
       lookbackBars: 6,
       signalLookbackBars: 4,
-      pluginIds: ["signal.pa-pullback"],
-      signalNames: ["pa_h2_bullish"],
+      pluginIds: ["structure.bos-choch"],
+      signalNames: ["bos_bullish"],
     });
 
     // Every historical lookback call (even in LIVE mode) must enforce strictCutoff: true

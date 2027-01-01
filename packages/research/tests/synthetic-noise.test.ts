@@ -303,12 +303,71 @@ describe("Synthetic Noise Generator & Null Benchmark", () => {
     expect(Math.abs(mfeMinusMae)).toBeLessThanOrEqual(0.45);
   });
 
-  it("shows no fake edge or hit-count explosion across built-in causal signal plugins on random walks", { timeout: 30_000 }, async () => {
+  it("shows no fake edge or hit-count explosion across causal close-priced signal emitters on random walks", { timeout: 30_000 }, async () => {
     const registry = new PluginRegistry({
       pluginsDir: PLUGINS_DIR,
       includeClassic: false,
     });
     await registry.reload();
+
+    const causalManifest: PluginManifest = {
+      id: "signal.test-causal-momentum",
+      version: "0.1.0",
+      kind: "signal",
+      displayName: "Causal Two-Bar Momentum",
+      description: "Test-only causal negative-control signal emitted at bar close.",
+      paramsSchema: {},
+      signalsSchema: {
+        momentum_long: {
+          label: "Momentum Long",
+          direction: "bullish",
+        },
+        momentum_short: {
+          label: "Momentum Short",
+          direction: "bearish",
+        },
+      },
+      dataRequirements: {},
+    };
+    const causalSignalPlugin: TalariaPlugin<Record<string, unknown>> = {
+      manifest: causalManifest,
+      compute(ctx: PluginReadonlyContext) {
+        const len = ctx.bars.length;
+        if (len < 2) {
+          return { signals: [] };
+        }
+        const prevBar = ctx.bars[len - 2]!;
+        const lastBar = ctx.bars[len - 1]!;
+        const prevDelta = cmpDec(prevBar.close, prevBar.open);
+        const lastDelta = cmpDec(lastBar.close, lastBar.open);
+        if (prevDelta > 0 && lastDelta > 0) {
+          return {
+            signals: [
+              {
+                signalName: "momentum_long",
+                tsEvent: lastBar.tsEvent,
+                price: lastBar.close,
+                direction: "bullish",
+              },
+            ],
+          };
+        }
+        if (prevDelta < 0 && lastDelta < 0) {
+          return {
+            signals: [
+              {
+                signalName: "momentum_short",
+                tsEvent: lastBar.tsEvent,
+                price: lastBar.close,
+                direction: "bearish",
+              },
+            ],
+          };
+        }
+        return { signals: [] };
+      },
+    };
+    registry.registerPlugin(causalSignalPlugin, "BUILTIN");
 
     const report = await runSyntheticNoiseBenchmark({
       mode: "random_walk",
@@ -320,11 +379,9 @@ describe("Synthetic Noise Generator & Null Benchmark", () => {
       registry,
       includeClassicIndicators: false,
       pluginIds: [
-        "signal.candlestick-patterns",
-        "signal.liquidity-sweep",
-        "signal.record-sessions",
-        "signal.structure-touch",
-        "signal.bos-pullback",
+        "signal.test-causal-momentum",
+        "structure.bos-choch",
+        "indicator.market-regime",
       ],
     });
 

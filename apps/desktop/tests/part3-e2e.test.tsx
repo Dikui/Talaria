@@ -553,7 +553,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
     // -----------------------------------------------------------------------
     const researchPanel = await screen.findByTestId("panel-research", {}, { timeout: 10_000 });
     await within(researchPanel).findByTestId(
-      "research-plugin-check-signal.structure-touch",
+      "research-plugin-check-structure.bos-choch",
       {},
       { timeout: 10_000 },
     );
@@ -572,7 +572,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
       const testId = cb.getAttribute("data-testid") ?? "";
       const wantChecked =
         testId === "research-plugin-check-structure.fvg" ||
-        testId === "research-plugin-check-signal.structure-touch";
+        testId === "research-plugin-check-structure.bos-choch";
       if (cb.checked !== wantChecked) {
         fireEvent.click(cb);
       }
@@ -585,7 +585,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
     fireEvent.change(labelInput1, { target: { value: "快速均线对比组" } });
 
     const confirmBarsInput1 = within(researchPanel).getByTestId(
-      "research-param-input-1-signal.structure-touch-confirmBars",
+      "research-param-input-1-structure.bos-choch-confirmBars",
     ) as HTMLInputElement;
     fireEvent.change(confirmBarsInput1, { target: { value: "2" } });
 
@@ -627,19 +627,19 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
     const pluginSelect = within(alertsPanel).getByTestId(
       "alert-plugin-select",
     ) as HTMLSelectElement;
-    fireEvent.change(pluginSelect, { target: { value: "signal.structure-touch" } });
+    fireEvent.change(pluginSelect, { target: { value: "structure.bos-choch" } });
 
     const signalSelect = within(alertsPanel).getByTestId(
       "alert-signal-select",
     ) as HTMLSelectElement;
-    fireEvent.change(signalSelect, { target: { value: "fvg_break_bearish" } });
+    fireEvent.change(signalSelect, { target: { value: "*" } });
 
     const alertNameInput = within(alertsPanel).getByLabelText("预警名称") as HTMLInputElement;
-    fireEvent.change(alertNameInput, { target: { value: "E2E FVG 跌破预警" } });
+    fireEvent.change(alertNameInput, { target: { value: "E2E 结构突破预警" } });
     fireEvent.submit(alertNameInput.closest("form")!);
 
     expect(
-      await within(alertsPanel).findByText("E2E FVG 跌破预警", {}, { timeout: 10_000 }),
+      await within(alertsPanel).findByText("E2E 结构突破预警", {}, { timeout: 10_000 }),
     ).toBeTruthy();
 
     // Switch live cell to 15m before triggering & entering replay
@@ -680,12 +680,16 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
       makeClosed1mBar(1, demoBundle.lastBtcClose, "50310.0", "50290.0", "50300.0"),
       makeClosed1mBar(2, "50300.0", "50420.0", "50300.0", "50410.0"),
       makeClosed1mBar(3, "50410.0", "50450.0", "50380.0", "50440.0"),
+      makeClosed1mBar(4, "50440.0", "50440.0", "49900.0", "50000.0"),
+      makeClosed1mBar(5, "50000.0", "50280.0", "50000.0", "50250.0"),
+      makeClosed1mBar(6, "50250.0", "50380.0", "50220.0", "50360.0"),
+      makeClosed1mBar(7, "50360.0", "50460.0", "50340.0", "50440.0"),
     ];
     for (const fvgBar of fvgBars) {
       await daemon.dataFoundation.ingestBar(fvgBar);
     }
 
-    const nextBarTs = demoBundle.lastBtcBarTs + 4 * 60_000;
+    const nextBarTs = demoBundle.lastBtcBarTs + 8 * 60_000;
     const bearishCrossTick: MarketTickEvent = {
       instrumentId: "BINANCE:BTC-USDT-PERP",
       timeframe: "1m",
@@ -711,7 +715,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
 
     await daemon.dataFoundation.ingestBar(bearishCrossTick.bar);
     const triggered = await daemon.core.processMarketTick(bearishCrossTick);
-    const signalTrigger = triggered.find((t) => t.pluginId === "signal.structure-touch");
+    const signalTrigger = triggered.find((t) => t.pluginId === "structure.bos-choch");
     expect(signalTrigger).toBeDefined();
     expect(signalTrigger!.snapshotId).toMatch(/^snap-/);
 
@@ -721,7 +725,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
     expect(frozenSnapshot!.pluginContext).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          pluginId: "signal.structure-touch",
+          pluginId: "structure.bos-choch",
           enabled: true,
         }),
       ]),
@@ -735,7 +739,7 @@ describe("Part 3 Talaria End-to-End Acceptance (Daemon + HttpGatewayClient + Vel
       {},
       { timeout: 10_000 },
     );
-    expect(trigMeta.textContent).toContain("FVG 向下跌破（看空）");
+    expect(trigMeta.textContent).toContain("看跌");
 
     // -----------------------------------------------------------------------
     // 4. Click snapshotId in trigger record -> enter read-only Vela Snapshot Chart Replay

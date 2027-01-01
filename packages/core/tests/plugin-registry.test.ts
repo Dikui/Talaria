@@ -26,7 +26,7 @@ afterEach(() => {
 });
 
 describe("PluginRegistry", () => {
-  it("discovers all 21 built-in plugins from the workspace plugins directory", async () => {
+  it("discovers all 15 built-in plugins from the workspace plugins directory", async () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const workspacePluginsDir = path.resolve(here, "../../../plugins");
 
@@ -40,12 +40,6 @@ describe("PluginRegistry", () => {
       "indicator.perp-derivatives",
       "indicator.renko-state",
       "indicator.three-line-break",
-      "signal.bos-pullback",
-      "signal.candlestick-patterns",
-      "signal.liquidity-sweep",
-      "signal.pa-pullback",
-      "signal.record-sessions",
-      "signal.structure-touch",
       "structure.auto-fibonacci",
       "structure.auto-trendlines",
       "structure.bos-choch",
@@ -56,13 +50,11 @@ describe("PluginRegistry", () => {
       "structure.swing-key-level",
       "structure.trading-range",
     ]);
-    expect(registry.list()).toHaveLength(21);
+    expect(registry.list()).toHaveLength(15);
     expect(registry.get("indicator.orderflow-cvd")?.manifest.kind).toBe("indicator");
     expect(registry.get("indicator.perp-derivatives")?.manifest.kind).toBe("indicator");
     expect(registry.get("structure.bos-choch")?.manifest.kind).toBe("structure");
     expect(registry.get("structure.confluence-band")?.manifest.kind).toBe("structure");
-    expect(registry.get("signal.structure-touch")?.manifest.kind).toBe("signal");
-    expect(registry.get("signal.bos-pullback")?.manifest.kind).toBe("signal");
   });
 
   it("validates and applies defaults to plugin parameters against manifest.paramsSchema", async () => {
@@ -96,16 +88,6 @@ describe("PluginRegistry", () => {
       minTimeframes: 2,
       maxBands: 8,
     });
-    expect(registry.validateParams("signal.bos-pullback", {})).toEqual({
-      confirmBars: 3,
-      maxPullbackBars: 12,
-      tolerancePct: "0.25",
-    });
-    expect(registry.validateParams("signal.structure-touch", {})).toEqual({
-      confirmBars: 3,
-      tolerancePct: "0.05",
-      minGapPct: "0",
-    });
     expect(registry.validateParams("structure.trading-range", {})).toEqual({
       confirmBars: 3,
       tolerancePct: "0.4",
@@ -114,14 +96,6 @@ describe("PluginRegistry", () => {
       maxBreakPct: "0.5",
       onlyActive: true,
       maxRanges: 4,
-    });
-    expect(registry.validateParams("signal.liquidity-sweep", {})).toEqual({
-      confirmBars: 3,
-      maxReclaimBars: 3,
-      maxBreakAtrMult: "0.5",
-      atrLength: 14,
-      chochWindowBars: 6,
-      requireChochOnly: false,
     });
     expect(registry.validateParams("structure.auto-trendlines", {})).toEqual({
       engine: "pivot_clustered",
@@ -156,9 +130,6 @@ describe("PluginRegistry", () => {
     ).toThrow(RangeError);
     expect(() =>
       registry.validateParams("structure.auto-fibonacci", { minSwingAtrMult: "-1" }),
-    ).toThrow(RangeError);
-    expect(() =>
-      registry.validateParams("signal.bos-pullback", { maxPullbackBars: 0 }),
     ).toThrow(RangeError);
     expect(() =>
       registry.validateParams("structure.bos-choch", { maxEvents: 0 }),
@@ -316,7 +287,7 @@ describe("PluginRegistry", () => {
       userPluginsDir,
     });
     const first = await registry.reload();
-    expect(first.builtinCount).toBe(21);
+    expect(first.builtinCount).toBe(15);
     expect(first.userCount).toBe(0);
 
     registry.saveUserPluginFiles({
@@ -357,7 +328,7 @@ describe("PluginRegistry", () => {
     );
 
     const second = await registry.reload();
-    expect(second.builtinCount).toBe(21);
+    expect(second.builtinCount).toBe(15);
     expect(second.userCount).toBe(1);
     expect(registry.getMetadata("structure.fvg")).toMatchObject({
       origin: "BUILTIN",

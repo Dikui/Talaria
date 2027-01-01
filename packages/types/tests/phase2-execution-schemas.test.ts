@@ -362,7 +362,7 @@ describe("@talaria/types Phase 2 execution & backtest schemas", () => {
       endTs: 1_700_086_400_000,
       initialCapital: "10000",
       strategy: {
-        pluginId: "signal.bos-pullback",
+        pluginId: "signal.custom-sample",
         rUnitPct: "1",
         fixedStopLossPct: "2",
         takeProfitRR: "2",

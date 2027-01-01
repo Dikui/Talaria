@@ -8,6 +8,7 @@ import {
   AgentReplayDriverModeSchema,
   AgentReplayLlmEndpointConfigSchema,
   AgentReplayTriggerModeSchema,
+  AgentReplayWakeupPacketSchema,
   AlertConditionSchema,
   AlertRuleStatusSchema,
   AnalysisConclusionScopeKindSchema,
@@ -26,8 +27,8 @@ import {
   ChartOverlayGeometrySchema,
   ChartOverlayKindSchema,
   OverlayLifecycleSchema,
-  OverlayStatusSchema,
   ThesisConditionSchema,
+  OverlayStatusSchema,
   ContractTypeSchema,
   DecimalStrSchema,
   DecisionTraceSchema,
@@ -353,6 +354,9 @@ function redactAnonymizedWakeupPacket(
       }
     : undefined;
 
+  // Only forward the bounded structured warning. The original summary is untrusted.
+  const parsedWarning = AgentReplayWakeupPacketSchema.shape.higherTfWarning.safeParse(wakeup.higherTfWarning);
+  const higherTfWarning = parsedWarning.success ? parsedWarning.data : undefined;
   const higherTfRegime = wakeup.higherTfRegime
     ? {
         timeframe: wakeup.higherTfRegime.timeframe,
@@ -418,6 +422,9 @@ function redactAnonymizedWakeupPacket(
       `Regime(${marketRegime.timeframe})=${marketRegime.regimeCode}:${marketRegime.regimeLabel} bftr=${marketRegime.bftr} clean=${marketRegime.cleanScore}`,
     );
   }
+  if (higherTfWarning) {
+    summaryParts.push(`HTF(${higherTfWarning.timeframe})=${higherTfWarning.reason}`);
+  }
   if (higherTfRegime) {
     summaryParts.push(
       `HTF(${higherTfRegime.timeframe})=${higherTfRegime.regimeCode}:${higherTfRegime.regimeLabel} bftr=${higherTfRegime.bftr}`,
@@ -472,6 +479,7 @@ function redactAnonymizedWakeupPacket(
       title: scrubAnonymizedText(s.title, realInstrumentId, alias, promptPersona),
     })),
     ...(marketRegime !== undefined ? { marketRegime } : {}),
+    ...(higherTfWarning !== undefined ? { higherTfWarning } : {}),
     ...(higherTfRegime !== undefined ? { higherTfRegime } : {}),
     ...(wakeup.higherTfBars !== undefined
       ? {
@@ -1383,6 +1391,7 @@ export function createMcpServer(
       description:
         "Directly publish or update an AI-sourced MarketBriefing bound to an existing EvidenceSnapshot (also archived immutably in analysis_conclusions).",
       inputSchema: {
+        ...ThesisConditionSchema.shape,
         briefingId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),
         timeframe: TimeframeSchema.optional(),
@@ -1391,7 +1400,6 @@ export function createMcpServer(
         summary: z.string().min(1),
         keyFindings: z.array(z.string().min(1)),
         rationale: z.string().min(1).optional(),
-        ...ThesisConditionSchema.shape,
         evidenceRefs: z.array(z.string().min(1)).optional(),
         wakeupId: z.string().min(1).optional(),
         analysisMode: AnalysisModeSchema.optional(),
@@ -1405,6 +1413,7 @@ export function createMcpServer(
     async (args) =>
       runTool(() =>
         gateway.publishBriefing(ctxFor(args.actorId), {
+          ...ThesisConditionSchema.parse(args),
           ...(args.briefingId !== undefined ? { briefingId: args.briefingId } : {}),
           instrumentId: args.instrumentId,
           ...(args.timeframe !== undefined ? { timeframe: args.timeframe } : {}),
@@ -1413,7 +1422,6 @@ export function createMcpServer(
           summary: args.summary,
           keyFindings: args.keyFindings,
           ...(args.rationale !== undefined ? { rationale: args.rationale } : {}),
-          ...ThesisConditionSchema.parse(args),
           ...(args.evidenceRefs !== undefined ? { evidenceRefs: args.evidenceRefs } : {}),
           ...(args.wakeupId !== undefined ? { wakeupId: args.wakeupId } : {}),
           ...(args.analysisMode !== undefined ? { analysisMode: args.analysisMode } : {}),

@@ -175,6 +175,46 @@ function assertNoRound4Leaks(rawText: string, record: AgentReplaySessionRecord):
 }
 
 describe("Wave 7 Gateway Remediation (H13)", () => {
+  it("keeps native HTF warnings in the anonymized replay without forwarding raw summaries", async () => {
+    // No price series or ledger is needed to check the sandbox projection.
+    const sessionId = "native-htf";
+    const instrumentId = "BINANCE:BTC-USDT-PERP";
+    const startTs = Date.UTC(2023, 0, 1);
+    const endTs = startTs + 86_400_000;
+    const timeframe = "4h";
+    const getAgentReplaySession = vi.fn();
+    const gateway = { getAgentReplaySession } as unknown as PermissionGateway;
+    const sandbox = await connectMcp(gateway, { replaySandboxSessionId: sessionId });
+    for (const reason of ["UNAVAILABLE", "STALE", "GAP", "BTC/USDT"]) {
+      getAgentReplaySession.mockResolvedValueOnce({
+        sessionId, instrumentId, startTs, endTs, timeframe, anonymized: true,
+        request: {
+          instrumentId, startTs, endTs, timeframe, strategy: { entryType: "MARKET" },
+          driverMode: "external_mcp", anonymize: { enabled: true, aliasSymbol: "ASSET-A" },
+        },
+        progress: {}, runs: [], activeRunTraces: [],
+        pendingWakeup: {
+          timeframe, currentPrice: "100", markPrice: "100", atr14: "1",
+          displayCutoffTs: 946_684_800_000, equity: "5000", availableMargin: "5000",
+          activePosition: null, recentBars: [], pluginSignals: [], triggerReason: "BAR_CLOSE",
+          promptSummary: "BTC/USDT 2023-01-01",
+          higherTfWarning: { timeframe: "1d", reason, privateNote: instrumentId },
+        },
+      });
+      const result = await sandbox.callTool({ name: "get_agent_replay_session", arguments: { sessionId } });
+      expect(result.isError).toBeFalsy();
+      const raw = (result as { content: Array<{ text: string }> }).content[0]!.text;
+      expect(raw).not.toMatch(/BTC|USDT|2023-01-01|privateNote/);
+      const wake = (JSON.parse(raw) as AgentReplaySessionRecord).pendingWakeup!;
+      if (reason === "BTC/USDT") {
+        expect(wake.higherTfWarning).toBeUndefined();
+      } else {
+        expect(wake.higherTfWarning).toEqual({ timeframe: "1d", reason });
+        expect(wake.promptSummary).toContain(`HTF(1d)=${reason}`);
+      }
+    }
+  });
+
   it("rebuilds anonymized wakeup promptSummary strictly from structured fields and excludes Round 4 promptPersona leaks", async () => {
     const leakyPersona = "复核 BTC/USDT @ 1000, 2024/01/01, fixedQty=2";
     const { baseTs, instrumentId, gateway } = await setupEnv("BINANCE:BTC-USDT-PERP", 25);

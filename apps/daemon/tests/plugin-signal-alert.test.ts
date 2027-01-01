@@ -124,7 +124,7 @@ async function setupSignalAlertHarness() {
   for (const plugin of plugins) {
     await gateway.setPluginConfig(HUMAN_CTX, {
       pluginId: plugin.manifest.id,
-      enabled: plugin.manifest.id === "signal.structure-touch",
+      enabled: plugin.manifest.id === "structure.bos-choch",
       params: plugin.config?.params ?? {},
       updatedTs: BASE_TS + 7 * ONE_MIN_MS,
     });
@@ -150,9 +150,9 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
   it("creates plugin_signal rule via PermissionGateway, triggers on closed bar from virtual feed, and freezes verified ALERT_TRIGGER EvidenceSnapshot with pluginContext", async () => {
     const { feed, core, gateway, plugins } = await setupSignalAlertHarness();
 
-    const structureTouch = plugins.find((p) => p.manifest.id === "signal.structure-touch");
-    expect(structureTouch?.manifest.signalsSchema?.structure_break_up).toEqual({
-      label: "Structure Break Up",
+    const bosChoch = plugins.find((p) => p.manifest.id === "structure.bos-choch");
+    expect(bosChoch?.manifest.signalsSchema?.bos_bullish).toEqual({
+      label: "Bullish BOS",
       direction: "bullish",
       description: expect.any(String),
     });
@@ -167,11 +167,11 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
       alertId: "alert-signal-e2e-1",
       instrumentId: INSTRUMENT_ID,
       timeframe: TIMEFRAME,
-      name: "Structure Break Up Alert",
+      name: "Bullish BOS Alert",
       condition: {
         kind: "plugin_signal",
-        pluginId: "signal.structure-touch",
-        signalName: "structure_break_up",
+        pluginId: "structure.bos-choch",
+        signalName: "bos_bullish",
       },
       enabled: true,
       cooldownMs: 60_000,
@@ -180,8 +180,8 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
     });
     expect(createdRule.condition).toEqual({
       kind: "plugin_signal",
-      pluginId: "signal.structure-touch",
-      signalName: "structure_break_up",
+      pluginId: "structure.bos-choch",
+      signalName: "bos_bullish",
     });
 
     await core.setFocusedStreams([{ instrumentId: INSTRUMENT_ID, timeframe: TIMEFRAME }]);
@@ -216,10 +216,10 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
       return list.find((item) => item.alertId === "alert-signal-e2e-1");
     });
 
-    expect(trigger.pluginId).toBe("signal.structure-touch");
+    expect(trigger.pluginId).toBe("structure.bos-choch");
     expect(trigger.snapshotId).toMatch(/^snap-/);
-    expect(trigger.message).toContain("signal.structure-touch");
-    expect(trigger.message).toContain("structure_break_up");
+    expect(trigger.message).toContain("structure.bos-choch");
+    expect(trigger.message).toContain("bos_bullish");
     expect(trigger.triggerPrice).toBe("50420.0");
 
     expect(
@@ -238,7 +238,7 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
     expect(snapshot?.pluginContext).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          pluginId: "signal.structure-touch",
+          pluginId: "structure.bos-choch",
           enabled: true,
         }),
       ]),
@@ -246,9 +246,9 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
 
     // 4. Disabling the plugin prevents subsequent breakout signals from triggering
     await gateway.setPluginConfig(HUMAN_CTX, {
-      pluginId: "signal.structure-touch",
+      pluginId: "structure.bos-choch",
       enabled: false,
-      params: structureTouch?.config?.params ?? {},
+      params: bosChoch?.config?.params ?? {},
       updatedTs: BASE_TS + 9 * ONE_MIN_MS,
     });
 
@@ -272,10 +272,10 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
       alertId: "alert-signal-wildcard",
       instrumentId: INSTRUMENT_ID,
       timeframe: TIMEFRAME,
-      name: "All Structure Touch Signals",
+      name: "All BOS CHoCH Signals",
       condition: {
         kind: "plugin_signal",
-        pluginId: "signal.structure-touch",
+        pluginId: "structure.bos-choch",
         signalName: "*",
       },
       enabled: true,
@@ -302,9 +302,9 @@ describe("Plugin Signal Alerts E2E (virtual market feed)", () => {
       return list.find((item) => item.alertId === "alert-signal-wildcard");
     });
 
-    expect(trigger.pluginId).toBe("signal.structure-touch");
+    expect(trigger.pluginId).toBe("structure.bos-choch");
     const snap = await gateway.getSnapshot(HUMAN_CTX, trigger.snapshotId);
     expect(snap?.reason).toBe("ALERT_TRIGGER");
-    expect(snap?.pluginContext?.some((p) => p.pluginId === "signal.structure-touch")).toBe(true);
+    expect(snap?.pluginContext?.some((p) => p.pluginId === "structure.bos-choch")).toBe(true);
   });
 });

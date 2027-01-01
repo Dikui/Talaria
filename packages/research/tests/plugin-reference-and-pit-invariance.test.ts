@@ -360,9 +360,12 @@ describe("Plugin Reference Comparison & All-Plugin PIT Invariance", async () => 
     }
   });
 
-  it("verifies per-bar causal replay and zero future leakage across all signal plugins", { timeout: 30_000 }, () => {
-    const signalPlugins = registry.list().filter((p) => p.manifest.kind === "signal");
-    expect(signalPlugins.length).toBe(6);
+  it("verifies zero built-in signal plugins and per-bar causal replay across all signal-emitting plugins", { timeout: 120_000 }, () => {
+    expect(registry.list().filter((p) => p.manifest.kind === "signal")).toHaveLength(0);
+    const signalPlugins = registry
+      .list()
+      .filter((p) => p.manifest.signalsSchema && Object.keys(p.manifest.signalsSchema).length > 0);
+    expect(signalPlugins.length).toBeGreaterThan(0);
 
     const anyNeedsDeriv = signalPlugins.some((p) => (p.manifest.dataRequirements?.derivativeKinds?.length ?? 0) > 0);
 

@@ -19,7 +19,6 @@ import {
   resolveWatchlistAlertStatus,
   subDec,
   thesisAt,
-  type AggregatedSignalCluster,
   type AlertCondition,
   type AlertRule,
   type AlertRuleStatus,
@@ -81,7 +80,6 @@ import {
 import { resolveVerifiedInstrumentsFromVenues } from "./catalog-discovery.js";
 import {
   CLIMATE_HUD_TIMEFRAMES,
-  computeAggregatedSignals,
   computeClimateSummary,
   computeMarketDataSeries,
   resolvePairedCounterpartInstrument,
@@ -240,7 +238,6 @@ export interface ChartStateProjection {
   readonly overlays: readonly ChartOverlay[];
   readonly signals: readonly EmittedPluginSignal[];
   readonly climateSummary?: ClimateSummaryProjection;
-  readonly aggregatedSignals?: readonly AggregatedSignalCluster[];
   readonly marketDataSeries?: MarketDataSeriesProjection;
 }
 
@@ -2522,7 +2519,6 @@ export class DeterministicCore implements DeterministicCorePort {
         }
       }
 
-      const aggregatedSignals = computeAggregatedSignals(signals);
       const persistedPairedSpotId =
         baseView.pairedSpotInstrumentId ?? snapshot.pairedSpotInstrumentId;
       const persistedPairedSpotBars =
@@ -2632,7 +2628,6 @@ export class DeterministicCore implements DeterministicCorePort {
         briefings: await this.replayBriefings(instrumentId, timeframe, cutoffTs),
         signals,
         climateSummary,
-        aggregatedSignals,
         marketDataSeries,
         ...(pluginWarnings.length > 0 ? { pluginWarnings } : {}),
       };
@@ -3287,7 +3282,6 @@ export class DeterministicCore implements DeterministicCorePort {
         seriesMetaByInstance: {},
         overlays: [],
         signals: [],
-        aggregatedSignals: [],
         ...(richAnalytics
           ? {
               ...(richAnalytics.climateSummary
@@ -3699,7 +3693,6 @@ export class DeterministicCore implements DeterministicCorePort {
       }
     }
 
-    const aggregatedSignals = computeAggregatedSignals(allSignals);
     const includeClimate =
       options.includeClimate ?? (!options.persistOverlays && shouldComputeRichAnalytics);
     const richAnalytics =
@@ -3724,7 +3717,6 @@ export class DeterministicCore implements DeterministicCorePort {
         seriesMetaByInstance,
         overlays: allOverlays,
         signals: allSignals,
-        aggregatedSignals,
         ...(richAnalytics
           ? {
               ...(richAnalytics.climateSummary

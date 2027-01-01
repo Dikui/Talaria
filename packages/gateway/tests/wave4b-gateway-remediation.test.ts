@@ -272,12 +272,12 @@ describe("Wave 4B gateway remediation", () => {
       endTs: ANONYMIZED_EPOCH_MS + 20 * 60_000,
       driverMode: "external_mcp",
       strategy: {
-        pluginId: "signal.pa-pullback",
+        pluginId: "structure.bos-choch",
         pluginParams: { rawSymbol: "BINANCE:BTCUSDT", anchorTs: 1800000000000 },
         extraSignalPlugins: [
           {
-            pluginId: "signal.bos-pullback",
-            signalName: "bos_long",
+            pluginId: "signal.custom-extra",
+            signalName: "custom_long",
             pluginParams: { secretPair: "BINANCE:BTCUSDT", ts: 1800000000000 },
           },
         ],
@@ -554,17 +554,17 @@ describe("Wave 4B gateway remediation", () => {
       ...origList(),
       {
         manifest: {
-          id: "signal.pa-pullback",
-          name: "Stub PA Pullback",
+          id: "structure.bos-choch",
+          name: "Stub BOS CHoCH",
           version: "0.2.0",
-          category: "signal",
+          category: "structure",
           description: "M12 stub",
         },
       } as never,
     ]);
 
     const spy = vi.spyOn(core, "computeChartState").mockImplementation(async (instrumentId, timeframe, cutoffTs, opts) => {
-      if (cutoffTs === expectedStepCutoff && opts?.pluginIds?.includes("signal.pa-pullback")) {
+      if (cutoffTs === expectedStepCutoff && opts?.pluginIds?.includes("structure.bos-choch")) {
         return {
           instrumentId,
           timeframe,
@@ -573,9 +573,9 @@ describe("Wave 4B gateway remediation", () => {
           overlays: [],
           signals: [
             {
-              pluginId: "signal.pa-pullback",
+              pluginId: "structure.bos-choch",
               signal: {
-                signalName: "pa_h2_bullish",
+                signalName: "bos_bullish",
                 tsEvent: targetBar.tsEvent,
                 direction: "bullish",
                 price: targetBar.close,
@@ -583,16 +583,15 @@ describe("Wave 4B gateway remediation", () => {
             },
             {
               // Wrong end-bar identity must be filtered out
-              pluginId: "signal.pa-pullback",
+              pluginId: "structure.bos-choch",
               signal: {
-                signalName: "pa_h2_bullish",
+                signalName: "bos_bullish",
                 tsEvent: targetBar.tsEvent - 60_000,
                 direction: "bullish",
                 price: targetBar.close,
               },
             },
           ],
-          aggregatedSignals: [],
         };
       }
       return {
@@ -602,7 +601,6 @@ describe("Wave 4B gateway remediation", () => {
         seriesByPlugin: {},
         overlays: [],
         signals: [],
-        aggregatedSignals: [],
       };
     });
 
@@ -613,8 +611,8 @@ describe("Wave 4B gateway remediation", () => {
       cutoffTs: hardCutoffTs,
       lookbackBars: 10,
       signalLookbackBars: 5,
-      pluginIds: ["signal.pa-pullback"],
-      signalNames: ["pa_h2_bullish"],
+      pluginIds: ["structure.bos-choch"],
+      signalNames: ["bos_bullish"],
     });
 
     expect(spy).toHaveBeenCalledWith(
@@ -624,7 +622,7 @@ describe("Wave 4B gateway remediation", () => {
       expect.objectContaining({
         strictCutoff: true,
         includeClimate: false,
-        pluginIds: ["signal.pa-pullback"],
+        pluginIds: ["structure.bos-choch"],
       }),
     );
     expect(res.matches).toHaveLength(1);

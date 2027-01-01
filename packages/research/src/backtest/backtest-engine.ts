@@ -1610,6 +1610,12 @@ export class BacktestEngine {
 
     let rawBars: readonly BarRecord[] = [];
     let rawRevisions: readonly BarRecord[] | undefined;
+    const inWindow = (b: BarRecord): boolean =>
+      b.isClosed &&
+      b.instrumentId === request.instrumentId &&
+      b.timeframe === htfTf &&
+      b.tsEvent >= warmupStartTs &&
+      barCloseTs(b.tsEvent, htfTf) <= request.endTs;
 
     if (this.dataFoundation.queryHistoricalRange) {
       const htfDataset = await this.dataFoundation.queryHistoricalRange({
@@ -1624,6 +1630,9 @@ export class BacktestEngine {
         useSourceTsAvailable: availabilityMode === "strict_pit",
         localOnly: true,
       });
+      if (htfDataset.instrument.instrumentId !== request.instrumentId || htfDataset.timeframe !== htfTf) {
+        return { bars: [], barRevisions: [] };
+      }
       rawBars = htfDataset.bars;
       rawRevisions = htfDataset.barRevisions;
     } else {
@@ -1634,19 +1643,53 @@ export class BacktestEngine {
           availabilityMode === "strict_pit"
             ? request.endTs + strictPitMaxDelayMs
             : request.endTs,
-        limitBars: 1_000,
+        limitBars: Math.ceil((request.endTs - warmupStartTs) / htfMs) + 1,
         maxEventTs: request.endTs,
         includeDerivatives: false,
+        strictCutoff: true,
         localOnly: true,
       });
+      if (view.instrument.instrumentId !== request.instrumentId || view.timeframe !== htfTf) {
+        return { bars: [], barRevisions: [] };
+      }
       rawBars = view.bars;
     }
 
-    const inWindow = (b: BarRecord): boolean =>
-      b.timeframe === htfTf &&
-      b.tsEvent >= warmupStartTs &&
-      b.tsEvent <= request.endTs &&
-      barCloseTs(b.tsEvent, htfTf) <= request.endTs;
+    // A PIT-only reader returns just the latest visible version. Walk back at
+    // revision boundaries, including revisions published between HTF closes.
+    if (!rawRevisions?.length && rawBars.some((b) => inWindow(b) && (b.revision ?? 1) > 1)) {
+      const history: BarRecord[] = [];
+      for (const latest of rawBars.filter(inWindow)) {
+        let current = latest;
+        const versions = [latest];
+        while ((current.revision ?? 1) > 1 && current.tsAvailable > 0) {
+          const cutoffTs = current.tsAvailable - 1;
+          const prior = await this.dataFoundation.queryPit({
+            instrumentId: request.instrumentId,
+            timeframe: htfTf,
+            cutoffTs,
+            maxEventTs: latest.tsEvent,
+            limitBars: 1,
+            includeDerivatives: false,
+            localOnly: true,
+            strictCutoff: true,
+          });
+          const older = prior.bars.at(-1);
+          if (
+            prior.instrument.instrumentId !== request.instrumentId ||
+            prior.timeframe !== htfTf ||
+            !older || !inWindow(older) ||
+            older.tsEvent !== latest.tsEvent ||
+            older.tsAvailable > cutoffTs ||
+            (older.revision ?? 1) >= (current.revision ?? 1)
+          ) break;
+          versions.push(older);
+          current = older;
+        }
+        history.push(...versions.reverse());
+      }
+      rawRevisions = history;
+    }
 
     if (availabilityMode === "strict_pit") {
       const strictCutoffCeiling = request.endTs + strictPitMaxDelayMs;

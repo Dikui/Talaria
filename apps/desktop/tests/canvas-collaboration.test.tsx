@@ -101,15 +101,6 @@ function setup(activeSubAccountId = "paper-default") {
     timeframe,
     displayOverlays: [overlay],
     selectedOverlayIds: [] as string[],
-    clusters: [
-      {
-        id: "a",
-        signalCount: 2,
-        tsEvent: 11 * hour,
-        direction: "bullish",
-        items: [{ signalName: "First" }, { signalName: "Second" }],
-      },
-    ],
   };
   const bridge = {
     getCellOverlaySnapshot: () => data,
@@ -256,32 +247,21 @@ it("links a chip across all panes and opens its briefing when the AI drawing is 
   expect(screen.getByTestId("briefing-card-b").classList.contains("brief-linked")).toBe(true);
 });
 
-it("sends three semantic anchors and reuses the snapshot only for snapshot replay", async () => {
+it("sends semantic anchors and reuses the snapshot only for snapshot replay", async () => {
   const { triggerWakeup, rerender, view } = setup();
   const click = async (el: Element) =>
     act(async () => {
       fireEvent.click(el);
     });
-  await click(document.querySelector(".ai-cluster")!);
   await click(document.querySelector(".ai-breach button:last-child")!);
   await click(document.querySelector(".multi-tf-hud-pill")!);
   await click(document.querySelector(".brief-review")!);
   expect(triggerWakeup.mock.calls.map(([p]) => p.anchor.focus?.kind)).toEqual([
-    "resonance",
     "breach",
     "climate",
   ]);
   for (const snapshot of [false, true]) {
     rerender(view(true, undefined, snapshot));
-    await click(document.querySelector(".ai-cluster")!);
-    expect(triggerWakeup).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        analysisMode: "BACKTEST",
-        cutoffTs: 13 * hour,
-        snapshotId: snapshot ? "s" : undefined,
-        anchor: expect.objectContaining({ startTs: 11 * hour, endTs: 13 * hour }),
-      }),
-    );
     expect(document.querySelector(".canvas-plan")).toBeNull();
     if (!document.querySelector(".brief-review")) await click(document.querySelector(".multi-tf-hud-pill")!);
     await click(document.querySelector(".brief-review")!);
@@ -289,6 +269,7 @@ it("sends three semantic anchors and reuses the snapshot only for snapshot repla
       expect.objectContaining({
         analysisMode: "BACKTEST",
         cutoffTs: 13 * hour,
+        snapshotId: snapshot ? "s" : undefined,
         anchor: expect.objectContaining({
           focus: expect.objectContaining({ kind: "climate", anchorTs: 12 * hour }),
         }),

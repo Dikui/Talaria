@@ -34,7 +34,6 @@ import {
 import { projectSystemModeBands } from "../src/chart/system-mode-bands.js";
 import { attachVelaCoreBridge } from "../src/chart/vela-cell-bridge.js";
 import {
-  AGGREGATED_SIGNALS_NATIVE_TYPE,
   BACKTEST_TRADES_NATIVE_TYPE,
   VelaCoreProjectionController,
   marketSubpaneToNativeType,
@@ -452,7 +451,7 @@ describe("Ticket 10: Core projections, unified replay locks, PIT clipping, and U
     host.remove();
   });
 
-  it("Snapshot Chart Replay renders Core aggregatedSignals and marketDataSeries CVD, and hides live PositionRound barriers", async () => {
+  it("Snapshot Chart Replay renders Core marketDataSeries CVD and hides live PositionRound barriers", async () => {
     const bars = makeBars(3);
     const harness = createHeadlessChart(PERP_INST.instrumentId, "60", bars);
     await harness.chart.ready();
@@ -494,35 +493,6 @@ describe("Ticket 10: Core projections, unified replay locks, PIT clipping, and U
       seriesMetaByPlugin: {},
       overlays: [],
       signals: [],
-      aggregatedSignals: [
-        {
-          id: `agg-sig:${bars[1]!.time}:bullish`,
-          tsEvent: bars[1]!.time,
-          direction: "bullish",
-          tier: 3,
-          signalCount: 2,
-          familyCount: 2,
-          families: ["liquidity", "price-action"],
-          anchorPrice: assertDecimalStr("50000"),
-          hasCoreSignal: true,
-          items: [
-            {
-              pluginId: "signal.liquidity-sweep",
-              signalName: "bullish_sweep",
-              direction: "bullish",
-              family: "liquidity",
-              price: assertDecimalStr("50000"),
-            },
-            {
-              pluginId: "signal.pa-pullback",
-              signalName: "pa_h2_bullish",
-              direction: "bullish",
-              family: "price-action",
-              price: assertDecimalStr("50000"),
-            },
-          ],
-        },
-      ],
       marketDataSeries: {
         cvdMode: "single",
         points: bars.map((b, i) => ({
@@ -542,12 +512,6 @@ describe("Ticket 10: Core projections, unified replay locks, PIT clipping, and U
     });
 
     await waitFor(() => {
-      const aggHandle = harness.chart
-        .indicators()
-        .find((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE);
-      expect(aggHandle).toBeDefined();
-      expect(harness.getLatestModel(aggHandle!.id)?.labels?.[0]?.text).toContain("★A+");
-
       const cvdHandle = harness.chart
         .indicators()
         .find((h) => h.nativeType === marketSubpaneToNativeType("cvd-usd"));

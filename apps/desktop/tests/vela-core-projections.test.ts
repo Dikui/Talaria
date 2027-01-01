@@ -24,7 +24,6 @@ import {
   type SnapshotReplayPayload,
 } from "@talaria/types";
 import {
-  AGGREGATED_SIGNALS_NATIVE_TYPE,
   BACKTEST_TRADES_NATIVE_TYPE,
   BUILTIN_CORE_PLUGINS,
   TALARIA_REPLAY_INSTANCE_PREFIX,
@@ -450,23 +449,23 @@ describe("vela-core-projections", () => {
     ];
 
     const signalOut = projectCorePluginOutput({
-      pluginId: "signal.bos-pullback",
+      pluginId: "signal.custom-pullback",
       bars,
       seriesByPlugin: {},
       signals: [
         {
-          pluginId: "signal.bos-pullback",
+          pluginId: "signal.custom-pullback",
           signal: {
-            signalName: "bos_pullback_bullish",
+            signalName: "custom_pullback_bullish",
             tsEvent: bars[1]!.time,
             price: "50120",
             direction: "bullish",
           },
         },
         {
-          pluginId: "signal.bos-pullback",
+          pluginId: "signal.custom-pullback",
           signal: {
-            signalName: "bos_pullback_bearish",
+            signalName: "custom_pullback_bearish",
             tsEvent: bars[3]!.time,
             price: "50310",
             direction: "bearish",
@@ -485,13 +484,13 @@ describe("vela-core-projections", () => {
           time: bars[1]!.time,
           position: "belowBar",
           shape: "arrowup",
-          text: "bos_pullback_bullish",
+          text: "custom_pullback_bullish",
         }),
         expect.objectContaining({
           time: bars[3]!.time,
           position: "aboveBar",
           shape: "arrowdown",
-          text: "bos_pullback_bearish",
+          text: "custom_pullback_bearish",
         }),
       ]);
     }
@@ -1805,36 +1804,16 @@ it("M4/M5/M10: clears signals on market change, restores legacy snapshot signals
         signal: { signalName: "ema_cross_bullish", tsEvent: bars[1]!.time, direction: "bullish", price: "105" },
       },
     ],
-    aggregatedSignals: [
-      {
-        id: `agg-sig:${bars[1]!.time}:bullish`,
-        tsEvent: bars[1]!.time,
-        direction: "bullish",
-        tier: 1,
-        signalCount: 1,
-        familyCount: 1,
-        families: [emaPluginId],
-        anchorPrice: assertDecimalStr("105"),
-        items: [
-          {
-            pluginId: emaPluginId,
-            signalName: "ema_cross_bullish",
-            direction: "bullish",
-            family: emaPluginId,
-            price: assertDecimalStr("105"),
-          },
-        ],
-      },
-    ],
     activePlugins: [emaDesc],
   });
   await new Promise((r) => setTimeout(r, 0));
-  expect(harness.chart.indicators().some((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(true);
+  const emaHandleBefore = harness.chart.indicators().find((h) => h.nativeType === corePluginToNativeType(emaPluginId))!;
+  expect(harness.getLatestModel(emaHandleBefore.id)?.series.some((s) => s.kind === "markers")).toBe(true);
 
-  // M4: setChartMarket immediately clears signals/series/overlays and removes aggregated handle
+  // M4: setChartMarket immediately clears signals/series/overlays
   controller.setChartMarket("c-m4", "BINANCE:ETH-USDT-PERP", "1h");
-  expect(harness.chart.indicators().some((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(false);
   const emaHandle = harness.chart.indicators().find((h) => h.nativeType === corePluginToNativeType(emaPluginId))!;
+  expect(harness.getLatestModel(emaHandle.id)?.series.some((s) => s.kind === "markers") ?? false).toBe(false);
   const emaSeries = harness.getLatestModel(emaHandle.id)?.series[0];
   expect(
     emaSeries && emaSeries.kind === "line"
@@ -1880,7 +1859,7 @@ it("M4/M5/M10: clears signals on market change, restores legacy snapshot signals
   const legacyModel = harness.getLatestModel(emaHandle.id)!;
   expect(legacyModel.series.some((s) => s.kind === "markers")).toBe(true);
 
-  // M10: exit replay, mount aggregated handle, unbindChart removes handle, rebind uses fresh entry
+  // M10: exit replay, unbindChart removes state, rebind uses fresh entry
   controller.setChartReadOnly("c-m4", false);
   controller.syncChartState("c-m4", {
     instrumentId: "BINANCE:ETH-USDT-PERP",
@@ -1895,34 +1874,11 @@ it("M4/M5/M10: clears signals on market change, restores legacy snapshot signals
         signal: { signalName: "ema_cross_bullish", tsEvent: bars[1]!.time, direction: "bullish", price: "105" },
       },
     ],
-    aggregatedSignals: [
-      {
-        id: `agg-sig:${bars[1]!.time}:bullish`,
-        tsEvent: bars[1]!.time,
-        direction: "bullish",
-        tier: 1,
-        signalCount: 1,
-        familyCount: 1,
-        families: [emaPluginId],
-        anchorPrice: assertDecimalStr("105"),
-        items: [
-          {
-            pluginId: emaPluginId,
-            signalName: "ema_cross_bullish",
-            direction: "bullish",
-            family: emaPluginId,
-            price: assertDecimalStr("105"),
-          },
-        ],
-      },
-    ],
     activePlugins: [emaDesc],
   });
   await new Promise((r) => setTimeout(r, 0));
-  expect(harness.chart.indicators().some((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(true);
 
   controller.unbindChart("c-m4");
-  expect(harness.chart.indicators().some((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)).toBe(false);
 
   controller.bindChart("c-m4-rebound", harness.chart, {
     instrumentId: "BINANCE:ETH-USDT-PERP",
@@ -1941,34 +1897,15 @@ it("M4/M5/M10: clears signals on market change, restores legacy snapshot signals
         signal: { signalName: "ema_cross_bearish", tsEvent: bars[2]!.time, direction: "bearish", price: "110" },
       },
     ],
-    aggregatedSignals: [
-      {
-        id: `agg-sig:${bars[2]!.time}:bearish`,
-        tsEvent: bars[2]!.time,
-        direction: "bearish",
-        tier: 1,
-        signalCount: 1,
-        familyCount: 1,
-        families: [emaPluginId],
-        anchorPrice: assertDecimalStr("110"),
-        items: [
-          {
-            pluginId: emaPluginId,
-            signalName: "ema_cross_bearish",
-            direction: "bearish",
-            family: emaPluginId,
-            price: assertDecimalStr("110"),
-          },
-        ],
-      },
-    ],
     activePlugins: [emaDesc],
   });
   await new Promise((r) => setTimeout(r, 0));
-  const reboundAgg = harness.chart.indicators().find((h) => h.nativeType === AGGREGATED_SIGNALS_NATIVE_TYPE)!;
-  expect(reboundAgg).toBeDefined();
-  expect(harness.getLatestModel(reboundAgg.id)?.labels).toHaveLength(1);
-  expect(harness.getLatestModel(reboundAgg.id)?.labels?.[0]?.x).toBe(bars[2]!.time);
+  const reboundEma = harness.chart.indicators().find((h) => h.nativeType === corePluginToNativeType(emaPluginId))!;
+  expect(reboundEma).toBeDefined();
+  const reboundMarkers = harness.getLatestModel(reboundEma.id)?.series.find((s) => s.kind === "markers");
+  expect(reboundMarkers && reboundMarkers.kind === "markers" ? reboundMarkers.markers.map((m) => m.time) : []).toEqual([
+    bars[2]!.time,
+  ]);
 
   controller.destroy();
   harness.chart.destroy();
@@ -2357,12 +2294,12 @@ it("R4 #10: tracks dual charts both assigned native-1 by NativeIndicatorContext 
 
 it("R4 empty-axis marker: returns no marker series when bars is empty", () => {
   const out = projectCorePluginOutput({
-    pluginId: "signal.bos-pullback",
+    pluginId: "signal.custom-empty-axis",
     bars: [],
     seriesByPlugin: {},
     signals: [
       {
-        pluginId: "signal.bos-pullback",
+        pluginId: "signal.custom-empty-axis",
         signal: {
           signalName: "future_sig",
           tsEvent: BASE_TS + STEP_MS,

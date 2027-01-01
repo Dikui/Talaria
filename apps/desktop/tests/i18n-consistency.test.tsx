@@ -419,7 +419,7 @@ describe("i18n consistency regressions", () => {
     ).toContain("价格触及图表标记");
     expect(
       localizeAlertTriggerMessage(
-        "Plugin signal.structure-touch emitted structure_break_up (bullish)",
+        "Plugin structure.bos-choch emitted bos_bullish (bullish)",
         "zh-CN",
       ),
     ).toContain("发出信号");

@@ -1792,12 +1792,6 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     expect(localizePluginDisplayName("zh-CN", "structure.confluence-band", "MTF Confluence Bands")).toBe(
       "MTF 多周期共振带",
     );
-    expect(localizePluginDisplayName("zh-CN", "signal.structure-touch", "Structure Touch & Break")).toBe(
-      "结构触及与突破信号",
-    );
-    expect(localizePluginDisplayName("zh-CN", "signal.bos-pullback", "BOS Pullback")).toBe(
-      "BOS 回踩信号",
-    );
 
     expect(await screen.findByRole("button", { name: "确认并升格" })).toBeTruthy();
 
@@ -2115,10 +2109,10 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     const signalPlugins: PluginDescriptor[] = [
       {
         manifest: {
-          id: "signal.structure-touch",
+          id: "signal.custom-breakout",
           version: "0.1.0",
           kind: "signal",
-          displayName: "Structure Touch & Break",
+          displayName: "Custom Breakout Signal",
           paramsSchema: {},
           signalsSchema: {
             structure_break_up: {
@@ -2128,7 +2122,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
           },
         },
         config: {
-          pluginId: "signal.structure-touch",
+          pluginId: "signal.custom-breakout",
           enabled: true,
           params: {},
           updatedTs: 1_700_000_000_000,
@@ -2136,20 +2130,20 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
       },
       {
         manifest: {
-          id: "signal.bos-pullback",
+          id: "signal.custom-pullback",
           version: "0.1.0",
           kind: "signal",
-          displayName: "BOS Pullback",
+          displayName: "Custom Pullback Signal",
           paramsSchema: {},
           signalsSchema: {
-            bos_pullback_bullish: {
-              label: "Bullish BOS Pullback",
+            custom_pullback_bullish: {
+              label: "Custom Bullish Pullback",
               direction: "bullish",
             },
           },
         },
         config: {
-          pluginId: "signal.bos-pullback",
+          pluginId: "signal.custom-pullback",
           enabled: false,
           params: {},
           updatedTs: 1_700_000_000_000,
@@ -2164,11 +2158,11 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
           alertId: "alert-disabled-plugin",
           instrumentId: "BINANCE:BTC-USDT-PERP",
           timeframe: "1m",
-          name: "Disabled BOS Pullback Rule",
+          name: "Disabled Custom Pullback Rule",
           condition: {
             kind: "plugin_signal",
-            pluginId: "signal.bos-pullback",
-            signalName: "bos_pullback_bullish",
+            pluginId: "signal.custom-pullback",
+            signalName: "custom_pullback_bullish",
           },
           enabled: true,
           cooldownMs: 60_000,
@@ -2185,8 +2179,8 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
           snapshotId: "snap-1234",
           triggerPrice: assertDecimalStr("50340.0"),
           tsTriggered: 1_700_000_240_000,
-          message: "Plugin signal.structure-touch emitted structure_break_up (bullish)",
-          pluginId: "signal.structure-touch",
+          message: "Plugin signal.custom-breakout emitted structure_break_up (bullish)",
+          pluginId: "signal.custom-breakout",
         },
       ],
     });
@@ -2206,17 +2200,17 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
     fireEvent.click(screen.getByTestId("vela-alerts-dock-sec-alerts"));
     const panel = await screen.findByTestId("panel-alerts-audit");
 
-    expect(within(panel).getByText("Disabled BOS Pullback Rule")).toBeTruthy();
+    expect(within(panel).getByText("Disabled Custom Pullback Rule")).toBeTruthy();
     expect(within(panel).getByTestId("alert-plugin-disabled-alert-disabled-plugin")).toBeTruthy();
 
     fireEvent.change(within(panel).getByLabelText("预警触发条件"), {
       target: { value: "plugin_signal" },
     });
     const pluginSelect = within(panel).getByTestId("alert-plugin-select") as HTMLSelectElement;
-    fireEvent.change(pluginSelect, { target: { value: "signal.bos-pullback" } });
+    fireEvent.change(pluginSelect, { target: { value: "signal.custom-pullback" } });
     expect(within(panel).getByTestId("alert-form-disabled-plugin-warning")).toBeTruthy();
 
-    fireEvent.change(pluginSelect, { target: { value: "signal.structure-touch" } });
+    fireEvent.change(pluginSelect, { target: { value: "signal.custom-breakout" } });
     fireEvent.change(within(panel).getByTestId("alert-signal-select"), {
       target: { value: "structure_break_up" },
     });
@@ -2231,7 +2225,7 @@ describe("VelaWorkbench UI & Preserved Invariants", () => {
           name: "结构突破多头预警",
           condition: {
             kind: "plugin_signal",
-            pluginId: "signal.structure-touch",
+            pluginId: "signal.custom-breakout",
             signalName: "structure_break_up",
           },
         }),

@@ -171,7 +171,6 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(anchorBar?.tsAvailable).toBeLessThanOrEqual(end);
     expect(plugins.climateSummary?.cutoffTs).toBeLessThanOrEqual(end);
     expect(plugins.marketDataSeries?.points.every(p=>p.tsEvent<=end)).toBe(true);
-    expect(plugins.aggregatedSignals?.every(p=>p.tsEvent<=end)).toBe(true);
   });
 
   it("binds 127.0.0.1, writes 0600 service-descriptor.json, and deletes it on stop()", async () => {
@@ -1852,7 +1851,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       saved: true,
       pluginId: "structure.http-user-level",
       origin: "HUMAN",
-      reload: { builtinCount: 21, userCount: 1 },
+      reload: { builtinCount: 15, userCount: 1 },
     });
 
     for (let i = 0; i < 30 && !receivedEvents.some((e) => e.type === "plugin.reloaded"); i += 1) {
@@ -1861,7 +1860,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     const reloadEvent = receivedEvents.find((e) => e.type === "plugin.reloaded");
     expect(reloadEvent).toBeDefined();
     if (reloadEvent && reloadEvent.type === "plugin.reloaded") {
-      expect(reloadEvent.builtinCount).toBe(21);
+      expect(reloadEvent.builtinCount).toBe(15);
       expect(reloadEvent.userCount).toBe(1);
       expect(reloadEvent.loaded).toContain("structure.http-user-level");
     }
@@ -1873,7 +1872,7 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     });
     expect(reloadRes.status).toBe(200);
     const reloadBody = (await reloadRes.json()) as { builtinCount: number; userCount: number };
-    expect(reloadBody).toMatchObject({ builtinCount: 21, userCount: 1 });
+    expect(reloadBody).toMatchObject({ builtinCount: 15, userCount: 1 });
 
     // 5. Built-in plugin cannot be deleted (403 BUILTIN_PLUGIN_PROTECTED)
     const delBuiltinRes = await fetch(`${descriptor.baseUrl}/api/plugins/user/structure.fvg`, {
@@ -1909,8 +1908,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
       classic?: boolean;
     }>;
     expect(listAfterJson.some((p) => p.manifest.id === "structure.http-user-level")).toBe(false);
-    expect(listAfterJson.filter((p) => !p.classic)).toHaveLength(21);
-    expect(listAfterJson).toHaveLength(125);
+    expect(listAfterJson.filter((p) => !p.classic)).toHaveLength(15);
+    expect(listAfterJson).toHaveLength(119);
   });
 
   // Provenance: Ticket 02 (Part 4), ADR-0009 | Scale: medium | Kind: spec
@@ -2245,8 +2244,8 @@ describe("GatewayServer (HTTP + WS + StreamableHTTP /mcp)", () => {
     expect(ctxJson.analysisMode).toBe("BACKTEST");
     expect(ctxJson.bars.every((b) => b.tsAvailable <= backtestCutoff)).toBe(true);
     expect(ctxJson.annotations.overlaysBySource.HUMAN).toHaveLength(1);
-    expect(ctxJson.plugins.activePlugins.filter((p) => !p.classic)).toHaveLength(21);
-    expect(ctxJson.plugins.activePlugins).toHaveLength(125);
+    expect(ctxJson.plugins.activePlugins.filter((p) => !p.classic)).toHaveLength(15);
+    expect(ctxJson.plugins.activePlugins).toHaveLength(119);
 
     // 5. Multi-instrument screener with derivative filter & gap reporting
     const screenerRes = await fetch(`${descriptor.baseUrl}/api/research/screener`, {

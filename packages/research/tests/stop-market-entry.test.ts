@@ -403,7 +403,7 @@ describe("STOP_MARKET breakout entry support", () => {
           entryType: "STOP_MARKET",
           rUnitPct: assertDecimalStr("1"),
           fixedStopLossPct: assertDecimalStr("2"),
-          extraSignalPlugins: [{ pluginId: "signal.pa-pullback" }],
+          extraSignalPlugins: [{ pluginId: "structure.bos-choch" }],
         },
       });
       expect(expSess.status).toBe("awaiting_decision");

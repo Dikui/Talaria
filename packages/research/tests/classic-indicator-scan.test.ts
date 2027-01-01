@@ -102,7 +102,7 @@ describe("Research Tool Classic Indicator & Condition Scanning (Ticket 04)", () 
     expect(ids.has("classic.macd")).toBe(true);
     expect(ids.has("classic.zigzag")).toBe(true);
     expect(ids.has("structure.fvg")).toBe(true);
-    expect(ids.has("signal.structure-touch")).toBe(true);
+    expect(ids.has("structure.bos-choch")).toBe(true);
 
     // Physical exceptions per ADR-0011
     expect(ids.has("classic.volume")).toBe(false);

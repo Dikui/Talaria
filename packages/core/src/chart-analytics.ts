@@ -1,9 +1,6 @@
 import { Decimal } from "decimal.js";
 import {
   assertDecimalStr,
-  type AggregatedSignalAlertCategory,
-  type AggregatedSignalCluster,
-  type AggregatedSignalItem,
   type BarRecord,
   type ClimateCode,
   type ClimateFlowDriver,
@@ -18,8 +15,6 @@ import {
   type MarketDataCvdMode,
   type MarketDataSeriesPoint,
   type MarketDataSeriesProjection,
-  type PluginSignalDirection,
-  type SignalTier,
   type Timeframe,
 } from "@talaria/types";
 
@@ -391,174 +386,6 @@ export function computeClimateSummary(input: {
       : {}),
     rows,
   };
-}
-
-function resolveSignalFamily(pluginId: string): string {
-  switch (pluginId) {
-    case "structure.fvg":
-      return "imbalance";
-    case "structure.bos-choch":
-    case "signal.bos-pullback":
-    case "signal.structure-touch":
-    case "structure.trading-range":
-      return "structure";
-    case "structure.confluence-band":
-      return "mtf-confluence";
-    case "structure.liquidation-clusters":
-    case "signal.liquidity-sweep":
-      return "liquidity";
-    case "signal.pa-pullback":
-      return "price-action";
-    case "indicator.market-regime":
-      return "regime";
-    case "structure.nison-zones":
-    case "signal.candlestick-patterns":
-    case "signal.record-sessions":
-    case "indicator.three-line-break":
-    case "indicator.renko-state":
-    case "indicator.kagi-state":
-      return "nison";
-    case "indicator.orderflow-cvd":
-    case "indicator.perp-derivatives":
-      return "orderflow";
-    case "structure.auto-trendlines":
-    case "structure.auto-fibonacci":
-      return "geometry";
-    default:
-      return pluginId;
-  }
-}
-
-function classifyAlertSignalCategory(signalName: string): AggregatedSignalAlertCategory | null {
-  if (/overheat|exhaust|climax|overbought/i.test(signalName)) return "overheat";
-  if (/whipsaw|chop/i.test(signalName)) return "whipsaw";
-  if (/oversold|compression|squeeze/i.test(signalName)) return "compression";
-  return null;
-}
-
-function isCoreTier2Signal(pluginId: string, signalName: string): boolean {
-  if (
-    pluginId === "structure.bos-choch" ||
-    pluginId === "structure.fvg" ||
-    pluginId === "structure.confluence-band" ||
-    pluginId === "structure.trading-range" ||
-    pluginId === "signal.bos-pullback" ||
-    pluginId === "signal.pa-pullback" ||
-    pluginId === "signal.structure-touch" ||
-    pluginId === "signal.liquidity-sweep"
-  ) {
-    return true;
-  }
-  return /\b(bos|choch|sweep|fvg|ob|order.?block|h1|h2|l1|l2|reclaim|golden.?pocket|breakout)\b|_h1|_h2|_l1|_l2/i.test(
-    signalName,
-  );
-}
-
-export interface RawCoreSignalEmission {
-  readonly pluginId: string;
-  readonly instanceId?: string;
-  readonly signal: {
-    readonly signalName: string;
-    readonly tsEvent: number;
-    readonly price: DecimalStr;
-    readonly direction: PluginSignalDirection;
-    readonly metadata?: Readonly<Record<string, string | boolean | DecimalStr>>;
-  };
-}
-
-/**
- * Aggregates plugin signals per `(tsEvent, direction)` into deterministic Tier 1/2/3 clusters.
- * Tier-3 (`★A+` confluence): `>= 3` signals or `>= 2` distinct plugin families.
- */
-export function computeAggregatedSignals(
-  signals: readonly RawCoreSignalEmission[],
-): readonly AggregatedSignalCluster[] {
-  if (signals.length === 0) {
-    return [];
-  }
-
-  const buckets = new Map<string, AggregatedSignalItem[]>();
-  const bucketMeta = new Map<
-    string,
-    { readonly tsEvent: number; readonly direction: PluginSignalDirection }
-  >();
-
-  for (const emission of signals) {
-    const key = `${emission.signal.tsEvent}:${emission.signal.direction}`;
-    const item: AggregatedSignalItem = {
-      pluginId: emission.pluginId,
-      ...(emission.instanceId !== undefined ? { instanceId: emission.instanceId } : {}),
-      signalName: emission.signal.signalName,
-      direction: emission.signal.direction,
-      family: resolveSignalFamily(emission.pluginId),
-      price: emission.signal.price,
-      ...(emission.signal.metadata !== undefined ? { metadata: emission.signal.metadata } : {}),
-    };
-    const existing = buckets.get(key);
-    if (existing) {
-      existing.push(item);
-    } else {
-      buckets.set(key, [item]);
-      bucketMeta.set(key, {
-        tsEvent: emission.signal.tsEvent,
-        direction: emission.signal.direction,
-      });
-    }
-  }
-
-  const sortedEntries = Array.from(buckets.entries()).sort(([keyA], [keyB]) => {
-    const metaA = bucketMeta.get(keyA)!;
-    const metaB = bucketMeta.get(keyB)!;
-    if (metaA.tsEvent !== metaB.tsEvent) {
-      return metaA.tsEvent - metaB.tsEvent;
-    }
-    return metaA.direction.localeCompare(metaB.direction);
-  });
-
-  const clusters: AggregatedSignalCluster[] = [];
-  for (const [key, items] of sortedEntries) {
-    const { tsEvent, direction } = bucketMeta.get(key)!;
-    const families = Array.from(new Set(items.map((item) => item.family))).sort();
-
-    let alertCategory: AggregatedSignalAlertCategory | null = null;
-    for (const item of items) {
-      const cat = classifyAlertSignalCategory(item.signalName);
-      if (cat === "overheat") {
-        alertCategory = "overheat";
-        break;
-      }
-      if (cat === "whipsaw") {
-        alertCategory = "whipsaw";
-      } else if (cat === "compression" && alertCategory === null) {
-        alertCategory = "compression";
-      }
-    }
-    const hasCoreSignal = items.some((item) =>
-      isCoreTier2Signal(item.pluginId, item.signalName),
-    );
-    const tier: SignalTier =
-      items.length >= 3 || families.length >= 2
-        ? 3
-        : items.length === 2 || alertCategory !== null || hasCoreSignal
-          ? 2
-          : 1;
-
-    clusters.push({
-      id: `agg-sig:${tsEvent}:${direction}`,
-      tsEvent,
-      direction,
-      tier,
-      signalCount: items.length,
-      familyCount: families.length,
-      families,
-      anchorPrice: items[0]!.price,
-      items,
-      ...(alertCategory !== null ? { alertCategory } : {}),
-      ...(hasCoreSignal ? { hasCoreSignal } : {}),
-    });
-  }
-
-  return clusters;
 }
 
 function isNewerDerivativeRecord(candidate: DerivativeRecord, current: DerivativeRecord): boolean {

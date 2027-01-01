@@ -782,15 +782,6 @@ describe("Theme preference, MultiTfClimateHudOverlay, and chrome wiring", () => 
       />,
     );
 
-    // Toggle button starts false (All) and invokes optional setCleanSignalMode on bridge
-    const cleanBtn = await screen.findByTestId("clean-signal-mode-toggle");
-    expect(cleanBtn.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(cleanBtn);
-    expect(cleanBtn.getAttribute("aria-pressed")).toBe("true");
-    expect(setCleanSignalModeSpy).toHaveBeenLastCalledWith(true);
-    fireEvent.click(cleanBtn);
-    expect(cleanBtn.getAttribute("aria-pressed")).toBe("false");
-    expect(setCleanSignalModeSpy).toHaveBeenLastCalledWith(false);
     attachSpy.mockRestore();
 
     // Enter snapshot replay -> hides visible po3, leaves already-hidden po3 untouched

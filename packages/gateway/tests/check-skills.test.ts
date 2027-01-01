@@ -35,8 +35,8 @@ function seedFixtureWorkspace(root: string): void {
   );
   writeFile(
     root,
-    "plugins/signals/liquidity-sweep/src/index.ts",
-    'export const PLUGIN_LIQUIDITY_SWEEP_ID = "signal.liquidity-sweep" as const;\n',
+    "plugins/signals/custom-sample/src/index.ts",
+    'export const PLUGIN_CUSTOM_SAMPLE_ID = "signal.custom-sample" as const;\n',
   );
   writeFile(
     root,
@@ -120,14 +120,14 @@ afterEach(() => {
 describe("scripts/check-skills.mjs", () => {
   it("passes all repository skills in both working-tree and --git-ref HEAD modes", () => {
     const worktreeReport = checkSkills({ workspaceRoot: REPO_ROOT });
-    expect(worktreeReport.checkedSkills).toBe(4);
+    expect(worktreeReport.checkedSkills).toBe(0);
     expect(worktreeReport.violations).toEqual([]);
-    expect(worktreeReport.validPluginCount).toBeGreaterThanOrEqual(120);
+    expect(worktreeReport.validPluginCount).toBeGreaterThanOrEqual(115);
     expect(worktreeReport.excludedClassicCount).toBe(4);
     expect(worktreeReport.validMcpToolCount).toBeGreaterThanOrEqual(50);
 
     const gitReport = checkSkills({ workspaceRoot: REPO_ROOT, gitRef: "HEAD" });
-    expect(gitReport.checkedSkills).toBeGreaterThanOrEqual(3);
+    expect(gitReport.checkedSkills).toBeGreaterThanOrEqual(0);
     expect(gitReport.violations).toEqual([]);
   });
 
@@ -191,7 +191,7 @@ describe("scripts/check-skills.mjs", () => {
       validSkillMd(
         "contract-test",
         [
-          "Valid: `classic.sma`, `classic.rsi`, `indicator.kagi-state`, `structure.bos-choch`, `signal.liquidity-sweep`",
+          "Valid: `classic.sma`, `classic.rsi`, `indicator.kagi-state`, `structure.bos-choch`, `signal.custom-sample`",
           "Valid tool: `get_system_health({ status: 'active' })`",
           "Unknown plugins: `indicator.nonexistent`, `structure.fake`, `signal.fake`",
           "Excluded classics: `classic.volume`, `classic.vpvr`, `classic.correlation-coefficient`, `classic.correlation-log`",

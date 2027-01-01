@@ -505,11 +505,11 @@ describe("Ticket 09 gateway hardening", () => {
     expect(core.getAlertRule("al-once-toggle")?.triggerOnce).toBeUndefined();
   });
 
-  it("backsteps the 6 end-bar-only signal plugins across signalLookbackBars in screen_instruments", async () => {
+  it("backsteps the end-bar-only signal plugins across signalLookbackBars in screen_instruments", async () => {
     const env = await setupEnv(15);
     const { gateway, core, bars, getClock } = env;
 
-    // Stub one of the 6 end-bar-only plugin IDs via registry.list + computeChartState.
+    // Stub one of the end-bar-only plugin IDs via registry.list + computeChartState.
     const targetSignalBar = bars[bars.length - 3]!;
     const targetCutoff = targetSignalBar.tsEvent + 60_000;
     const origList = core.registry.list.bind(core.registry);
@@ -517,10 +517,10 @@ describe("Ticket 09 gateway hardening", () => {
       ...origList(),
       {
         manifest: {
-          id: "signal.pa-pullback",
-          name: "Stub PA Pullback",
+          id: "structure.bos-choch",
+          name: "Stub BOS/CHoCH",
           version: "0.2.0",
-          category: "signal",
+          category: "structure",
           description: "Test stub for window backstep",
         },
       } as never,
@@ -533,21 +533,20 @@ describe("Ticket 09 gateway hardening", () => {
       seriesByPlugin: {},
       overlays: [],
       signals:
-        cutoffTs === targetCutoff && opts?.pluginIds?.includes("signal.pa-pullback")
+        cutoffTs === targetCutoff && opts?.pluginIds?.includes("structure.bos-choch")
           ? [
               {
-                pluginId: "signal.pa-pullback",
+                pluginId: "structure.bos-choch",
                 signal: {
-                  signalName: "pa_h2_bullish",
+                  signalName: "bos_bullish",
                   tsEvent: targetSignalBar.tsEvent,
                   direction: "bullish",
                   price: targetSignalBar.close,
-                  metadata: { label: "H2" },
+                  metadata: { label: "BOS" },
                 },
               },
             ]
           : [],
-      aggregatedSignals: [],
     }));
 
     const result = await gateway.screenInstruments(AGENT_CTX, {
@@ -557,8 +556,8 @@ describe("Ticket 09 gateway hardening", () => {
       cutoffTs: getClock(),
       lookbackBars: 15,
       signalLookbackBars: 5,
-      pluginIds: ["signal.pa-pullback"],
-      signalNames: ["pa_h2_bullish"],
+      pluginIds: ["structure.bos-choch"],
+      signalNames: ["bos_bullish"],
     });
 
     expect(result.matches).toHaveLength(1);
@@ -571,7 +570,7 @@ describe("Ticket 09 gateway hardening", () => {
       expect.objectContaining({
         strictCutoff: true,
         includeClimate: false,
-        pluginIds: ["signal.pa-pullback"],
+        pluginIds: ["structure.bos-choch"],
       }),
     );
   });

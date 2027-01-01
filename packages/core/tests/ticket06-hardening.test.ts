@@ -30,7 +30,6 @@ import {
   PluginRegistry,
   TwoPhaseLedger,
   VenueAmbiguousError,
-  computeAggregatedSignals,
   computeClimateSummary,
   computeMarketDataSeries,
   createDefaultSubAccountConfig,
@@ -1052,7 +1051,7 @@ describe("Ticket 06 — live lock, execution hardening, archive promotion, alert
     expect(midbarFired.map((t) => t.alertId)).toEqual(["a-midbar-new"]);
   });
 
-  it("computes decimal.js climateSummary, ★A+ aggregatedSignals, marketDataSeries, and flags missing HTF bars on snapshot replay", async () => {
+  it("computes decimal.js climateSummary, marketDataSeries, and flags missing HTF bars on snapshot replay", async () => {
     const baseTs = 1_700_000_000_000;
     const perpBars: BarRecord[] = [];
     const spotBars: BarRecord[] = [];
@@ -1088,30 +1087,6 @@ describe("Ticket 06 — live lock, execution hardening, archive promotion, alert
     expect(climate.rows[0]?.ema50).not.toBeNull();
     expect(climate.rows[0]?.driver).toBe("spot");
     expect(climate.rows[0]?.climate).toBe("bullish");
-
-    const clusters = computeAggregatedSignals([
-      {
-        pluginId: "structure.bos-choch",
-        signal: {
-          signalName: "bos_bullish",
-          tsEvent: baseTs,
-          price: assertDecimalStr("50000"),
-          direction: "bullish",
-        },
-      },
-      {
-        pluginId: "signal.pa-pullback",
-        signal: {
-          signalName: "pa_h2_bullish",
-          tsEvent: baseTs,
-          price: assertDecimalStr("50000"),
-          direction: "bullish",
-        },
-      },
-    ]);
-    expect(clusters).toHaveLength(1);
-    expect(clusters[0]?.tier).toBe(3);
-    expect(clusters[0]?.familyCount).toBe(2);
 
     const mds = computeMarketDataSeries({
       bars: perpBars.slice(0, 3),
@@ -1192,7 +1167,6 @@ describe("Ticket 06 — live lock, execution hardening, archive promotion, alert
     expect(queryLog[0]).toMatchObject({ timeframe: "4h", strictCutoff: true, localOnly: true });
     expect(replay.pluginWarnings?.some((w) => w.includes("Incomplete reproducibility"))).toBe(true);
     expect(replay.climateSummary).toBeDefined();
-    expect(replay.aggregatedSignals).toHaveLength(1);
     expect(replay.marketDataSeries?.cvdMode).toBe("single");
   });
 });
