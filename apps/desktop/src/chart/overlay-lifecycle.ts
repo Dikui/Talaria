@@ -1,4 +1,145 @@
-import { TIMEFRAMES, overlayStatus, type ChartOverlay, type OverlayLifecycle, type Timeframe } from "@talaria/types";
+import {
+  TIMEFRAMES,
+  overlayStatus,
+  type ChartOverlay,
+  type OutputSource,
+  type OverlayLifecycle,
+  type OverlayTone,
+  type Timeframe,
+} from "@talaria/types";
+
+export const OVERLAY_TONE_COLORS: Readonly<Record<OverlayTone, string>> = {
+  support: "#14b8a6",
+  resistance: "#e05260",
+  invalidation: "#f59e0b",
+  target: "#5b9cf6",
+  neutral: "#7c93b0",
+};
+
+export const SOURCE_ATTRIBUTION_COLORS: Readonly<Record<OutputSource, string>> = {
+  HUMAN: "#c87a3b",
+  SCRIPT: "#06b6d4",
+  AI: "#a855f7",
+};
+
+export function isValidOverlayCssColor(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return (
+    /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(trimmed) ||
+    /^rgba?\(/i.test(trimmed) ||
+    /^hsla?\(/i.test(trimmed)
+  );
+}
+
+const STRICT_INVALIDATION_RE =
+  /证伪|止损|失效线|失效边界|否定.*续|invalidat|stop[\s_-]*loss/i;
+const LOOSE_INVALIDATION_RE = /则.*失效/;
+const TARGET_RE =
+  /目标|投射|止盈|延伸位|\btarget\b|\bprojection\b|take[\s_-]*profit|\bextension\b|\bfib\s*ext\b/i;
+const FLIP_TO_RESISTANCE_RE =
+  /转(?:为)?(?:潜在)?(?:阻力|反压|压力)|(?:支撑|前低)(?:破位|失守|跌破).*(?:反抽|反压|阻力)|破位反抽|回踩失守.*(?:阻力|反压)|\bturned\s+resistance\b|\bflip(?:ped)?\s+to\s+resistance\b/i;
+const FLIP_TO_SUPPORT_RE =
+  /转(?:为)?(?:潜在)?(?:支撑|承接)|(?:阻力|前高)(?:突破|收复).*(?:回踩|支撑)|\bturned\s+support\b|\bflip(?:ped)?\s+to\s+support\b/i;
+const RESISTANCE_RE =
+  /阻力|反压|压力|供给|压制|空头缺口|空头失衡|反抽受阻|\bresistance\b|\bsupply\b|\bbearish\s+(?:fvg|ob|zone|order\s*block|channel|breaker)\b|swing[\s_-]*high|falling[\s_-]*window|long[\s_-]*black|channel\s+upper/i;
+const SUPPORT_RE =
+  /支撑|承接|需求|买盘|多头缺口|多头失衡|\bsupport\b|\bdemand\b|\bbullish\s+(?:fvg|ob|zone|order\s*block|channel|breaker)\b|swing[\s_-]*low|rising[\s_-]*window|long[\s_-]*white|channel\s+lower/i;
+
+function classifyOverlaySemanticText(
+  text: string | undefined,
+  allowLooseInvalidation: boolean,
+): OverlayTone | null {
+  if (!text) return null;
+  const s = text.trim();
+  if (!s) return null;
+  if (
+    STRICT_INVALIDATION_RE.test(s) ||
+    (allowLooseInvalidation && LOOSE_INVALIDATION_RE.test(s))
+  ) {
+    return "invalidation";
+  }
+  if (TARGET_RE.test(s)) {
+    return "target";
+  }
+  if (FLIP_TO_RESISTANCE_RE.test(s)) {
+    return "resistance";
+  }
+  if (FLIP_TO_SUPPORT_RE.test(s)) {
+    return "support";
+  }
+  const hasResistance = RESISTANCE_RE.test(s);
+  const hasSupport = SUPPORT_RE.test(s);
+  if (hasResistance && !hasSupport) return "resistance";
+  if (hasSupport && !hasResistance) return "support";
+  return null;
+}
+
+export function inferOverlayTone(
+  overlay: Pick<ChartOverlay, "overlayId" | "pluginId" | "title" | "lifecycle">,
+): OverlayTone {
+  if (overlay.lifecycle?.tone) {
+    return overlay.lifecycle.tone;
+  }
+  if (overlay.lifecycle?.invalidation !== undefined) {
+    return "invalidation";
+  }
+  const roleTone = classifyOverlaySemanticText(overlay.lifecycle?.role, false);
+  if (roleTone) {
+    return roleTone;
+  }
+
+  const id = overlay.overlayId;
+  if (
+    id.includes("fvg-bullish:") ||
+    id.includes("swing-low:") ||
+    id.includes("bos-choch:bos-bullish:") ||
+    id.includes("bos-choch:choch-bullish:") ||
+    (id.includes("auto-fib:gp:") && id.includes(":bullish:"))
+  ) {
+    return "support";
+  }
+  if (
+    id.includes("fvg-bearish:") ||
+    id.includes("swing-high:") ||
+    id.includes("bos-choch:bos-bearish:") ||
+    id.includes("bos-choch:choch-bearish:") ||
+    (id.includes("auto-fib:gp:") && id.includes(":bearish:"))
+  ) {
+    return "resistance";
+  }
+  if (
+    id.includes("auto-fib:ext:") ||
+    (overlay.pluginId === "structure.auto-fibonacci" && id.includes(":ext:"))
+  ) {
+    return "target";
+  }
+
+  const titleTone = classifyOverlaySemanticText(overlay.title, true);
+  if (titleTone) {
+    return titleTone;
+  }
+  return "neutral";
+}
+
+export function resolveOverlayBaseColor(overlay: ChartOverlay): string {
+  if (
+    overlay.geometry.kind === "drawing" &&
+    isValidOverlayCssColor(overlay.geometry.style?.lineColor)
+  ) {
+    return overlay.geometry.style.lineColor.trim();
+  }
+  if (
+    overlay.geometry.kind !== "drawing" &&
+    isValidOverlayCssColor(overlay.geometry.color)
+  ) {
+    return overlay.geometry.color.trim();
+  }
+  if (isValidOverlayCssColor(overlay.lifecycle?.color)) {
+    return overlay.lifecycle.color.trim();
+  }
+  return OVERLAY_TONE_COLORS[inferOverlayTone(overlay)];
+}
 
 export interface OverlayView {
   level?: Timeframe | "all" | "unclassified";

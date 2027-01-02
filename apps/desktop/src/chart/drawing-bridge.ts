@@ -1,4 +1,9 @@
-import { overlayCaption } from "./overlay-lifecycle.js";
+import {
+  isValidOverlayCssColor,
+  overlayCaption,
+  resolveOverlayBaseColor,
+  statusColor,
+} from "./overlay-lifecycle.js";
 import type {
   DrawingMode,
   DrawingTypeKey,
@@ -19,6 +24,7 @@ import {
   getOverlayDrawingStyle,
   isEditableDrawingOverlay,
   overlayToSerializedDrawing,
+  resolveOverlayDrawingStyle,
   SEMANTIC_DRAWING_TOOLS,
   serializedDrawingToOverlayGeometry,
   velaTypeToOverlayKind,
@@ -384,6 +390,11 @@ export class DrawingBridge {
           prevMeta.title === ov.title &&
           prevMeta.lifecycle?.level === ov.lifecycle?.level &&
           prevMeta.lifecycle?.status === ov.lifecycle?.status &&
+          prevMeta.lifecycle?.tone === ov.lifecycle?.tone &&
+          prevMeta.lifecycle?.color === ov.lifecycle?.color &&
+          prevMeta.lifecycle?.role === ov.lifecycle?.role &&
+          JSON.stringify(prevMeta.lifecycle?.invalidation ?? null) ===
+            JSON.stringify(ov.lifecycle?.invalidation ?? null) &&
           areOverlayGeometriesEquivalent(prevMeta.geometry, ov.geometry);
         if (unchanged) {
           continue;
@@ -857,7 +868,7 @@ export class DrawingBridge {
     });
 
     if (kind !== "drawing") {
-      const humanStyle = getOverlayDrawingStyle("HUMAN");
+      const humanStyle = resolveOverlayDrawingStyle(optimisticOverlay);
       const needsStyleUpdate =
         drawing.style.lineColor !== humanStyle.lineColor ||
         drawing.style.lineWidth !== humanStyle.lineWidth ||
@@ -899,14 +910,32 @@ export class DrawingBridge {
     if (!overlayId) return;
 
     const prevMeta = this.syncedOverlayMeta.get(overlayId);
-    const nextGeometry = serializedDrawingToOverlayGeometry(
+    const rawNextGeometry = serializedDrawingToOverlayGeometry(
       drawing,
       this.context,
       prevMeta?.geometry,
     );
-    if (!nextGeometry) return;
+    if (!rawNextGeometry) return;
 
-    const rawText = unprefixedTitle(drawing.text?.value?.trim(), this.knownOverlayByDrawingId.get(drawingId));
+    const known = this.knownOverlayByDrawingId.get(drawingId);
+    let nextGeometry = rawNextGeometry;
+    if (
+      rawNextGeometry.kind !== "drawing" &&
+      known &&
+      isValidOverlayCssColor(drawing.style?.lineColor)
+    ) {
+      const nextColor = drawing.style.lineColor.trim();
+      const prevBase = resolveOverlayBaseColor(known);
+      const prevRendered = statusColor(known, prevBase);
+      if (
+        nextColor.toLowerCase() !== prevBase.toLowerCase() &&
+        nextColor.toLowerCase() !== prevRendered.toLowerCase()
+      ) {
+        nextGeometry = { ...rawNextGeometry, color: nextColor };
+      }
+    }
+
+    const rawText = unprefixedTitle(drawing.text?.value?.trim(), known);
     const nextTitle =
       drawing.type === "text" && nextGeometry.kind === "annotation"
         ? nextGeometry.text.slice(0, 48)
@@ -923,7 +952,6 @@ export class DrawingBridge {
 
     const effectiveTitle =
       nextTitle ?? prevMeta?.title ?? buildDefaultOverlayTitle(nextGeometry, this.locale);
-    const known = this.knownOverlayByDrawingId.get(drawingId);
     if (known) {
       this.knownOverlayByDrawingId.set(drawingId, {
         ...known,
@@ -967,10 +995,13 @@ export class DrawingBridge {
       geometry: saved.geometry,
       source: saved.source,
       title: saved.title,
+      lifecycle: saved.lifecycle,
     });
 
     if (this.chart && prevMeta && prevMeta.source !== saved.source) {
-      const style = getOverlayDrawingStyle(saved.source);
+      const style =
+        overlayToSerializedDrawing(saved, this.toDrawingOptions(drawingId))?.style ??
+        resolveOverlayDrawingStyle(saved);
       this.runWithCoreGuard(() => {
         this.chart?.drawings.update(drawingId, { style });
       });

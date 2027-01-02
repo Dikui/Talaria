@@ -283,7 +283,7 @@ describe("DrawingBridge", () => {
     expect(updatedDrawings).toHaveLength(1);
     expect(updatedDrawings[0]!.id).toBe(originalDrawingId);
     expect(updatedDrawings[0]!.style.lineStyle).toBe("solid");
-    expect(updatedDrawings[0]!.style.lineColor).toBe("#c87a3b");
+    expect(updatedDrawings[0]!.style.lineColor).toBe("#14b8a6");
     expect(bridge.getOverlayIdForDrawing(originalDrawingId)).toBe("ov-human-det-lvl-1");
   });
 
@@ -746,7 +746,7 @@ describe("DrawingBridge", () => {
         createdAt: 1_700_000_000_000,
       },
     });
-    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#c87a3b");
+    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#7c93b0");
     await bridge.getPendingMutations();
     bridge.syncOverlays(serverOverlays, ctx);
     expect(bridge.getToolbarState().canUndo).toBe(true);
@@ -761,10 +761,10 @@ describe("DrawingBridge", () => {
     expect(bridge.getToolbarState().canRedo).toBe(true);
     expect(bridge.getToolbarState().canUndo).toBe(false);
 
-    // 3. Redo create in ONE step -> restores amber style & calls onRestoreOverlay
+    // 3. Redo create in ONE step -> restores neutral style & calls onRestoreOverlay
     bridge.redo();
     expect(chart.drawings.all()).toHaveLength(1);
-    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#c87a3b");
+    expect(chart.drawings.all()[0]?.style.lineColor).toBe("#7c93b0");
     expect(bridge.getToolbarState().canRedo).toBe(false);
     expect(bridge.getToolbarState().canUndo).toBe(true);
     await bridge.getPendingMutations();
@@ -922,5 +922,58 @@ describe("DrawingBridge", () => {
     expect(chart.drawings.all()).toHaveLength(1);
     expect(chart.drawings.all()[0]?.style.lineColor).toBe("#2962ff");
     expect(onRestoreOverlay).toHaveBeenCalledTimes(1);
+  });
+
+  it("persists manual lineColor edits on semantic overlays into geometry.color", async () => {
+    const { chart, emitIntent } = createInteractiveSpyVela();
+    charts.push(chart);
+
+    const existing: ChartOverlay = {
+      overlayId: "ov-human-kl-color",
+      instrumentId: "BINANCE:BTC-USDT-PERP",
+      kind: "key_level",
+      source: "HUMAN",
+      title: "Support Level",
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50000"),
+        startTs: 1_700_000_000_000,
+      },
+      lineage: [],
+      createdTs: 1_700_000_000_000,
+      updatedTs: 1_700_000_000_000,
+      active: true,
+    };
+    const onEditOverlayGeometry = vi.fn(async (_id, geometry) => ({
+      ...existing,
+      geometry,
+      updatedTs: 1_700_000_060_000,
+    }));
+
+    const ctx = { instrumentId: "BINANCE:BTC-USDT-PERP", priceTick: "0.1", priceScale: 1 };
+    const bridge = new DrawingBridge(ctx, { onEditOverlayGeometry });
+    bridges.push(bridge);
+    bridge.attach(chart, ctx);
+    bridge.syncOverlays([existing], ctx);
+
+    const drawing = chart.drawings.all()[0]!;
+    expect(drawing.style.lineColor).toBe("#14b8a6");
+
+    emitIntent({
+      kind: "edit",
+      doc: {
+        ...drawing,
+        style: { ...drawing.style, lineColor: "#f59e0b" },
+      },
+    });
+    await bridge.getPendingMutations();
+
+    expect(onEditOverlayGeometry).toHaveBeenCalledTimes(1);
+    expect(onEditOverlayGeometry.mock.calls[0]?.[1]).toEqual({
+      kind: "key_level",
+      price: "50000",
+      startTs: 1_700_000_000_000,
+      color: "#f59e0b",
+    });
   });
 });

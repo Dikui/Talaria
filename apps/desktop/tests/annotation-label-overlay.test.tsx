@@ -175,4 +175,41 @@ describe("AnnotationLabelOverlay (spec)", () => {
       h.cleanup();
     }
   });
+
+  it("uses semantic color for label text/border and keeps source attribution color on the dot", () => {
+    const h = makeHarness([
+      makeKeyLevel("res-ai", "Resistance 50k", "66900", "AI"),
+      makeKeyLevel("sup-script", "Support 48k", "66300", "SCRIPT"),
+      makeKeyLevel("neutral-human", "Pivot Note", "66100", "HUMAN"),
+    ]);
+    try {
+      render(<AnnotationLabelOverlay bridge={h.bridge} cell={h.cell} locale="zh-CN" />);
+
+      const resChip = screen.getByTestId("annotation-label-chip-res-ai");
+      const resRow = resChip.closest(".annotation-label-row") as HTMLElement;
+      const resDot = resChip.querySelector(".annotation-label-dot") as HTMLElement;
+      expect(resChip.style.color).toBe("rgb(224, 82, 96)");
+      expect(resRow.style.borderColor).toBe("rgb(224, 82, 96)");
+      expect(resDot.style.background).toBe("rgb(168, 85, 247)");
+      expect(resDot.getAttribute("data-source")).toBe("ai");
+
+      const supChip = screen.getByTestId("annotation-label-chip-sup-script");
+      const supRow = supChip.closest(".annotation-label-row") as HTMLElement;
+      const supDot = supChip.querySelector(".annotation-label-dot") as HTMLElement;
+      expect(supChip.style.color).toBe("rgb(20, 184, 166)");
+      expect(supRow.style.borderColor).toBe("rgb(20, 184, 166)");
+      expect(supDot.style.background).toBe("rgb(6, 182, 212)");
+      expect(supDot.getAttribute("data-source")).toBe("script");
+
+      const humanChip = screen.getByTestId("annotation-label-chip-neutral-human");
+      const humanRow = humanChip.closest(".annotation-label-row") as HTMLElement;
+      const humanDot = humanChip.querySelector(".annotation-label-dot") as HTMLElement;
+      expect(humanChip.style.color).toBe("rgb(124, 147, 176)");
+      expect(humanRow.style.borderColor).toBe("rgb(124, 147, 176)");
+      expect(humanDot.style.background).toBe("rgb(200, 122, 59)");
+      expect(humanDot.getAttribute("data-source")).toBe("human");
+    } finally {
+      h.cleanup();
+    }
+  });
 });

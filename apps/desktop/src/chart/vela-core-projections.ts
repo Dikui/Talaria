@@ -1,5 +1,12 @@
 import { thesisAt } from "@talaria/types";
-import { overlayCaption, levelWidth, statusColor, withColorAlpha } from "./overlay-lifecycle.js";
+import {
+  overlayCaption,
+  levelWidth,
+  resolveOverlayBaseColor,
+  SOURCE_ATTRIBUTION_COLORS,
+  statusColor,
+  withColorAlpha,
+} from "./overlay-lifecycle.js";
 import type {
   Background,
   DataControl,
@@ -126,11 +133,7 @@ export function isExemptChartIndicatorNativeType(nativeType: string): boolean {
   );
 }
 
-export const SOURCE_COLORS: Readonly<Record<OutputSource, string>> = {
-  HUMAN: "#c87a3b",
-  SCRIPT: "#06b6d4",
-  AI: "#a855f7",
-};
+export const SOURCE_COLORS: Readonly<Record<OutputSource, string>> = SOURCE_ATTRIBUTION_COLORS;
 
 export const OVERHEAT_ALERT_COLOR = "#ff2e63" as const;
 export const WHIPSAW_ALERT_COLOR = "#f59e0b" as const;
@@ -1316,7 +1319,7 @@ function projectOverlaysToNativePrimitives(
   for (const overlay of cappedOverlays) {
     if (!overlay.active) continue;
     const isDormant = overlayStatus(overlay) === "dormant";
-    const baseColor = SOURCE_COLORS[overlay.source];
+    const baseColor = resolveOverlayBaseColor(overlay);
     const color = statusColor(overlay, baseColor);
     const width = levelWidth(overlay);
     const stop = overlay.lifecycle?.dormantAtTs;

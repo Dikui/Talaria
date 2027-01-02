@@ -6,6 +6,7 @@ export interface AnnotationLabelItem {
   readonly price: string;
   readonly source: OutputSource;
   readonly color: string;
+  readonly sourceColor?: string;
   readonly screenY: number;
   readonly selected?: boolean;
 }

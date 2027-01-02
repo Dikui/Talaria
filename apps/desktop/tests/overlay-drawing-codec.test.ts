@@ -1,4 +1,9 @@
-import { matchesOverlayView } from "../src/chart/overlay-lifecycle.js";
+import {
+  inferOverlayTone,
+  matchesOverlayView,
+  OVERLAY_TONE_COLORS,
+  resolveOverlayBaseColor,
+} from "../src/chart/overlay-lifecycle.js";
 import { describe, expect, it } from "vitest";
 import { assertDecimalStr, type ChartOverlay } from "@talaria/types";
 import {
@@ -42,14 +47,14 @@ describe("overlay-drawing-codec", () => {
     expect(matchesOverlayView(trend, { level: "all" }, "1w")).toBe(true);
     expect(matchesOverlayView(trend, { purpose: "observation" })).toBe(false);
     expect(overlayToSerializedDrawing(trend, { includeLabelText: true })).toMatchObject({
-      style: { lineWidth: 2.5, lineColor: "#a855f7" }, text: { value: "[1D] Test Overlay" },
+      style: { lineWidth: 2.5, lineColor: "#7c93b0" }, text: { value: "[1D] Test Overlay" },
     });
     trend.lifecycle!.status = "dormant";
     // Unified default dormant visibility across HUMAN / SCRIPT / AI
     expect(matchesOverlayView(trend)).toBe(true);
     expect(matchesOverlayView(trend, { status: "active" })).toBe(false);
     expect(matchesOverlayView(trend, { status: "dormant" })).toBe(true);
-    expect(overlayToSerializedDrawing(trend)?.style.lineColor).toBe("#a855f780");
+    expect(overlayToSerializedDrawing(trend)?.style.lineColor).toBe("#7c93b080");
   });
 
   it("quantizes canvas prices to DecimalStr by priceTick or priceScale without IEEE-754 noise", () => {
@@ -551,7 +556,7 @@ describe("overlay-drawing-codec", () => {
 
     const tlDrawing = overlayToSerializedDrawing(tlChannel, { fallbackEndTs: 1_700_010_800_000 })!;
     expect(tlDrawing.style).toMatchObject({
-      lineColor: "#06b6d4",
+      lineColor: "#e05260",
       lineStyle: "dotted",
       lineWidth: 1.5,
       extendRight: true,
@@ -563,7 +568,7 @@ describe("overlay-drawing-codec", () => {
 
     const gpDrawing = overlayToSerializedDrawing(fibGp, { fallbackEndTs: 1_700_010_800_000 })!;
     expect(gpDrawing.style).toMatchObject({
-      lineColor: "#06b6d4",
+      lineColor: "#14b8a6",
       lineStyle: "dashed",
       fillOpacity: 0.22,
     });
@@ -587,7 +592,7 @@ describe("overlay-drawing-codec", () => {
     expect(humanHrayGeom.kind).toBe("drawing");
 
     const aiDrawing = overlayToSerializedDrawing(aiTrendline)!;
-    expect(aiDrawing.style.lineColor).toBe("#a855f7");
+    expect(aiDrawing.style.lineColor).toBe("#7c93b0");
   });
 
   it("suppresses inline hline/hray key-level text only when suppressInlineKeyLevelLabel is enabled", () => {
@@ -633,5 +638,156 @@ describe("overlay-drawing-codec", () => {
         includeLabelText: true,
       })?.text?.value,
     ).toBe("AI 4H Supply Zone");
+  });
+
+  it("infers semantic tones, respects explicit color precedence, and stops overwriting AI drawing lineColor", () => {
+    const kl = (
+      overlayId: string,
+      title: string,
+      extras: Partial<ChartOverlay> = {},
+    ): ChartOverlay =>
+      makeOverlay({
+        overlayId,
+        source: "AI",
+        kind: "key_level",
+        title,
+        geometry: {
+          kind: "key_level",
+          price: assertDecimalStr("50000"),
+          startTs: 1_700_000_000_000,
+        },
+        ...extras,
+      });
+
+    // Role / title / polarity flip inference
+    expect(inferOverlayTone(kl("a1", "四小时支阻转换反压带 48,723–48,828.3"))).toBe("resistance");
+    expect(inferOverlayTone(kl("a2", "前高转支撑 48,006"))).toBe("support");
+    expect(
+      inferOverlayTone(
+        kl("a3", "四小时上升支撑破位反抽", {
+          lifecycle: {
+            level: "4h",
+            role: "破位反抽观察",
+            status: "active",
+            reason: "broken below",
+            purposes: [{ kind: "observation", description: "retest" }],
+          },
+        }),
+      ),
+    ).toBe("resistance");
+    expect(
+      inferOverlayTone(
+        kl("a4", "关键位", {
+          lifecycle: {
+            level: "4h",
+            invalidation: { kind: "close_above", price: assertDecimalStr("50000"), timeframe: "4h" },
+            status: "active",
+            reason: "thesis invalidation",
+            purposes: [{ kind: "observation", description: "watch" }],
+          },
+        }),
+      ),
+    ).toBe("invalidation");
+    expect(inferOverlayTone(kl("a5", "破位实体等距目标 45,638.6"))).toBe("target");
+    expect(inferOverlayTone(kl("a6", "未分类观察线"))).toBe("neutral");
+    expect(inferOverlayTone(kl("fvg-bullish:BTC:4h:1", "Zone"))).toBe("support");
+    expect(inferOverlayTone(kl("fvg-bearish:BTC:4h:1", "Zone"))).toBe("resistance");
+    expect(inferOverlayTone(kl("swing-low:BTC:4h:1", "Level"))).toBe("support");
+    expect(inferOverlayTone(kl("swing-high:BTC:4h:1", "Level"))).toBe("resistance");
+    expect(
+      inferOverlayTone(
+        kl("structure.auto-fibonacci:BTC:4h:auto-fib:ext:1.618:1:2", "Fib", {
+          pluginId: "structure.auto-fibonacci",
+        }),
+      ),
+    ).toBe("target");
+
+    // Do not infer tone from multi-purpose descriptions
+    expect(
+      inferOverlayTone(
+        kl("a7", "中性结构线", {
+          lifecycle: {
+            level: "1d",
+            status: "active",
+            reason: "multi purpose",
+            purposes: [
+              { kind: "structure", description: "support" },
+              { kind: "trade", description: "target" },
+            ],
+          },
+        }),
+      ),
+    ).toBe("neutral");
+
+    // Explicit precedence: geometry.color > lifecycle.color > lifecycle.tone > inferred
+    const toneOverride = kl("p1", "阻力位", {
+      lifecycle: {
+        level: "4h",
+        tone: "support",
+        status: "active",
+        reason: "explicit tone",
+        purposes: [{ kind: "structure", description: "override" }],
+      },
+    });
+    expect(resolveOverlayBaseColor(toneOverride)).toBe(OVERLAY_TONE_COLORS.support);
+
+    const lifecycleColorOverride = kl("p2", "阻力位", {
+      lifecycle: {
+        level: "4h",
+        tone: "support",
+        color: "#22d3ee",
+        status: "active",
+        reason: "explicit lifecycle color",
+        purposes: [{ kind: "structure", description: "override" }],
+      },
+    });
+    expect(resolveOverlayBaseColor(lifecycleColorOverride)).toBe("#22d3ee");
+
+    const geometryColorOverride = kl("p3", "阻力位", {
+      geometry: {
+        kind: "key_level",
+        price: assertDecimalStr("50000"),
+        startTs: 1_700_000_000_000,
+        color: "#ec4899",
+      },
+      lifecycle: {
+        level: "4h",
+        tone: "support",
+        color: "#22d3ee",
+        status: "active",
+        reason: "explicit geometry color",
+        purposes: [{ kind: "structure", description: "override" }],
+      },
+    });
+    expect(resolveOverlayBaseColor(geometryColorOverride)).toBe("#ec4899");
+
+    // Preserve AI drawing explicit style.lineColor even when lifecycle is present
+    const aiDrawingWithLifecycle = makeOverlay({
+      overlayId: "ov-ai-fib-1",
+      source: "AI",
+      kind: "drawing",
+      title: "AI Fib",
+      geometry: {
+        kind: "drawing",
+        drawingType: "fibretracement",
+        anchors: [
+          { ts: 1_700_000_000_000, price: assertDecimalStr("49000") },
+          { ts: 1_700_000_060_000, price: assertDecimalStr("51000") },
+        ],
+        style: { lineColor: "#38bdf8", lineWidth: 1.5, lineStyle: "dashed" },
+      },
+      lifecycle: {
+        level: "4h",
+        status: "active",
+        reason: "pullback gauge",
+        purposes: [{ kind: "structure", description: "fib" }],
+      },
+    });
+    expect(overlayToSerializedDrawing(aiDrawingWithLifecycle)?.style.lineColor).toBe("#38bdf8");
+    const dormantAiDrawing: ChartOverlay = {
+      ...aiDrawingWithLifecycle,
+      lifecycle: { ...aiDrawingWithLifecycle.lifecycle!, status: "dormant" },
+    };
+    expect(overlayToSerializedDrawing(dormantAiDrawing)?.style.lineColor).toBe("#38bdf880");
   });
 });

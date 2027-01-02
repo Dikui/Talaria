@@ -1343,7 +1343,7 @@ export function createMcpServer(
     "upsert_chart_overlay",
     {
       description:
-        "Directly create or update an AI-sourced ChartOverlay bound to an existing EvidenceSnapshot (cannot mutate HUMAN or SCRIPT overlays). timeframe is analysis context. lifecycle.level is structural scale. Supply all remaining purposes with a reason on each change, empty only for invalid. Retain anchors.",
+        "Directly create or update an AI-sourced ChartOverlay bound to an existing EvidenceSnapshot (cannot mutate HUMAN or SCRIPT overlays). timeframe is analysis context. lifecycle.level is structural scale. Supply all remaining purposes with a reason on each change, empty only for invalid. Retain anchors. Set lifecycle.tone ('support' | 'resistance' | 'invalidation' | 'target' | 'neutral') or explicit lifecycle.color / geometry.color for semantic line coloring.",
       inputSchema: {
         overlayId: z.string().min(1).optional(),
         instrumentId: z.string().min(1),

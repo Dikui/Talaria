@@ -384,15 +384,27 @@ describe("vela-ui-projections-upgrade", () => {
     document.body.innerHTML = "";
   });
 
-  it("applies Plan A hue-separated colors and safe withColorAlpha (no 10-char hex)", () => {
+  it("applies hue-separated source attribution colors, semantic overlay colors, and safe withColorAlpha", () => {
     expect(SOURCE_COLORS).toEqual({
       HUMAN: "#c87a3b",
       SCRIPT: "#06b6d4",
       AI: "#a855f7",
     });
-    expect(getOverlayDrawingStyle("HUMAN").lineColor).toBe("#c87a3b");
-    expect(getOverlayDrawingStyle("SCRIPT").lineColor).toBe("#06b6d4");
-    expect(getOverlayDrawingStyle("AI").lineColor).toBe("#a855f7");
+    expect(getOverlayDrawingStyle("HUMAN")).toMatchObject({
+      lineColor: "#7c93b0",
+      lineStyle: "solid",
+      lineWidth: 2,
+    });
+    expect(getOverlayDrawingStyle("SCRIPT")).toMatchObject({
+      lineColor: "#7c93b0",
+      lineStyle: "dashed",
+      lineWidth: 1.5,
+    });
+    expect(getOverlayDrawingStyle("AI")).toMatchObject({
+      lineColor: "#7c93b0",
+      lineStyle: "dashed",
+      lineWidth: 1.5,
+    });
     expect(OVERHEAT_ALERT_COLOR).toBe("#ff2e63");
     expect(ICE_COMPRESSION_COLOR).toBe("#2dd4bf");
 
@@ -427,8 +439,23 @@ describe("vela-ui-projections-upgrade", () => {
       expect(box.borderColor ?? "").not.toMatch(/^#[0-9a-f]{9,}$/i);
     }
     const activeBox = out.boxes!.find((b) => b.id === "active-1")!;
-    expect(activeBox.bgColor).toBe("rgba(6, 182, 212, 0.1)");
-    expect(activeBox.borderColor).toBe("rgba(6, 182, 212, 0.52)");
+    expect(activeBox.bgColor).toBe("rgba(124, 147, 176, 0.1)");
+    expect(activeBox.borderColor).toBe("rgba(124, 147, 176, 0.52)");
+
+    const fvgOut = projectCorePluginOutput({
+      pluginId: "structure.fvg",
+      bars,
+      seriesByPlugin: {},
+      overlays: [
+        makeZoneOverlay("fvg-bullish:BTC:1h:1", { status: "active" }),
+        makeZoneOverlay("fvg-bearish:BTC:1h:2", { status: "active" }),
+      ],
+      includeEditableOverlays: true,
+    });
+    const bullBox = fvgOut.boxes!.find((b) => b.id === "fvg-bullish:BTC:1h:1")!;
+    const bearBox = fvgOut.boxes!.find((b) => b.id === "fvg-bearish:BTC:1h:2")!;
+    expect(bullBox.borderColor).toBe("rgba(20, 184, 166, 0.52)");
+    expect(bearBox.borderColor).toBe("rgba(224, 82, 96, 0.52)");
   });
 
   it("handles dormant default visibility, truncation, localized suffix, 5-box cap, and po3 exemption", () => {

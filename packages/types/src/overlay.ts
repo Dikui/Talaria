@@ -88,6 +88,7 @@ export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
     price: DecimalStrSchema,
     startTs: z.number().int().nonnegative(),
     endTs: z.number().int().nonnegative().optional(),
+    color: z.string().trim().min(1).optional(),
   }),
   z.object({
     kind: z.literal("zone"),
@@ -95,6 +96,7 @@ export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
     lowerPrice: DecimalStrSchema,
     startTs: z.number().int().nonnegative(),
     endTs: z.number().int().nonnegative().optional(),
+    color: z.string().trim().min(1).optional(),
   }),
   z.object({
     kind: z.literal("trendline"),
@@ -102,6 +104,7 @@ export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
     end: TimePriceAnchorSchema,
     extendRight: z.boolean().optional(),
     priceScaleMode: z.enum(["linear", "log"]).optional(),
+    color: z.string().trim().min(1).optional(),
   }),
   z.object({
     kind: z.literal("channel"),
@@ -111,6 +114,7 @@ export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
     lowerEnd: TimePriceAnchorSchema,
     extendRight: z.boolean().optional(),
     priceScaleMode: z.enum(["linear", "log"]).optional(),
+    color: z.string().trim().min(1).optional(),
   }),
   z.object({
     kind: z.literal("confluence_band"),
@@ -119,11 +123,13 @@ export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
     startTs: z.number().int().nonnegative(),
     endTs: z.number().int().nonnegative().optional(),
     constituentIds: z.array(z.string().min(1)).optional(),
+    color: z.string().trim().min(1).optional(),
   }),
   z.object({
     kind: z.literal("annotation"),
     anchor: TimePriceAnchorSchema,
     text: z.string().min(1),
+    color: z.string().trim().min(1).optional(),
   }),
   z.object({
     kind: z.literal("drawing"),
@@ -138,6 +144,15 @@ export const ChartOverlayGeometrySchema = z.discriminatedUnion("kind", [
 export type ChartOverlayGeometry = z.infer<typeof ChartOverlayGeometrySchema>;
 
 export const OverlayStatusSchema = z.enum(["active", "dormant", "invalid"]);
+export const OVERLAY_TONES = [
+  "support",
+  "resistance",
+  "invalidation",
+  "target",
+  "neutral",
+] as const;
+export const OverlayToneSchema = z.enum(OVERLAY_TONES);
+export type OverlayTone = z.infer<typeof OverlayToneSchema>;
 export const OverlayPurposeKindSchema = z.enum(["structure", "trade", "observation"]);
 export const InvalidationRuleSchema = z.object({
   kind: z.enum(["close_below", "close_above"]),
@@ -161,6 +176,8 @@ export const OverlayLifecycleSchema = z.object({
   ...thesisFields,
   level: TimeframeSchema.optional(),
   role: z.string().trim().min(1).optional(),
+  tone: OverlayToneSchema.optional(),
+  color: z.string().trim().min(1).optional(),
   status: OverlayStatusSchema,
   reason: z.string().trim().min(1),
   // The current uses only. Retired uses remain in the previous revision.

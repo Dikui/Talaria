@@ -1,4 +1,11 @@
-import { overlayCaption, levelWidth, statusColor } from "./overlay-lifecycle.js";
+import {
+  overlayCaption,
+  levelWidth,
+  OVERLAY_TONE_COLORS,
+  resolveOverlayBaseColor,
+  statusColor,
+  withColorAlpha,
+} from "./overlay-lifecycle.js";
 import type {
   DrawingStyle,
   DrawingText,
@@ -114,26 +121,20 @@ export interface OverlayToDrawingOptions {
 
 const DEFAULT_PRICE_SCALE = 8;
 
-const SOURCE_STYLE_MAP: Readonly<Record<OutputSource, DrawingStyle>> = {
+const SOURCE_STYLE_MAP: Readonly<Record<OutputSource, Pick<DrawingStyle, "lineWidth" | "lineStyle" | "fillOpacity">>> = {
   HUMAN: {
-    lineColor: "#c87a3b",
     lineWidth: 2,
     lineStyle: "solid",
-    fillColor: "rgba(200, 122, 59, 0.12)",
     fillOpacity: 0.12,
   },
   SCRIPT: {
-    lineColor: "#06b6d4",
     lineWidth: 1.5,
     lineStyle: "dashed",
-    fillColor: "rgba(6, 182, 212, 0.10)",
     fillOpacity: 0.10,
   },
   AI: {
-    lineColor: "#a855f7",
     lineWidth: 1.5,
     lineStyle: "dashed",
-    fillColor: "rgba(168, 85, 247, 0.10)",
     fillOpacity: 0.10,
   },
 };
@@ -291,8 +292,23 @@ export function velaTypeToOverlayKind(
   return (VELA_TYPE_TO_KIND as Record<string, Exclude<ChartOverlayKind, "confluence_band">>)[type] ?? null;
 }
 
-export function getOverlayDrawingStyle(source: OutputSource): DrawingStyle {
-  return { ...SOURCE_STYLE_MAP[source] };
+export function getOverlayDrawingStyle(
+  source: OutputSource,
+  baseColor: string = OVERLAY_TONE_COLORS.neutral,
+): DrawingStyle {
+  const sourceStyle = SOURCE_STYLE_MAP[source];
+  const fillOpacity = sourceStyle.fillOpacity ?? (source === "HUMAN" ? 0.12 : 0.10);
+  return {
+    lineColor: baseColor,
+    lineWidth: sourceStyle.lineWidth,
+    lineStyle: sourceStyle.lineStyle,
+    fillColor: withColorAlpha(baseColor, fillOpacity),
+    fillOpacity,
+  };
+}
+
+export function resolveOverlayDrawingStyle(overlay: ChartOverlay): DrawingStyle {
+  return getOverlayDrawingStyle(overlay.source, resolveOverlayBaseColor(overlay));
 }
 
 /**
@@ -307,7 +323,7 @@ export function overlayToSerializedDrawing(
     return null;
   }
 
-  const baseStyle = getOverlayDrawingStyle(overlay.source);
+  const baseStyle = resolveOverlayDrawingStyle(overlay);
   const width = levelWidth(overlay);
   if (width) baseStyle.lineWidth = width;
   if (baseStyle.lineColor) baseStyle.lineColor = statusColor(overlay, baseStyle.lineColor);
@@ -518,7 +534,9 @@ export function overlayToSerializedDrawing(
       }
       const style = buildSerializedDrawingStyle(g.drawingType, g.style, baseStyle);
       if (width) style.lineWidth = width;
-      if (overlay.lifecycle && overlay.source !== "HUMAN") style.lineColor = baseStyle.lineColor;
+      if (style.lineColor) {
+        style.lineColor = statusColor(overlay, style.lineColor);
+      }
       const stop = overlay.lifecycle?.dormantAtTs;
       if (stop !== undefined) {
         for (const anchor of anchors) anchor.time = Math.min(anchor.time, stop);
@@ -735,11 +753,14 @@ export function serializedDrawingToOverlayGeometry(
         prevGeometry?.kind === "key_level" && prevGeometry.endTs !== undefined
           ? prevGeometry.endTs
           : undefined;
+      const preservedColor =
+        prevGeometry && prevGeometry.kind !== "drawing" ? prevGeometry.color : undefined;
       return {
         kind: "key_level",
         price,
         startTs,
         ...(endTs !== undefined ? { endTs } : {}),
+        ...(preservedColor !== undefined ? { color: preservedColor } : {}),
       };
     }
     case "trendline": {
@@ -771,6 +792,8 @@ export function serializedDrawingToOverlayGeometry(
         (prevGeometry?.kind === "trendline"
           ? prevGeometry.priceScaleMode
           : spec?.priceScaleMode);
+      const preservedColor =
+        prevGeometry && prevGeometry.kind !== "drawing" ? prevGeometry.color : undefined;
       return {
         kind: "trendline",
         start: {
@@ -783,6 +806,7 @@ export function serializedDrawingToOverlayGeometry(
         },
         ...(extendRight !== undefined ? { extendRight } : {}),
         ...(priceScaleMode !== undefined ? { priceScaleMode } : {}),
+        ...(preservedColor !== undefined ? { color: preservedColor } : {}),
       };
     }
     case "box": {
@@ -809,12 +833,15 @@ export function serializedDrawingToOverlayGeometry(
         prevGeometry.endTs === undefined &&
         spec?.fallbackEndTs !== undefined &&
         rawEndTs === normalizeDrawingTimestamp(spec.fallbackEndTs);
+      const preservedColor =
+        prevGeometry && prevGeometry.kind !== "drawing" ? prevGeometry.color : undefined;
       return {
         kind: "zone",
         upperPrice: maxDec(p1, p2),
         lowerPrice: minDec(p1, p2),
         startTs,
         ...(preserveUndefinedEndTs ? {} : { endTs: rawEndTs }),
+        ...(preservedColor !== undefined ? { color: preservedColor } : {}),
       };
     }
     case "parallelchannel": {
@@ -861,6 +888,8 @@ export function serializedDrawingToOverlayGeometry(
           ? prevGeometry.priceScaleMode
           : spec?.priceScaleMode;
 
+      const preservedColor =
+        prevGeometry && prevGeometry.kind !== "drawing" ? prevGeometry.color : undefined;
       return {
         kind: "channel",
         upperStart,
@@ -869,6 +898,7 @@ export function serializedDrawingToOverlayGeometry(
         lowerEnd,
         ...(extendRight !== undefined ? { extendRight } : {}),
         ...(priceScaleMode !== undefined ? { priceScaleMode } : {}),
+        ...(preservedColor !== undefined ? { color: preservedColor } : {}),
       };
     }
     case "text": {
@@ -877,6 +907,8 @@ export function serializedDrawingToOverlayGeometry(
       if (!a || !Number.isFinite(a.price) || !Number.isFinite(a.time) || text.length === 0) {
         return null;
       }
+      const preservedColor =
+        prevGeometry && prevGeometry.kind !== "drawing" ? prevGeometry.color : undefined;
       return {
         kind: "annotation",
         anchor: {
@@ -884,6 +916,7 @@ export function serializedDrawingToOverlayGeometry(
           price: quantizePriceToDecimalStr(a.price, spec),
         },
         text,
+        ...(preservedColor !== undefined ? { color: preservedColor } : {}),
       };
     }
     default: {
@@ -1052,7 +1085,8 @@ export function areOverlayGeometriesEquivalent(
       return (
         a.price === bb.price &&
         a.startTs === bb.startTs &&
-        a.endTs === bb.endTs
+        a.endTs === bb.endTs &&
+        (a.color ?? undefined) === (bb.color ?? undefined)
       );
     }
     case "zone": {
@@ -1061,7 +1095,8 @@ export function areOverlayGeometriesEquivalent(
         a.upperPrice === bb.upperPrice &&
         a.lowerPrice === bb.lowerPrice &&
         a.startTs === bb.startTs &&
-        a.endTs === bb.endTs
+        a.endTs === bb.endTs &&
+        (a.color ?? undefined) === (bb.color ?? undefined)
       );
     }
     case "confluence_band": {
@@ -1070,7 +1105,8 @@ export function areOverlayGeometriesEquivalent(
         a.upperPrice === bb.upperPrice &&
         a.lowerPrice === bb.lowerPrice &&
         a.startTs === bb.startTs &&
-        a.endTs === bb.endTs
+        a.endTs === bb.endTs &&
+        (a.color ?? undefined) === (bb.color ?? undefined)
       );
     }
     case "trendline": {
@@ -1081,7 +1117,8 @@ export function areOverlayGeometriesEquivalent(
         a.end.ts === bb.end.ts &&
         a.end.price === bb.end.price &&
         Boolean(a.extendRight) === Boolean(bb.extendRight) &&
-        a.priceScaleMode === bb.priceScaleMode
+        a.priceScaleMode === bb.priceScaleMode &&
+        (a.color ?? undefined) === (bb.color ?? undefined)
       );
     }
     case "channel": {
@@ -1096,7 +1133,8 @@ export function areOverlayGeometriesEquivalent(
         a.lowerEnd.ts === bb.lowerEnd.ts &&
         a.lowerEnd.price === bb.lowerEnd.price &&
         Boolean(a.extendRight) === Boolean(bb.extendRight) &&
-        a.priceScaleMode === bb.priceScaleMode
+        a.priceScaleMode === bb.priceScaleMode &&
+        (a.color ?? undefined) === (bb.color ?? undefined)
       );
     }
     case "annotation": {
@@ -1104,7 +1142,8 @@ export function areOverlayGeometriesEquivalent(
       return (
         a.anchor.ts === bb.anchor.ts &&
         a.anchor.price === bb.anchor.price &&
-        a.text === bb.text
+        a.text === bb.text &&
+        (a.color ?? undefined) === (bb.color ?? undefined)
       );
     }
     case "drawing": {

@@ -226,6 +226,7 @@ function HumanOverlayLifecycleEditor({
   const zh = locale === "zh-CN";
   const current = overlay.lifecycle;
   const [level, setLevel] = useState<string>(current?.level ?? "");
+  const [tone, setTone] = useState<string>(current?.tone ?? "");
   const [status, setStatus] = useState<"active" | "dormant">(
     current?.status === "dormant" ? "dormant" : "active",
   );
@@ -266,7 +267,12 @@ function HumanOverlayLifecycleEditor({
       });
       await onSave(overlay.overlayId, {
         ...(level ? { level: level as Timeframe } : {}),
+        ...(tone ? { tone: tone as NonNullable<ChartOverlay["lifecycle"]>["tone"] } : {}),
         ...(current?.role ? { role: current.role } : {}),
+        ...(current?.color ? { color: current.color } : {}),
+        ...(current?.invalidation ? { invalidation: current.invalidation } : {}),
+        ...(current?.validUntilTs !== undefined ? { validUntilTs: current.validUntilTs } : {}),
+        ...(current?.evaluationTimeframe ? { evaluationTimeframe: current.evaluationTimeframe } : {}),
         status,
         reason:
           status === "dormant"
@@ -307,6 +313,22 @@ function HumanOverlayLifecycleEditor({
         >
           <option value="active">{zh ? "活跃" : "Active"}</option>
           <option value="dormant">{zh ? "休眠" : "Dormant"}</option>
+        </select>
+      </label>
+      <label>
+        {zh ? "色调" : "Tone"}
+        <select
+          data-testid={`overlay-lifecycle-tone-${overlay.overlayId}`}
+          value={tone}
+          disabled={disabled || saving}
+          onChange={(e) => setTone(e.target.value)}
+        >
+          <option value="">{zh ? "自动推断" : "Auto"}</option>
+          <option value="support">{zh ? "支撑" : "Support"}</option>
+          <option value="resistance">{zh ? "阻力" : "Resistance"}</option>
+          <option value="invalidation">{zh ? "证伪" : "Invalidation"}</option>
+          <option value="target">{zh ? "目标" : "Target"}</option>
+          <option value="neutral">{zh ? "中性" : "Neutral"}</option>
         </select>
       </label>
       <div className="overlay-lifecycle-purposes">

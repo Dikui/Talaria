@@ -1,4 +1,9 @@
-import { overlayCaption, statusColor } from "../../chart/overlay-lifecycle.js";
+import {
+  overlayCaption,
+  resolveOverlayBaseColor,
+  SOURCE_ATTRIBUTION_COLORS,
+  statusColor,
+} from "../../chart/overlay-lifecycle.js";
 import {
   useCallback,
   useEffect,
@@ -18,7 +23,6 @@ import {
   type AnnotationLabelItem,
   type AvoidRect,
 } from "../../chart/annotation-label-layout.js";
-import { getOverlayDrawingStyle } from "../../chart/overlay-drawing-codec.js";
 import type {
   CellOverlaySnapshot,
   VelaCoreBridgeHandle,
@@ -206,13 +210,15 @@ export function AnnotationLabelOverlay({
         overlay.source === "SCRIPT"
           ? localizePluginOverlayTitle(overlay.title, locale)
           : overlay.title;
-      const color = statusColor(overlay, getOverlayDrawingStyle(overlay.source).lineColor ?? "#a855f7");
+      const color = statusColor(overlay, resolveOverlayBaseColor(overlay));
+      const sourceColor = statusColor(overlay, SOURCE_ATTRIBUTION_COLORS[overlay.source]);
       items.push({
         overlayId: overlay.overlayId,
         title: overlayCaption(overlay, title),
         price: overlay.geometry.price,
         source: overlay.source,
         color,
+        sourceColor,
         screenY,
         selected: selectedSet.has(overlay.overlayId),
       });
@@ -364,7 +370,8 @@ export function AnnotationLabelOverlay({
             >
               <span
                 className="annotation-label-dot"
-                style={{ background: primary.color }}
+                data-source={primary.source.toLowerCase()}
+                style={{ background: primary.sourceColor ?? SOURCE_ATTRIBUTION_COLORS[primary.source] }}
                 aria-hidden="true"
               />
               <span className="annotation-label-text">{cluster.displayTitle}</span>
@@ -432,11 +439,17 @@ export function AnnotationLabelOverlay({
               >
                 <span
                   className="annotation-label-dot"
-                  style={{ background: item.color }}
+                  data-source={item.source.toLowerCase()}
+                  style={{ background: item.sourceColor ?? SOURCE_ATTRIBUTION_COLORS[item.source] }}
                   aria-hidden="true"
                 />
                 <span className="annotation-cluster-menu-item-main">
-                  <span className="annotation-cluster-menu-item-title">{item.title}</span>
+                  <span
+                    className="annotation-cluster-menu-item-title"
+                    style={{ color: item.color }}
+                  >
+                    {item.title}
+                  </span>
                   <span className="annotation-cluster-menu-item-meta">
                     {sourceLabel(item.source)} · {item.price}
                   </span>
